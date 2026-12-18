@@ -40,6 +40,7 @@ struct StyrmanMacApp: App {
                 .environment(machines.current)
                 .environment(appState)
                 .frame(minWidth: 820, minHeight: 540)
+                .appThemeAppearance()
                 .onChange(of: approvalCount, initial: true) { _, count in
                     NSApp.dockTile.badgeLabel = count == 0 ? nil : String(count)
                 }
@@ -178,6 +179,7 @@ struct StyrmanMacApp: App {
                 }
                 .environment(machines)
                 .environment(machines.current)
+                .appThemeAppearance()
                 .onChange(of: hotkeyChoice) { _, _ in configureHotkey() }
         }
 
@@ -192,6 +194,7 @@ struct StyrmanMacApp: App {
                     }
                 }
             )
+            .appThemeAppearance()
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: approvalCount > 0 ? "bell.badge" : "helm")

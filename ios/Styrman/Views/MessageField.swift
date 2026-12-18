@@ -98,7 +98,7 @@ struct MessageField: View {
     }
 
     private var nativeField: some View {
-        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, previousAgent: previousAgent, nextAgent: nextAgent)
+        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, theme: Theme.selected, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, previousAgent: previousAgent, nextAgent: nextAgent)
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
                     Text(placeholder)
@@ -160,6 +160,7 @@ private struct MacMessageText: UIViewRepresentable {
     let lines: ClosedRange<Int>
     let style: Font.TextStyle
     let terminal: Bool
+    let theme: AppTheme
     let focus: FocusState<Bool>.Binding?
     let onReturn: (() -> Void)?
     let autoFocusRequest: Int
@@ -186,7 +187,7 @@ private struct MacMessageText: UIViewRepresentable {
 
     private var inputFont: UIFont {
         let base = UIFont.preferredFont(forTextStyle: uiStyle)
-        return terminal ? UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular) : base
+        return terminal || theme.isCode ? UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular) : base
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -197,7 +198,7 @@ private struct MacMessageText: UIViewRepresentable {
         view.backgroundColor = .clear
         view.font = inputFont
         view.adjustsFontForContentSizeCategory = true
-        view.textColor = UIColor(Theme.textPrimary)
+        view.textColor = UIColor(Theme.Palette.textPrimary.color(in: theme))
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 0
         view.isScrollEnabled = true
@@ -212,6 +213,8 @@ private struct MacMessageText: UIViewRepresentable {
         coordinator.parent = self
         let font = inputFont
         if view.font != font { view.font = font }
+        let color = UIColor(Theme.Palette.textPrimary.color(in: theme))
+        if view.textColor != color { view.textColor = color }
         if let agentView = view as? AgentMessageTextView {
             agentView.previousAgent = previousAgent
             agentView.nextAgent = nextAgent

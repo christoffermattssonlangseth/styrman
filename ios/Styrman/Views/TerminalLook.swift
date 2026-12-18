@@ -177,10 +177,10 @@ struct TerminalUserRow: View {
                 #endif
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("❯").bold()
+                Text(Theme.selected.isCode ? "$" : "❯").bold()
                 Text(text).textSelection(.enabled)
             }
-            .foregroundStyle(Theme.color(for: agent))
+            .foregroundStyle(Theme.selected.isCode ? Theme.ownMessage : Theme.color(for: agent))
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .font(terminalFont)

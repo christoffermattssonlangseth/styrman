@@ -180,11 +180,12 @@ struct MacConversationView: View {
                                 HStack {
                                     Spacer(minLength: 60)
                                     VStack(alignment: .trailing, spacing: 4) {
-                                        Text(p.text)
+                                        Text(Theme.selected.promptPrefix + p.text)
                                             .font(.body)
+                                            .foregroundColor(Theme.selected.isCode ? Theme.ownMessage : nil)
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
-                                            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous))
                                         pendingPromptStatus(p, alignment: .trailing)
                                     }
                                 }
@@ -324,7 +325,7 @@ struct MacConversationView: View {
                 }
             }
         }
-        .background(terminalLook ? Theme.canvas : Color(nsColor: .textBackgroundColor))
+        .background(terminalLook || Theme.selected.isCode ? Theme.canvas : Color(nsColor: .textBackgroundColor))
         .environment(\.terminalLook, terminalLook)
         .environment(\.terminalFont, terminalSize.font)
         .onAppear { syncWatch() }
@@ -364,7 +365,7 @@ struct MacConversationView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(Theme.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(theme.isCode ? Theme.border : Color(nsColor: .separatorColor), lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
@@ -441,14 +442,15 @@ private struct MacTimelineRow: View {
                 VStack(alignment: .trailing, spacing: 4) {
                     Group {
                         if ReviewMessage.isReview(text) {
-                            ReplyText(raw: text, selectable: true)
+                            ReplyText(raw: text, selectable: true, ownPrompt: true)
                         } else {
-                            Text(text).font(.body).textSelection(.enabled)
+                            Text(Theme.selected.promptPrefix + text).font(.body).textSelection(.enabled)
+                                .foregroundColor(Theme.selected.isCode ? Theme.ownMessage : nil)
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous))
                     if let readAt { PromptReadReceipt(at: readAt) }
                 }
             }
@@ -669,11 +671,11 @@ struct MacApprovalCard: View {
                     let deny = item.options.first { $0.kind == .rejectOnce }
                     HStack(spacing: 12) {
                         if let opt = approve {
-                            Button("[y] approve") { send(opt) }
+                            Button(Theme.selected.approvalLabel("[y] approve", allow: true)) { send(opt) }
                                 .disabled(sent != nil || !canAnswer)
                         }
                         if let opt = deny {
-                            Button("[n] deny") { send(opt) }
+                            Button(Theme.selected.approvalLabel("[n] deny", allow: false)) { send(opt) }
                                 .disabled(sent != nil || !canAnswer)
                         }
                         Button("[o] open") { showTerminalDetails = true }
@@ -707,6 +709,15 @@ struct MacApprovalCard: View {
                 .frame(minWidth: 420)
             }
         } else { chatCard }
+    }
+
+    private func approvalTitle(_ option: PermissionOption) -> String {
+        let title = MacHelpers.splitOptionLabel(option.label).head
+        switch option.kind {
+        case .allowOnce: return Theme.selected.approvalLabel(title, allow: true)
+        case .rejectOnce: return Theme.selected.approvalLabel(title, allow: false)
+        default: return title
+        }
     }
 
     @ViewBuilder private var chatCard: some View {
@@ -773,7 +784,7 @@ struct MacApprovalCard: View {
                             send(denyOpt)
                         } label: {
                             HStack(spacing: 4) {
-                                Text(MacHelpers.splitOptionLabel(denyOpt.label).head)
+                                Text(approvalTitle(denyOpt))
                                 Text("⌘⌫").font(.caption2).foregroundStyle(.secondary)
                             }
                         }
@@ -806,7 +817,7 @@ struct MacApprovalCard: View {
                             send(primaryOpt)
                         } label: {
                             HStack(spacing: 4) {
-                                Text(MacHelpers.splitOptionLabel(primaryOpt.label).head)
+                                Text(approvalTitle(primaryOpt))
                                 Text("⌘⏎").font(.caption2).opacity(0.75)
                             }
                         }
@@ -824,11 +835,11 @@ struct MacApprovalCard: View {
         }
         .padding(12)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous)
                 .fill(Theme.surface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous)
                 .strokeBorder(Theme.attention.opacity(0.45), lineWidth: 1)
         )
         .waitingSheet(isPresented: $showWorkspaceRule) {
@@ -996,8 +1007,11 @@ struct MacComposerView: View {
             let lineCount = max(1, text.components(separatedBy: "\n").count)
             let composerHeight = min(max(36, CGFloat(lineCount) * 18 + 18), 110)
             HStack(alignment: .bottom, spacing: 10) {
-                if terminal {
-                    Text("❯").font(terminalFont).foregroundStyle(Theme.color(for: agent)).padding(.bottom, 12)
+                let theme = Theme.selected
+                if terminal || theme.isCode {
+                    Text(theme.isCode ? "$" : "❯").font(terminal ? terminalFont : Theme.mono)
+                        .foregroundStyle(theme.isCode ? Theme.accent : Theme.color(for: agent))
+                        .padding(.bottom, 12)
                 }
                 MacComposerTextView(
                     text: Binding(get: { text }, set: {
@@ -1006,6 +1020,7 @@ struct MacComposerView: View {
                     }),
                     placeholder: "Reply to \(agent.displayName)… (⏎ to send, ⇧⏎ for new line)",
                     terminal: terminal,
+                    theme: theme,
                     onSend: { send() },
                     previousAgent: previousAgent, nextAgent: nextAgent, canFocus: status != .done, inputFocused: $inputFocused,
                     onPasteImages: { imgs in
@@ -1017,10 +1032,10 @@ struct MacComposerView: View {
                 .frame(height: composerHeight)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
-                .background(terminal ? Theme.canvas : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: terminal ? 0 : 8, style: .continuous))
+                .background(theme.isCode ? Theme.surface : (terminal ? Theme.canvas : Color(nsColor: .controlBackgroundColor)), in: RoundedRectangle(cornerRadius: terminal ? 0 : theme.radius(8), style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: terminal ? 0 : 8, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: terminal ? 0 : theme.radius(8), style: .continuous)
+                        .strokeBorder(theme.isCode ? Theme.border : Color(nsColor: .separatorColor), lineWidth: 1)
                 )
 
                 if canStop && isEmpty {
@@ -1050,7 +1065,7 @@ struct MacComposerView: View {
             AgentKeyboardCommands(plain: inputFocused && AgentNavigation.shouldSwitch(text: text, forced: false),
                                   previous: previousAgent, next: nextAgent)
         }
-        .background(terminal ? AnyShapeStyle(Theme.canvas) : AnyShapeStyle(.bar))
+        .background(terminal || Theme.selected.isCode ? AnyShapeStyle(Theme.canvas) : AnyShapeStyle(.bar))
         .onAppear {
             text = drafts.text(for: sessionId)
             let draft = $text
@@ -1114,12 +1129,22 @@ private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
     let terminal: Bool
+    let theme: AppTheme
     let onSend: () -> Void
     let previousAgent: (() -> Void)?
     let nextAgent: (() -> Void)?
     let canFocus: Bool
     @Binding var inputFocused: Bool
     let onPasteImages: ([NSImage]) -> Void
+
+    private var inputFont: NSFont {
+        let size = NSFont.systemFontSize
+        return terminal || theme.isCode ? .monospacedSystemFont(ofSize: size, weight: .regular) : .systemFont(ofSize: size)
+    }
+
+    private var inputColor: NSColor {
+        theme.isCode ? NSColor(Theme.Palette.textPrimary.color(in: theme)) : .labelColor
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -1147,8 +1172,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         tv.allowsUndo = true
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
-        tv.font = terminal ? NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular) : NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        tv.textColor = .labelColor
+        tv.font = inputFont
+        tv.textColor = inputColor
         tv.drawsBackground = false
         tv.isVerticallyResizable = true
         tv.isHorizontallyResizable = false
@@ -1173,8 +1198,8 @@ private struct MacComposerTextView: NSViewRepresentable {
         tv.onSend = onSend
         tv.onPasteImages = onPasteImages
         tv.placeholderText = placeholder
-        let font = terminal ? NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular) : NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        if tv.font != font { tv.font = font }
+        if tv.font != inputFont { tv.font = inputFont }
+        if tv.textColor != inputColor { tv.textColor = inputColor }
         if tv.string != text {
             tv.string = text
             tv.needsDisplay = true

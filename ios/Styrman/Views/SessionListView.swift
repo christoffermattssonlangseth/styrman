@@ -1631,22 +1631,31 @@ struct SessionQuickApproval: View {
 
     private func approvalButtons(allow: PermissionOption, deny: PermissionOption?, rest: [PermissionOption],
                                  teamWorkspace: TeamWorkspace?, compact: Bool) -> some View {
-        HStack(spacing: Theme.Spacing.sm) {
+        let theme = Theme.selected
+        return HStack(spacing: Theme.Spacing.sm) {
             Button { answer(allow) } label: {
-                Label("Allow once", systemImage: "checkmark")
-                    .labelStyle(compact ? AnyLabelStyle.iconOnly : .titleAndIcon)
-                    .fixedSize()
-            }
-            .buttonStyle(StyrmanPrimaryButtonStyle())
-            .accessibilityLabel("Allow once")
-            if let deny {
-                Button(role: .destructive) { answer(deny) } label: {
-                    Label("Deny", systemImage: "xmark")
+                if theme.isCode {
+                    Text(theme.approvalLabel("Allow once", allow: true)).fixedSize()
+                } else {
+                    Label("Allow once", systemImage: "checkmark")
                         .labelStyle(compact ? AnyLabelStyle.iconOnly : .titleAndIcon)
                         .fixedSize()
                 }
+            }
+            .buttonStyle(StyrmanPrimaryButtonStyle())
+            .accessibilityLabel(theme.approvalLabel("Allow once", allow: true))
+            if let deny {
+                Button(role: .destructive) { answer(deny) } label: {
+                    if theme.isCode {
+                        Text(theme.approvalLabel("Deny", allow: false)).fixedSize()
+                    } else {
+                        Label("Deny", systemImage: "xmark")
+                            .labelStyle(compact ? AnyLabelStyle.iconOnly : .titleAndIcon)
+                            .fixedSize()
+                    }
+                }
                 .buttonStyle(StyrmanDestructiveButtonStyle())
-                .accessibilityLabel("Deny")
+                .accessibilityLabel(theme.approvalLabel("Deny", allow: false))
             }
             if !rest.isEmpty || teamWorkspace != nil {
                 Menu {
@@ -1897,6 +1906,14 @@ struct SessionStatusPill: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        if Theme.selected.isCode {
+            StatusChip(status: status)
+        } else {
+            standardPill
+        }
+    }
+
+    @ViewBuilder private var standardPill: some View {
         let tint = Theme.color(for: agent)
         switch status {
         case .working:

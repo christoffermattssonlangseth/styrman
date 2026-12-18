@@ -62,10 +62,11 @@ struct ActivityPanel<Row: View>: View {
                 }
             }
             if show.thought, let thought {
+                let code = Theme.selected.isCode
                 ScrollView {
                     Text(thought)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary.opacity(0.85))
+                        .font(code ? .footnote.italic() : .footnote)
+                        .foregroundStyle(code ? AnyShapeStyle(Theme.reasoning) : AnyShapeStyle(.secondary.opacity(0.85)))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }

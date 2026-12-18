@@ -1523,14 +1523,14 @@ struct TimelineRow: View, Equatable {
                     if let files = parts?.files, !files.isEmpty { AttachedFilesRow(files: files) }
                     if ReviewMessage.isReview(text) {
                         // A review from the Changes sheet: Markdown, with its quoted lines.
-                        ReplyText(raw: text, selectable: true)
+                        ReplyText(raw: text, selectable: true, ownPrompt: true)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     } else if !text.isEmpty {
-                    Text(text).textSelection(.enabled)
-                        .foregroundStyle(Theme.textPrimary)
-                        .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                        Text(Theme.selected.promptPrefix + text).textSelection(.enabled)
+                            .foregroundStyle(Theme.ownMessage)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
                     }
                     if fromPhone {
                         Image(systemName: "iphone").font(.caption2).foregroundStyle(.tertiary)
@@ -1707,6 +1707,7 @@ struct ReplyView: View {
 /// A read-only UITextView: drag the handles to select, then Copy / Look Up / Share.
 struct SelectableText: UIViewRepresentable {
     let text: AttributedString
+    var theme = Theme.selected
 
     func makeUIView(context: Context) -> UITextView {
         let v = UITextView()
@@ -1716,16 +1717,22 @@ struct SelectableText: UIViewRepresentable {
         v.adjustsFontForContentSizeCategory = true
         v.textContainerInset = UIEdgeInsets(top: 16, left: 12, bottom: 32, right: 12)
         v.dataDetectorTypes = [.link]
-        v.attributedText = Self.render(text)
+        v.attributedText = Self.render(text, theme: theme)
         return v
     }
 
-    func updateUIView(_ v: UITextView, context: Context) {}
+    func updateUIView(_ v: UITextView, context: Context) {
+        let rendered = Self.render(text, theme: theme)
+        if v.attributedText != rendered { v.attributedText = rendered }
+    }
 
     /// Markdown's inline styles (bold, italic, code, links) as UIKit attributes.
     static func render(_ text: AttributedString, replyFont: ReplyFont = .defaultValue,
-                       terminalSize: TerminalLook.Size? = nil) -> NSAttributedString {
-        let body = terminalSize?.uiFont ?? replyFont.uiFont
+                       terminalSize: TerminalLook.Size? = nil, theme: AppTheme = .defaultValue,
+                       ownPrompt: Bool = false) -> NSAttributedString {
+        let body = terminalSize?.uiFont ?? replyFont.uiFont(in: theme)
+        let textColor = (ownPrompt ? Theme.Palette.ownMessage : Theme.Palette.textPrimary).color(in: theme)
+        let codeFill = Theme.Palette.codeFill.color(in: theme)
         let para = NSMutableParagraphStyle()
         para.lineSpacing = terminalSize == nil ? 3 : 0
         let out = NSMutableAttributedString()
@@ -1743,9 +1750,9 @@ struct SelectableText: UIViewRepresentable {
                     font = UIFont(descriptor: d, size: 0)
                 }
             }
-            var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(Theme.textPrimary),
+            var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(textColor),
                                                          .paragraphStyle: para]
-            if terminalSize == nil, intent.contains(.code) { attrs[.backgroundColor] = UIColor(Theme.codeFill) }
+            if terminalSize == nil, intent.contains(.code) { attrs[.backgroundColor] = UIColor(codeFill) }
             if let link = run.link {
                 attrs[.link] = link
                 // A file it names: underlined, so it reads as something to tap.
@@ -1883,11 +1890,11 @@ struct PermissionCard: View {
                     let deny = item.options.first { $0.kind == .rejectOnce }
                     HStack(spacing: 12) {
                         if let approve {
-                            Button("[y] approve") { sendOption(approve) }
+                            Button(Theme.selected.approvalLabel("[y] approve", allow: true)) { sendOption(approve) }
                                 .disabled(!canAnswer || sent != nil)
                         }
                         if let deny {
-                            Button("[n] deny") { sendOption(deny) }
+                            Button(Theme.selected.approvalLabel("[n] deny", allow: false)) { sendOption(deny) }
                                 .disabled(!canAnswer || sent != nil)
                         }
                         Button("[o] open") { showTerminalDetails = true }
@@ -2124,7 +2131,7 @@ struct PermissionCard: View {
                 Image(systemName: deny ? "xmark" : "checkmark")
                     .font(.caption.weight(.semibold))
             }
-            Text(head).lineLimit(1)
+            Text(approvalTitle(head, kind: opt.kind)).lineLimit(1)
             Text(shortcutHint)
                 .font(.caption2.weight(.medium))
                 .opacity(0.65)
@@ -2156,6 +2163,14 @@ struct PermissionCard: View {
             } else {
                 content
             }
+        }
+    }
+
+    private func approvalTitle(_ title: String, kind: OptionKind) -> String {
+        switch kind {
+        case .allowOnce: Theme.selected.approvalLabel(title, allow: true)
+        case .rejectOnce: Theme.selected.approvalLabel(title, allow: false)
+        default: title
         }
     }
 
@@ -2191,7 +2206,7 @@ struct PermissionCard: View {
                 }
                 .frame(width: 20)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(head).font(.subheadline.weight(.semibold)).lineLimit(2)
+                    Text(approvalTitle(head, kind: opt.kind)).font(.subheadline.weight(.semibold)).lineLimit(2)
                     if let code {
                         Text(code)
                             .font(.system(.caption, design: .monospaced))
@@ -2920,8 +2935,9 @@ struct Composer: View, Equatable {
                 // (and side by side the buttons squeezed the text into a column).
                 HStack(alignment: .bottom, spacing: 4) {
                     // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
-                    if terminal {
-                        Text("❯").font(terminalFont).foregroundStyle(terminalAccent)
+                    if terminal || Theme.selected.isCode {
+                        Text(Theme.selected.isCode ? "$" : "❯").font(terminal ? terminalFont : Theme.mono)
+                            .foregroundStyle(Theme.selected.isCode ? Theme.accent : terminalAccent)
                             .padding(.vertical, 7)
                     }
                     ComposerDraftField(input: input, drafts: drafts, sessionId: sessionId) { draft in
@@ -2994,7 +3010,7 @@ struct Composer: View, Equatable {
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
             .onTapGesture { if status != .done { focused = true } }
             .background(terminal ? Theme.canvas : Theme.surface, in: RoundedRectangle(cornerRadius: terminal ? 0 : Theme.Radius.composer, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: terminal ? 0 : Theme.Radius.composer, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: terminal ? 0 : Theme.Radius.composer, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
             .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
             .frame(maxWidth: .infinity)
         }
@@ -3278,25 +3294,26 @@ struct PendingPromptRow: View {
     }
 
     private var bubble: some View {
-        HStack {
+        let theme = Theme.selected
+        return HStack {
             Spacer(minLength: 56)
             VStack(alignment: .trailing, spacing: 4) {
                 if let files = AttachedFiles.split(prompt.text)?.files, !files.isEmpty { AttachedFilesRow(files: files) }
                 let shown = AttachedFiles.split(prompt.text)?.text ?? prompt.text
                 if ReviewMessage.isReview(shown) {
-                    ReplyText(raw: shown)
+                    ReplyText(raw: shown, ownPrompt: true)
                         .opacity(0.75)
                         .padding(.horizontal, 16).padding(.vertical, 11)
-                        .background(Theme.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .background(Theme.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous)
                             .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 } else if !shown.isEmpty {
-                    Text(shown)
+                    Text(theme.promptPrefix + shown)
                         .textSelection(.enabled)
-                        .foregroundStyle(Theme.textPrimary.opacity(0.75))
+                        .foregroundStyle(Theme.ownMessage.opacity(0.75))
                         .padding(.horizontal, 16).padding(.vertical, 11)
-                        .background(Theme.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .background(Theme.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous)
                             .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
                 status(alignment: .trailing)

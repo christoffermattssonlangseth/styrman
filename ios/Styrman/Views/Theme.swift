@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -5,9 +6,101 @@ import AppKit
 import UIKit
 #endif
 
+enum AppTheme: String, CaseIterable, Identifiable {
+    case standard
+    case code
+
+    static let key = "appTheme"
+    static let defaultValue: AppTheme = .standard
+
+    var id: String { rawValue }
+    var label: String { self == .code ? "Code" : "Standard" }
+    var isCode: Bool { self == .code }
+
+    func radius(_ standard: CGFloat) -> CGFloat { isCode ? 2 : standard }
+
+    func label(for status: SessionStatus) -> String {
+        switch (self, status) {
+        case (.code, .working): "[working…]"
+        case (.code, .needsApproval): "[needs you]"
+        case (.code, .waiting): "[answered]"
+        case (.code, .error): "[error]"
+        case (.code, .done): "[done]"
+        case (.code, .unknown): "[—]"
+        case (.standard, .working): "Working"
+        case (.standard, .needsApproval): "Needs approval"
+        case (.standard, .waiting): "Answered"
+        case (.standard, .error): "Error"
+        case (.standard, .done): "Done"
+        case (.standard, .unknown): "—"
+        }
+    }
+
+    var promptPrefix: String { isCode ? "$ " : "" }
+
+    func reasoningLabel(noteCount: Int) -> String {
+        if isCode { return "// reasoning · \(noteCount) notes" }
+        return noteCount == 1 ? "Reasoning" : "Reasoning · \(noteCount) notes"
+    }
+
+    func approvalLabel(_ standard: String, allow: Bool) -> String {
+        guard isCode else { return standard }
+        return allow ? "[ Allow ]" : "[ Deny ]"
+    }
+}
+
+/// Tracks reads of the single appearance preference by views using the shared palette.
+private final class AppThemePreference: Observable, Sendable {
+    private let registrar = ObservationRegistrar()
+
+    var value: AppTheme {
+        registrar.access(self, keyPath: \.value)
+        return UserDefaults.standard.string(forKey: AppTheme.key).flatMap(AppTheme.init(rawValue:))
+            ?? AppTheme.defaultValue
+    }
+
+    func update(_ save: () -> Void) {
+        registrar.withMutation(of: self, keyPath: \.value, save)
+    }
+}
+
+struct AppThemePicker: View {
+    @AppStorage(AppTheme.key) private var selection = AppTheme.defaultValue
+
+    var body: some View {
+        Picker("Theme", selection: Binding(
+            get: { selection },
+            set: { value in Theme.preference.update { selection = value } }
+        )) {
+            ForEach(AppTheme.allCases) { Text($0.label).tag($0) }
+        }
+    }
+}
+
+extension View {
+    func appThemeAppearance() -> some View {
+        modifier(AppThemeAppearance())
+    }
+}
+
+private struct AppThemeAppearance: ViewModifier {
+    func body(content: Content) -> some View {
+        let theme = Theme.selected
+        content
+            .fontDesign(theme.isCode ? .monospaced : nil)
+            .preferredColorScheme(theme.isCode ? .dark : nil)
+            .background {
+                if theme.isCode { Theme.canvas.ignoresSafeArea() }
+            }
+    }
+}
+
 /// Modern bridge logbook theme: warm paper neutrals, ink interactive chrome,
 /// amber for attention, red for errors/destructive, green for live.
 enum Theme {
+    fileprivate static let preference = AppThemePreference()
+    static var selected: AppTheme { preference.value }
+
     /// The conversation's and the message box's width: a comfortable line on the
     /// phone and iPad, wider in the Mac's window (720, then 940, left large margins
     /// in a big window).
@@ -17,20 +110,18 @@ enum Theme {
     static let readingWidth: CGFloat = 720
     #endif
 
-    /// Interactive chrome colour: ink (no competing hue on toolbars or controls).
-    static let accent = textPrimary
-    static let attention = dyn(0xA86400, 0xFFCF83)
-    static let error = dyn(0xC93B3B, 0xF06A6A)
     static let ink = Color(red: 0.067, green: 0.071, blue: 0.078)
-    /// A solid main button: near-black in light mode, near-white in dark.
-    static let solid = dyn(0x15181C, 0xF2F2F4)
-    static let onSolid = dyn(0xFFFFFF, 0x15181C)
     static let mono = Font.system(.callout, design: .monospaced)
 
-    enum Radius {
-        static let control: CGFloat = 10
-        static let card: CGFloat = 18
-        static let composer: CGFloat = 20
+    struct Radius {
+        static var control: CGFloat { Radius(theme: selected).control }
+        static var card: CGFloat { Radius(theme: selected).card }
+        static var composer: CGFloat { Radius(theme: selected).composer }
+
+        let theme: AppTheme
+        var control: CGFloat { theme.radius(10) }
+        var card: CGFloat { theme.radius(18) }
+        var composer: CGFloat { theme.radius(20) }
     }
 
     enum Spacing {
@@ -55,47 +146,78 @@ enum Theme {
         Color(UIColor { UIColor(hex: $0.userInterfaceStyle == .dark ? dark : light) })
         #endif
     }
-    /// The page everything sits on.
-    static let canvas = dyn(0xFAF9F5, 0x141413)
-    /// Cards, list blocks, the composer (visibly lifted off canvas in dark mode).
-    static let surface = dyn(0xFFFFFF, 0x242423)
-    /// The user's messages and quiet fills.
-    static let bubble = dyn(0xF0EEE6, 0x31302E)
-    static let hairline = dyn(0xE5E3DA, 0x3C3B38)
-    static let textPrimary = dyn(0x141413, 0xF5F4EE)
-    static let textSecondary = dyn(0x73726C, 0xA3A19A)
-    /// An agent's reasoning: the average of the Claude, agy and Codex colours
-    /// (see `color(for:)`), a slate blue-grey that sits with all three.
-    static let reasoning = dyn(0x4B6472, 0x92ABAC)
-    static let codeFill = dyn(0xEDEBE3, 0x2D2C2A)
-    /// Code blocks in replies: set clearly apart from the page and from cards.
-    static let codeBlockFill = dyn(0xE8E5DA, 0x0E0E0D)
-    static let codeBlockBorder = dyn(0xCBC7B8, 0x4A4945)
-    static let live = dyn(0x2EA043, 0x3FB950)
-    /// Diff lines: green added, red removed, legible as text in both modes.
-    static let diffAdded = dyn(0x1A7F37, 0x56D364)
-    static let diffRemoved = dyn(0xCF222E, 0xF47067)
+    struct Palette {
+        static let canvas = Palette(0xFAF9F5, 0x141413, 0x0D1110)
+        static let surface = Palette(0xFFFFFF, 0x242423, 0x151B18)
+        static let bubble = Palette(0xF0EEE6, 0x31302E, 0x151B18)
+        static let hairline = Palette(0xE5E3DA, 0x3C3B38, 0x243028)
+        static let textPrimary = Palette(0x141413, 0xF5F4EE, 0xC9D4C6)
+        static let textSecondary = Palette(0x73726C, 0xA3A19A, 0x8A978D)
+        static let reasoning = Palette(0x4B6472, 0x92ABAC, 0x8A978D)
+        static let codeFill = Palette(0xEDEBE3, 0x2D2C2A, 0x151B18)
+        static let codeBlockFill = Palette(0xE8E5DA, 0x0E0E0D, 0x151B18)
+        static let codeBlockBorder = Palette(0xCBC7B8, 0x4A4945, 0x3A4A3F)
+        static let live = Palette(0x2EA043, 0x3FB950, 0x7EE787)
+        static let diffAdded = Palette(0x1A7F37, 0x56D364, 0x7EE787)
+        static let diffRemoved = Palette(0xCF222E, 0xF47067, 0xFF7B72)
+        static let attention = Palette(0xA86400, 0xFFCF83, 0xE3B341)
+        static let error = Palette(0xC93B3B, 0xF06A6A, 0xFF7B72)
+        static let solid = Palette(0x15181C, 0xF2F2F4, 0x7EE787)
+        static let onSolid = Palette(0xFFFFFF, 0x15181C, 0x0D1110)
+        static let ownMessage = Palette(0x141413, 0xF5F4EE, 0xE6EDF3)
+        static let accent = Palette(0x141413, 0xF5F4EE, 0x7EE787)
+        static let border = Palette(0xE5E3DA, 0x3C3B38, 0x3A4A3F)
+        static let claude = Palette(0xB4532A, 0xF0936B, 0xFF9E6B)
+        static let antigravity = Palette(0x1F5FD1, 0x7AA7FF, 0xD2A8FF)
+        static let codex = Palette(0x0F7B5A, 0x4CC79A, 0x79C0FF)
+        static let unknownAgent = Palette(0x5E6168, 0xA6A9B0, 0x8A978D)
+        let standard: Color
+        let code: Color
+
+        private init(_ light: UInt32, _ dark: UInt32, _ code: UInt32) {
+            standard = dyn(light, dark)
+            self.code = Color(
+                .sRGB,
+                red: Double((code >> 16) & 0xFF) / 255,
+                green: Double((code >> 8) & 0xFF) / 255,
+                blue: Double(code & 0xFF) / 255
+            )
+        }
+
+        func color(in theme: AppTheme) -> Color { theme.isCode ? code : standard }
+    }
+
+    static var canvas: Color { Palette.canvas.color(in: selected) }
+    static var surface: Color { Palette.surface.color(in: selected) }
+    static var bubble: Color { Palette.bubble.color(in: selected) }
+    static var hairline: Color { Palette.hairline.color(in: selected) }
+    static var textPrimary: Color { Palette.textPrimary.color(in: selected) }
+    static var textSecondary: Color { Palette.textSecondary.color(in: selected) }
+    static var reasoning: Color { Palette.reasoning.color(in: selected) }
+    static var codeFill: Color { Palette.codeFill.color(in: selected) }
+    static var codeBlockFill: Color { Palette.codeBlockFill.color(in: selected) }
+    static var codeBlockBorder: Color { Palette.codeBlockBorder.color(in: selected) }
+    static var live: Color { Palette.live.color(in: selected) }
+    static var diffAdded: Color { Palette.diffAdded.color(in: selected) }
+    static var diffRemoved: Color { Palette.diffRemoved.color(in: selected) }
+    static var attention: Color { Palette.attention.color(in: selected) }
+    static var error: Color { Palette.error.color(in: selected) }
+    static var solid: Color { Palette.solid.color(in: selected) }
+    static var onSolid: Color { Palette.onSolid.color(in: selected) }
+    static var ownMessage: Color { Palette.ownMessage.color(in: selected) }
+    static var accent: Color { Palette.accent.color(in: selected) }
+    static var border: Color { Palette.border.color(in: selected) }
 
     static func color(for status: SessionStatus) -> Color {
         switch status {
-        // Amber only when it's blocked on you (an approval or a question); a
-        // finished turn waiting for your next prompt is quiet.
         case .needsApproval: attention
         case .error: error
-        case .working, .waiting, .done, .unknown: .secondary
+        case .working: selected.isCode ? live : .secondary
+        case .waiting, .done, .unknown: selected.isCode ? textSecondary : .secondary
         }
     }
 
-    static func label(for status: SessionStatus) -> String {
-        switch status {
-        case .working: "Working"
-        case .needsApproval: "Needs approval"
-        case .waiting: "Answered"
-        case .error: "Error"
-        case .done: "Done"
-        case .unknown: "—"
-        }
-    }
+    static func label(for status: SessionStatus) -> String { selected.label(for: status) }
 
     static func symbol(for kind: ToolKind) -> String {
         switch kind {
@@ -131,15 +253,17 @@ enum ReplyFont: String, CaseIterable, Identifiable {
     }
 
     var font: Font {
-        switch self {
+        if Theme.selected.isCode { return .system(.body, design: .monospaced) }
+        return switch self {
         case .serif: .system(.body, design: .serif)
         case .sans: .body
         }
     }
 
     #if canImport(UIKit)
-    var uiFont: UIFont {
+    func uiFont(in theme: AppTheme) -> UIFont {
         let sans = UIFont.preferredFont(forTextStyle: .body)
+        if theme.isCode { return UIFont.monospacedSystemFont(ofSize: sans.pointSize, weight: .regular) }
         switch self {
         case .serif:
             return sans.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: 0) } ?? sans
@@ -160,7 +284,7 @@ struct StyrmanCardModifier: ViewModifier {
     var filled: Bool = true
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.selected.radius(radius), style: .continuous)
         content
             .background(filled ? Theme.surface : Color.clear, in: shape)
             .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 1))
@@ -190,7 +314,7 @@ struct StyrmanPrimaryButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         #if targetEnvironment(macCatalyst)
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.selected.radius(7), style: .continuous)
         configuration.label
             .font(.callout.weight(.medium))
             .foregroundStyle(Theme.onSolid)
@@ -222,7 +346,7 @@ struct StyrmanSecondaryButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         #if targetEnvironment(macCatalyst)
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.selected.radius(7), style: .continuous)
         configuration.label
             .font(.callout.weight(.medium))
             .foregroundStyle(Theme.textPrimary)
@@ -255,10 +379,10 @@ struct StyrmanDestructiveButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         #if targetEnvironment(macCatalyst)
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Theme.selected.radius(7), style: .continuous)
         configuration.label
             .font(.callout.weight(.medium))
-            .foregroundStyle(filled ? Color.white : Theme.error)
+            .foregroundStyle(filled ? (Theme.selected.isCode ? Theme.onSolid : Color.white) : Theme.error)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 30)
@@ -271,7 +395,7 @@ struct StyrmanDestructiveButtonStyle: ButtonStyle {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         configuration.label
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(filled ? Color.white : Theme.error)
+            .foregroundStyle(filled ? (Theme.selected.isCode ? Theme.onSolid : Color.white) : Theme.error)
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.vertical, 10)
             .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
@@ -300,14 +424,16 @@ struct StatusChip: View {
         let highlighted = status == .needsApproval || status == .waiting || status == .error
         HStack(spacing: 5) {
             Circle()
-                .fill(status == .working ? Theme.textPrimary : tint)
+                .fill(status == .working && !Theme.selected.isCode ? Theme.textPrimary : tint)
                 .frame(width: dotSize, height: dotSize)
                 .opacity(status == .working && !reduceMotion ? 0.85 : 1)
             Text(Theme.label(for: status)).font(.caption.weight(.medium))
         }
         .padding(.horizontal, Theme.Spacing.sm).padding(.vertical, Theme.Spacing.xs)
         .background(highlighted ? tint.opacity(0.12) : Color.clear, in: Capsule())
-        .foregroundStyle(highlighted ? .primary : .secondary)
+        .foregroundStyle(Theme.selected.isCode
+                         ? AnyShapeStyle(tint)
+                         : AnyShapeStyle(highlighted ? HierarchicalShapeStyle.primary : .secondary))
         .contentTransition(.opacity)
         .animation(reduceMotion ? nil : Theme.Motion.snappy, value: status)
         .accessibilityElement(children: .combine)
@@ -319,10 +445,10 @@ extension Theme {
     /// tuned so the badge text stays readable (4.5:1) on its own tint.
     static func color(for agent: AgentKind) -> Color {
         switch agent {
-        case .claude: return dyn(0xB4532A, 0xF0936B)       // warm orange
-        case .antigravity: return dyn(0x1F5FD1, 0x7AA7FF)  // blue
-        case .codex: return dyn(0x0F7B5A, 0x4CC79A)        // green
-        case .pty, .unknown: return dyn(0x5E6168, 0xA6A9B0) // grey
+        case .claude: return Palette.claude.color(in: selected)
+        case .antigravity: return Palette.antigravity.color(in: selected)
+        case .codex: return Palette.codex.color(in: selected)
+        case .pty, .unknown: return Palette.unknownAgent.color(in: selected)
         }
     }
 }
@@ -367,7 +493,7 @@ struct AgentSquareAvatar: View {
         let c = Theme.color(for: agent)
         let factor = min(max(scale, 1), 1.3)
         let box = size * factor
-        let r = radius * factor
+        let r = Theme.selected.radius(radius * factor)
         Image(systemName: Theme.symbol(for: agent))
             .font(size <= 30 ? .caption.weight(.semibold) : .body.weight(.semibold))
             .foregroundStyle(c)
@@ -405,8 +531,8 @@ struct AgentBadge: View {
         Text(agent.displayName)
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(c.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(c.opacity(0.32)))
+            .background(c.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.selected.radius(6), style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.selected.radius(6), style: .continuous).strokeBorder(c.opacity(0.32)))
             .foregroundStyle(c)
             .accessibilityLabel("Agent: \(agent.displayName)")
     }

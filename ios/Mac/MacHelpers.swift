@@ -150,6 +150,7 @@ enum MacHelpers {
     }
 
     static func statusShortText(_ session: SessionSummary, helperAsking: Bool = false) -> String {
+        if Theme.selected.isCode { return Theme.label(for: helperAsking ? .needsApproval : session.status) }
         if helperAsking || session.status == .needsApproval { return "Needs approval" }
         switch session.status {
         case .working:

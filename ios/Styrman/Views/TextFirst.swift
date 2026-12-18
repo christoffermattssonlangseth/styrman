@@ -191,7 +191,8 @@ struct ReasoningRow: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool { a.notes == b.notes }
 
     var body: some View {
-        let title = notes.count == 1 ? "Reasoning" : "Reasoning · \(notes.count) notes"
+        let theme = Theme.selected
+        let title = theme.reasoningLabel(noteCount: notes.count)
         VStack(alignment: .leading, spacing: 6) {
             Button { expanded.toggle() } label: {
                 HStack(spacing: 6) {
@@ -203,7 +204,7 @@ struct ReasoningRow: View, Equatable {
                     if !expanded, let first = notes.first {
                         Text(String(first.prefix(while: { !$0.isNewline })))
                             .lineLimit(1)
-                            .opacity(0.75)
+                            .opacity(theme.isCode ? 1 : 0.75)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -219,7 +220,7 @@ struct ReasoningRow: View, Equatable {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .font(.footnote)
+        .font(theme.isCode ? .footnote.italic() : .footnote)
         .foregroundStyle(Theme.reasoning)
         // Reserve the collapsed line's height before a turn's first note arrives.
         .opacity(notes.isEmpty ? 0 : 1)

@@ -10,6 +10,7 @@
 "ideas.lastFolder" = ""
 "ideas.lastMachine" = ""
 "liveTerminalFontSize" = Self.defaultSize
+AppTheme.key = AppTheme.defaultValue
 ConversationStyle.key = ConversationStyle.defaultValue
 ConversationStyle.workbenchKey = false
 HiddenDecks.key = ""

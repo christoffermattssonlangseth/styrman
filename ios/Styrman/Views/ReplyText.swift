@@ -17,14 +17,17 @@ struct ReplyText: View {
     @Environment(\.replyCaptureContext) private var captureContext
     @Environment(\.terminalTextSize) private var terminalTextSize
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
+    private let ownPrompt: Bool
     @State private var codeChoice: String?
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
 
-    init(raw: String, selectable: Bool = false, sessionReply: Bool = false, onQuote: ((String) -> Void)? = nil) {
+    init(raw: String, selectable: Bool = false, sessionReply: Bool = false, ownPrompt: Bool = false,
+         onQuote: ((String) -> Void)? = nil) {
         self.raw = raw
         self.selectable = selectable
         self.onQuote = onQuote
         self.sessionReply = sessionReply
+        self.ownPrompt = ownPrompt
     }
 
     var body: some View {
@@ -55,19 +58,22 @@ struct ReplyText: View {
         return ReplyCapture(context: captureContext, connection: connection)
     }
 
-    private func replyBlocks(_ blocks: [Block], quoteReply: (() -> Void)? = nil,
+    @ViewBuilder private func replyBlocks(_ blocks: [Block], quoteReply: (() -> Void)? = nil,
                              captureText: ((ReplyCaptureAction, String?) -> Void)? = nil) -> some View {
-        VStack(alignment: .leading, spacing: terminal ? 3 : 10) {
+        let theme = Theme.selected
+        let textColor = ownPrompt && theme.isCode ? Theme.ownMessage : Theme.textPrimary
+        let content = VStack(alignment: .leading, spacing: terminal ? 3 : 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 #if os(iOS) && !targetEnvironment(macCatalyst)
                 case .text(let text) where terminal && selectable && captureText != nil:
                     InlineSelectableText(text: text, replyFont: replyFont, terminalSize: terminalTextSize,
+                                         theme: theme, ownPrompt: ownPrompt,
                                          quoteReply: quoteReply, quoteSelection: onQuote, captureText: captureText)
                 #endif
                 case .text(let text) where terminal:
                     Text(text).font(terminalFont).lineSpacing(0)
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(textColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 case .text(let text) where selectable:
@@ -75,27 +81,27 @@ struct ReplyText: View {
                     // The Mac: SwiftUI's text selects ranges there, and a UIKit text
                     // view per reply made opening a session stall (~0.3 s for 30).
                     Text(text).font(replyFont.font).lineSpacing(3)
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(textColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #else
-                    InlineSelectableText(text: text, replyFont: replyFont,
+                    InlineSelectableText(text: text, replyFont: replyFont, theme: theme, ownPrompt: ownPrompt,
                                          quoteReply: quoteReply, quoteSelection: onQuote, captureText: captureText)
                     #endif
                 case .text(let text):
                     #if targetEnvironment(macCatalyst) || os(macOS)
                     Text(text).font(replyFont.font).lineSpacing(3)
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(textColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #else
                     Text(text).font(replyFont.font).lineSpacing(3)
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(textColor)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #endif
                 case .code(let code) where terminal:
                     Text(code).font(terminalFont).lineSpacing(0)
-                        .foregroundStyle(Theme.textPrimary)
+                        .foregroundStyle(textColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.vertical, 6)
@@ -107,7 +113,7 @@ struct ReplyText: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(code)
                             .font(Self.codeFont)
-                            .foregroundStyle(Theme.textPrimary)
+                            .foregroundStyle(textColor)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: true, vertical: false)
                     }
@@ -131,6 +137,14 @@ struct ReplyText: View {
                         }
                 }
             }
+        }
+        if ownPrompt && theme.isCode {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                Text(theme.promptPrefix).font(Theme.mono).foregroundStyle(textColor)
+                content
+            }
+        } else {
+            content
         }
     }
 
@@ -506,6 +520,8 @@ struct InlineSelectableText: UIViewRepresentable {
     let text: AttributedString
     var replyFont: ReplyFont = .defaultValue
     var terminalSize: TerminalLook.Size? = nil
+    var theme: AppTheme = .defaultValue
+    var ownPrompt = false
     var quoteReply: (() -> Void)? = nil
     var quoteSelection: ((String) -> Void)? = nil
     var captureText: ((ReplyCaptureAction, String?) -> Void)? = nil
@@ -545,13 +561,19 @@ struct InlineSelectableText: UIViewRepresentable {
         guard coordinator.text != text
                 || coordinator.dynamicTypeSize != dynamicTypeSize
                 || coordinator.replyFont != replyFont
-                || coordinator.terminalSize != terminalSize else { return }
+                || coordinator.terminalSize != terminalSize
+                || coordinator.theme != theme
+                || coordinator.ownPrompt != ownPrompt else { return }
         coordinator.text = text
         coordinator.dynamicTypeSize = dynamicTypeSize
         coordinator.replyFont = replyFont
         coordinator.terminalSize = terminalSize
         coordinator.measuredSize = nil
-        view.attributedText = SelectableText.render(text, replyFont: replyFont, terminalSize: terminalSize)
+        coordinator.theme = theme
+        coordinator.ownPrompt = ownPrompt
+        view.attributedText = SelectableText.render(text, replyFont: replyFont, terminalSize: terminalSize,
+                                                    theme: theme, ownPrompt: ownPrompt)
+        view.tintColor = theme.isCode ? UIColor(Theme.Palette.accent.color(in: theme)) : nil
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView v: UITextView, context: Context) -> CGSize? {
@@ -572,6 +594,8 @@ final class LinkTaps: NSObject, UITextViewDelegate {
     var dynamicTypeSize: DynamicTypeSize?
     var replyFont: ReplyFont?
     var terminalSize: TerminalLook.Size?
+    var theme: AppTheme?
+    var ownPrompt = false
     var measuredSize: CGSize?
     var quoteReply: (() -> Void)?
     var quoteSelection: ((String) -> Void)?

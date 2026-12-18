@@ -39,6 +39,7 @@ struct MacSettingsView: View {
             }
 
             Form {
+                AppThemePicker()
                 Picker("Reply font", selection: $replyFont) {
                     ForEach(ReplyFont.allCases) { Text($0.label).tag($0) }
                 }

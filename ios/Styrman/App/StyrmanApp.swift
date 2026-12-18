@@ -22,7 +22,7 @@ struct StyrmanApp: App {
     var body: some Scene {
         WindowGroup {
             #if targetEnvironment(macCatalyst)
-            liveRoot
+            liveRoot.appThemeAppearance()
             #else
             Group {
                 if let demo {
@@ -34,6 +34,7 @@ struct StyrmanApp: App {
                 }
             }
             .tint(Theme.accent)
+            .appThemeAppearance()
             #if DEBUG
             .task {
                 if ProcessInfo.processInfo.environment["STYR_DEMO"] == "1", demo == nil {
@@ -164,6 +165,7 @@ struct StyrmanApp: App {
                 .environment(machines)
                 .environment(connection)
                 .tint(Theme.accent)
+                .appThemeAppearance()
         }
         .defaultSize(width: 560, height: 640)
         #endif
