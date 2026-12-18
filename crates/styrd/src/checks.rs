@@ -1058,6 +1058,27 @@ impl Daemon {
         )
     }
 
+    /// Start a worker for an admitted run. If the thread can't start, the
+    /// repository is freed again so its queue entry can't block the Mac's queue.
+    fn spawn_checks_loop(
+        self: &Arc<Self>,
+        root: PathBuf,
+        job: Job,
+        ticket: Ticket,
+        reply: Option<std::sync::mpsc::SyncSender<Result<ChecksRun>>>,
+    ) -> Result<()> {
+        let me = Arc::clone(self);
+        let worker_root = root.clone();
+        let spawned = std::thread::Builder::new()
+            .name("styrd-checks".into())
+            .spawn(move || me.checks_loop(&worker_root, job, ticket, reply));
+        if let Err(error) = spawned {
+            self.checks.state().repos.0.remove(&root);
+            return Err(error).context("couldn't start the checks worker");
+        }
+        Ok(())
+    }
+
     fn admit_checks(&self, root: &Path, job: &Job) -> Option<Ticket> {
         self.checks.state().repos.admit(root, job, |after| {
             self.queue_checks_after(root, job.session.clone(), after)
@@ -1355,9 +1376,7 @@ impl Daemon {
             respect_settings: true,
         };
         if let Some(ticket) = me.admit_checks(&root, &job) {
-            std::thread::spawn(move || {
-                me.checks_loop(&root, job, ticket, None);
-            });
+            me.spawn_checks_loop(root, job, ticket, None)?;
         }
         Ok(())
     }
@@ -1419,7 +1438,7 @@ impl Daemon {
                 };
                 let root = r.clone();
                 let (send, receive) = std::sync::mpsc::sync_channel(1);
-                std::thread::spawn(move || me.checks_loop(&root, job, ticket, Some(send)));
+                me.spawn_checks_loop(root, job, ticket, Some(send))?;
                 let mut run = receive.recv().context("The checks worker stopped.")??;
                 let baseline = self
                     .lock()
