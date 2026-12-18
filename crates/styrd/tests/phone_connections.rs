@@ -169,14 +169,20 @@ impl Phone {
     }
 
     async fn hello(&mut self) -> Vec<PendingRequest> {
+        self.hello_with_gap().await.0
+    }
+
+    async fn hello_with_gap(&mut self) -> (Vec<PendingRequest>, Option<i64>) {
         let ServerMsg::Hello {
-            pending_requests, ..
+            pending_requests,
+            catch_up_since_ms,
+            ..
         } = self.recv().await
         else {
             panic!("expected hello");
         };
         assert!(matches!(self.recv().await, ServerMsg::Sessions { .. }));
-        pending_requests
+        (pending_requests, catch_up_since_ms)
     }
 
     async fn disconnect(mut self) {
@@ -2332,7 +2338,9 @@ async fn catch_up_skips_short_gaps_and_empty_long_gaps() {
         )
         .unwrap();
     let mut phone = server.connect().await;
-    assert_eq!(phone.hello().await[0].session, id);
+    let (pending, short_gap) = phone.hello_with_gap().await;
+    assert_eq!(pending[0].session, id);
+    assert_eq!(short_gap, None);
     phone.assert_no_catch_up().await;
     phone.disconnect().await;
     // Hide the session before restarting, so there is no visible work to report.
@@ -2343,9 +2351,40 @@ async fn catch_up_skips_short_gaps_and_empty_long_gaps() {
     server.stop().await;
     let server = Server::open_with_gap(&db, Duration::ZERO);
     let mut phone = server.connect().await;
-    assert!(phone.hello().await.is_empty());
+    let (pending, empty_long_gap) = phone.hello_with_gap().await;
+    assert!(pending.is_empty());
+    assert!(
+        empty_long_gap.is_some(),
+        "an empty qualifying gap still has an identity"
+    );
     phone.assert_no_catch_up().await;
     drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_presence_does_not_block_hello_or_disconnect_on_a_busy_database() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_, id) = share(&server, "busy-presence", home.path()).await;
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    timeout(Duration::from_secs(2), async {
+        let mut phone = server.connect_with_enrichment(true).await;
+        assert!(matches!(phone.recv().await, ServerMsg::Hello { .. }));
+        let ServerMsg::SessionsCore { sessions } = phone.recv().await else {
+            panic!("expected initial list");
+        };
+        assert_eq!(sessions[0].id, id);
+        phone.disconnect().await;
+        assert!(!server.daemon.is_device_live(DEVICE));
+    })
+    .await
+    .expect("phone must stay responsive while the presence writer is busy");
+
+    writer.execute_batch("ROLLBACK").unwrap();
     server.stop().await;
 }
 
@@ -2666,13 +2705,62 @@ async fn catch_up_reports_hook_disconnect_and_keyboard_menu_as_terminal_answers(
         .unwrap();
     server.daemon.terminal_prompt(launch, None, None).unwrap();
 
+    let daemon = server.daemon.clone();
+    let attach = daemon.handle(Request::AttachTerminal {
+        launch_id: launch.into(),
+        agent: Some(AgentKind::Claude),
+        cwd: None,
+        level: styr_core::ipc::WRAPPER_LEVEL_MENU_OUTCOME,
+    });
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    server
+        .daemon
+        .terminal_prompt(
+            launch,
+            Some(TerminalPrompt {
+                title: "Run pwd?".into(),
+                detail: "$ pwd".into(),
+                options: vec!["Yes, proceed".into(), "No, exit".into()],
+                selected: 0,
+                keys: vec![],
+            }),
+            Some(RequestId::generate()),
+        )
+        .unwrap();
+    let request = server.daemon.session_view(&native).unwrap().open_requests[0].clone();
+    let answer = daemon.answer_permission(&session, &request, "opt-0", DEVICE.into());
+    tokio::pin!(answer);
+    assert!(futures_util::poll!(&mut answer).is_pending());
+    let Response::AnswerTerminalMenu { attempt, .. } =
+        timeout(Duration::from_secs(2), &mut attach).await.unwrap()
+    else {
+        panic!("expected a dispatched menu answer");
+    };
+    server.daemon.terminal_prompt(launch, None, None).unwrap();
+    assert!(
+        server.daemon.request_open(&session, &request),
+        "the outcome is still in flight"
+    );
+    server
+        .daemon
+        .finish_menu_answer(
+            launch,
+            &attempt,
+            styr_core::ipc::TerminalMenuOutcome::Failed,
+        )
+        .unwrap();
+    assert!(answer.await.is_err());
+
     let mut phone = server.connect().await;
     phone.hello().await;
     let ServerMsg::CatchUp { counts, items, .. } = phone.catch_up().await else {
         unreachable!()
     };
     assert_eq!(counts.answered, 2);
-    assert_eq!(counts.expired, 0);
+    assert_eq!(counts.expired, 1);
+    assert_eq!(items.expired[0].request, request);
+    assert_eq!(items.expired[0].reason, "Terminal answer failed");
     assert!(
         items.answered.iter().all(|row| row.session == session
             && row.by == "Terminal"

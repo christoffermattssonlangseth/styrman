@@ -4,7 +4,7 @@ use crate::daemon::audit::AuditEntry;
 use crate::policy::{Mode, Person, Role};
 use crate::prompts::QueuedPrompt;
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 use styr_core::event::{Event, EventKind, EventSource, TimestampMs};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
@@ -246,11 +246,15 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Store transactions write, and some read before their first write. A
+        // concurrent presence update must wait before they take their snapshot,
+        // otherwise SQLite can reject a deferred write upgrade with BUSY_SNAPSHOT.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
             bail!("database schema v{version} is newer than this styrd (v{SCHEMA_VERSION})");

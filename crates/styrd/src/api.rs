@@ -9,6 +9,7 @@
 //! see `lan`. See `styr_core::phone` for the message protocol.
 
 use crate::daemon::checkouts::CheckoutInput;
+use crate::daemon::phone_presence::PhonePresence;
 use crate::daemon::{BusMsg, Daemon, PhoneDisconnect};
 use crate::policy::{Denied, Person};
 use anyhow::Context;
@@ -1695,7 +1696,7 @@ async fn ws(
     // Listen for revocations before checking the token: a revoke during the
     // handshake must still close the connection.
     let disconnect = st.daemon.phone_disconnect.subscribe();
-    let Some(device) = bearer(&headers).and_then(|t| st.daemon.authenticate(t)) else {
+    let Some(device) = bearer(&headers).and_then(|t| st.daemon.authenticate_websocket(t)) else {
         st.daemon.auth_throttle.failed();
         return error(StatusCode::UNAUTHORIZED, "missing or invalid device token");
     };
@@ -1936,7 +1937,7 @@ async fn read_phone(
             .await
             .context("phone went idle")?;
         if matches!(&frame, Some(Ok(_))) && tokio::time::Instant::now() >= next_seen {
-            daemon.phone_seen(device);
+            daemon.phone_presence.seen(device);
             next_seen = tokio::time::Instant::now() + HEARTBEAT;
         }
         match frame {
@@ -2111,16 +2112,20 @@ impl Connection {
             return send(tx, &denial_message(&denied)).await;
         }
         let connected_at = now_ms();
-        let has_catch_up =
+        let pending =
             self.daemon
-                .phone_connected(&self.device, connected_at, self.catch_up_gap);
+                .phone_presence
+                .connected(&self.device, connected_at, self.catch_up_gap);
         struct Live(Arc<Daemon>, String);
         impl Drop for Live {
             fn drop(&mut self) {
-                self.0.phone_disconnected(&self.1);
+                self.0.phone_presence.disconnected(&self.1);
             }
         }
         let _live = Live(self.daemon.clone(), self.device.clone());
+        let catch_up_since_ms = PhonePresence::gap_from(pending)
+            .await
+            .filter(|since| *since <= connected_at);
         let (lan_urls, lan_cert) = self.daemon.lan();
         // Bound the hello's pending requests to the session snapshot this phone receives.
         let (sessions, pending_requests) = self.daemon.phone_snapshot(!self.session_enrichment)?;
@@ -2149,6 +2154,7 @@ impl Connection {
                 history_windows_supported: true,
                 prompt_recall_supported: true,
                 workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
+                catch_up_since_ms,
                 pending_requests,
             },
         )
@@ -2174,7 +2180,7 @@ impl Connection {
                 connection.known.keys().cloned().collect(),
             ))
         };
-        let mut catch_up = has_catch_up.then(|| start_catch_up(&self));
+        let mut catch_up = catch_up_since_ms.map(|_| start_catch_up(&self));
         let mut retry_catch_up = true;
         loop {
             let history = self
@@ -2334,7 +2340,7 @@ impl Connection {
                             if let Some(message) = &delivery.message {
                                 send(tx, message).await?;
                             }
-                            self.daemon.finish_catch_up(&self.device, delivery.since_ms);
+                            delivery.finish(&self.daemon, &self.device);
                         }
                         Ok(Some(delivery)) if retry_catch_up => {
                             drop(delivery);

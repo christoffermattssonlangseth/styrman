@@ -1042,6 +1042,9 @@ pub enum ServerMsg {
         prompt_recall_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         workload_supported: bool,
+        /// Identifies a qualifying gap, including one with no reportable items.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catch_up_since_ms: Option<TimestampMs>,
         /// Open permissions and questions in shared sessions. This snapshot does
         /// not advance a session's history cursor.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

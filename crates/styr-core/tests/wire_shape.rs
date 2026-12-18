@@ -28,6 +28,24 @@ fn catch_up_wire_shape() {
 }
 
 #[test]
+fn hello_catch_up_gap_is_additive() {
+    for since in [None, Some(1000)] {
+        let mut wire = json!({
+            "type":"hello", "protocol":1, "daemon_version":"0.1.0", "device_id":"D",
+            "host":"Mac", "usage_supported":false, "projects_supported":false
+        });
+        if let Some(since) = since {
+            wire["catch_up_since_ms"] = json!(since);
+        }
+        let msg: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            matches!(&msg, ServerMsg::Hello { catch_up_since_ms, .. } if *catch_up_since_ms == since)
+        );
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+}
+
+#[test]
 fn prompt_recall_and_receipt_wire_shape() {
     let recall = json!({"type":"recall_prompt","session":"S","id":"P"});
     let msg: ClientMsg = serde_json::from_value(recall.clone()).unwrap();

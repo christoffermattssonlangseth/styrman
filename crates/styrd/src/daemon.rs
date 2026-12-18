@@ -89,6 +89,7 @@ mod mail;
 pub(crate) mod morning;
 #[path = "notes.rs"]
 pub(crate) mod notes;
+pub(crate) mod phone_presence;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
 #[path = "projects.rs"]
@@ -163,6 +164,7 @@ pub struct Daemon {
     /// Local-network fallback: `wss://` URLs and the certificate's SHA-256.
     lan: Mutex<(Vec<String>, Option<String>)>,
     pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
+    pub(crate) phone_presence: phone_presence::PhonePresence,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
     mail: mail::Mail,
@@ -214,8 +216,6 @@ pub struct Daemon {
 
 struct Inner {
     store: Store,
-    /// Device id → open WebSocket count (a connected app is in the foreground).
-    live: HashMap<String, catch_up::LivePhone>,
     projects: projects::Projects,
     trackers: HashMap<SessionId, StatusTracker>,
     shared_sessions: HashMap<SessionId, session_updates::SharedSession>,
@@ -374,7 +374,6 @@ impl Daemon {
         #[cfg(test)]
         crate::test_limits::allow_parallel_test_files();
         let mut inner = Inner {
-            live: HashMap::new(),
             projects: projects::Projects::new(store.projects()?),
             store,
             trackers: HashMap::new(),
@@ -471,6 +470,7 @@ impl Daemon {
             inner.trackers.insert(rec.id.clone(), tracker);
         }
         let (bus, _) = broadcast::channel(1024);
+        let phone_presence = phone_presence::PhonePresence::new(inner.store.database_path());
         let daemon = Arc::new(Self {
             inner: Mutex::new(inner),
             checkout_roots: Default::default(),
@@ -482,6 +482,7 @@ impl Daemon {
             auth_throttle: Default::default(),
             preview: Default::default(),
             phone_disconnect: broadcast::channel(16).0,
+            phone_presence,
             api_urls: Mutex::new(Vec::new()),
             lan: Mutex::new((Vec::new(), None)),
             adapters: adapters.into_iter().map(|a| (a.kind(), a)).collect(),
@@ -2674,7 +2675,7 @@ impl Daemon {
     }
 
     pub fn is_device_live(&self, device: &str) -> bool {
-        self.lock().live.contains_key(device)
+        self.phone_presence.is_live(device)
     }
 
     pub(crate) fn deliver_terminal_prompt(&self, session: &SessionId, idle: bool) -> bool {
@@ -3842,11 +3843,22 @@ impl Daemon {
     pub fn authenticate(&self, token: &str) -> Option<String> {
         let (id, secret) = crate::auth::parse_token(token)?;
         let mut g = self.lock();
-        let dev = g.store.device(id).ok()??;
+        let id = Self::verified_device(&g.store, id, secret)?;
+        let _ = g.store.touch_device(&id, now_ms());
+        Some(id)
+    }
+
+    /// The presence worker records last seen when this WebSocket opens.
+    pub(crate) fn authenticate_websocket(&self, token: &str) -> Option<String> {
+        let (id, secret) = crate::auth::parse_token(token)?;
+        Self::verified_device(&self.lock().store, id, secret)
+    }
+
+    fn verified_device(store: &Store, id: &str, secret: &str) -> Option<String> {
+        let dev = store.device(id).ok()??;
         if dev.revoked || !crate::auth::secret_matches(secret, &dev.secret_hash) {
             return None;
         }
-        let _ = g.store.touch_device(id, now_ms());
         Some(dev.id)
     }
 

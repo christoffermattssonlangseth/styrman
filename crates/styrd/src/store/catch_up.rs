@@ -36,6 +36,16 @@ impl Store {
         })
     }
 
+    pub(crate) fn open_presence_writer(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_millis(150))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Self {
+            conn,
+            summary_token_totals: Default::default(),
+        })
+    }
+
     /// Save a pending absence before updating live presence. The pending cursor
     /// survives failed sends, reconnects and daemon restarts.
     pub(crate) fn begin_device_connection(

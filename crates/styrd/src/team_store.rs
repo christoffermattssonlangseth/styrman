@@ -14,15 +14,17 @@ impl Store {
         &mut self,
         work: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.conn.execute_batch("SAVEPOINT team_change")?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match work(self) {
             Ok(value) => {
-                self.conn.execute_batch("RELEASE team_change")?;
+                if let Err(error) = self.conn.execute_batch("COMMIT") {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(error.into());
+                }
                 Ok(value)
             }
             Err(error) => {
-                self.conn
-                    .execute_batch("ROLLBACK TO team_change; RELEASE team_change")?;
+                self.conn.execute_batch("ROLLBACK")?;
                 Err(error)
             }
         }

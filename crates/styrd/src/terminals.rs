@@ -1476,16 +1476,16 @@ impl Daemon {
 
     fn dismiss_screen_permission(&self, launch: &str, p: &ScreenPermission) {
         if !self.terminals.menu_gone(launch, &p.request) {
-            self.close_screen_permission(p);
+            self.close_screen_permission(p, Resolver::Terminal);
         }
     }
 
-    fn close_screen_permission(&self, p: &ScreenPermission) {
+    fn close_screen_permission(&self, p: &ScreenPermission, by: Resolver) {
         if let Err(error) = self.persist_menu_resolution(
             &p.session,
             &p.request,
             PermissionOutcome::Cancelled,
-            Resolver::Terminal,
+            by,
             None,
             None,
         ) {
@@ -1652,7 +1652,8 @@ impl Daemon {
             }
         } else if !g.awaiting_menu_outcome(&perm.request) {
             drop(g);
-            self.close_screen_permission(perm);
+            // Styrman closed the vanished menu after the dispatch failed.
+            self.close_screen_permission(perm, Resolver::Daemon);
             self.pump_terminal(&perm.session);
         }
     }

@@ -908,11 +908,17 @@ final class DaemonConnection {
         return greeted
     }
 
-    /// Keep the Mac's Tailscale-address URLs from `hello` (only `ws://100.64.0.0/10`).
-    private func rememberTailscaleURLs(from frame: Data) {
-        struct Extra: Decodable { let tailscale_urls: [String]? }
-        guard var creds = credentials,
-              let raw = (try? JSONDecoder().decode(Extra.self, from: frame))?.tailscale_urls else { return }
+    private func applyHelloExtras(from frame: Data) {
+        struct Extra: Decodable {
+            let tailscale_urls: [String]?
+            let catch_up_since_ms: Int64?
+        }
+        guard let extra = try? JSONDecoder().decode(Extra.self, from: frame) else { return }
+        if let since = extra.catch_up_since_ms, since != catchUp?.sinceMs {
+            clearCatchUp()
+        }
+        // Keep only the Mac's bare Tailscale-address URLs from Hello.
+        guard var creds = credentials, let raw = extra.tailscale_urls else { return }
         let urls = raw.compactMap(URL.init(string:)).filter(Self.isTailscaleIP)
         guard !urls.isEmpty, creds.tailscaleURLs != urls else { return }
         creds.tailscaleURLs = urls
@@ -1099,13 +1105,12 @@ final class DaemonConnection {
             self.resumeSupported = resumeSupported
             // Routes are cheap and must be kept even if the list never arrives.
             remember(lan)
-            rememberTailscaleURLs(from: frame)
+            applyHelloExtras(from: frame)
             self.usageSupported = usageSupported
             usageStarts = []
             self.host = host
             self.warnings = warnings
             resetOlderClosedTasks()
-            clearCatchUp()
             state = .connected
             self.workloadSupported = workloadSupported
             workload.reset()

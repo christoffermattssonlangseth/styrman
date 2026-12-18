@@ -6,7 +6,6 @@ use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 use styr_core::SessionStatus;
 use styr_core::event::{
     ANSWER_OPTION, EventKind, OptionKind, PermissionOption, PermissionOutcome, Resolver,
@@ -16,26 +15,32 @@ use styr_core::ids::{RequestId, SessionId};
 use styr_core::phone::{
     CatchUpAnswer, CatchUpCounts, CatchUpExpiry, CatchUpItems, CatchUpWait, ServerMsg,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
+use tokio::sync::{OwnedMutexGuard, oneshot};
 
 const ITEM_LIMIT: usize = 20;
 const RESOLUTION_BUDGET: usize = 8_192;
 
-#[derive(Default)]
-pub(super) struct LivePhone {
-    sockets: usize,
-    catch_up: Arc<Mutex<()>>,
-}
-
 pub(crate) struct CatchUpDelivery {
-    pub since_ms: TimestampMs,
+    since_ms: TimestampMs,
     pub message: Option<ServerMsg>,
+    history_limited: bool,
     contributed: HashSet<SessionId>,
     waiting: Vec<(SessionId, Wait)>,
     actor: Option<(String, Role)>,
     mode: Mode,
     // Held until the socket has sent the frame and cleared the durable gap.
-    _lease: OwnedMutexGuard<()>,
+    lease: OwnedMutexGuard<()>,
+}
+
+impl CatchUpDelivery {
+    /// A limited scan with no eligible items has not established an empty gap.
+    pub(crate) fn finish(self, daemon: &Daemon, device: &str) {
+        if self.message.is_some() || !self.history_limited {
+            daemon
+                .phone_presence
+                .finish(device, self.since_ms, self.lease);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -54,71 +59,26 @@ struct CatchUpRequest {
 }
 
 impl Daemon {
-    pub(crate) fn phone_connected(
-        &self,
-        device: &str,
-        now: TimestampMs,
-        min_gap: Duration,
-    ) -> bool {
-        let mut g = self.lock();
-        let live = g.live.entry(device.to_owned()).or_default();
-        live.sockets += 1;
-        if live.sockets == 1
-            && let Err(error) = g.store.begin_device_connection(
-                device,
-                now,
-                i64::try_from(min_gap.as_millis()).unwrap_or(i64::MAX),
-            )
-        {
-            tracing::warn!(%device, %error, "could not begin phone presence");
-        }
-        g.store
-            .pending_device_gap(device)
-            .is_ok_and(|since| since.is_some_and(|since| since <= now))
-    }
-
-    pub(crate) fn phone_disconnected(&self, device: &str) {
-        let mut g = self.lock();
-        if let Some(live) = g.live.get_mut(device) {
-            live.sockets -= 1;
-            if live.sockets == 0 {
-                g.live.remove(device);
-                record_presence(&g.store, device);
-            }
-        }
-    }
-
-    pub(crate) fn phone_seen(&self, device: &str) {
-        let g = self.lock();
-        if g.live.contains_key(device) {
-            record_presence(&g.store, device);
-        }
-    }
-
     pub(crate) async fn phone_catch_up(
         self: Arc<Self>,
         device: String,
         until_ms: TimestampMs,
         mut visible: HashSet<SessionId>,
     ) -> Result<Option<CatchUpDelivery>> {
-        let Some(gate) = self
-            .lock()
-            .live
-            .get(&device)
-            .map(|live| live.catch_up.clone())
-        else {
+        let Some(gate) = self.phone_presence.delivery_gate(&device) else {
             return Ok(None);
         };
         let lease = gate.lock_owned().await;
+        let Some(since_ms) = self
+            .phone_presence
+            .pending_gap(&device)
+            .await
+            .filter(|since| *since <= until_ms)
+        else {
+            return Ok(None);
+        };
         let request = {
             let g = self.lock();
-            let Some(since_ms) = g
-                .store
-                .pending_device_gap(&device)?
-                .filter(|since| *since <= until_ms)
-            else {
-                return Ok(None);
-            };
             let Some(db) = g.store.database_path() else {
                 return Ok(None);
             };
@@ -193,22 +153,10 @@ impl Daemon {
                 })
             })
     }
-
-    pub(crate) fn finish_catch_up(&self, device: &str, since_ms: TimestampMs) {
-        if let Err(error) = self.lock().store.finish_device_gap(device, since_ms) {
-            tracing::warn!(%device, %error, "could not finish phone catch-up");
-        }
-    }
 }
 
 fn actor_key(actor: Option<Person>) -> Option<(String, Role)> {
     actor.map(|person| (person.id, person.role))
-}
-
-fn record_presence(store: &Store, device: &str) {
-    if let Err(error) = store.record_device_connection(device, now_ms()) {
-        tracing::warn!(%device, %error, "could not save last phone connection");
-    }
 }
 
 impl CatchUpRequest {
@@ -283,11 +231,12 @@ impl CatchUpRequest {
         Ok(CatchUpDelivery {
             since_ms: self.since_ms,
             message,
+            history_limited,
             contributed,
             waiting,
             mode,
             actor: actor_key(actor),
-            _lease: lease,
+            lease,
         })
     }
 
@@ -365,10 +314,15 @@ impl CatchUpRequest {
                 by: answer_source(store, by, notice.as_ref())?,
             });
         } else {
-            let reason = if entry.outcome.as_deref() == Some("timed_out") {
-                "Timed out"
-            } else {
-                "Cancelled"
+            let reason = match (
+                entry.outcome.as_deref(),
+                entry.resolver.as_deref(),
+                entry.source.as_str(),
+            ) {
+                (Some("timed_out"), _, _) => "Timed out",
+                // Menu dispatch failures close the PTY request on behalf of the daemon.
+                (Some("cancelled"), Some("daemon"), "pty") => "Terminal answer failed",
+                _ => "Cancelled",
             };
             items.expired.push(CatchUpExpiry {
                 session: entry.session.clone(),
@@ -505,9 +459,10 @@ mod tests {
     use styr_core::event::{EventSource, ToolKind};
     use styr_core::ids::{AgentKind, NativeSessionRef};
     use styr_core::ipc::SessionUpdate;
+    use tokio::sync::Mutex;
 
-    #[test]
-    fn catch_up_limits_historical_scan_and_marks_lower_bounds() {
+    #[tokio::test]
+    async fn catch_up_limits_counts_and_only_clears_an_empty_gap_after_a_complete_scan() {
         let home = tempfile::tempdir().unwrap();
         let db = home.path().join("store.sqlite");
         let mut store = Store::open(&db).unwrap();
@@ -516,10 +471,18 @@ mod tests {
         let (session, _) = store
             .upsert_session(&SessionUpdate::for_native(native), 1)
             .unwrap();
-        for (request, at_ms) in [("older", 2), ("newer", 3)] {
+        let hidden = NativeSessionRef::new(AgentKind::Claude, "hidden");
+        let (hidden, _) = store
+            .upsert_session(&SessionUpdate::for_native(hidden), 1)
+            .unwrap();
+        for (id, request, at_ms) in [
+            (&session.id, "older", 2),
+            (&session.id, "newer", 3),
+            (&hidden.id, "hidden", 4),
+        ] {
             store
                 .append(
-                    &session.id,
+                    id,
                     EventSource::Hook,
                     EventKind::PermissionRequested {
                         request: request.into(),
@@ -540,7 +503,7 @@ mod tests {
                 .unwrap();
             store
                 .append(
-                    &session.id,
+                    id,
                     EventSource::Daemon,
                     EventKind::PermissionResolved {
                         request: request.into(),
@@ -551,17 +514,20 @@ mod tests {
                 )
                 .unwrap();
         }
-        let lease = Arc::new(Mutex::new(())).try_lock_owned().unwrap();
-        let result = CatchUpRequest {
-            db,
-            device: "phone".into(),
-            since_ms: 1,
-            until_ms: 4,
-            visible: [session.id].into(),
-            waits: HashMap::new(),
-        }
-        .collect(lease, 1, || false)
-        .unwrap();
+        let collect = |until_ms, visible, budget| {
+            let lease = Arc::new(Mutex::new(())).try_lock_owned().unwrap();
+            CatchUpRequest {
+                db: db.clone(),
+                device: "phone".into(),
+                since_ms: 1,
+                until_ms,
+                visible,
+                waits: HashMap::new(),
+            }
+            .collect(lease, budget, || false)
+            .unwrap()
+        };
+        let result = collect(3, [session.id.clone()].into(), 1);
         let Some(ServerMsg::CatchUp {
             counts,
             items,
@@ -574,5 +540,18 @@ mod tests {
         assert!(*history_limited);
         assert_eq!(counts.expired, 1);
         assert_eq!(items.expired[0].request.as_str(), "newer");
+
+        store.begin_device_connection("phone", 1, 1).unwrap();
+        store.begin_device_connection("phone", 4, 1).unwrap();
+        let daemon = Daemon::open(store, vec![]).unwrap();
+        let limited = collect(4, [session.id].into(), 1);
+        assert!(limited.history_limited && limited.message.is_none());
+        limited.finish(&daemon, "phone");
+        assert_eq!(daemon.phone_presence.pending_gap("phone").await, Some(1));
+
+        let complete = collect(4, HashSet::new(), 3);
+        assert!(!complete.history_limited && complete.message.is_none());
+        complete.finish(&daemon, "phone");
+        assert_eq!(daemon.phone_presence.pending_gap("phone").await, None);
     }
 }

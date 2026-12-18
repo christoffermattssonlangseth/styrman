@@ -119,7 +119,7 @@ struct DaemonReconnectTests {
         #expect(machines.catchUpInbox.isEmpty)
     }
 
-    @Test func inboxCatchUpStaysHiddenOnAReconnectWithNoSummary() async throws {
+    @Test func inboxCatchUpSurvivesBriefReconnectsAndClearsForANewEmptyGap() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
         let session = stopSession("S", status: .needsApproval)
@@ -128,14 +128,16 @@ struct DaemonReconnectTests {
         socket.push(catchUpFrame(until: 121_000, waiting: 1))
         try await wait { machines.catchUpInbox.count == 1 }
 
-        test.connection.disconnect()
-        test.connection.connect()
-        try await wait { test.sockets.count == 2 }
-        test.sockets[1].hello()
-        try await wait { test.connection.state == .connected }
-        #expect(machines.catchUpInbox.isEmpty)
-        test.sockets[1].sessions([])
-        try await wait { test.connection.sessionsLoaded }
+        for since in [nil, 1000, 130_000] as [Int64?] {
+            let nextIndex = test.sockets.count
+            test.connection.disconnect()
+            test.connection.connect()
+            try await wait { test.sockets.count == nextIndex + 1 }
+            test.sockets[nextIndex].hello(catchUpSinceMs: since)
+            test.sockets[nextIndex].sessions([session])
+            try await wait { test.connection.sessionsLoaded }
+            #expect(machines.catchUpInbox.isEmpty == (since == 130_000))
+        }
         #expect(machines.catchUpInbox.isEmpty)
     }
 
@@ -812,9 +814,10 @@ private final class TestSocket: DaemonSocket {
         }
     }
 
-    func hello(historyWindows: Bool = false) {
+    func hello(historyWindows: Bool = false, catchUpSinceMs: Int64? = nil) {
         let capability = historyWindows ? #","history_windows_supported":true"# : ""
-        push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"\#(capability)}"#)
+        let gap = catchUpSinceMs.map { #","catch_up_since_ms":\#($0)"# } ?? ""
+        push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"\#(capability)\#(gap)}"#)
     }
 
     func sessions(a: Int, b: Int) {

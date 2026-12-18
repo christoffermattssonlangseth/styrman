@@ -84,7 +84,8 @@ final class Machines {
 
     var catchUpInbox: [(key: ObjectIdentifier, summary: CatchUpSummary, connection: DaemonConnection)] {
         all.compactMap { connection in
-            guard connection.state == .connected, let summary = connection.catchUp else { return nil }
+            guard connection.state == .connected, connection.sessionsLoaded,
+                  let summary = connection.catchUp else { return nil }
             return (ObjectIdentifier(connection), summary, connection)
         }
         .sorted { $0.summary.untilMs > $1.summary.untilMs }
