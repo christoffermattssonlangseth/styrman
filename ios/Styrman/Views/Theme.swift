@@ -17,7 +17,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
     var label: String { self == .code ? "Code" : "Standard" }
     var isCode: Bool { self == .code }
 
-    func radius(_ standard: CGFloat) -> CGFloat { isCode ? 2 : standard }
+    func radius(_ standard: CGFloat) -> CGFloat { isCode ? 6 : standard }
 
     func label(for status: SessionStatus) -> String {
         switch (self, status) {

@@ -118,7 +118,7 @@ final class AppThemeTests: XCTestCase {
         let standardRadii = Theme.Radius(theme: standard)
         let codeRadii = Theme.Radius(theme: code)
         XCTAssertEqual([standardRadii.control, standardRadii.card, standardRadii.composer], [10, 18, 20])
-        XCTAssertEqual([codeRadii.control, codeRadii.card, codeRadii.composer], [2, 2, 2])
+        XCTAssertEqual([codeRadii.control, codeRadii.card, codeRadii.composer], [6, 6, 6])
 
         let statuses: [SessionStatus] = [.working, .needsApproval, .waiting, .error, .done, .unknown]
         XCTAssertEqual(statuses.map(standard.label(for:)), ["Working", "Needs approval", "Answered", "Error", "Done", "—"])
