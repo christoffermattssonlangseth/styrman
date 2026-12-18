@@ -3900,7 +3900,10 @@ prompt = 'Read files'
         assert_eq!(run.reason.as_deref(), Some("ran past its budget of 1 min"));
         assert!(run.needs_review);
 
-        // A base that doesn't exist: failed, nothing left behind.
+        // A base that doesn't exist: failed, nothing left behind. A fresh
+        // daemon: the first run's waiter (its turn never ends) still holds
+        // this Mac's workload slot.
+        let d = daemon(Arc::new(|t| commit_in(t, "d.txt", "d\n")), None);
         let mut def = def.clone();
         def.name = "other".into();
         def.base = Some("nope".into());
