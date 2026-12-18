@@ -352,6 +352,7 @@ impl Daemon {
                         limit,
                         Some(PICKUP_LIMIT),
                         follow_up,
+                        None,
                     )
                     .await);
             }
@@ -388,6 +389,11 @@ impl Daemon {
         // Listen before sending, so the reply can't slip past.
         let bus = self.subscribe();
         let message = labelled(from.as_ref(), text);
+        // Mark the wait before the question is typed, so the target can't
+        // ask back in the gap before the reply wait starts.
+        let pending = wait
+            .and(from.as_ref())
+            .map(|f| PendingAsk::new(self, &f.id, &target.id));
         let follow_up = {
             // Sending a replacement and retiring the older follow-up must be
             // ordered together against delivery of that older reply.
@@ -416,6 +422,7 @@ impl Daemon {
                 limit,
                 None,
                 follow_up,
+                pending,
             )
             .await)
     }
@@ -604,8 +611,10 @@ impl Daemon {
         limit: Duration,
         pickup: Option<Duration>,
         follow_up: Option<FollowUp>,
+        pending: Option<PendingAsk<'_>>,
     ) -> AskOutcome {
-        let pending = from.map(|asker| PendingAsk::new(self, &asker.id, &target.id));
+        let pending =
+            pending.or_else(|| from.map(|asker| PendingAsk::new(self, &asker.id, &target.id)));
         let mut reply = ReplyWait::default();
         let end = reply
             .wait(&mut bus, &target.id, Some(message), limit, pickup, None)
