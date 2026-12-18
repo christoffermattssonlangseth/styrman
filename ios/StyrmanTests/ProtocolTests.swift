@@ -22,7 +22,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(try decode(SessionSummary.self, on).notifyReplies)
 
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","notify_replies_supported":true}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, let supported, _) = hello else {
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, let supported, _, _) = hello else {
             Issue.record("Expected hello")
             return
         }
@@ -187,21 +187,21 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func serverMessagesDecode() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac"}"#)
-        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _, let notifyRepliesSupported, _) = hello else { Issue.record("not hello"); return }
+        guard case .hello(let p, _, let d, let h, let w, let usageSupported, _, let resumeSupported, _, _, _, let notifyRepliesSupported, _, _) = hello else { Issue.record("not hello"); return }
         #expect(!resumeSupported)
         #expect(!notifyRepliesSupported)
         #expect((p, d, h) == (1, "D", "mac"))
         #expect(w.isEmpty, "warnings are optional")
         #expect(!usageSupported)
         let warned = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","warnings":["Claude Code 2.2.0 hasn't been checked"]}"#)
-        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, let w2, _, _, _, _, _, _, _, _, _) = warned else { Issue.record("not hello"); return }
         #expect(w2.count == 1)
         let fp = String(repeating: "ab", count: 32)
         let lanHello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"mac","lan_urls":["wss://192.168.1.20:4720/v1/ws","wss://8.8.8.8:4720/v1/ws","ws://10.0.0.2:4720/v1/ws"],"lan_cert":"\#(fp)"}"#)
-        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
+        guard case .hello(_, _, _, _, _, _, let lan, _, _, _, _, _, _, _) = lanHello else { Issue.record("not hello"); return }
         #expect(lan?.urls.map(\.absoluteString) == ["wss://192.168.1.20:4720/v1/ws"], "only wss on private addresses")
         #expect(lan?.cert == fp)
-        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _, _, _) = hello else { return }
+        guard case .hello(_, _, _, _, _, _, let none, _, _, _, _, _, _, _) = hello else { return }
         #expect(none == nil)
         let sessions = try decode(ServerMsg.self, #"""
         {"type":"sessions","sessions":[{"id":"01S","agent":"claude","native_id":"abc","cwd":"/Users/dev/work/styrman",
@@ -259,7 +259,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func historyWindowsAreNegotiatedAndHaveIndependentCursors() throws {
         let hello = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"D","host":"Mac","history_windows_supported":true}"#)
-        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, let supported) = hello else {
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, let supported, _) = hello else {
             Issue.record("Expected hello")
             return
         }
@@ -332,7 +332,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 
     @Test func queuedDecodes() throws {
         let m = try decode(ServerMsg.self, #"{"type":"prompt_queued","session":"S","text":"hi","position":2}"#)
-        guard case .promptQueued(let s, let t, let p, _) = m else { Issue.record("wrong"); return }
+        guard case .promptQueued(let s, let t, let p, _, _) = m else { Issue.record("wrong"); return }
         #expect((s, t, p) == ("S", "hi", 2))
     }
 
@@ -345,7 +345,7 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         t.apply([try decode(Event.self, event(1, #"{"type":"user_message","text":"next is codex","origin":{"from":"terminal"}}"#))])
         #expect(t.pending.isEmpty)
         let d = try decode(ServerMsg.self, #"{"type":"prompt_delivered","session":"S","text":"hi"}"#)
-        guard case .promptDelivered(let s, let x, _) = d else { Issue.record("wrong"); return }
+        guard case .promptDelivered(let s, let x, _, _) = d else { Issue.record("wrong"); return }
         #expect((s, x) == ("S", "hi"))
     }
 
@@ -356,6 +356,257 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(t.pending.first?.queued == true)
         t.apply([try decode(Event.self, event(1, #"{"type":"user_message","text":"hi","origin":{"from":"remote","device":"d"}}"#))])
         #expect(t.pending.isEmpty)
+    }
+}
+
+@Suite @MainActor struct PromptReceiptTests {
+    @Test func recallClearsTheBubbleAndAppendsToTheLiveDraft() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        let id = timeline.addPending("recalled text")
+        timeline.markQueued("recalled text", id: id.uuidString)
+        let prompt = try #require(timeline.beginRecall(id))
+        let text = prompt.text
+        #expect(timeline.beginRecall(id) == nil)
+        timeline.dropPending("unrelated", fromPhone: true)
+        timeline.dropPending(text, fromPhone: true)
+        #expect(timeline.pending.count == 1)
+        timeline.finishRecall(id: id.uuidString, recalled: true, reason: nil)
+        #expect(timeline.pending.isEmpty)
+
+        let drafts = ComposerDrafts(defaults: nil)
+        drafts.saveText("earlier draft", for: "S")
+        var editor = "still typing"
+        let editorID = UUID()
+        drafts.registerEditor(editorID, for: "S", text: { editor }) { prompt in
+            editor = ComposerDrafts.appending(prompt, to: editor)
+            return editor
+        }
+        var otherDraft = "other window"
+        let otherEditor = UUID()
+        drafts.registerEditor(otherEditor, for: "S", text: { otherDraft }) { prompt in
+            otherDraft = ComposerDrafts.appending(prompt, to: otherDraft)
+            return otherDraft
+        }
+        drafts.restoreRecalled(text, for: "S", editorID: editorID)
+        #expect(editor == "still typing\nrecalled text")
+        #expect(otherDraft == "other window")
+        #expect(drafts.text(for: "S") == editor)
+        drafts.unregisterEditor(editorID, for: "S")
+        drafts.unregisterEditor(otherEditor, for: "S")
+        drafts.restoreRecalled("another prompt", for: "S", editorID: editorID)
+        #expect(drafts.text(for: "S") == "still typing\nrecalled text\nanother prompt")
+        #expect(otherDraft == "other window")
+    }
+
+    @Test func staleRecallEditorUsesTheSoleLiveEditor() {
+        let drafts = ComposerDrafts(defaults: nil)
+        drafts.saveText("stale saved draft", for: "S")
+        var editor = "live typing"
+        drafts.registerEditor(UUID(), for: "S", text: { editor }) { prompt in
+            editor = ComposerDrafts.appending(prompt, to: editor)
+            return editor
+        }
+        #expect(drafts.restoreRecalled("recovered", for: "S", editorID: UUID()))
+        #expect(editor == "live typing\nrecovered")
+        #expect(drafts.text(for: "S") == editor)
+    }
+
+    @Test func savedRecallSurvivesTypingUntilAnEditorShowsIt() {
+        let drafts = ComposerDrafts(defaults: nil)
+        let oldEditor = UUID()
+        let first = UUID()
+        let second = UUID()
+        var firstText = "first editor"
+        var secondText = "second editor"
+        drafts.registerEditor(first, for: "S", text: { firstText }) { prompt in
+            firstText = ComposerDrafts.appending(prompt, to: firstText)
+            return firstText
+        }
+        drafts.registerEditor(second, for: "S", text: { secondText }) { prompt in
+            secondText = ComposerDrafts.appending(prompt, to: secondText)
+            return secondText
+        }
+        drafts.saveText("saved draft", for: "S")
+        #expect(drafts.restoreRecalled("recovered", for: "S", editorID: oldEditor))
+        #expect(firstText == "first editor" && secondText == "second editor")
+        #expect(drafts.text(for: "S") == "saved draft\nrecovered")
+        secondText = "more typing"
+        drafts.saveText(secondText, for: "S")
+        #expect(drafts.text(for: "S") == "more typing\nrecovered")
+
+        drafts.unregisterEditor(first, for: "S")
+        #expect(secondText == "more typing\nrecovered")
+        drafts.saveText("intentionally edited", for: "S")
+        #expect(drafts.text(for: "S") == "intentionally edited")
+    }
+
+    @Test func legacyStatusKeepsQueuedBubbleAndOriginalLocalTime() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        let id = timeline.addPending("legacy")
+        let queued = Date(timeIntervalSince1970: 42)
+        timeline.markQueued("legacy", id: id.uuidString, at: queued)
+        timeline.applyPromptStatus(.queued(position: 1, at: nil, recallable: false), id: id.uuidString)
+        let prompt = try #require(timeline.pending.first)
+        #expect(prompt.queued && !prompt.canRecall)
+        #expect(prompt.statusAt == queued)
+    }
+
+    @Test func failedRecallKeepsTheBubbleAndReason() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        let id = timeline.addPending("queued")
+        let queued = Date(timeIntervalSince1970: 42)
+        let handed = Date(timeIntervalSince1970: 90)
+        timeline.markQueued("queued", id: id.uuidString, at: queued)
+        #expect(timeline.pending.first?.statusAt == queued)
+        #expect(timeline.pending.first?.statusLabel.hasPrefix("Queued on Mac · ") == true)
+        #expect(timeline.beginRecall(id) != nil)
+        timeline.markDelivered("queued", id: id.uuidString, at: handed)
+        timeline.finishRecall(id: id.uuidString, recalled: false, reason: "Already handed to the agent")
+        let pending = try #require(timeline.pending.first)
+        #expect(pending.text == "queued")
+        #expect(pending.recallFailure == "Already handed to the agent")
+        #expect(pending.statusAt == handed)
+        #expect(pending.statusLabel.hasPrefix("Handed to agent · ") == true)
+        #expect(!pending.canRecall)
+    }
+
+    @Test func readReceiptUsesTheAgentEventTimeAndAnAppPromptId() {
+        let timeline = SessionTimeline(sessionId: "S")
+        let id = timeline.addPending("app prompt")
+        let event = Event(session: "S", seq: 1, atMs: 120_345, source: "hook", appPromptRead: true,
+                          kind: .userMessage(text: "app prompt", fromPhone: true, promptId: id.uuidString))
+        let terminal = Event(session: "S", seq: 2, atMs: 121_000, source: "hook",
+                             kind: .userMessage(text: "typed locally", fromPhone: false))
+        let internalPrompt = Event(session: "S", seq: 3, atMs: 122_000, source: "hook",
+                                   kind: .userMessage(text: "internal", fromPhone: true, promptId: "styr:internal"))
+        let ambiguous = Event(session: "S", seq: 4, atMs: 123_000, source: "hook",
+                              kind: .userMessage(text: "quoted legacy message", fromPhone: true, promptId: UUID().uuidString))
+        timeline.addStartupPending("startup")
+        #expect(timeline.pending.last?.canRecall == false)
+        let startup = Event(session: "S", seq: 5, atMs: 124_000, source: "hook",
+                            kind: .userMessage(text: "startup", fromPhone: true))
+        timeline.apply([event, terminal, internalPrompt, ambiguous, startup])
+        #expect(timeline.pending.isEmpty)
+        let times: [Date] = timeline.items.compactMap { item in
+            if case .user(_, _, _, _, let readAt) = item { return readAt }
+            return nil
+        }
+        #expect(times == [event.at])
+    }
+
+    @Test func recallAndStatusTimestampsDecodeAdditively() throws {
+        let old = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"Mac"}"#)
+        let new = try decode(ServerMsg.self, #"{"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"Mac","prompt_recall_supported":true}"#)
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, let oldSupport) = old,
+              case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, let newSupport) = new else {
+            Issue.record("Expected hello")
+            return
+        }
+        #expect(!oldSupport && newSupport)
+        let recalled = try decode(ServerMsg.self, #"{"type":"prompt_recalled","session":"S","id":"P","recalled":true}"#)
+        guard case .promptRecalled("S", "P", true, nil, false) = recalled else {
+            Issue.record("Expected successful recall")
+            return
+        }
+        let delivered = try decode(ServerMsg.self, #"{"type":"prompt_delivered","session":"S","id":"P","text":"go","at_ms":12345}"#)
+        guard case .promptDelivered("S", "go", "P", let at) = delivered else {
+            Issue.record("Expected handoff")
+            return
+        }
+        #expect(at == Date(timeIntervalSince1970: 12.345))
+        let status = try decode(ServerMsg.self, #"{"type":"prompt_status","session":"S","id":"P","state":"queued","position":2,"at_ms":12345,"recallable":false}"#)
+        guard case .promptStatus("S", "P", .queued(2, let queuedAt, false)) = status else {
+            Issue.record("Expected authoritative queue state")
+            return
+        }
+        #expect(queuedAt == at)
+    }
+
+    @Test func outstandingRecallReplaysAfterRelaunchEvenIfTheBubbleWasRemoved() throws {
+        let suite = "styrman-prompt-receipt-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let drafts = ComposerDrafts(defaults: defaults)
+        drafts.saveText("draft", for: "S")
+        let credentials = Credentials(wsURL: URL(string: "ws://test.invalid/v1/ws")!,
+                                      token: "test", deviceId: "device", host: "Test")
+        let outbound = RecallTestDaemon()
+        var first: DaemonConnection? = DaemonConnection(local: outbound, credentials: credentials,
+                                                        outboxDefaults: defaults, recallDrafts: drafts)
+        let timeline = try #require(first).timeline(for: "S")
+        let id = timeline.addPending("recalled after restart")
+        timeline.markQueued("recalled after restart", id: id.uuidString)
+        first?.recallPrompt(session: "S", id, editorID: UUID())
+        #expect(outbound.recalls == [id.uuidString])
+        timeline.dropPending("", promptId: id.uuidString)
+        first = nil
+
+        let replay = RecallTestDaemon()
+        let reopened = DaemonConnection(local: replay, credentials: credentials,
+                                        outboxDefaults: defaults, recallDrafts: drafts)
+        #expect(replay.recalls == [id.uuidString])
+        reopened.timeline(for: "S").dropPending("", promptId: id.uuidString)
+        reopened.receiveLocal(.promptRecalled(session: "S", id: id.uuidString, recalled: true, reason: nil))
+        #expect(drafts.text(for: "S") == "draft\nrecalled after restart")
+        #expect(defaults.data(forKey: "outbox-device") == nil)
+    }
+
+    @Test func finalRecallRefusalKeepsTextAcrossReconnectAndRelaunchUntilDismissed() throws {
+        let suite = "styrman-refused-recall-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let credentials = Credentials(wsURL: URL(string: "ws://test.invalid/v1/ws")!,
+                                      token: "test", deviceId: "device", host: "Test")
+        let outbound = RecallTestDaemon()
+        let connection = DaemonConnection(local: outbound, credentials: credentials, outboxDefaults: defaults)
+        let timeline = connection.timeline(for: "forgotten")
+        let id = timeline.addPending("only copy")
+        timeline.markQueued("only copy", id: id.uuidString)
+        connection.recallPrompt(session: "forgotten", id, editorID: UUID())
+        #expect(outbound.recalls == [id.uuidString])
+        timeline.dropPending("", promptId: id.uuidString)
+        connection.receiveLocal(.sessionRemoved(id: "forgotten"))
+        connection.receiveLocal(.promptRecalled(session: "forgotten", id: id.uuidString, recalled: false,
+                                                 reason: "This prompt can't be recalled from the app"))
+        timeline.applyPromptStatus(.gone, id: id.uuidString)
+        timeline.dropPending("only copy", fromPhone: true)
+        timeline.dropPending("", promptId: id.uuidString)
+        timeline.markInFlightUnconfirmed()
+        #expect(timeline.pending.first?.text == "only copy")
+        #expect(!timeline.hasResendable)
+        outbound.start(on: connection)
+        #expect(outbound.recalls == [id.uuidString])
+
+        let replay = RecallTestDaemon()
+        let reopened = DaemonConnection(local: replay, credentials: credentials, outboxDefaults: defaults)
+        #expect(replay.recalls.isEmpty)
+        #expect(reopened.refusedRecalls.first?.text == "only copy")
+        #expect(reopened.timeline(for: "forgotten").pending.first?.recallRefused == true)
+        reopened.dismissPending(session: "forgotten", id)
+        #expect(reopened.refusedRecalls.isEmpty)
+        #expect(defaults.data(forKey: "outbox-device") == nil)
+    }
+}
+
+@MainActor
+private final class RecallTestDaemon: LocalDaemon {
+    let host = "Test"
+    var recalls: [String] = []
+
+    func start(on connection: DaemonConnection) {
+        connection.receiveLocal(.hello(protocolVersion: 1, daemonVersion: "test", deviceId: "device",
+                                       host: host, warnings: [], usageSupported: false, lan: nil,
+                                       promptRecallSupported: true))
+    }
+
+    func send(_ message: ClientMsg, on connection: DaemonConnection) -> Bool {
+        if case .recallPrompt(_, let id) = message { recalls.append(id) }
+        return true
+    }
+
+    func request(_ path: String, query: [URLQueryItem], method: String, body: Data?,
+                 on connection: DaemonConnection) throws -> (Data, Int) {
+        (Data(), 404)
     }
 }
 

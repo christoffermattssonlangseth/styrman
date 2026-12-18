@@ -14,7 +14,9 @@ use styr_core::event::{
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate, TerminalPrompt};
 use styr_core::paths::Paths;
-use styr_core::phone::{PendingRequest, SESSION_ENRICHMENT_HEADER, ServerMsg};
+use styr_core::phone::{
+    PROMPT_RECEIPTS_HEADER, PendingRequest, PromptStatus, SESSION_ENRICHMENT_HEADER, ServerMsg,
+};
 use styr_testkit::ClaudeScript;
 use styrd::{Daemon, auth, store::Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -88,13 +90,22 @@ impl Server {
     }
 
     async fn connect_with_enrichment(&self, enrichment: bool) -> Phone {
+        self.connect_with_features(enrichment, false).await
+    }
+
+    async fn connect_with_features(&self, enrichment: bool, prompt_receipts: bool) -> Phone {
+        self.connect_device(DEVICE, enrichment, prompt_receipts)
+            .await
+    }
+
+    async fn connect_device(&self, device: &str, enrichment: bool, prompt_receipts: bool) -> Phone {
         // Small enough that large history pages wait for the fake phone to read.
         let (phone, server) = tokio::io::duplex(16 * 1024);
         self.connections.send(server).await.unwrap();
         let mut request = "ws://styr.test/v1/ws".into_client_request().unwrap();
         request.headers_mut().insert(
             "authorization",
-            format!("Bearer {}", auth::make_token(DEVICE, SECRET))
+            format!("Bearer {}", auth::make_token(device, SECRET))
                 .parse()
                 .unwrap(),
         );
@@ -102,6 +113,11 @@ impl Server {
             request
                 .headers_mut()
                 .insert(SESSION_ENRICHMENT_HEADER, "1".parse().unwrap());
+        }
+        if prompt_receipts {
+            request
+                .headers_mut()
+                .insert(PROMPT_RECEIPTS_HEADER, "1".parse().unwrap());
         }
         Phone(
             timeout(
@@ -971,7 +987,7 @@ async fn share(server: &Server, name: &str, cwd: &Path) -> (ClaudeScript, Sessio
     (script, id)
 }
 
-async fn prompt(phone: &mut Phone, session_id: &SessionId) {
+async fn prompt(phone: &mut Phone, session_id: &SessionId) -> i64 {
     phone
         .send(
             json!({"type": "command", "session": session_id, "command": {
@@ -985,20 +1001,480 @@ async fn prompt(phone: &mut Phone, session_id: &SessionId) {
                 session,
                 position,
                 id,
+                at_ms,
                 ..
             } => {
                 assert_eq!(&session, session_id);
                 assert_eq!(position, 1);
                 assert_eq!(id.as_deref(), Some("retry-me"));
-                return;
+                return at_ms.unwrap_or_default();
             }
             ServerMsg::PromptDelivered { .. } => {
                 panic!("a prompt without pickup was acknowledged as delivered")
+            }
+            ServerMsg::PromptStatus {
+                session,
+                id,
+                status:
+                    PromptStatus::Queued {
+                        position: 1,
+                        at_ms,
+                        recallable: true,
+                    },
+            } => {
+                assert_eq!(&session, session_id);
+                assert_eq!(id, "retry-me");
+                return at_ms.expect("new app prompts keep their queue time");
             }
             ServerMsg::Error { message, .. } => panic!("{message}"),
             _ => {}
         }
     }
+}
+
+async fn recall(phone: &mut Phone, session: &SessionId) -> (bool, Option<String>) {
+    recall_id(phone, session, "retry-me").await
+}
+
+async fn recall_id(
+    phone: &mut Phone,
+    session: &SessionId,
+    prompt_id: &str,
+) -> (bool, Option<String>) {
+    phone
+        .send(json!({"type":"recall_prompt","session":session,"id":prompt_id}))
+        .await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::PromptRecalled {
+                session: actual,
+                id,
+                recalled,
+                reason,
+                retryable,
+            } => {
+                assert_eq!(&actual, session);
+                assert_eq!(id, prompt_id);
+                assert!(!retryable, "expected a final recall result");
+                return (recalled, reason);
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+async fn send_identified(phone: &mut Phone, session: &SessionId, id: &str, text: &str) {
+    phone
+        .send(json!({"type":"command","session":session,"command":{
+            "type":"send_prompt","text":text,"id":id
+        }}))
+        .await;
+}
+
+async fn prompt_status(phone: &mut Phone, session: &SessionId, prompt_id: &str) -> PromptStatus {
+    loop {
+        match phone.recv().await {
+            ServerMsg::PromptStatus {
+                session: actual,
+                id,
+                status,
+            } if id == prompt_id => {
+                assert_eq!(&actual, session);
+                return status;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn prompt_recall_missing_session_or_row_is_final_but_prior_success_replays() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (_, session) = share(&server, "missing-recall", home.path()).await;
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    let unavailable = (
+        false,
+        Some("This prompt can't be recalled from the app".into()),
+    );
+    assert_eq!(
+        recall_id(&mut phone, &session, "never-sent").await,
+        unavailable
+    );
+    prompt(&mut phone, &session).await;
+    assert_eq!(recall(&mut phone, &session).await, (true, None));
+    send_identified(&mut phone, &session, "removed", "still waiting").await;
+    assert!(matches!(
+        prompt_status(&mut phone, &session, "removed").await,
+        PromptStatus::Queued { .. }
+    ));
+    server
+        .daemon
+        .set_sharing(&native("missing-recall"), false)
+        .unwrap();
+    server
+        .daemon
+        .set_sharing(&native("missing-recall"), true)
+        .unwrap();
+    assert_eq!(
+        recall_id(&mut phone, &session, "removed").await,
+        unavailable
+    );
+    assert!(server.daemon.forget_session(&session).unwrap());
+    assert_eq!(
+        recall_id(&mut phone, &session, "removed").await,
+        unavailable
+    );
+    assert_eq!(recall(&mut phone, &session).await, (true, None));
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_recall_resubscribe_preserves_legacy_waiting_rows_without_enabling_recall() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (_, session) = share(&server, "legacy-recall", home.path()).await;
+    server
+        .daemon
+        .send_prompt(
+            &session,
+            "legacy prompt",
+            DEVICE.into(),
+            Some("old-id".into()),
+        )
+        .unwrap();
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    phone
+        .send(json!({"type":"subscribe","session":session,"prompt_ids":["old-id"]}))
+        .await;
+    assert_eq!(
+        prompt_status(&mut phone, &session, "old-id").await,
+        PromptStatus::Queued {
+            position: 1,
+            at_ms: None,
+            recallable: false
+        }
+    );
+    phone.backfill(&session).await;
+    assert_eq!(
+        recall_id(&mut phone, &session, "old-id").await,
+        (
+            false,
+            Some("This prompt can't be recalled from the app".into())
+        )
+    );
+    assert_eq!(
+        server
+            .daemon
+            .wait_for_prompt(&session, Duration::ZERO)
+            .await
+            .unwrap()
+            .text,
+        "legacy prompt"
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_recall_removes_waiting_work_through_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (_, session) = share(&server, "recalled", home.path()).await;
+    let mut phone = server.connect_with_features(false, true).await;
+    assert!(matches!(
+        phone.recv().await,
+        ServerMsg::Hello {
+            prompt_recall_supported: true,
+            ..
+        }
+    ));
+    assert!(matches!(phone.recv().await, ServerMsg::Sessions { .. }));
+    prompt(&mut phone, &session).await;
+    assert_eq!(recall(&mut phone, &session).await, (true, None));
+    assert!(
+        server
+            .daemon
+            .wait_for_prompt(&session, Duration::ZERO)
+            .await
+            .is_none()
+    );
+    drop(phone);
+    server.stop().await;
+
+    let server = Server::open(&paths.db);
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    assert_eq!(recall(&mut phone, &session).await, (true, None));
+    send_identified(&mut phone, &session, "retry-me", "fake phone prompt").await;
+    assert_eq!(
+        prompt_status(&mut phone, &session, "retry-me").await,
+        PromptStatus::Gone
+    );
+    assert!(
+        server
+            .daemon
+            .wait_for_prompt(&session, Duration::ZERO)
+            .await
+            .is_none()
+    );
+    assert!(
+        Store::open(&paths.db)
+            .unwrap()
+            .queued_prompts()
+            .unwrap()
+            .is_empty()
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_recall_after_hook_dispatch_reports_the_handoff() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (mut script, session) = share(&server, "handed-off", home.path()).await;
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    phone.backfill(&session).await;
+    let queued_at = prompt(&mut phone, &session).await;
+    let mut wait = hook(script.stop(""));
+    wait.event = "StopWait".into();
+    let reply = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
+        .await
+        .unwrap();
+    let exit = reply.exit.unwrap();
+    assert!(exit.stderr.contains("fake phone prompt"));
+    let PromptStatus::Handed { at_ms: handed_at } =
+        prompt_status(&mut phone, &session, "retry-me").await
+    else {
+        panic!("expected a handoff status")
+    };
+    assert!(handed_at >= queued_at);
+    assert_eq!(
+        recall(&mut phone, &session).await,
+        (false, Some("Already handed to the agent".into()))
+    );
+    server
+        .daemon
+        .handle_hook(hook(
+            script.prompt(&ClaudeScript::rewake_prompt(&exit.stderr)),
+        ))
+        .await;
+    loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::UserMessage {
+                prompt_id: Some(id),
+                origin: styr_core::event::Origin::Remote(_),
+                ..
+            } = event.kind
+        {
+            assert_eq!(id, "retry-me");
+            assert!(event.at_ms >= handed_at);
+            assert!(event.app_prompt_read);
+            break;
+        }
+    }
+    send_identified(&mut phone, &session, "retry-me", "fake phone prompt").await;
+    assert_eq!(
+        prompt_status(&mut phone, &session, "retry-me").await,
+        PromptStatus::Gone
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_recall_and_terminal_dispatch_have_one_winner() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (script, session) = share(&server, "recall-race", home.path()).await;
+    let mut start = hook(script.start());
+    start.launch_id = Some("recall-wrapper".into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    prompt(&mut phone, &session).await;
+
+    let daemon = server.daemon.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let ready = barrier.clone();
+    let wrapper = tokio::spawn(async move {
+        ready.wait().await;
+        timeout(
+            Duration::from_secs(1),
+            daemon.attach_terminal("recall-wrapper", false),
+        )
+        .await
+    });
+    barrier.wait().await;
+    let result = recall(&mut phone, &session).await;
+    match (result, wrapper.await.unwrap()) {
+        ((true, None), Err(_)) => {}
+        ((false, Some(reason)), Ok(Some(styrd::terminals::TerminalAction::Type(text)))) => {
+            assert_eq!(reason, "Already handed to the agent");
+            assert_eq!(text, "fake phone prompt");
+        }
+        other => panic!("recall and dispatch disagreed: {other:?}"),
+    }
+    assert!(
+        server
+            .daemon
+            .wait_for_prompt(&session, Duration::ZERO)
+            .await
+            .is_none()
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_recall_requires_the_original_app_device_and_syncs_real_queue_state() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    Store::open(&paths.db)
+        .unwrap()
+        .insert_device("other", "Other app", &auth::hash_secret(SECRET), now_ms())
+        .unwrap();
+    let (script, session) = share(&server, "receipt-sync", home.path()).await;
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    let mut other = server.connect_device("other", false, true).await;
+    other.hello().await;
+    prompt(&mut phone, &session).await;
+    send_identified(&mut phone, &session, "next", "next prompt").await;
+    let PromptStatus::Queued {
+        position: 2,
+        at_ms: Some(at_ms),
+        recallable: true,
+    } = prompt_status(&mut phone, &session, "next").await
+    else {
+        panic!("expected second queue position")
+    };
+    assert_eq!(
+        recall(&mut other, &session).await,
+        (
+            false,
+            Some("Only the sending device can recall this prompt".into())
+        )
+    );
+    assert_eq!(recall(&mut phone, &session).await, (true, None));
+    assert!(
+        !recall(&mut other, &session).await.0,
+        "another device cannot replay a successful recall"
+    );
+
+    send_identified(&mut phone, &session, "next", "next prompt").await;
+    assert_eq!(
+        prompt_status(&mut phone, &session, "next").await,
+        PromptStatus::Queued {
+            position: 1,
+            at_ms: Some(at_ms),
+            recallable: true
+        }
+    );
+    server
+        .daemon
+        .send_prompt(
+            &session,
+            "an internal notice",
+            "cli".into(),
+            Some("task-1".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        recall_id(&mut phone, &session, "task-1").await,
+        (
+            false,
+            Some("This prompt can't be recalled from the app".into())
+        )
+    );
+    drop(other);
+    drop(phone);
+
+    let mut wait = hook(script.stop(""));
+    wait.event = "StopWait".into();
+    let output = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
+        .await
+        .unwrap();
+    let text = output.exit.unwrap().stderr;
+    assert!(text.contains("next prompt") && text.contains("an internal notice"));
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    phone
+        .send(json!({"type":"subscribe","session":session,"prompt_ids":["next","retry-me"]}))
+        .await;
+    let next = prompt_status(&mut phone, &session, "next").await;
+    assert!(matches!(next, PromptStatus::Handed { at_ms: handed } if handed >= at_ms));
+    assert_eq!(
+        prompt_status(&mut phone, &session, "retry-me").await,
+        PromptStatus::Gone
+    );
+    phone.backfill(&session).await;
+    send_identified(&mut phone, &session, "next", "next prompt").await;
+    assert_eq!(prompt_status(&mut phone, &session, "next").await, next);
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn prompt_recall_read_receipt_rejects_a_terminal_substring() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (mut script, session) = share(&server, "exact-receipt", home.path()).await;
+    let wrapped = |mut hook: RawHook| {
+        hook.launch_id = Some("receipt-wrapper".into());
+        hook.launched_by_styr = true;
+        hook
+    };
+    server
+        .daemon
+        .handle_hook(wrapped(hook(script.start())))
+        .await;
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    phone.backfill(&session).await;
+    let text = "this whole app prompt is more than forty bytes long";
+    send_identified(&mut phone, &session, "exact", text).await;
+    assert!(matches!(
+        prompt_status(&mut phone, &session, "exact").await,
+        PromptStatus::Queued { .. }
+    ));
+    assert!(matches!(
+        timeout(Duration::from_secs(2), server.daemon.attach_terminal("receipt-wrapper", false)).await.unwrap(),
+        Some(styrd::terminals::TerminalAction::Type(typed)) if typed == text
+    ));
+    server
+        .daemon
+        .handle_hook(wrapped(hook(
+            script.prompt(&format!("I am quoting: {text}")),
+        )))
+        .await;
+    server
+        .daemon
+        .handle_hook(wrapped(hook(script.prompt(text))))
+        .await;
+    let mut reads = Vec::new();
+    while reads.len() < 2 {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::UserMessage { prompt_id, .. } = event.kind
+        {
+            reads.push((prompt_id, event.app_prompt_read));
+        }
+    }
+    assert_eq!(reads, [(None, false), (Some("exact".into()), true)]);
+    drop(phone);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -1113,6 +1589,10 @@ async fn durable_prompt_review_requires_an_explicit_retry_after_restart() {
             _ => {}
         }
     }
+    assert_eq!(
+        recall(&mut phone, &session).await,
+        (false, Some("Already handed to the agent".into()))
+    );
     let mut wait = hook(script.stop(""));
     wait.event = "StopWait".into();
     let reply = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))

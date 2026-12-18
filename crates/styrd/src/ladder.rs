@@ -1092,6 +1092,7 @@ mod tests {
             seq: at_ms as u64,
             at_ms,
             source: EventSource::Hook,
+            app_prompt_read: false,
             kind,
         }
     }

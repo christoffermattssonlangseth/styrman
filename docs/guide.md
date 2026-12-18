@@ -417,6 +417,8 @@ On the phone:
 
 Prompts waiting on the Mac survive a daemon restart. If a prompt had already been handed off and the agent's pickup is still unconfirmed, it appears in the conversation for review. Check the agent's terminal before tapping **Retry**, since it may already have the prompt. **Dismiss** clears the prompt from review.
 
+Prompts sent from the iPhone or Mac app show when they were queued and when they were handed to the agent. On the device that sent the prompt, tap **Recall** while it is queued to put it back in the composer, on a new line after any existing draft. Recall requests survive reconnects. Once a prompt has been handed off, recall is too late. If recall is refused, you can still copy or dismiss the saved text. The conversation shows **Read** and the pickup time when the daemon can match the agent's message to the prompt's ID. The first message supplied when launching a session has no Recall button or Read receipt.
+
 
 cmux normally only lets programs started inside cmux open tabs. `styr setup` asks to switch cmux's socket access to password mode with a random password that only cmux and Styrman know (`~/.styrman/cmux-password`, readable only by you). It backs up `~/.config/cmux/cmux.json` first; remove the `"automation"` block there to undo it. If you'd rather set it in cmux yourself, run `styr cmux-password <password>`.
 

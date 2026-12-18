@@ -254,6 +254,9 @@ struct MacMainView: View {
                 let activeSessions = filter.sessions(in: conn.sessions).filter { $0.status != .done }
                 let leads = activeSessions.filter { $0.helperOf == nil }
                 Section {
+                    ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
+                        RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
+                    }
                     ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
                         UsageStartRow(start: start) { conn.decideUsageStart(start.id, choice: $0) }
                     }

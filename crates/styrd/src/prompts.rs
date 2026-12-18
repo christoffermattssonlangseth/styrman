@@ -27,6 +27,7 @@ pub struct QueuedPrompt {
     pub text: String,
     pub device: DeviceId,
     pub id: Option<String>,
+    pub(crate) app: bool,
     /// SQLite key, kept separate from the optional wire id.
     pub(crate) key: Option<String>,
     /// Only set while delivering a batch, never persisted as one queue entry.
@@ -39,6 +40,7 @@ impl QueuedPrompt {
             text: text.to_owned(),
             device,
             id,
+            app: false,
             key: None,
             parts: vec![],
         }
@@ -65,6 +67,7 @@ impl QueuedPrompt {
             text,
             device: parts[0].device.clone(),
             id: None,
+            app: false,
             key: None,
             parts,
         }
@@ -342,7 +345,7 @@ impl Prompts {
 
 /// Unregisters on drop and puts back a prompt that arrived as the wait was cancelled.
 struct WaitGuard<'a> {
-    prompts: &'a Prompts,
+    daemon: &'a Daemon,
     session: SessionId,
     generation: u64,
     rx: oneshot::Receiver<Option<QueuedPrompt>>,
@@ -350,9 +353,18 @@ struct WaitGuard<'a> {
 
 impl Drop for WaitGuard<'_> {
     fn drop(&mut self) {
-        self.prompts.unregister(&self.session, self.generation);
+        self.daemon
+            .prompts
+            .unregister(&self.session, self.generation);
         if let Ok(Some(p)) = self.rx.try_recv() {
-            self.prompts.requeue_front(&self.session, p);
+            let _gate = self
+                .daemon
+                .prompt_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(p) = self.daemon.still_waiting_prompt(&self.session, p) {
+                self.daemon.prompts.requeue_front(&self.session, p);
+            }
         }
     }
 }
@@ -385,7 +397,7 @@ impl Daemon {
         };
         self.wake_pipeline();
         let mut guard = WaitGuard {
-            prompts: &self.prompts,
+            daemon: self,
             session: session.clone(),
             generation,
             rx,
@@ -407,6 +419,7 @@ mod tests {
             text: t.into(),
             device: "d".into(),
             id: None,
+            app: false,
             key: None,
         }
     }

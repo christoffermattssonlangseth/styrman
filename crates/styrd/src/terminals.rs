@@ -656,7 +656,7 @@ impl Terminals {
     #[cfg(test)]
     pub fn try_deliver(&self, session: &SessionId, pipeline_idle: bool) -> bool {
         let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
-        self.try_deliver_locked(session, pipeline_idle, None)
+        self.try_deliver_locked(session, pipeline_idle, None, |_| {})
     }
 
     pub(crate) fn try_deliver_locked(
@@ -664,6 +664,7 @@ impl Terminals {
         session: &SessionId,
         pipeline_idle: bool,
         mut store: Option<&mut crate::store::Store>,
+        handed_off: impl FnOnce(&QueuedPrompt),
     ) -> bool {
         let mut g = self.lock();
         match g.dialog.get(session) {
@@ -726,6 +727,7 @@ impl Terminals {
         g.last_seen.insert(launch, Instant::now());
         match tx.send(TerminalAction::Type(p.text.clone())) {
             Ok(()) => {
+                handed_off(&p);
                 if batch.is_none() {
                     g.typed.entry(session.clone()).or_default().push_back(p);
                 }
@@ -991,11 +993,8 @@ impl Terminals {
         let q = g.typed.get_mut(session)?;
         let index = q
             .iter()
-            .position(|p| terminal_prompt_matches(&p.text, text, false))
-            .or_else(|| {
-                q.iter()
-                    .position(|p| terminal_prompt_matches(&p.text, text, true))
-            })?;
+            .position(|p| terminal_offer_matches(p, text, false))
+            .or_else(|| q.iter().position(|p| terminal_offer_matches(p, text, true)))?;
         q.remove(index)
     }
 
@@ -1057,12 +1056,15 @@ impl Terminals {
     }
 }
 
-pub(crate) fn terminal_prompt_matches(prompt: &str, echo: &str, wrapped: bool) -> bool {
+pub(crate) fn terminal_offer_matches(prompt: &QueuedPrompt, echo: &str, wrapped: bool) -> bool {
+    if wrapped && prompt.members().iter().any(|part| part.app) {
+        return false;
+    }
     let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-    let expected = words(prompt);
+    let expected = words(&prompt.text);
     let echo = words(echo);
     if wrapped {
-        prompt.len() >= 40 && echo.contains(&expected)
+        prompt.text.len() >= 40 && echo.contains(&expected)
     } else {
         expected == echo
     }
@@ -1899,6 +1901,7 @@ mod tests {
             text: t.into(),
             device: "phone".into(),
             id: Some(format!("id-{t}")),
+            app: false,
             key: None,
         }
     }

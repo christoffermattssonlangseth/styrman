@@ -505,6 +505,10 @@ struct SessionListView: View {
                 .plainRow(top: 2, bottom: 4)
             projectChips
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
+                ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
+                    RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
+                        .plainRow(top: 4, bottom: 4)
+                }
                 ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
                     UsageStartRow(start: start) { conn.decideUsageStart(start.id, choice: $0) }
                         .plainRow(top: 4, bottom: 4)

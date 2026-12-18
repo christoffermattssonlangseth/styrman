@@ -186,6 +186,7 @@ final class DaemonConnection {
     private(set) var checkpointsSupported = true
     private(set) var resumeSupported = false
     private(set) var notifyRepliesSupported = false
+    private(set) var promptRecallSupported = false
     /// You may open a terminal of your own on this machine (the owner; in team mode,
     /// approvers too when the owner allows it).
     private(set) var shellSupported = false
@@ -408,14 +409,17 @@ final class DaemonConnection {
 
     @ObservationIgnored private var local: (any LocalDaemon)?
     @ObservationIgnored private var outboxDefaults = UserDefaults.standard
+    @ObservationIgnored private var recallDrafts: ComposerDrafts
     var isDemo: Bool { local != nil }
 
     /// `nil` credentials: a connection about to be paired.
     init(credentials: Credentials?, outboxDefaults: UserDefaults = .standard,
          eventCache: SessionEventCache = .shared,
+         recallDrafts: ComposerDrafts = .standard,
          makeSocket: (@MainActor (URLRequest) -> any DaemonSocket)? = nil) {
         self.eventCache = eventCache
         self.makeSocket = makeSocket
+        self.recallDrafts = recallDrafts
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 15
@@ -433,8 +437,9 @@ final class DaemonConnection {
         restoreOutbox()
     }
 
-    convenience init(local: any LocalDaemon, credentials: Credentials? = nil, outboxDefaults: UserDefaults = .standard) {
-        self.init(credentials: credentials, outboxDefaults: outboxDefaults)
+    convenience init(local: any LocalDaemon, credentials: Credentials? = nil, outboxDefaults: UserDefaults = .standard,
+                     recallDrafts: ComposerDrafts = .standard) {
+        self.init(credentials: credentials, outboxDefaults: outboxDefaults, recallDrafts: recallDrafts)
         self.local = local
         host = local.host
         state = .connected
@@ -462,7 +467,26 @@ final class DaemonConnection {
         let text: String
         let unconfirmed: Bool
         let failed: String?
+        var recallEditor: UUID? = nil
+        var recallRefusal: String? = nil
     }
+
+    struct RefusedRecall: Identifiable {
+        let id: UUID
+        let session: String
+        let text: String
+        let reason: String
+    }
+
+    private(set) var refusedRecalls: [RefusedRecall] = []
+
+    private struct RecallKey: Hashable {
+        let session: String
+        let id: UUID
+    }
+
+    @ObservationIgnored private var pendingRecalls: [RecallKey: Unsent] = [:]
+    @ObservationIgnored private var recallRetries: [RecallKey: Task<Void, Never>] = [:]
 
     /// Each machine's outbox apart (session ids are unique, but one machine's
     /// connection mustn't hold another's messages).
@@ -471,14 +495,16 @@ final class DaemonConnection {
     private static let oldOutboxKey = "outbox"
 
     /// Keep each prompt on disk until the Mac takes responsibility for it or refuses it permanently.
-    func saveOutbox() {
+    @discardableResult
+    func saveOutbox() -> Bool {
         #if DEBUG
-        if isFixture { return }
+        if isFixture { return false }
         #endif
-        guard let key = outboxKey else { return }
-        let all: [Unsent] = timelines.flatMap { sid, tl in
+        guard let key = outboxKey else { return false }
+        let unsent: [Unsent] = timelines.flatMap { sid, tl in
             tl.pending.compactMap { prompt in
-                guard prompt.reviewBatch == nil && !prompt.queued && !prompt.delivered else { return nil }
+                guard prompt.reviewBatch == nil && !prompt.queued && !prompt.delivered && !prompt.recallRefused else { return nil }
+                guard pendingRecalls[RecallKey(session: sid, id: prompt.id)] == nil else { return nil }
                 if let failure = prompt.failed, !failure.hasPrefix("Couldn't save the prompt. Try again.") {
                     return nil
                 }
@@ -486,14 +512,23 @@ final class DaemonConnection {
                               unconfirmed: !prompt.outbox, failed: prompt.failed)
             }
         }
+        let refused = refusedRecalls.map {
+            Unsent(session: $0.session, id: $0.id, text: $0.text, unconfirmed: false, failed: nil, recallRefusal: $0.reason)
+        }
+        let all = unsent + Array(pendingRecalls.values) + refused
         if all.isEmpty {
             outboxDefaults.removeObject(forKey: key)
         } else if let data = try? JSONEncoder().encode(all) {
             outboxDefaults.set(data, forKey: key)
+        } else {
+            return false
         }
+        return true
     }
 
     private func restoreOutbox() {
+        pendingRecalls.removeAll()
+        refusedRecalls.removeAll()
         guard let key = outboxKey else { return }
         let defaults = outboxDefaults
         if defaults.data(forKey: key) == nil, let old = defaults.data(forKey: Self.oldOutboxKey) {
@@ -503,13 +538,28 @@ final class DaemonConnection {
         guard let data = defaults.data(forKey: key),
               let all = try? JSONDecoder().decode([Unsent].self, from: data) else { return }
         for u in all {
-            timeline(for: u.session).restore(id: u.id, text: u.text, unconfirmed: u.unconfirmed, failed: u.failed)
+            let timeline = timeline(for: u.session)
+            if let reason = u.recallRefusal {
+                refusedRecalls.append(RefusedRecall(id: u.id, session: u.session, text: u.text, reason: reason))
+                timeline.keepRefusedRecall(u.id, text: u.text, reason: reason)
+            } else if u.recallEditor != nil {
+                pendingRecalls[RecallKey(session: u.session, id: u.id)] = u
+                timeline.restoreRecall(u.id, text: u.text)
+            } else {
+                timeline.restore(id: u.id, text: u.text, unconfirmed: u.unconfirmed, failed: u.failed)
+            }
         }
     }
 
     /// Take a message off the phone (Dismiss).
     func dismissPending(session: String, _ id: UUID) {
         let tl = timeline(for: session)
+        if let i = refusedRecalls.firstIndex(where: { $0.id == id && $0.session == session }) {
+            refusedRecalls.remove(at: i)
+            _ = tl.removePending(id)
+            saveOutbox()
+            return
+        }
         if let batch = tl.promptReviewBatch(for: id) {
             if state == .connected && tl.isLive {
                 send(.reviewPrompt(session: session, batch: batch, retry: false))
@@ -572,6 +622,8 @@ final class DaemonConnection {
             outboxDefaults.removeObject(forKey: "outbox-\(creds.deviceId)")
         }
         credentials = nil
+        pendingRecalls.removeAll()
+        refusedRecalls.removeAll()
         replaceSessions([])
         timelines = [:]
         watched = []
@@ -649,6 +701,8 @@ final class DaemonConnection {
         stopHeartbeat()
         slowPings = 0
         task = nil
+        for retry in recallRetries.values { retry.cancel() }
+        recallRetries.removeAll()
         activeURL = nil
         route = nil
         subscriptions.removeAll()
@@ -807,6 +861,7 @@ final class DaemonConnection {
         if let timeout { req.timeoutInterval = timeout }
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
         req.setValue("1", forHTTPHeaderField: "Styr-Session-Enrichment")
+        req.setValue("1", forHTTPHeaderField: "Styr-Prompt-Receipts")
         let socket: any DaemonSocket
         if let makeSocket {
             socket = makeSocket(req)
@@ -1021,8 +1076,9 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported, let promptRecallSupported):
             self.historyWindowsSupported = historyWindowsSupported
+            self.promptRecallSupported = promptRecallSupported
             self.checkoutPeersSupported = checkoutPeersSupported
             self.notifyRepliesSupported = notifyRepliesSupported
             self.projectsSupported = projectsSupported
@@ -1039,6 +1095,7 @@ final class DaemonConnection {
             self.warnings = warnings
             resetOlderClosedTasks()
             state = .connected
+            for key in Array(pendingRecalls.keys) { transmitRecall(key) }
             // Re-subscribe once the list (sent right after hello) says what's still
             // shared: a subscribe to one that's gone is an "unknown session" error.
             resubscribe = true
@@ -1149,12 +1206,36 @@ final class DaemonConnection {
             }
         case .event(let e):
             applyEvents([e], session: e.session, frame: frame)
-        case .promptQueued(let sid, let text, _, let id):
-            timelines[sid]?.markQueued(text, id: id)
+        case .promptQueued(let sid, let text, _, let id, let at):
+            timelines[sid]?.markQueued(text, id: id, at: at ?? .now)
             saveOutbox()
-        case .promptDelivered(let sid, let text, let id):
-            timelines[sid]?.markDelivered(text, id: id)
+        case .promptDelivered(let sid, let text, let id, let at):
+            timelines[sid]?.markDelivered(text, id: id, at: at ?? .now)
             saveOutbox()
+        case .promptStatus(let sid, let id, let status):
+            timelines[sid]?.applyPromptStatus(status, id: id)
+            saveOutbox()
+        case .promptRecalled(let sid, let id, let recalled, let reason, let retryable):
+            guard let uuid = UUID(uuidString: id) else { break }
+            let key = RecallKey(session: sid, id: uuid)
+            guard let recall = pendingRecalls[key], let editor = recall.recallEditor else { break }
+            if recalled && !recallDrafts.restoreRecalled(recall.text, for: sid, editorID: editor, recallID: uuid) {
+                timelines[sid]?.finishRecall(id: id, recalled: false, reason: "Couldn't save the draft. Trying again.", retryable: true)
+                break
+            }
+            if !recalled && !retryable {
+                let refusal = reason ?? "Couldn't recall the prompt."
+                refusedRecalls.append(RefusedRecall(id: uuid, session: sid, text: recall.text, reason: refusal))
+                timeline(for: sid).keepRefusedRecall(uuid, text: recall.text, reason: refusal)
+            } else {
+                timelines[sid]?.finishRecall(id: id, recalled: recalled, reason: reason, retryable: retryable)
+            }
+            if !retryable {
+                recallRetries.removeValue(forKey: key)?.cancel()
+                pendingRecalls.removeValue(forKey: key)
+                let saved = saveOutbox()
+                if recalled && saved && outboxDefaults.synchronize() { recallDrafts.forgetRestoredRecall(uuid) }
+            }
         case .promptReviews(let sid, let reviews):
             timeline(for: sid).applyPromptReviews(reviews)
             saveOutbox()
@@ -1874,7 +1955,9 @@ final class DaemonConnection {
         let since = tl.lastSeq
         subscriptions[id] = since
         let tail: UInt32? = historyWindowsSupported ? (since == 0 ? Self.coldHistoryTail : 0) : nil
-        send(.subscribe(session: id, sinceSeq: since, tail: tail, background: background)) { [weak self, weak socket] in
+        let promptIDs = promptRecallSupported ? tl.pendingStatusIDs : []
+        send(.subscribe(session: id, sinceSeq: since, tail: tail, background: background,
+                        promptIDs: promptIDs)) { [weak self, weak socket] in
             guard let self, let socket, self.task === socket else { return }
             socket.close() // Retry the subscription on a fresh socket.
         }
@@ -2643,6 +2726,31 @@ final class DaemonConnection {
         saveOutbox()
         if let p = tl.pending.first(where: { $0.id == id }) { transmit(session: session, tl, p) }
         return true
+    }
+
+    func recallPrompt(session: String, _ id: UUID, editorID: UUID) {
+        guard state == .connected, promptRecallSupported, let tl = existingTimeline(for: session),
+              tl.isLive, let prompt = tl.beginRecall(id) else { return }
+        let key = RecallKey(session: session, id: id)
+        pendingRecalls[key] = Unsent(session: session, id: id, text: prompt.text, unconfirmed: false, failed: nil,
+                                     recallEditor: editorID)
+        guard saveOutbox(), outboxDefaults.synchronize() else {
+            pendingRecalls.removeValue(forKey: key)
+            saveOutbox()
+            tl.finishRecall(id: prompt.wireId, recalled: false, reason: "Couldn't save the recall. Try again.")
+            return
+        }
+        transmitRecall(key)
+    }
+
+    private func transmitRecall(_ key: RecallKey) {
+        guard state == .connected, promptRecallSupported, pendingRecalls[key] != nil else { return }
+        recallRetries[key]?.cancel()
+        recallRetries[key] = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.transmitRecall(key)
+        }
+        send(.recallPrompt(session: key.session, id: key.id.uuidString))
     }
 
     /// Once the subscription has caught up, send prompts still in the outbox.

@@ -879,7 +879,7 @@ struct CodeActionButtons: View {
 }
 
 @MainActor
-private enum ReplyClipboard {
+enum ReplyClipboard {
     static func copy(_ text: String) {
         #if os(macOS)
         NSPasteboard.general.clearContents()

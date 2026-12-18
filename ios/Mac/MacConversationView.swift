@@ -20,6 +20,7 @@ struct MacConversationView: View {
     @State private var watchedTarget: (id: String, connection: DaemonConnection)?
     @State private var selectedWorkItems: MacWorkPopoverPayload?
     @State private var demoDrafts = ComposerDrafts(defaults: nil)
+    @State private var recallEditorID = UUID()
     private var drafts: ComposerDrafts { connection.isDemo ? demoDrafts : .standard }
 
     private var timeline: SessionTimeline { connection.timeline(for: sessionId) }
@@ -171,7 +172,10 @@ struct MacConversationView: View {
 
                         ForEach(tl.pending) { p in
                             if terminalLook {
-                                TerminalUserRow(text: p.text, files: nil, fromPhone: false, agent: agent).opacity(0.7)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    TerminalUserRow(text: p.text, files: nil, fromPhone: false, agent: agent).opacity(0.7)
+                                    pendingPromptStatus(p, alignment: .leading)
+                                }
                             } else {
                                 HStack {
                                     Spacer(minLength: 60)
@@ -181,9 +185,7 @@ struct MacConversationView: View {
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
                                             .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        Text("Sending…")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                                        pendingPromptStatus(p, alignment: .trailing)
                                     }
                                 }
                             }
@@ -300,7 +302,7 @@ struct MacConversationView: View {
                     agent: agent,
                     status: sum?.status ?? .unknown,
                     canStop: (sum?.status == .working || sum?.status == .needsApproval) && sum?.hasLiveControls == true,
-                    drafts: drafts,
+                    drafts: drafts, recallEditorID: recallEditorID,
                     previousAgent: agentAction(-1), nextAgent: agentAction(1),
                     agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""]
                 )
@@ -367,6 +369,26 @@ struct MacConversationView: View {
         .buttonStyle(.plain)
     }
 
+    private func pendingPromptStatus(_ prompt: SessionTimeline.PendingPrompt, alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 4) {
+            Text(prompt.statusLabel).font(.caption2).foregroundStyle(.secondary)
+            if prompt.recallRefused {
+                RecallCopyActions(text: prompt.text) { connection.dismissPending(session: sessionId, prompt.id) }
+            } else if let reason = prompt.recallFailure {
+                Text(reason).font(.caption2).foregroundStyle(Theme.attention)
+            }
+            if connection.state == .connected && connection.promptRecallSupported && timeline.isLive && prompt.canRecall {
+                Button("Recall") { connection.recallPrompt(session: sessionId, prompt.id, editorID: recallEditorID) }
+                    .controlSize(.small)
+                    .disabled(prompt.recalling)
+            }
+            if prompt.outbox {
+                Button("Dismiss") { connection.dismissPending(session: sessionId, prompt.id) }
+                    .controlSize(.small)
+            }
+        }
+    }
+
     private func syncWatch() {
         if let prev = watchedTarget, prev.id != sessionId || prev.connection !== connection {
             prev.connection.unwatch(prev.id)
@@ -398,10 +420,11 @@ private struct MacTimelineRow: View {
 
     var body: some View {
         switch item {
-        case .user(_, let text, let fromPhone, let at) where terminal:
+        case .user(_, let text, let fromPhone, let at, let readAt) where terminal:
             VStack(alignment: .leading, spacing: 3) {
                 TerminalTurn(at: at)
                 TerminalUserRow(text: text, files: nil, fromPhone: fromPhone, agent: agent)
+                if let readAt { PromptReadReceipt(at: readAt) }
             }
         case .tool(_, let t) where terminal:
             TerminalToolRow(item: t, cwd: cwd, agent: agent)
@@ -412,19 +435,22 @@ private struct MacTimelineRow: View {
         case .permission(_, let p) where terminal && p.isOpen:
             MacApprovalCard(item: p, sessionId: sessionId, cwd: cwd, helperBanner: nil)
                 .id(p.request)
-        case .user(_, let text, _, _):
+        case .user(_, let text, _, _, let readAt):
             HStack {
                 Spacer(minLength: 60)
-                Group {
-                    if ReviewMessage.isReview(text) {
-                        ReplyText(raw: text, selectable: true)
-                    } else {
-                        Text(text).font(.body).textSelection(.enabled)
+                VStack(alignment: .trailing, spacing: 4) {
+                    Group {
+                        if ReviewMessage.isReview(text) {
+                            ReplyText(raw: text, selectable: true)
+                        } else {
+                            Text(text).font(.body).textSelection(.enabled)
+                        }
                     }
-                }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    if let readAt { PromptReadReceipt(at: readAt) }
+                }
             }
 
         case .assistant(_, let text, _):
@@ -915,6 +941,7 @@ struct MacComposerView: View {
     let status: SessionStatus
     let canStop: Bool
     let drafts: ComposerDrafts
+    let recallEditorID: UUID
     var previousAgent: (() -> Void)? = nil
     var nextAgent: (() -> Void)? = nil
     /// Where the two go (empty for none); the keyboard commands follow these.
@@ -1024,7 +1051,15 @@ struct MacComposerView: View {
                                   previous: previousAgent, next: nextAgent)
         }
         .background(terminal ? AnyShapeStyle(Theme.canvas) : AnyShapeStyle(.bar))
-        .onAppear { text = drafts.text(for: sessionId) }
+        .onAppear {
+            text = drafts.text(for: sessionId)
+            let draft = $text
+            drafts.registerEditor(recallEditorID, for: sessionId, text: { draft.wrappedValue }) { prompt in
+                draft.wrappedValue = ComposerDrafts.appending(prompt, to: draft.wrappedValue)
+                return draft.wrappedValue
+            }
+        }
+        .onDisappear { drafts.unregisterEditor(recallEditorID, for: sessionId) }
     }
 
     private func send() {

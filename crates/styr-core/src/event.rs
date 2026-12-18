@@ -25,6 +25,9 @@ pub struct Event {
     pub seq: u64,
     pub at_ms: TimestampMs,
     pub source: EventSource,
+    /// This pickup was matched to the originating app's exact prompt id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_prompt_read: bool,
     pub kind: EventKind,
 }
 

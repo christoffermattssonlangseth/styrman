@@ -3,6 +3,47 @@
 
 import SwiftUI
 
+struct RecallCopyActions: View {
+    let text: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Button("Copy") { ReplyClipboard.copy(text) }
+            Button("Dismiss", action: dismiss)
+        }
+        .buttonStyle(.borderless)
+        .font(.footnote)
+    }
+}
+
+/// Retained prompts whose conversation is no longer in the session list.
+struct RefusedRecallRow: View {
+    let recall: DaemonConnection.RefusedRecall
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(recall.text).textSelection(.enabled)
+            Text(recall.reason).font(.caption2).foregroundStyle(.secondary)
+            RecallCopyActions(text: recall.text, dismiss: dismiss)
+        }
+        .padding(8)
+        .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card))
+    }
+}
+
+struct PromptReadReceipt: View {
+    let at: Date
+
+    var body: some View {
+        Text("Read \(at.formatted(date: .omitted, time: .shortened))")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+}
+
 /// A row in the text-first conversation: either a visible timeline item, or one
 /// collapsed work block holding all tools and in-between assistant remarks of a turn.
 enum TextRow: Identifiable {
@@ -82,7 +123,7 @@ enum TextRow: Identifiable {
         var turnUser: Date?
         for j in stride(from: index - 1, through: 0, by: -1) {
             if case .work = rows[j] { return nil }
-            if case .item(.user(_, _, _, let at)) = rows[j] {
+            if case .item(.user(_, _, _, let at, _)) = rows[j] {
                 turnUser = at > .distantPast ? at : nil
                 break
             }
@@ -123,7 +164,7 @@ enum TextRow: Identifiable {
         guard rows.indices.contains(index), index > 0, case .work = rows[index] else { return nil }
         for j in stride(from: index - 1, through: 0, by: -1) {
             if case .work = rows[j] { return nil }
-            if case .item(.user(let uid, _, _, _)) = rows[j] {
+            if case .item(.user(let uid, _, _, _, _)) = rows[j] {
                 let digits = uid.hasPrefix("e") ? String(uid.dropFirst()) : uid
                 return UInt64(digits)
             }
@@ -133,7 +174,7 @@ enum TextRow: Identifiable {
 
     static func timestamp(of item: TimelineItem) -> Date? {
         switch item {
-        case .assistant(_, _, let at), .user(_, _, _, let at), .divider(_, _, let at),
+        case .assistant(_, _, let at), .user(_, _, _, let at, _), .divider(_, _, let at),
              .notice(_, _, _, let at):
             return at > .distantPast ? at : nil
         case .tool, .permission, .plan, .file, .checks, .reasoning:

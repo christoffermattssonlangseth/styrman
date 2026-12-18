@@ -28,7 +28,8 @@ use styr_core::event::{Event, OptionKind};
 use styr_core::ids::{RequestId, SessionId};
 use styr_core::ipc::{CheckoutActivity, SessionSummary};
 use styr_core::phone::{
-    ClientMsg, PHONE_PROTOCOL, PairRequest, SESSION_ENRICHMENT_HEADER, ServerMsg, SessionEnrichment,
+    ClientMsg, PHONE_PROTOCOL, PROMPT_RECEIPTS_HEADER, PairRequest, SESSION_ENRICHMENT_HEADER,
+    ServerMsg, SessionEnrichment,
 };
 use tokio::sync::{broadcast, mpsc, watch};
 
@@ -1683,11 +1684,14 @@ async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUp
     let session_enrichment = headers
         .get(SESSION_ENRICHMENT_HEADER)
         .is_some_and(|value| value == "1");
+    let prompt_receipts = headers
+        .get(PROMPT_RECEIPTS_HEADER)
+        .is_some_and(|value| value == "1");
     upgrade
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
             tracing::info!(%device, "phone connected");
-            if let Err(e) = Connection::new(st, device.clone(), session_enrichment)
+            if let Err(e) = Connection::new(st, device.clone(), session_enrichment, prompt_receipts)
                 .run(socket, disconnect)
                 .await
             {
@@ -1800,6 +1804,7 @@ struct Connection {
     stop: watch::Receiver<bool>,
     device: String,
     session_enrichment: bool,
+    prompt_receipts: bool,
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
     /// Keep these across Unsubscribe so a later subscription can clear stale rows.
@@ -1937,13 +1942,14 @@ impl Connection {
         }
     }
 
-    fn new(st: AppState, device: String, session_enrichment: bool) -> Self {
+    fn new(st: AppState, device: String, session_enrichment: bool, prompt_receipts: bool) -> Self {
         let (jobs, done) = mpsc::unbounded_channel();
         Self {
             daemon: st.daemon,
             stop: st.stop,
             device,
             session_enrichment,
+            prompt_receipts,
             subs: HashMap::new(),
             shown_prompt_reviews: HashSet::new(),
             paged: HashMap::new(),
@@ -2092,6 +2098,7 @@ impl Connection {
                 checkout_peers_supported: true,
                 notify_replies_supported: true,
                 history_windows_supported: true,
+                prompt_recall_supported: true,
                 pending_requests,
             },
         )
@@ -2151,6 +2158,13 @@ impl Connection {
                     Ok(BusMsg::PromptReviewsChanged(session)) => {
                         if self.subs.contains_key(&session) {
                             self.send_prompt_reviews(tx, &session, true).await?;
+                        }
+                    }
+                    Ok(BusMsg::PromptHandedOff(session, device, id)) => {
+                        if self.prompt_receipts && device.as_str() == self.device.as_str()
+                            && self.daemon.check(&self.device, Need::Read, Some(&session)).is_ok()
+                        {
+                            self.send_app_prompt_status(tx, &session, &id).await?;
                         }
                     }
                     Ok(BusMsg::SessionChanged(change)) => self.on_session_changed(tx, &change, checkout.is_some()).await?,
@@ -2794,6 +2808,26 @@ impl Connection {
     /// steers an agent is written to the audit log before it is carried out.
     async fn on_client(&mut self, tx: &mut Tx, msg: ClientMsg) -> anyhow::Result<()> {
         let device = self.device.as_str().to_owned();
+        // A replay can retrieve its own completed recall after the session is
+        // unshared or forgotten. This path can never change a queue.
+        if let ClientMsg::RecallPrompt { session, id } = &msg {
+            let result = self.daemon.recall_already_succeeded(session, id, &device);
+            if !matches!(result, Ok(false)) {
+                let retryable = result.is_err();
+                return send(
+                    tx,
+                    &ServerMsg::PromptRecalled {
+                        session: session.clone(),
+                        id: id.clone(),
+                        recalled: !retryable,
+                        reason: retryable
+                            .then(|| "Couldn't check the recall. Trying again.".into()),
+                        retryable,
+                    },
+                )
+                .await;
+            }
+        }
         let (need, session, cwd) = need(&msg);
         let mut checks = vec![(need, session)];
         if let ClientMsg::SetBrief { send_to, .. } = &msg {
@@ -2804,6 +2838,19 @@ impl Connection {
             Ok(identity) => identity,
             Err((need, session, denied)) => {
                 audit_denial(&self.daemon, &device, need, session, &denied);
+                if let ClientMsg::RecallPrompt { session, id } = msg {
+                    return send(
+                        tx,
+                        &ServerMsg::PromptRecalled {
+                            session,
+                            id,
+                            recalled: false,
+                            reason: Some(format!("Not allowed: {denied}.")),
+                            retryable: false,
+                        },
+                    )
+                    .await;
+                }
                 let mut reply = denial_message(&denied);
                 if let ClientMsg::ReviewSessionBranch { session, .. } = &msg
                     && let ServerMsg::Error { id, .. } = &mut reply
@@ -3370,11 +3417,17 @@ impl Connection {
 
             ClientMsg::Subscribe {
                 session,
+                prompt_ids,
                 since_seq,
                 tail,
                 background,
             } => {
                 self.paged.remove(&session);
+                if self.prompt_receipts {
+                    for id in prompt_ids {
+                        self.send_app_prompt_status(tx, &session, &id).await?;
+                    }
+                }
                 self.send_prompt_reviews(tx, &session, false).await?;
                 if let Some(tail) = tail.filter(|tail| *tail > 0 && since_seq == 0)
                     && let Some((head, from, older_requests)) =
@@ -3701,12 +3754,16 @@ impl Connection {
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::SendPrompt { text, id },
-            } => match self.daemon.send_prompt(
+            } => match self.daemon.send_app_prompt(
                 &session,
                 &text,
                 self.device.as_str().into(),
                 id.clone(),
             ) {
+                Ok(_) if self.prompt_receipts && id.is_some() => {
+                    self.send_app_prompt_status(tx, &session, id.as_deref().expect("checked above"))
+                        .await
+                }
                 Ok(crate::prompts::Delivery::Delivered)
                     if id
                         .as_deref()
@@ -3718,6 +3775,7 @@ impl Connection {
                             session,
                             text: text.trim().to_owned(),
                             id,
+                            at_ms: None,
                         },
                     )
                     .await
@@ -3727,6 +3785,16 @@ impl Connection {
                         crate::prompts::Delivery::Queued(position) => position,
                         crate::prompts::Delivery::Delivered => 1,
                     };
+                    let at_ms = id.as_deref().and_then(|id| {
+                        match self
+                            .daemon
+                            .app_prompt_status(&session, id, &self.device)
+                            .ok()?
+                        {
+                            styr_core::phone::PromptStatus::Queued { at_ms, .. } => at_ms,
+                            _ => None,
+                        }
+                    });
                     send(
                         tx,
                         &ServerMsg::PromptQueued {
@@ -3734,6 +3802,7 @@ impl Connection {
                             text: text.trim().to_owned(),
                             position: position as u32,
                             id,
+                            at_ms,
                         },
                     )
                     .await
@@ -3749,6 +3818,45 @@ impl Connection {
                     .await
                 }
             },
+            ClientMsg::RecallPrompt { session, id } => {
+                use crate::store::RecallResult;
+                let (recalled, reason, retryable) =
+                    match self.daemon.recall_prompt(&session, &id, &self.device) {
+                        Ok(RecallResult::Recalled) => (true, None, false),
+                        Ok(RecallResult::Handed) => {
+                            (false, Some("Already handed to the agent".into()), false)
+                        }
+                        Ok(RecallResult::WrongDevice) => (
+                            false,
+                            Some("Only the sending device can recall this prompt".into()),
+                            false,
+                        ),
+                        Ok(RecallResult::Unavailable) => (
+                            false,
+                            Some("This prompt can't be recalled from the app".into()),
+                            false,
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%session, %error, "could not recall prompt");
+                            (
+                                false,
+                                Some("Couldn't recall the prompt. Trying again.".into()),
+                                true,
+                            )
+                        }
+                    };
+                send(
+                    tx,
+                    &ServerMsg::PromptRecalled {
+                        session,
+                        id,
+                        recalled,
+                        reason,
+                        retryable,
+                    },
+                )
+                .await
+            }
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::ReviewPrompt { batch, retry },
@@ -4102,6 +4210,24 @@ impl Connection {
             }
         }
     }
+
+    async fn send_app_prompt_status(
+        &self,
+        tx: &mut Tx,
+        session: &SessionId,
+        id: &str,
+    ) -> anyhow::Result<()> {
+        let status = self.daemon.app_prompt_status(session, id, &self.device)?;
+        send(
+            tx,
+            &ServerMsg::PromptStatus {
+                session: session.clone(),
+                id: id.into(),
+                status,
+            },
+        )
+        .await
+    }
 }
 
 fn hide_out_of_scope_branch(
@@ -4265,6 +4391,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::ConfirmFresh { session, .. }
         | ClientMsg::DecideCache { session, .. }
         | ClientMsg::Handoff { session, .. }
+        | ClientMsg::RecallPrompt { session, .. }
         | ClientMsg::TerminalInput { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
         ClientMsg::Commit { session, .. } | ClientMsg::RevertTurn { session, .. } => {
@@ -4353,6 +4480,11 @@ fn permission_audit(
 fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
     use styr_core::Command as C;
     let (kind, detail, session) = match msg {
+        ClientMsg::RecallPrompt { session, id } => (
+            AuditKind::Prompt,
+            format!("recall prompt {id}"),
+            Some(session),
+        ),
         ClientMsg::StartSession {
             agent,
             cwd,

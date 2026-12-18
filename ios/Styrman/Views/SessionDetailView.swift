@@ -45,6 +45,7 @@ struct SessionDetailView: View {
     @State private var demoDrafts = ComposerDrafts(defaults: nil)
     private var drafts: ComposerDrafts { connection.isDemo ? demoDrafts : .standard }
     @State private var composerPrefill: String?
+    @State private var recallEditorID = UUID()
     @State private var composerFocusGeneration = 0
     @State private var renaming: SessionSummary?
     /// A file a reply names, fetched from the Mac, open in Quick Look.
@@ -631,6 +632,7 @@ struct SessionDetailView: View {
                          cwd: summary?.cwd, latestReplyId: latestReplyId, textFirst: textFirst,
                          terminalLook: terminalLook, shown: shown,
                          quoteDrafts: summary?.acceptsPrompts == true && summary?.status != .done ? drafts : nil,
+                         recallEditorID: recallEditorID,
                          followUpReplyId: followUpReplyId) { keep in
             let count = ConversationRows.rowCount(timeline, textFirst: textFirst, status: summary?.status)
             if count <= shown, connection.requestEarlierHistory(sessionId) {
@@ -1194,7 +1196,7 @@ struct SessionDetailView: View {
                              model: summary.hasLiveControls && summary.status != .done
                                  ? ModelText.current(summary, in: connection.models[sessionId] ?? []) : nil,
                              chooseModel: { showModel = true },
-                             prefill: $composerPrefill, drafts: drafts,
+                             prefill: $composerPrefill, drafts: drafts, recallEditorID: recallEditorID,
                              followUp: followUp, followUpTimeline: timeline,
                              focusBlocked: composerBlocked, focusGeneration: composerFocusGeneration, previousAgent: agentAction(-1), nextAgent: agentAction(1),
                              agentTargets: [agentTarget(-1) ?? "", agentTarget(1) ?? ""])
@@ -1278,6 +1280,7 @@ struct ConversationRows: View, Equatable {
     /// How many of the latest rows to draw.
     let shown: Int
     var quoteDrafts: ComposerDrafts? = nil
+    var recallEditorID: UUID? = nil
     var followUpReplyId: String? = nil
     /// "Show earlier": the row on top now, to keep in place.
     let showEarlier: (String?) -> Void
@@ -1324,7 +1327,7 @@ struct ConversationRows: View, Equatable {
         a.timeline === b.timeline && a.sessionId == b.sessionId && a.agent == b.agent && a.status == b.status
             && a.cwd == b.cwd && a.latestReplyId == b.latestReplyId && a.textFirst == b.textFirst
             && a.terminalLook == b.terminalLook && a.shown == b.shown && a.quoteDrafts === b.quoteDrafts
-            && a.followUpReplyId == b.followUpReplyId
+            && a.followUpReplyId == b.followUpReplyId && a.recallEditorID == b.recallEditorID
     }
 
     var body: some View {
@@ -1343,7 +1346,12 @@ struct ConversationRows: View, Equatable {
             }
             ForEach(timeline.pending) { p in
                 PendingPromptRow(prompt: p, retry: connection.state == .connected
-                                 ? { connection.retryPrompt(session: sessionId, p.id) } : nil, agent: agent) {
+                                 ? { connection.retryPrompt(session: sessionId, p.id) } : nil,
+                                 recall: connection.state == .connected && connection.promptRecallSupported && timeline.isLive && p.canRecall
+                                 ? recallEditorID.map { editor in
+                                     { connection.recallPrompt(session: sessionId, p.id, editorID: editor) }
+                                 } : nil,
+                                 agent: agent) {
                     connection.dismissPending(session: sessionId, p.id)
                 }
             }
@@ -1494,15 +1502,19 @@ struct TimelineRow: View, Equatable {
                 line
             }
             .padding(.vertical, 2)
-        case .user(_, let text, _, _) where AgentMessage(text) != nil:
-            AgentMessageRow(message: AgentMessage(text)!)
-        case .user(_, let raw, let fromPhone, let at) where terminal:
+        case .user(_, let text, _, _, let readAt) where AgentMessage(text) != nil:
+            VStack(alignment: .leading, spacing: 3) {
+                AgentMessageRow(message: AgentMessage(text)!)
+                if let readAt { PromptReadReceipt(at: readAt) }
+            }
+        case .user(_, let raw, let fromPhone, let at, let readAt) where terminal:
             let parts = AttachedFiles.split(raw)
             VStack(alignment: .leading, spacing: 3) {
                 TerminalTurn(at: at)
                 TerminalUserRow(text: parts?.text ?? raw, files: parts?.files, fromPhone: fromPhone, agent: agent)
+                if let readAt { PromptReadReceipt(at: readAt) }
             }
-        case .user(_, let raw, let fromPhone, _):
+        case .user(_, let raw, let fromPhone, _, let readAt):
             let parts = AttachedFiles.split(raw)
             let text = parts?.text ?? raw
             HStack {
@@ -1524,6 +1536,7 @@ struct TimelineRow: View, Equatable {
                         Image(systemName: "iphone").font(.caption2).foregroundStyle(.tertiary)
                             .accessibilityLabel("From this phone")
                     }
+                    if let readAt { PromptReadReceipt(at: readAt) }
                 }
             }
         case .assistant(let id, let text, _) where terminal:
@@ -2475,6 +2488,7 @@ struct Composer: View, Equatable {
     /// One-shot text to place in the composer and focus (e.g. "Ask…" from the session menu).
     @Binding var prefill: String?
     var drafts: ComposerDrafts = .standard
+    var recallEditorID: UUID? = nil
     var followUp: FollowUpDraft? = nil
     var followUpTimeline: SessionTimeline? = nil
     var focusBlocked = false
@@ -2492,6 +2506,20 @@ struct Composer: View, Equatable {
     private var text: String {
         get { input.text }
         nonmutating set { input.text = newValue }
+    }
+    private func registerRecallEditor() {
+        guard let recallEditorID else { return }
+        let input = input
+        let transcript = $takesTranscript
+        let dictation = dictation
+        drafts.registerEditor(recallEditorID, for: sessionId, text: { input.text }) { prompt in
+            if transcript.wrappedValue {
+                transcript.wrappedValue = false
+                dictation?.stop()
+            }
+            input.text = ComposerDrafts.appending(prompt, to: input.text)
+            return input.text
+        }
     }
     @FocusState private var focused: Bool
     private func requestKeyboardFocus() async {
@@ -2540,7 +2568,7 @@ struct Composer: View, Equatable {
             && a.usage?.windows.count == b.usage?.windows.count
             && a.model == b.model && a._prefill.wrappedValue == b._prefill.wrappedValue
             && a.focusBlocked == b.focusBlocked && a.focusGeneration == b.focusGeneration
-            && a.agentTargets == b.agentTargets && a.drafts === b.drafts
+            && a.agentTargets == b.agentTargets && a.drafts === b.drafts && a.recallEditorID == b.recallEditorID
             && a.followUp == b.followUp && a.followUpTimeline === b.followUpTimeline
     }
 
@@ -2906,6 +2934,7 @@ struct Composer: View, Equatable {
                         .disabled(status == .done)
                         .onAppear {
                             if text.isEmpty { text = drafts.text(for: sessionId) }
+                            registerRecallEditor()
                             if let incoming = prefill {
                                 text = AskAnother.prefilled(incoming, draft: text)
                                 focused = true
@@ -2932,20 +2961,25 @@ struct Composer: View, Equatable {
                                 armStopDelay()
                             }
                         }
-                        .onDisappear { disarmStop() }
+                        .onDisappear {
+                            if let recallEditorID { drafts.unregisterEditor(recallEditorID, for: sessionId) }
+                            disarmStop()
+                        }
                         .onChange(of: prefill) { _, incoming in
                             guard let incoming else { return }
                             text = AskAnother.prefilled(incoming, draft: text)
                             focused = true
                             prefill = nil
                         }
-                        .onChange(of: sessionId) { _, _ in
+                        .onChange(of: sessionId) { previous, _ in
                             sendingFor = nil
                             takesTranscript = false
                             dictation?.stop()
                             beforeDictation = ""
                             attachments = []
                             text = drafts.text(for: sessionId)
+                            if let recallEditorID { drafts.unregisterEditor(recallEditorID, for: previous) }
+                            registerRecallEditor()
                         }
                 }
                 .padding(.horizontal, 12).padding(.top, 4)
@@ -3224,19 +3258,10 @@ struct PendingPromptRow: View {
     let prompt: SessionTimeline.PendingPrompt
     /// Send it again (nil while disconnected).
     var retry: (() -> Void)?
+    var recall: (() -> Void)? = nil
     var agent: AgentKind = .unknown
     let dismiss: () -> Void
     @Environment(\.terminalLook) private var terminal
-
-    private var label: String {
-        if prompt.reviewBatch != nil { return "The agent may already have this prompt. Check before retrying." }
-        if let why = prompt.failed { return "Not sent: \(why)" }
-        if prompt.outbox { return "Sends when your Mac is connected" }
-        if prompt.delivered { return "Handed to agent" }
-        if prompt.queued { return "Queued on Mac" }
-        if prompt.unconfirmed { return "Delivery unconfirmed" }
-        return "Sending…"
-    }
 
     var body: some View {
         if terminal {
@@ -3282,9 +3307,19 @@ struct PendingPromptRow: View {
     /// Where it is ("Sending…", "Queued on Mac", …) and what to do if it's stuck.
     private func status(alignment: HorizontalAlignment) -> some View {
             VStack(alignment: alignment, spacing: 4) {
-                Text(label).font(.caption2)
+                Text(prompt.statusLabel).font(.caption2)
                     .foregroundStyle(prompt.failed != nil ? AnyShapeStyle(Theme.attention) : AnyShapeStyle(.secondary))
                     .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
+                if prompt.recallRefused {
+                    RecallCopyActions(text: prompt.text, dismiss: dismiss)
+                } else if let reason = prompt.recallFailure {
+                    Text(reason).font(.caption2).foregroundStyle(Theme.attention)
+                }
+                if let recall {
+                    Button("Recall", action: recall)
+                        .font(.footnote)
+                        .disabled(prompt.recalling)
+                }
                 // Re-checked every 15 s, so a bubble that stays gets its Dismiss.
                 TimelineView(.periodic(from: .now, by: 15)) { _ in
                     if prompt.stale && !prompt.unconfirmed && prompt.failed == nil {

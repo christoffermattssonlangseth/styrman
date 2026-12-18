@@ -38,6 +38,7 @@ pub enum BusMsg {
     BriefsChanged,
     PipelineWake,
     PromptReviewsChanged(SessionId),
+    PromptHandedOff(SessionId, styr_core::ids::DeviceId, String),
     /// A persisted event of a shared session.
     Event(Event),
     /// A session's summary (status, metadata, sharing) may have changed.
@@ -986,6 +987,9 @@ impl Daemon {
                     {
                         return Ok(HookDecision::PassThrough);
                     }
+                    let Some(p) = self.still_waiting_prompt(&view.id, p) else {
+                        return Ok(HookDecision::PassThrough);
+                    };
                     tracing::info!(session = %view.id, "delivering a prompt from the phone");
                     let text = p.text.clone();
                     if self.offer_hook_prompt(&view.id, p) {
@@ -2594,7 +2598,41 @@ impl Daemon {
             .unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
         self.terminals
-            .try_deliver_locked(session, idle, Some(&mut g.store))
+            .try_deliver_locked(session, idle, Some(&mut g.store), |prompt| {
+                self.publish_prompt_handoff(session, prompt);
+            })
+    }
+
+    fn publish_prompt_handoff(&self, session: &SessionId, prompt: &crate::prompts::QueuedPrompt) {
+        for part in prompt.members() {
+            if part.app
+                && let Some(id) = &part.id
+            {
+                let _ = self.bus.send(BusMsg::PromptHandedOff(
+                    session.clone(),
+                    part.device.clone(),
+                    id.clone(),
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn still_waiting_prompt(
+        &self,
+        session: &SessionId,
+        prompt: crate::prompts::QueuedPrompt,
+    ) -> Option<crate::prompts::QueuedPrompt> {
+        let g = self.lock();
+        let waiting = prompt
+            .into_parts()
+            .into_iter()
+            .filter(|part| {
+                part.key
+                    .as_deref()
+                    .is_none_or(|key| g.store.waiting_key(session, key).unwrap_or(true))
+            })
+            .collect::<Vec<_>>();
+        (!waiting.is_empty()).then(|| crate::prompts::QueuedPrompt::combine(waiting))
     }
 
     fn offer_hook_prompt(&self, session: &SessionId, prompt: crate::prompts::QueuedPrompt) -> bool {
@@ -2604,6 +2642,7 @@ impl Daemon {
             .mark_prompt_dispatch(session, "hook", &prompt);
         match result {
             Ok(batch) => {
+                self.publish_prompt_handoff(session, &prompt);
                 if batch.is_none() {
                     self.prompts.offer(session, prompt);
                 }
@@ -2612,21 +2651,8 @@ impl Daemon {
             }
             Err(error) => {
                 tracing::warn!(%session, %error, "could not record background prompt offer");
-                let waiting = {
-                    let g = self.lock();
-                    prompt
-                        .into_parts()
-                        .into_iter()
-                        .filter(|part| {
-                            part.key
-                                .as_deref()
-                                .is_none_or(|key| g.store.waiting_key(session, key).unwrap_or(true))
-                        })
-                        .collect::<Vec<_>>()
-                };
-                if !waiting.is_empty() {
-                    self.prompts
-                        .requeue_front(session, crate::prompts::QueuedPrompt::combine(waiting));
+                if let Some(waiting) = self.still_waiting_prompt(session, prompt) {
+                    self.prompts.requeue_front(session, waiting);
                 }
                 false
             }
@@ -2708,7 +2734,7 @@ impl Daemon {
     ) -> Result<Option<crate::prompts::QueuedPrompt>> {
         Ok(self
             .claim_prompt_dispatch(session, "terminal", |prompt, wrapped| {
-                crate::terminals::terminal_prompt_matches(&prompt.text, text, wrapped)
+                crate::terminals::terminal_offer_matches(prompt, text, wrapped)
             })?
             .or_else(|| self.terminals.claim_typed(session, text)))
     }
@@ -2720,6 +2746,55 @@ impl Daemon {
         self.terminals.remove_prompt(session, id);
         self.prompts.remove_prompt(session, id);
         result
+    }
+
+    pub(crate) fn recall_prompt(
+        &self,
+        session: &SessionId,
+        id: &str,
+        device: &str,
+    ) -> Result<crate::store::RecallResult> {
+        use crate::store::RecallResult;
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut g = self.lock();
+            if !g.store.session(session)?.is_some_and(|s| s.shared) {
+                return Ok(RecallResult::Unavailable);
+            }
+            // Both delivery paths must claim the same durable row before
+            // sending. Keep the store locked while removing the queue copies.
+            let result = g.store.recall_prompt(session, id, device)?;
+            if !matches!(result, RecallResult::Recalled) {
+                return Ok(result);
+            }
+            self.terminals.remove_prompt(session, id);
+            self.prompts.remove_prompt(session, id);
+        }
+        self.remove_recalled_cache_prompt(session, id);
+        self.wake_pipeline();
+        Ok(RecallResult::Recalled)
+    }
+
+    pub(crate) fn recall_already_succeeded(
+        &self,
+        session: &SessionId,
+        id: &str,
+        device: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .lock()
+            .store
+            .app_prompt_owner(session, id)?
+            .is_some_and(|(owner, recalled)| owner == device && recalled))
+    }
+
+    pub(crate) fn app_prompt_status(
+        &self,
+        session: &SessionId,
+        id: &str,
+        device: &str,
+    ) -> Result<styr_core::phone::PromptStatus> {
+        self.lock().store.app_prompt_status(session, id, device)
     }
 
     pub(crate) fn prompt_confirmed(&self, session: &SessionId, id: &str) -> bool {
@@ -2814,10 +2889,66 @@ impl Daemon {
         device: styr_core::ids::DeviceId,
         id: Option<String>,
     ) -> Result<crate::prompts::Delivery> {
+        self.send_prompt_from(session, text, device, id, false)
+    }
+
+    pub(crate) fn send_app_prompt(
+        &self,
+        session: &SessionId,
+        text: &str,
+        device: styr_core::ids::DeviceId,
+        id: Option<String>,
+    ) -> Result<crate::prompts::Delivery> {
+        self.send_prompt_from(session, text, device, id, true)
+    }
+
+    fn send_prompt_from(
+        &self,
+        session: &SessionId,
+        text: &str,
+        device: styr_core::ids::DeviceId,
+        id: Option<String>,
+        app: bool,
+    ) -> Result<crate::prompts::Delivery> {
+        use crate::prompts::Delivery;
+        use styr_core::phone::PromptStatus;
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "empty prompt");
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(key) = id.as_deref() {
+            {
+                let g = self.lock();
+                if let Some((owner, _)) = g
+                    .store
+                    .app_prompt_owner(session, key)
+                    .context(crate::prompts::SAVE_ERROR)?
+                {
+                    anyhow::ensure!(
+                        app && owner == device.as_str(),
+                        "Prompt belongs to another sender"
+                    );
+                    return Ok(
+                        match g.store.app_prompt_status(session, key, device.as_str())? {
+                            PromptStatus::Queued { position, .. } => {
+                                Delivery::Queued(position as usize)
+                            }
+                            PromptStatus::Handed { .. } | PromptStatus::Gone => Delivery::Delivered,
+                        },
+                    );
+                }
+                if app {
+                    // This id may have been accepted by an older daemon.
+                    if g.store.prompt_pending(session, key)? {
+                        return Ok(Delivery::Queued(1));
+                    }
+                    if g.store.prompt_delivered(session, key)? {
+                        return Ok(Delivery::Delivered);
+                    }
+                }
+            }
+            if app {
+                return self.send_phone_prompt(session, text, device, id, true);
+            }
             return self.prompts.once(session, key, || {
                 {
                     let g = self.lock();
@@ -2834,10 +2965,10 @@ impl Daemon {
                         return Ok(crate::prompts::Delivery::Delivered);
                     }
                 }
-                self.send_phone_prompt(session, text, device, id.clone())
+                self.send_phone_prompt(session, text, device, id.clone(), false)
             });
         }
-        self.send_phone_prompt(session, text, device, None)
+        self.send_phone_prompt(session, text, device, None, false)
     }
 
     fn send_phone_prompt(
@@ -2846,6 +2977,7 @@ impl Daemon {
         text: &str,
         device: styr_core::ids::DeviceId,
         id: Option<String>,
+        app: bool,
     ) -> Result<crate::prompts::Delivery> {
         // Too long to type into a terminal: it goes as a file the agent reads, and
         // a short message pointing at it (a long paste never fails to send).
@@ -2860,7 +2992,9 @@ impl Daemon {
         } else {
             text
         };
-        self.send_user_prompt(session, text, device, id)
+        let mut prompt = crate::prompts::QueuedPrompt::new(text, device, id);
+        prompt.app = app;
+        self.send_user_prompt(session, prompt)
     }
 
     pub(crate) fn enqueue_terminal_prompt(
@@ -2892,9 +3026,7 @@ impl Daemon {
     fn send_prompt_once(
         &self,
         session: &SessionId,
-        text: &str,
-        device: styr_core::ids::DeviceId,
-        id: Option<String>,
+        mut prompt: crate::prompts::QueuedPrompt,
     ) -> Result<crate::prompts::Delivery> {
         let summary = self
             .summary(session)?
@@ -2908,7 +3040,6 @@ impl Daemon {
             summary.accepts_prompts,
             "This session wasn't started through Styrman, so it can't take messages from the phone. Start it again in a new terminal tab after `styr setup`."
         );
-        let mut prompt = crate::prompts::QueuedPrompt::new(text, device, id);
         let delivery = if self.terminals.is_live(session) {
             let position = self.enqueue_terminal_prompt(session, prompt)?;
             if position == 1 && self.pump_terminal(session) {

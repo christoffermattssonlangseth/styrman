@@ -9,6 +9,57 @@ use styr_core::ipc::{Request, Response};
 use styr_core::phone::{AllowRule, ClientMsg, ServerMsg};
 
 #[test]
+fn prompt_recall_and_receipt_wire_shape() {
+    let recall = json!({"type":"recall_prompt","session":"S","id":"P"});
+    let msg: ClientMsg = serde_json::from_value(recall.clone()).unwrap();
+    assert!(matches!(&msg, ClientMsg::RecallPrompt { session, id }
+        if session.as_str() == "S" && id == "P"));
+    assert_eq!(serde_json::to_value(msg).unwrap(), recall);
+
+    for wire in [
+        json!({"type":"prompt_recalled","session":"S","id":"P","recalled":true}),
+        json!({"type":"prompt_recalled","session":"S","id":"P","recalled":false,"reason":"Already handed to the agent"}),
+        json!({"type":"prompt_queued","session":"S","text":"go","position":1,"id":"P","at_ms":42}),
+        json!({"type":"prompt_queued","session":"S","text":"go","position":1}),
+        json!({"type":"prompt_delivered","session":"S","text":"go","id":"P","at_ms":43}),
+        json!({"type":"prompt_delivered","session":"S","text":"go"}),
+        json!({"type":"prompt_recalled","session":"S","id":"P","recalled":false,"retryable":true}),
+        json!({"type":"prompt_status","session":"S","id":"P","state":"queued","position":2,"at_ms":42,"recallable":true}),
+        json!({"type":"prompt_status","session":"S","id":"P","state":"queued","position":2,"recallable":false}),
+        json!({"type":"prompt_status","session":"S","id":"P","state":"handed","at_ms":43}),
+        json!({"type":"prompt_status","session":"S","id":"P","state":"gone"}),
+    ] {
+        let msg: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+    let event = json!({
+        "session":"S","seq":1,"at_ms":44,"source":"hook","app_prompt_read":true,
+        "kind":{"type":"user_message","text":"go","origin":{"from":"remote","device":"D"},"prompt_id":"P"},
+    });
+    let decoded: Event = serde_json::from_value(event.clone()).unwrap();
+    assert!(decoded.app_prompt_read);
+    assert_eq!(serde_json::to_value(decoded).unwrap(), event);
+
+    for supported in [false, true] {
+        let mut hello = json!({"type":"hello","protocol":1,"daemon_version":"0.1.0","device_id":"D","host":"Mac"});
+        if supported {
+            hello["prompt_recall_supported"] = json!(true);
+        }
+        let msg: ServerMsg = serde_json::from_value(hello).unwrap();
+        assert!(
+            matches!(&msg, ServerMsg::Hello { prompt_recall_supported, .. }
+            if *prompt_recall_supported == supported)
+        );
+        assert_eq!(
+            serde_json::to_value(msg)
+                .unwrap()
+                .get("prompt_recall_supported"),
+            supported.then_some(&json!(true))
+        );
+    }
+}
+
+#[test]
 fn staged_session_snapshots_wire_shape() {
     let core = json!({
         "type":"sessions_core",

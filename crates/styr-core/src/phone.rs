@@ -10,7 +10,7 @@
 //! Only shared sessions are ever visible here.
 
 use crate::Command;
-use crate::event::Event;
+use crate::event::{Event, TimestampMs};
 use crate::ids::{AgentKind, RequestId, SessionId};
 use crate::ipc::{CheckoutPeer, SessionSummary};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 pub const PHONE_PROTOCOL: u32 = 1;
 /// WebSocket upgrade header. A value of "1" opts into staged initial snapshots.
 pub const SESSION_ENRICHMENT_HEADER: &str = "styr-session-enrichment";
+/// A value of "1" opts into durable prompt status replies and live handoff updates.
+pub const PROMPT_RECEIPTS_HEADER: &str = "styr-prompt-receipts";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).
@@ -216,6 +218,10 @@ impl PushPlatform {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    RecallPrompt {
+        session: SessionId,
+        id: String,
+    },
     Projects,
     AddProject {
         path: String,
@@ -450,6 +456,8 @@ pub enum ClientMsg {
     },
     Subscribe {
         session: SessionId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        prompt_ids: Vec<String>,
         #[serde(default)]
         since_seq: u64,
         /// A positive count requests a newest window from a cold cursor. Zero
@@ -797,6 +805,21 @@ pub struct PromptReview {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PromptStatus {
+    Queued {
+        position: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<TimestampMs>,
+        recallable: bool,
+    },
+    Handed {
+        at_ms: TimestampMs,
+    },
+    Gone,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Projects {
@@ -948,6 +971,8 @@ pub enum ServerMsg {
         notify_replies_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         history_windows_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prompt_recall_supported: bool,
         /// Open permissions and questions in shared sessions. This snapshot does
         /// not advance a session's history cursor.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1018,6 +1043,8 @@ pub enum ServerMsg {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<TimestampMs>,
     },
     /// Possibly dispatched prompts for a subscribed session. Replaces its previous list.
     PromptReviews {
@@ -1031,6 +1058,23 @@ pub enum ServerMsg {
         position: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<TimestampMs>,
+    },
+    PromptRecalled {
+        session: SessionId,
+        id: String,
+        recalled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retryable: bool,
+    },
+    PromptStatus {
+        session: SessionId,
+        id: String,
+        #[serde(flatten)]
+        status: PromptStatus,
     },
     Error {
         message: String,
@@ -1331,6 +1375,7 @@ mod tests {
             m,
             ClientMsg::Subscribe {
                 session: "S".into(),
+                prompt_ids: vec![],
                 since_seq: 0,
                 tail: None,
                 background: false,

@@ -134,7 +134,7 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         t.markDelivered("Not nothing.\n\nFour reasons.")
         t.apply([try event(1, ms: 1_000, #"{"type":"user_message","text":"\n\n<pasted_content id=\"7\">\nNot nothing.\n\nFour reasons.\n</pasted_content id=\"7\">","origin":{"from":"terminal"}}"#)])
         #expect(t.pending.map(\.text) == ["next"])
-        guard case .user(_, let shown, _, _) = t.items.last else { Issue.record("no message"); return }
+        guard case .user(_, let shown, _, _, _) = t.items.last else { Issue.record("no message"); return }
         #expect(shown == "Not nothing.\n\nFour reasons.")
         // Spacing changed: still the same message.
         t.apply([try event(2, ms: 2_000, #"{"type":"user_message","text":" next\n","origin":{"from":"terminal"}}"#)])

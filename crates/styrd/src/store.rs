@@ -31,6 +31,13 @@ pub(crate) struct PromptDispatch {
     pub prompt: QueuedPrompt,
 }
 
+pub(crate) enum RecallResult {
+    Recalled,
+    Handed,
+    WrongDevice,
+    Unavailable,
+}
+
 impl PromptDispatch {
     pub fn needs_review(&self, now: i64) -> bool {
         self.review_after_ms
@@ -324,6 +331,9 @@ impl Store {
             ("review_after_ms", "INTEGER"),
             ("recovered", "INTEGER NOT NULL DEFAULT 0"),
             ("review_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("retried", "INTEGER NOT NULL DEFAULT 0"),
+            ("app", "INTEGER NOT NULL DEFAULT 0"),
+            ("handed_at_ms", "INTEGER"),
         ] {
             if !conn
                 .prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = ?1")?
@@ -334,14 +344,32 @@ impl Store {
                 ))?;
             }
         }
+        // Keep app recall outcomes even when the session is forgotten, so a
+        // sender reconnecting after a lost reply can still recover its text.
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS queued_prompts_batch ON queued_prompts(session, batch);
              CREATE TABLE IF NOT EXISTS prompt_receipts (
                 session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 id TEXT NOT NULL,
                 PRIMARY KEY (session, id)
+             );
+             CREATE TABLE IF NOT EXISTS app_prompts (
+                session TEXT NOT NULL,
+                id TEXT NOT NULL,
+                device TEXT NOT NULL,
+                queued_at_ms INTEGER NOT NULL,
+                recalled INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (session, id)
              );",
         )?;
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'app_prompt_read'")?
+            .exists([])?
+        {
+            conn.execute_batch(
+                "ALTER TABLE events ADD COLUMN app_prompt_read INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         if version < 4 {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(
@@ -1590,22 +1618,36 @@ impl Store {
             )
             .optional()?
             .with_context(|| format!("unknown session {session}"))?;
+        let app_prompt_read = if let EventKind::UserMessage {
+            origin: styr_core::event::Origin::Remote(device),
+            prompt_id: Some(id),
+            ..
+        } = &kind
+        {
+            conn.prepare_cached(
+                "SELECT 1 FROM app_prompts WHERE session = ?1 AND id = ?2 AND device = ?3 AND NOT recalled",
+            )?.exists(params![session.as_str(), id, device.as_str()])?
+        } else {
+            false
+        };
         let event = Event {
             session: session.clone(),
             seq: seq as u64,
             at_ms,
             source,
+            app_prompt_read,
             kind,
         };
         conn.execute(
-            "INSERT INTO events (session_id, seq, at_ms, source, kind, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO events (session_id, seq, at_ms, source, kind, body, app_prompt_read) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 session.as_str(),
                 seq,
                 at_ms,
                 enum_str(&source),
                 event.kind.name(),
-                serde_json::to_string(&event.kind)?
+                serde_json::to_string(&event.kind)?,
+                app_prompt_read
             ],
         )?;
         Ok(event)
@@ -1634,7 +1676,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Event>> {
         let mut st = self.conn.prepare(
-            "SELECT seq, at_ms, source, body FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            "SELECT seq, at_ms, source, body, app_prompt_read FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
         let mut out = Vec::new();
         let mut after = since_seq;
@@ -1646,14 +1688,17 @@ impl Store {
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, bool>(4)?,
                 ))
             })?;
             let mut fetched = 0;
             for row in rows {
-                let (seq, at_ms, source, body) = row?;
+                let (seq, at_ms, source, body, app_prompt_read) = row?;
                 fetched += 1;
                 after = seq as u64;
-                if let Some(event) = Self::decode_event(session, seq, at_ms, source, &body) {
+                if let Some(event) =
+                    Self::decode_event(session, seq, at_ms, source, &body, app_prompt_read)
+                {
                     out.push(event);
                 }
             }
@@ -1671,6 +1716,7 @@ impl Store {
         at_ms: i64,
         source: String,
         body: &str,
+        app_prompt_read: bool,
     ) -> Option<Event> {
         let decoded = serde_json::from_value(serde_json::Value::String(source))
             .and_then(|source| Ok((source, serde_json::from_str(body)?)));
@@ -1680,6 +1726,7 @@ impl Store {
                 seq: seq as u64,
                 at_ms,
                 source,
+                app_prompt_read,
                 kind,
             }),
             Err(e) => {
@@ -1697,7 +1744,7 @@ impl Store {
         through: u64,
     ) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, at_ms, source, body FROM events
+            "SELECT seq, at_ms, source, body, app_prompt_read FROM events
              WHERE session_id=?1 AND seq BETWEEN ?2 AND ?3 ORDER BY seq",
         )?;
         let mut rows = stmt.query(params![session.as_str(), from as i64, through as i64])?;
@@ -1709,6 +1756,7 @@ impl Store {
                 row.get(1)?,
                 row.get(2)?,
                 &row.get::<_, String>(3)?,
+                row.get(4)?,
             ) {
                 events.push(event);
             }
@@ -2011,15 +2059,23 @@ impl Store {
             .id
             .clone()
             .unwrap_or_else(crate::prompts::new_prompt_id);
-        let inserted = self.conn.execute(
-            "INSERT INTO queued_prompts (session, queue, pos, text, device, prompt_id, anonymous)
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT INTO queued_prompts (session, queue, pos, text, device, prompt_id, anonymous, app)
              SELECT ?1, ?2,
                 (SELECT COALESCE(MAX(pos) + 1, 0) FROM queued_prompts WHERE session = ?1 AND queue = ?2),
-                ?3, ?4, ?5, ?6
+                ?3, ?4, ?5, ?6, ?7
              FROM sessions WHERE id = ?1 AND shared",
-            params![session.as_str(), queue, prompt.text, prompt.device.as_str(), id, anonymous],
+            params![session.as_str(), queue, prompt.text, prompt.device.as_str(), id, anonymous, prompt.app],
         ).context(crate::prompts::SAVE_ERROR)?;
         ensure!(inserted == 1, "unknown session");
+        if prompt.app {
+            tx.execute(
+                "INSERT INTO app_prompts (session, id, device, queued_at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![session.as_str(), id, prompt.device.as_str(), styr_core::event::now_ms()],
+            ).context(crate::prompts::SAVE_ERROR)?;
+        }
+        tx.commit().context(crate::prompts::SAVE_ERROR)?;
         prompt.key = Some(id);
         Ok(())
     }
@@ -2067,7 +2123,7 @@ impl Store {
 
     pub(crate) fn clear_cache_prompts(&self, session: &SessionId) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM queued_prompts WHERE session = ?1 AND queue = 'cache'",
+            "DELETE FROM queued_prompts WHERE session = ?1 AND queue = 'cache' AND batch IS NULL",
             [session.as_str()],
         )?;
         Ok(())
@@ -2090,6 +2146,86 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn app_prompt_owner(
+        &self,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT device, recalled FROM app_prompts WHERE session = ?1 AND id = ?2",
+                params![session.as_str(), id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// A replay of the recall returns the same result, without reviving the send.
+    pub(crate) fn recall_prompt(
+        &mut self,
+        session: &SessionId,
+        id: &str,
+        device: &str,
+    ) -> Result<RecallResult> {
+        match self.app_prompt_owner(session, id)? {
+            None => return Ok(RecallResult::Unavailable),
+            Some((owner, _)) if owner != device => return Ok(RecallResult::WrongDevice),
+            Some((_, true)) => return Ok(RecallResult::Recalled),
+            Some((_, false)) => {}
+        }
+        let tx = self.conn.transaction()?;
+        let removed = tx.execute(
+            "DELETE FROM queued_prompts
+             WHERE session = ?1 AND prompt_id = ?2 AND device = ?3 AND app AND batch IS NULL AND NOT retried",
+            params![session.as_str(), id, device],
+        )?;
+        if removed == 0 {
+            drop(tx);
+            return Ok(
+                if self.prompt_pending(session, id)? || self.prompt_delivered(session, id)? {
+                    RecallResult::Handed
+                } else {
+                    RecallResult::Unavailable
+                },
+            );
+        }
+        tx.execute(
+            "UPDATE app_prompts SET recalled = 1 WHERE session = ?1 AND id = ?2 AND device = ?3",
+            params![session.as_str(), id, device],
+        )?;
+        tx.commit()?;
+        Ok(RecallResult::Recalled)
+    }
+
+    pub(crate) fn app_prompt_status(
+        &self,
+        session: &SessionId,
+        id: &str,
+        device: &str,
+    ) -> Result<styr_core::phone::PromptStatus> {
+        use styr_core::phone::PromptStatus;
+        Ok(self.conn.query_row(
+            "SELECT a.queued_at_ms, q.batch IS NOT NULL, q.handed_at_ms, q.app AND NOT q.retried,
+                    (SELECT COUNT(*) FROM queued_prompts p
+                     WHERE p.session = q.session AND p.queue = q.queue AND p.batch IS NULL
+                       AND (p.pos, p.rowid) <= (q.pos, q.rowid))
+             FROM queued_prompts q LEFT JOIN app_prompts a ON (a.session, a.id) = (q.session, q.prompt_id)
+             WHERE q.session = ?1 AND q.prompt_id = ?2 AND q.device = ?3 AND NOT q.anonymous
+               AND ((q.app AND a.device = ?3 AND NOT a.recalled)
+                 OR (NOT q.app AND a.id IS NULL AND q.batch IS NULL))",
+            params![session.as_str(), id, device],
+            |r| {
+                let queued_at = r.get::<_, Option<i64>>(0)?;
+                Ok(if r.get(1)? {
+                    PromptStatus::Handed { at_ms: r.get::<_, Option<i64>>(2)?.or(queued_at).unwrap_or_default() }
+                } else {
+                    PromptStatus::Queued { position: r.get(4)?, at_ms: queued_at, recallable: r.get(3)? }
+                })
+            },
+        ).optional()?.unwrap_or(PromptStatus::Gone))
+    }
+
     /// Commit the whole batch before exposing any of its text to a recipient.
     pub(crate) fn mark_prompt_dispatch(
         &mut self,
@@ -2097,18 +2233,28 @@ impl Store {
         route: &str,
         prompt: &QueuedPrompt,
     ) -> Result<Option<String>> {
-        let members = prompt.members();
+        self.mark_prompt_batch(session, route, prompt.members())
+    }
+
+    pub(crate) fn mark_prompt_batch(
+        &mut self,
+        session: &SessionId,
+        route: &str,
+        members: &[QueuedPrompt],
+    ) -> Result<Option<String>> {
         if members.iter().all(|p| p.key.is_none()) {
             return Ok(None);
         }
         let batch = crate::launcher::random_hex();
-        let deadline = styr_core::event::now_ms() + crate::prompts::PICKUP_GRACE.as_millis() as i64;
+        let at = styr_core::event::now_ms();
+        let deadline = (route != "replacement")
+            .then_some(at + crate::prompts::PICKUP_GRACE.as_millis() as i64);
         let tx = self.conn.transaction()?;
         for (index, member) in members.iter().enumerate() {
             let count = tx.execute(
-                "UPDATE queued_prompts SET batch = ?3, route = ?4, batch_pos = ?5, review_after_ms = ?6, recovered = 0
+                "UPDATE queued_prompts SET batch = ?3, route = ?4, batch_pos = ?5, review_after_ms = ?6, recovered = 0, handed_at_ms = ?7
                  WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
-                params![session.as_str(), member.key, batch, route, index as i64, deadline],
+                params![session.as_str(), member.key, batch, route, index as i64, deadline, at],
             )?;
             ensure!(count == 1, "prompt is no longer waiting");
         }
@@ -2120,6 +2266,29 @@ impl Store {
         Ok(self.conn.prepare_cached(
             "SELECT 1 FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
         )?.exists(params![session.as_str(), key])?)
+    }
+
+    pub(crate) fn replacement_prompt_claims(&self) -> Result<Vec<(SessionId, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT session, batch FROM queued_prompts WHERE route = 'replacement'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((SessionId::new(r.get::<_, String>(0)?), r.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn review_replacement_prompts(
+        &self,
+        session: &SessionId,
+        batch: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE queued_prompts SET review_after_ms = ?3, review_only = 1
+             WHERE session = ?1 AND batch = ?2 AND route = 'replacement'",
+            params![session.as_str(), batch, styr_core::event::now_ms()],
+        )?;
+        Ok(())
     }
 
     /// Clear the marker only after a channel send has definitively failed.
@@ -2143,7 +2312,7 @@ impl Store {
                  SELECT COALESCE(MAX(pos) + 1, 0) FROM queued_prompts WHERE session = ?1 AND queue = ?3
              )
              UPDATE queued_prompts SET queue = ?3, pos = batch_pos + (SELECT pos FROM tail),
-                 batch = NULL, route = NULL, batch_pos = NULL, review_after_ms = NULL, recovered = 0, review_only = 0
+                 batch = NULL, route = NULL, batch_pos = NULL, review_after_ms = NULL, recovered = 0, review_only = 0, retried = 1
              WHERE session = ?1 AND batch = ?2",
             params![session.as_str(), batch, queue],
         )?;
@@ -2199,7 +2368,7 @@ impl Store {
 
     pub(crate) fn prompt_dispatches(&self, session: &SessionId) -> Result<Vec<PromptDispatch>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT batch, route, review_after_ms, recovered, review_only, text, device, prompt_id, anonymous
+            "SELECT batch, route, review_after_ms, recovered, review_only, text, device, prompt_id, anonymous, app
              FROM queued_prompts WHERE session = ?1 AND batch IS NOT NULL
              ORDER BY MIN(rowid) OVER (PARTITION BY batch), batch_pos",
         )?;
@@ -2299,6 +2468,7 @@ impl Store {
             text: row.get(start)?,
             device: row.get::<_, String>(start + 1)?.as_str().into(),
             id: if anonymous { None } else { key.clone() },
+            app: row.get(start + 4)?,
             key,
             parts: vec![],
         })
@@ -2307,7 +2477,7 @@ impl Store {
     /// Every queue of work still waiting for its first offer, in order.
     pub fn queued_prompts(&self) -> Result<Vec<(SessionId, String, QueuedPrompt)>> {
         let mut st = self.conn.prepare(
-            "SELECT session, queue, text, device, prompt_id, anonymous FROM queued_prompts
+            "SELECT session, queue, text, device, prompt_id, anonymous, app FROM queued_prompts
              WHERE batch IS NULL ORDER BY session, queue, pos, rowid",
         )?;
         let rows = st.query_map([], |r| {

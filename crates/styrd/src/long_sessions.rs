@@ -12,7 +12,7 @@ use std::{
 use styr_core::{
     SessionStatus,
     event::{EventKind, EventSource, Level, now_ms},
-    ids::{AgentKind, DeviceId, NativeSessionRef, SessionId},
+    ids::{AgentKind, NativeSessionRef, SessionId},
     ipc::{SessionSummary, SessionUpdate},
     usage::{CacheOffer, LongSession, Tokens},
 };
@@ -118,6 +118,8 @@ impl Config {
 struct Entry {
     state: LongSession,
     held: VecDeque<QueuedPrompt>,
+    /// Durable claim on the originals copied into the replacement's first message.
+    prompt_batch: Option<String>,
     /// The old session must not have received another message since the note.
     handoff_seq: Option<u64>,
     auto_attempted: bool,
@@ -162,6 +164,8 @@ struct PendingReplacement {
     ready: bool,
     #[serde(default)]
     moved_prompt_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_batch: Option<String>,
 }
 
 #[derive(Default)]
@@ -181,8 +185,14 @@ impl Drop for Preparing<'_> {
             return;
         };
         e.state.preparing = false;
+        let batch = e.prompt_batch.take();
+        if batch.is_some() {
+            e.state.cache = None;
+        }
         e.state.error = Some("Handoff collection was interrupted.".into());
         drop(entries);
+        self.daemon
+            .review_replacement_prompts(self.id, batch.as_deref());
         self.daemon.notify_session_changed(self.id);
     }
 }
@@ -342,7 +352,17 @@ impl Daemon {
     }
 
     pub(super) fn clear_long_session(&self, id: &SessionId) {
-        if self.entries().remove(id).is_some() {
+        let entry = self.entries().remove(id);
+        if let Some(entry) = entry {
+            if let Some(batch) = entry.prompt_batch.as_deref() {
+                if entry.state.replacement_ready {
+                    if let Err(error) = self.lock().store.finish_prompt_dispatch(id, batch) {
+                        tracing::warn!(%id, %error, "could not retire replacement prompts");
+                    }
+                } else {
+                    self.review_replacement_prompts(id, Some(batch));
+                }
+            }
             let mut g = self.lock();
             let _ = g.store.clear_cache_prompts(id);
             let _ = g.store.delete_meta(&format!("fresh_pending.{id}"));
@@ -371,6 +391,12 @@ impl Daemon {
         let mut entries = self.entries();
         for (id, p) in pending {
             let e = entries.entry(id.clone()).or_default();
+            e.prompt_batch = p.prompt_batch;
+            // Older pending replacements kept their original copies in cache.
+            let adopted = e.prompt_batch.is_none() && !e.held.is_empty();
+            if adopted {
+                self.claim_replacement_prompts(&id, e)?;
+            }
             e.restored = false;
             e.state.cache = None;
             e.handoff_seq = Some(p.handoff_seq);
@@ -378,6 +404,15 @@ impl Daemon {
             e.state.replacement = Some(p.replacement);
             e.state.replacement_ready = p.ready;
             e.state.moved_prompt_ids = p.moved_prompt_ids;
+            if adopted {
+                self.save_pending(&id, e)?;
+            }
+        }
+        let claims = self.lock().store.replacement_prompt_claims()?;
+        for (id, batch) in claims {
+            if entries.get(&id).and_then(|e| e.prompt_batch.as_deref()) != Some(batch.as_str()) {
+                self.lock().store.review_replacement_prompts(&id, &batch)?;
+            }
         }
         Ok(())
     }
@@ -389,6 +424,7 @@ impl Daemon {
             automatic: e.auto_attempted,
             ready: e.state.replacement_ready,
             moved_prompt_ids: e.state.moved_prompt_ids.clone(),
+            prompt_batch: e.prompt_batch.clone(),
         };
         self.lock().store.set_meta(
             &format!("fresh_pending.{id}"),
@@ -411,6 +447,52 @@ impl Daemon {
         }
         e.restored = e.state.cache.is_none() && e.state.replacement.is_none();
         e.held.len()
+    }
+
+    /// Claim every original row before handing any copy to the launcher.
+    fn claim_replacement_prompts(
+        &self,
+        id: &SessionId,
+        e: &mut Entry,
+    ) -> Result<Option<QueuedPrompt>> {
+        if e.held.is_empty() {
+            return Ok(None);
+        }
+        let batch = self
+            .lock()
+            .store
+            .mark_prompt_batch(id, "replacement", e.held.make_contiguous())?
+            .context("replacement prompts have no durable claim")?;
+        e.prompt_batch = Some(batch);
+        Ok(Some(QueuedPrompt::combine(e.held.drain(..).collect())))
+    }
+
+    fn review_replacement_prompts(&self, id: &SessionId, batch: Option<&str>) {
+        if let Some(batch) = batch {
+            if let Err(error) = self.lock().store.review_replacement_prompts(id, batch) {
+                tracing::warn!(%id, %error, "could not flag replacement prompts for review");
+            }
+            let _ = self
+                .bus
+                .send(super::BusMsg::PromptReviewsChanged(id.clone()));
+        }
+    }
+
+    pub(super) fn remove_recalled_cache_prompt(&self, id: &SessionId, prompt_id: &str) {
+        let mut entries = self.entries();
+        let Some(e) = entries.get_mut(id) else { return };
+        let before = e.held.len();
+        e.held.retain(|p| p.id.as_deref() != Some(prompt_id));
+        if before == e.held.len() || !e.held.is_empty() {
+            return;
+        }
+        e.state.cache = None;
+        e.restored = false;
+        drop(entries);
+        if let Err(error) = self.lock().store.delete_meta(&format!("cache_offer.{id}")) {
+            tracing::warn!(%id, %error, "could not clear recalled prompt's cache offer");
+        }
+        self.notify_session_changed(id);
     }
 
     /// Use the accounting's latest measured turn, not session lifetime totals.
@@ -635,9 +717,7 @@ impl Daemon {
     pub(super) fn send_user_prompt(
         &self,
         id: &SessionId,
-        text: &str,
-        device: DeviceId,
-        prompt_id: Option<String>,
+        mut prompt: QueuedPrompt,
     ) -> Result<Delivery> {
         let s = self
             .summary(id)?
@@ -656,7 +736,6 @@ impl Daemon {
                     "a handoff note is being collected; send the prompt after it finishes"
                 );
                 if e.state.cache.is_some() || e.restored {
-                    let mut prompt = QueuedPrompt::new(text, device, prompt_id);
                     Self::persist_prompt(&self.lock(), id, "cache", &mut prompt)?;
                     e.held.push_back(prompt);
                     return Ok(Delivery::Queued(e.held.len()));
@@ -668,11 +747,10 @@ impl Daemon {
             && !self.has_active_prompt_offer(id)
             && let Some(offer) = self.cache_offer(&s)
         {
-            let p = QueuedPrompt::new(text, device, prompt_id);
-            self.hold_cache(id, offer, vec![p], None)?;
+            self.hold_cache(id, offer, vec![prompt], None)?;
             return Ok(Delivery::Queued(1));
         }
-        self.send_prompt_once(id, text, device, prompt_id)
+        self.send_prompt_once(id, prompt)
     }
 
     fn cache_offer(&self, s: &SessionSummary) -> Option<CacheOffer> {
@@ -947,13 +1025,18 @@ impl Daemon {
                 Ok(replacement)
             }
             Err(err) => {
-                let has_held = {
+                let (has_held, batch) = {
                     let mut entries = self.entries();
                     let e = entries.entry(id.clone()).or_default();
                     e.state.preparing = false;
+                    let batch = e.prompt_batch.take();
+                    if batch.is_some() {
+                        e.state.cache = None;
+                    }
                     e.state.error = Some(format!("Fresh start failed: {err:#}"));
-                    !e.held.is_empty()
+                    (!e.held.is_empty(), batch)
                 };
+                self.review_replacement_prompts(id, batch.as_deref());
                 if has_held {
                     self.resume_cache_locked(id)?;
                 }
@@ -990,19 +1073,21 @@ impl Daemon {
             last_text.trim() == ask,
             "original received new work during handoff"
         );
-        let held = self
-            .entries()
-            .get(&old.id)
-            .map(|e| e.held.iter().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        let mut text = if held.is_empty() {
-            "Read the handoff note and be ready to continue when asked.".to_owned()
-        } else {
-            held.iter()
-                .map(|p| p.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n")
+        let held = {
+            let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+            let mut entries = self.entries();
+            let e = entries
+                .get_mut(&old.id)
+                .context("handoff no longer pending")?;
+            self.claim_replacement_prompts(&old.id, e)?
         };
+        if let Some(prompt) = &held {
+            self.publish_prompt_handoff(&old.id, prompt);
+        }
+        let mut text = held.map_or_else(
+            || "Read the handoff note and be ready to continue when asked.".to_owned(),
+            |p| p.text,
+        );
         if let Some(dir) = old.fresh_state_folder.as_deref() {
             text = format!(
                 "Read {} and {} first, and restart your background waits.\n\n{text}",
@@ -1108,9 +1193,21 @@ impl Daemon {
             return Ok(alive);
         }
         e.state.replacement_ready = true;
-        e.state.moved_prompt_ids = e.held.iter().filter_map(|p| p.id.clone()).collect();
-        // Held prompts (and their persisted copy) stay until the old session
-        // is really ended, so a replacement that dies can give them back.
+        if let Some(batch) = &e.prompt_batch {
+            let offers = self.lock().store.prompt_dispatches(id)?;
+            e.state.moved_prompt_ids = offers
+                .iter()
+                .find(|offer| &offer.batch == batch)
+                .map(|offer| {
+                    offer
+                        .prompt
+                        .members()
+                        .iter()
+                        .filter_map(|p| p.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         self.save_pending(id, e)?;
         drop(entries);
         self.notify_session_changed(id);
@@ -1149,6 +1246,12 @@ impl Daemon {
                 && !assigned,
             "the original session has new work; it was left open"
         );
+        if let Some(e) = self.entries().get_mut(id)
+            && let Some(batch) = &e.prompt_batch
+        {
+            self.lock().store.finish_prompt_dispatch(id, batch)?;
+            e.prompt_batch = None;
+        }
         self.end_session(id)?;
         // The prompts now live in the replacement; drop the held copy.
         self.clear_long_session(id);
@@ -1260,9 +1363,10 @@ where
                             let _ = d.lock().store.delete_meta(&format!("fresh_successor.{id}"));
                             let _ = d.move_fresh_crew(&new, &id, old.agent, parent.as_ref());
                         }
-                        let has_held = {
+                        let (batch, received) = {
                             let mut entries = d.entries();
                             if let Some(e) = entries.get_mut(&id) {
+                                let received = e.state.replacement_ready;
                                 e.state.error = Some(
                                     if e.state.replacement_ready {
                                         "Replacement closed before taking over; original left open."
@@ -1274,15 +1378,23 @@ where
                                 e.state.replacement = None;
                                 e.state.replacement_ready = false;
                                 e.state.moved_prompt_ids.clear();
-                                !e.held.is_empty()
+                                (e.prompt_batch.take(), received)
                             } else {
-                                false
+                                (None, false)
                             }
                         };
-                        let _ = d.lock().store.delete_meta(&format!("fresh_pending.{id}"));
-                        if has_held {
-                            let _ = d.resume_cache_locked(&id);
+                        if let Some(batch) = batch {
+                            if received {
+                                if let Err(error) =
+                                    d.lock().store.finish_prompt_dispatch(&id, &batch)
+                                {
+                                    tracing::warn!(%id, %error, "could not retire replacement prompts");
+                                }
+                            } else {
+                                d.review_replacement_prompts(&id, Some(&batch));
+                            }
                         }
+                        let _ = d.lock().store.delete_meta(&format!("fresh_pending.{id}"));
                         d.notify_session_changed(&id);
                     }
                 }
@@ -1855,14 +1967,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_fresh_start_resumes_held_prompt_and_keeps_old_open() {
+    async fn prompt_recall_failed_replacement_places_claim_in_review() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon();
         let old = fake_session(&d, dir.path(), "fail-launch", true);
         measured(&d, &old, 1, 60_000, 0);
         idle(&d, &old, true);
         let rx = d.terminals.attach("fail-launch");
-        d.send_prompt(&old, "keep this", "phone".into(), Some("p1".into()))
+        d.send_app_prompt(&old, "keep this", "phone".into(), Some("p1".into()))
             .unwrap();
         let c = offer(&d, &old);
         let (result, ()) = tokio::join!(
@@ -1873,10 +1985,16 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(d.summary(&old).unwrap().unwrap().shared);
-        let queue = d.terminals.queued(&old);
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].text, "keep this");
-        assert_eq!(queue[0].id.as_deref(), Some("p1"));
+        // An opener error cannot prove a wrapper never received its copy.
+        assert!(d.terminals.queued(&old).is_empty());
+        let reviews = d.prompt_reviews(&old).unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].text, "keep this");
+        assert_eq!(reviews[0].prompt_ids, ["p1"]);
+        assert!(matches!(
+            d.recall_prompt(&old, "p1", "phone").unwrap(),
+            crate::store::RecallResult::Handed
+        ));
     }
 
     #[tokio::test]
@@ -1978,14 +2096,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn held_prompts_stay_until_the_old_session_ends_and_return_on_rollback() {
+    async fn prompt_recall_does_not_requeue_work_the_replacement_already_read() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon();
         let old = fake_session(&d, dir.path(), "held-old", true);
         measured(&d, &old, 1, 60_000, 0);
         idle(&d, &old, true);
         let rx = d.terminals.attach("held-old");
-        d.send_prompt(&old, "keep me", "phone".into(), Some("p1".into()))
+        d.send_app_prompt(&old, "keep me", "phone".into(), Some("p1".into()))
             .unwrap();
         let c = offer(&d, &old);
         let (new, ()) = tokio::join!(
@@ -1995,14 +2113,15 @@ mod tests {
         let new = new.unwrap();
         take_first(&d, &new);
         assert!(d.replacement_ready(&old, &new).unwrap());
-        assert_eq!(d.entries().get(&old).unwrap().held.len(), 1);
+        assert!(d.entries().get(&old).unwrap().held.is_empty());
         assert!(
             d.lock()
                 .store
-                .queued_prompts()
+                .prompt_dispatches(&old)
                 .unwrap()
                 .iter()
-                .any(|(id, q, _)| id == &old && q == "cache")
+                .any(|claim| claim.route == "replacement"
+                    && claim.prompt.id.as_deref() == Some("p1"))
         );
         // The replacement dies before the original is ended.
         let n = d.summary(&new).unwrap().unwrap();
@@ -2011,19 +2130,106 @@ mod tests {
         let (stop, rx) = tokio::sync::watch::channel(false);
         let manager = tokio::spawn(run_with_open(d.clone(), rx, fake_open));
         tokio::time::timeout(Duration::from_secs(5), async {
-            while d.terminals.queued(&old).is_empty() {
+            while d
+                .summary(&old)
+                .unwrap()
+                .unwrap()
+                .long_session
+                .and_then(|state| state.error)
+                .is_none()
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(d.terminals.queued(&old)[0].text, "keep me");
+        assert!(d.terminals.queued(&old).is_empty());
+        assert!(d.prompt_reviews(&old).unwrap().is_empty());
+        assert!(matches!(
+            d.recall_prompt(&old, "p1", "phone").unwrap(),
+            crate::store::RecallResult::Handed
+        ));
         let s = d.summary(&old).unwrap().unwrap();
         assert!(s.shared);
         let err = s.long_session.and_then(|l| l.error).unwrap_or_default();
         assert!(err.contains("closed before taking over"), "{err}");
         stop.send(true).unwrap();
         manager.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prompt_recall_replacement_claim_survives_restart_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("fake.sqlite");
+        let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let old = fake_session(&d, dir.path(), "claim-old", true);
+        measured(&d, &old, 1, 60_000, 0);
+        idle(&d, &old, true);
+        let rx = d.terminals.attach("claim-old");
+        d.send_app_prompt(
+            &old,
+            "leave this out",
+            "phone".into(),
+            Some("removed".into()),
+        )
+        .unwrap();
+        d.send_app_prompt(
+            &old,
+            "carry this over",
+            "phone".into(),
+            Some("claimed".into()),
+        )
+        .unwrap();
+        let cache = offer(&d, &old);
+        assert!(matches!(
+            d.recall_prompt(&old, "removed", "phone").unwrap(),
+            crate::store::RecallResult::Recalled
+        ));
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_pending BEFORE INSERT ON meta
+             WHEN NEW.key LIKE 'fresh_pending.%'
+             BEGIN SELECT RAISE(FAIL, 'lost replacement publication'); END;",
+            )
+            .unwrap();
+        let (replacement, ()) = tokio::join!(
+            d.fresh_with(&old, Some(&cache.id), false, fake_open),
+            answer_handoff(&d, &old, rx)
+        );
+        assert!(format!("{:#}", replacement.unwrap_err()).contains("lost replacement publication"));
+        assert!(matches!(
+            d.recall_prompt(&old, "claimed", "phone").unwrap(),
+            crate::store::RecallResult::Handed
+        ));
+        drop(d);
+
+        let d = Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let copy = d
+            .lock()
+            .store
+            .queued_prompts()
+            .unwrap()
+            .into_iter()
+            .find(|(session, _, prompt)| session != &old && prompt.text.contains("carry this over"))
+            .expect("replacement persisted its first prompt");
+        assert!(!copy.2.text.contains("leave this out"));
+        assert!(
+            !d.lock()
+                .store
+                .queued_prompts()
+                .unwrap()
+                .iter()
+                .any(|(session, _, _)| session == &old)
+        );
+        assert!(matches!(
+            d.recall_prompt(&old, "claimed", "phone").unwrap(),
+            crate::store::RecallResult::Handed
+        ));
+        let reviews = d.prompt_reviews(&old).unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].prompt_ids, ["claimed"]);
+        assert_eq!(reviews[0].text, "carry this over");
     }
 
     #[tokio::test]

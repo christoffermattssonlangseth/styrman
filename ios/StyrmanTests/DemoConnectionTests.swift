@@ -28,7 +28,7 @@ struct DemoConnectionTests {
         #expect(connection.sendPrompt(session: session, text: "Check the delay bounds."))
         #expect(timeline.lastSeq == previousSequence + 1)
         #expect(timeline.items.contains {
-            if case .user(_, "Check the delay bounds.", true, _) = $0 { return true }
+            if case .user(_, "Check the delay bounds.", true, _, _) = $0 { return true }
             return false
         })
         try await Task.sleep(for: .milliseconds(50))

@@ -190,7 +190,7 @@ struct CrewGraph: Equatable {
             var replyAfter: Int?
             for idx in items.indices.reversed() {
                 switch items[idx] {
-                case .user(_, let text, _, _):
+                case .user(_, let text, _, _, _):
                     if AgentMessage(text) != nil {
                         lastAskIndex = idx
                         lastReplyAfterAskIndex = replyAfter

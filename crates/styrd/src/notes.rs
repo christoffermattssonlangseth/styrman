@@ -550,7 +550,14 @@ impl Daemon {
                     }
                 }
             };
-            self.send_prompt_once(session, ask, "cli".into(), Some(request.prompt_id.clone()))?;
+            self.send_prompt_once(
+                session,
+                crate::prompts::QueuedPrompt::new(
+                    ask,
+                    "cli".into(),
+                    Some(request.prompt_id.clone()),
+                ),
+            )?;
             (resolved_scope, summary.agent)
         };
         let outcome = wait_for_reply(&mut bus, session, ask, timeout, None).await;

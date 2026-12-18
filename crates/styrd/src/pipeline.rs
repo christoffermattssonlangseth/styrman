@@ -307,6 +307,7 @@ impl Daemon {
                     text: format!("Task from Styrman's pipeline (id {id}):\n\n{text}"),
                     device: DEVICE.into(),
                     id: Some(prompt),
+                    app: false,
                     key: None,
                 };
                 if terminal {

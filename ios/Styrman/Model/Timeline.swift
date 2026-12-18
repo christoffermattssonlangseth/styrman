@@ -67,7 +67,7 @@ struct PermissionItem: Hashable, Sendable {
 
 enum TimelineItem: Identifiable, Hashable, Sendable {
     case divider(id: String, text: String, at: Date)
-    case user(id: String, text: String, fromPhone: Bool, at: Date)
+    case user(id: String, text: String, fromPhone: Bool, at: Date, readAt: Date? = nil)
     case assistant(id: String, text: String, at: Date)
     case reasoning(id: String, notes: [String])
     case tool(id: String, ToolItem)
@@ -80,7 +80,7 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
 
     var id: String {
         switch self {
-        case .divider(let id, _, _), .user(let id, _, _, _), .assistant(let id, _, _), .tool(let id, _),
+        case .divider(let id, _, _), .user(let id, _, _, _, _), .assistant(let id, _, _), .tool(let id, _),
              .permission(let id, _), .plan(let id, _), .notice(let id, _, _, _), .file(let id, _),
              .checks(let id, _), .reasoning(let id, _): id
         }
@@ -342,6 +342,7 @@ final class SessionTimeline {
         var id = UUID()
         let text: String
         var sent = Date()
+        var statusAt: Date?
         var queued = false
         /// The Mac handed it to the agent (typed into its terminal); the agent
         /// submits it when it gets to it.
@@ -351,22 +352,46 @@ final class SessionTimeline {
         var outbox = false
         /// Why the Mac refused it (session ended, not started through Styrman, …).
         var failed: String?
+        var recalling = false
+        var recallableOnMac = true
+        var recallFailure: String?
+        var recallRefused = false
         var reviewBatch: String?
         var startup = false
 
         /// Handed over a while ago and still not seen coming back: offer to dismiss
         /// it, whatever the reason (the last resort against a stuck bubble).
-        var stale: Bool { delivered && Date().timeIntervalSince(sent) > 60 }
+        var stale: Bool { delivered && Date().timeIntervalSince(statusAt ?? sent) > 60 }
 
         /// The id sent with it, which the Mac echoes back.
         var wireId: String { id.uuidString }
+
+        var canRecall: Bool {
+            queued && !delivered && !outbox && !startup && reviewBatch == nil && failed == nil && recallableOnMac && !recallRefused
+                && recallFailure != "Already handed to the agent"
+        }
+
+        var statusLabel: String {
+            if reviewBatch != nil { return "The agent may already have this prompt. Check before retrying." }
+            if recallRefused { return recallFailure ?? "Couldn't recall the prompt." }
+            if let failed { return "Not sent: \(failed)" }
+            if outbox { return "Sends when your Mac is connected" }
+            if delivered || queued {
+                let status = delivered ? "Handed to agent" : "Queued on Mac"
+                let time = (statusAt ?? sent).formatted(date: .omitted, time: .shortened)
+                return "\(status) · \(time)"
+            }
+            if unconfirmed { return "Delivery unconfirmed" }
+            return "Sending…"
+        }
     }
 
     func applyPromptReviews(_ reviews: [PromptReview]) {
         let promptIds = Set(reviews.flatMap(\.promptIds))
         let previous = pending.filter { $0.reviewBatch != nil }
         pending.removeAll { prompt in
-            prompt.reviewBatch != nil || promptIds.contains(prompt.wireId)
+            guard !prompt.recallRefused else { return false }
+            return prompt.reviewBatch != nil || promptIds.contains(prompt.wireId)
                 || (prompt.startup && reviews.contains {
                     $0.includesAnonymous == true && $0.text.contains(prompt.text)
                 })
@@ -384,12 +409,12 @@ final class SessionTimeline {
     }
 
     private func pendingIndex(id: String?, text: String, where ok: (PendingPrompt) -> Bool) -> Int? {
-        if let id, let i = pending.firstIndex(where: { $0.wireId == id }) { return ok(pending[i]) ? i : nil }
-        return pending.firstIndex { $0.reviewBatch == nil && $0.text == text && ok($0) }
+        if let id { return pending.firstIndex { $0.wireId == id && !$0.recallRefused && ok($0) } }
+        return pending.firstIndex { !$0.recallRefused && $0.reviewBatch == nil && $0.text == text && ok($0) }
     }
 
     func markUnconfirmed(_ id: UUID) {
-        if let i = pending.firstIndex(where: { $0.id == id && !$0.queued && !$0.delivered && $0.failed == nil }) {
+        if let i = pending.firstIndex(where: { $0.id == id && !$0.recallRefused && !$0.queued && !$0.delivered && $0.failed == nil }) {
             pending[i].unconfirmed = true
         }
     }
@@ -398,14 +423,15 @@ final class SessionTimeline {
     /// have arrived, and goes again (same id) once it's back.
     func markInFlightUnconfirmed() {
         for i in pending.indices
-        where pending[i].reviewBatch == nil && !pending[i].queued && !pending[i].delivered && pending[i].failed == nil && !pending[i].outbox {
+        where pending[i].reviewBatch == nil && !pending[i].recallRefused && !pending[i].queued && !pending[i].delivered && pending[i].failed == nil && !pending[i].outbox {
             pending[i].unconfirmed = true
         }
     }
 
-    func markDelivered(_ text: String, id: String? = nil) {
+    func markDelivered(_ text: String, id: String? = nil, at: Date = .now) {
         if let i = pendingIndex(id: id, text: text, where: { !$0.delivered }) {
             pending[i].delivered = true
+            pending[i].statusAt = at
             pending[i].unconfirmed = false
         }
     }
@@ -455,24 +481,85 @@ final class SessionTimeline {
 
     /// Ready to go again (Retry): the same prompt, the same id.
     func prepareRetry(_ id: UUID) -> PendingPrompt? {
-        guard let i = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let i = pending.firstIndex(where: { $0.id == id && !$0.recallRefused }) else { return nil }
         pending[i].outbox = false
         pending[i].unconfirmed = false
         pending[i].failed = nil
         return pending[i]
     }
 
-    func markQueued(_ text: String, id: String? = nil) {
+    func markQueued(_ text: String, id: String? = nil, at: Date = .now) {
         if let i = pendingIndex(id: id, text: text, where: { !$0.queued && !$0.delivered }) {
             pending[i].queued = true
+            pending[i].statusAt = at
             pending[i].unconfirmed = false
+        }
+    }
+
+    func beginRecall(_ id: UUID) -> PendingPrompt? {
+        guard let i = pending.firstIndex(where: { $0.id == id && $0.canRecall && !$0.recalling }) else { return nil }
+        pending[i].recalling = true
+        pending[i].recallFailure = nil
+        return pending[i]
+    }
+
+    func restoreRecall(_ id: UUID, text: String) {
+        guard !pending.contains(where: { $0.id == id }) else { return }
+        var prompt = PendingPrompt(text: text)
+        prompt.id = id
+        prompt.queued = true
+        prompt.recalling = true
+        pending.append(prompt)
+    }
+
+    func finishRecall(id: String, recalled: Bool, reason: String?, retryable: Bool = false) {
+        guard let i = pending.firstIndex(where: { $0.wireId == id }) else { return }
+        if recalled {
+            pending.remove(at: i)
+        } else {
+            pending[i].recalling = retryable
+            pending[i].recallFailure = reason ?? "Couldn't recall the prompt."
+        }
+    }
+
+    func keepRefusedRecall(_ id: UUID, text: String, reason: String) {
+        var copy = PendingPrompt(text: text)
+        copy.id = id
+        copy.recallRefused = true
+        copy.recallFailure = reason
+        if let i = pending.firstIndex(where: { $0.id == id }) {
+            pending[i] = copy
+        } else {
+            pending.append(copy)
+        }
+    }
+
+    var pendingStatusIDs: [String] {
+        pending.filter { !$0.startup && !$0.recallRefused && $0.reviewBatch == nil && ($0.queued || $0.delivered) }.map(\.wireId)
+    }
+
+    func applyPromptStatus(_ status: PromptQueueStatus, id: String) {
+        guard let i = pending.firstIndex(where: { $0.wireId == id && !$0.recallRefused }) else { return }
+        switch status {
+        case .queued(_, let at, let recallable):
+            pending[i].queued = true
+            pending[i].delivered = false
+            pending[i].unconfirmed = false
+            if let at { pending[i].statusAt = at }
+            pending[i].recallableOnMac = recallable
+        case .handed(let at):
+            pending[i].delivered = true
+            pending[i].unconfirmed = false
+            pending[i].statusAt = at
+        case .gone:
+            if !pending[i].recalling { pending.remove(at: i) }
         }
     }
 
     /// The Mac refused it. Returns whether it was one of this session's.
     @discardableResult
     func markFailed(id: String, _ message: String) -> Bool {
-        guard let i = pending.firstIndex(where: { $0.wireId == id }) else { return false }
+        guard let i = pending.firstIndex(where: { $0.wireId == id && !$0.recallRefused }) else { return false }
         pending[i].failed = message
         pending[i].unconfirmed = false
         return true
@@ -496,10 +583,12 @@ final class SessionTimeline {
     func dropPending(_ text: String, fromPhone: Bool = false, promptId: String? = nil,
                      eligible: Set<UUID>? = nil) {
         if let promptId {
-            if let i = pending.firstIndex(where: { $0.wireId == promptId }) { pending.remove(at: i) }
+            if let i = pending.firstIndex(where: { $0.wireId == promptId && !$0.recallRefused }) { pending.remove(at: i) }
             return
         }
-        func canMatch(_ prompt: PendingPrompt) -> Bool { prompt.reviewBatch == nil && (eligible?.contains(prompt.id) ?? true) }
+        func canMatch(_ prompt: PendingPrompt) -> Bool {
+            !prompt.recalling && !prompt.recallRefused && prompt.reviewBatch == nil && (eligible?.contains(prompt.id) ?? true)
+        }
         let words = text.split(whereSeparator: \.isWhitespace)
         if let i = pending.firstIndex(where: { canMatch($0) && !$0.outbox && $0.text.split(whereSeparator: \.isWhitespace) == words }) {
             pending.remove(at: i)
@@ -1121,7 +1210,9 @@ final class SessionTimeline {
             // Match by text too: if the Mac lost track (restart), the prompt we
             // typed comes back looking like terminal input.
             if reconcilePending { dropPending(text, fromPhone: fromPhone, promptId: promptId) }
-            append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at), to: &items)
+            let appPrompt = e.appPromptRead && fromPhone && promptId != nil
+            append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at,
+                         readAt: appPrompt && e.atMs > 0 ? e.at : nil), to: &items)
             return true
         case .assistantMessage(let id, let text, let delta):
             if let i = messageIndex[id], case .assistant(let iid, let old, let at) = items[i] {

@@ -535,9 +535,12 @@ struct Event: Decodable, Sendable, Hashable {
     let seq: UInt64
     let atMs: Int64
     let source: String
+    let appPromptRead: Bool
     let kind: EventKind
 
-    enum CodingKeys: String, CodingKey { case session, seq, source, kind, atMs = "at_ms" }
+    enum CodingKeys: String, CodingKey {
+        case session, seq, source, kind, atMs = "at_ms", appPromptRead = "app_prompt_read"
+    }
 
     var at: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
 
@@ -547,6 +550,7 @@ struct Event: Decodable, Sendable, Hashable {
         seq = try c.decode(UInt64.self, forKey: .seq)
         atMs = (try? c.decode(Int64.self, forKey: .atMs)) ?? 0
         source = (try? c.decode(String.self, forKey: .source)) ?? ""
+        appPromptRead = (try? c.decode(Bool.self, forKey: .appPromptRead)) ?? false
         // An event whose details this app can't read (a newer daemon, an odd value)
         // still counts as seen; it just isn't shown. Never fail the whole message.
         if let k = try? c.decode(EventKind.self, forKey: .kind) {
@@ -557,8 +561,9 @@ struct Event: Decodable, Sendable, Hashable {
         }
     }
 
-    init(session: String, seq: UInt64, atMs: Int64, source: String, kind: EventKind) {
+    init(session: String, seq: UInt64, atMs: Int64, source: String, appPromptRead: Bool = false, kind: EventKind) {
         self.session = session; self.seq = seq; self.atMs = atMs; self.source = source; self.kind = kind
+        self.appPromptRead = appPromptRead
     }
 }
 
@@ -657,7 +662,7 @@ struct PromptReview: Decodable, Sendable {
 }
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false)
     case sessions([SessionSummary])
     case sessionsCore([SessionSummary])
     case sessionsEnriched([SessionEnrichment], checkout: [String: CheckoutActivity]?)
@@ -671,8 +676,10 @@ enum ServerMsg: Decodable, Sendable {
     case historyWindow(session: String, from: UInt64, head: UInt64, events: [Event], complete: Bool)
     case historyPage(session: String, before: UInt64, next: UInt64, events: [Event])
     case event(Event)
-    case promptQueued(session: String, text: String, position: Int, id: String? = nil)
-    case promptDelivered(session: String, text: String, id: String? = nil)
+    case promptQueued(session: String, text: String, position: Int, id: String? = nil, at: Date? = nil)
+    case promptDelivered(session: String, text: String, id: String? = nil, at: Date? = nil)
+    case promptRecalled(session: String, id: String, recalled: Bool, reason: String?, retryable: Bool = false)
+    case promptStatus(session: String, id: String, PromptQueueStatus)
     case promptReviews(session: String, reviews: [PromptReview])
     /// `id`: the prompt it's about, if any.
     case error(String, id: String? = nil)
@@ -750,6 +757,8 @@ enum ServerMsg: Decodable, Sendable {
         case checkoutPeersSupported = "checkout_peers_supported", peers, checkout
         case notifyRepliesSupported = "notify_replies_supported"
         case historyWindowsSupported = "history_windows_supported"
+        case promptRecallSupported = "prompt_recall_supported", atMs = "at_ms", recalled, reason, retryable
+        case state, recallable
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
@@ -768,6 +777,11 @@ enum ServerMsg: Decodable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: K.self)
         let type = try c.decode(String.self, forKey: .type)
+        func promptTime() throws -> Date? {
+            try c.decodeIfPresent(Int64.self, forKey: .atMs).map {
+                Date(timeIntervalSince1970: Double($0) / 1000)
+            }
+        }
         switch type {
         case "hello":
             self = .hello(
@@ -784,7 +798,8 @@ enum ServerMsg: Decodable, Sendable {
                 projectsSupported: try c.decodeIfPresent(Bool.self, forKey: .projectsSupported) ?? false,
                 checkoutPeersSupported: try c.decodeIfPresent(Bool.self, forKey: .checkoutPeersSupported) ?? false,
                 notifyRepliesSupported: try c.decodeIfPresent(Bool.self, forKey: .notifyRepliesSupported) ?? false,
-                historyWindowsSupported: try c.decodeIfPresent(Bool.self, forKey: .historyWindowsSupported) ?? false)
+                historyWindowsSupported: try c.decodeIfPresent(Bool.self, forKey: .historyWindowsSupported) ?? false,
+                promptRecallSupported: try c.decodeIfPresent(Bool.self, forKey: .promptRecallSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
@@ -815,12 +830,33 @@ enum ServerMsg: Decodable, Sendable {
         case "prompt_delivered":
             self = .promptDelivered(session: try c.decode(String.self, forKey: .session),
                                     text: try c.decode(String.self, forKey: .text),
-                                    id: try c.decodeIfPresent(String.self, forKey: .id))
+                                    id: try c.decodeIfPresent(String.self, forKey: .id),
+                                    at: try promptTime())
         case "prompt_queued":
             self = .promptQueued(session: try c.decode(String.self, forKey: .session),
                                  text: try c.decode(String.self, forKey: .text),
                                  position: try c.decode(Int.self, forKey: .position),
-                                 id: try c.decodeIfPresent(String.self, forKey: .id))
+                                 id: try c.decodeIfPresent(String.self, forKey: .id),
+                                 at: try promptTime())
+        case "prompt_recalled":
+            self = .promptRecalled(session: try c.decode(String.self, forKey: .session),
+                                   id: try c.decode(String.self, forKey: .id),
+                                   recalled: try c.decode(Bool.self, forKey: .recalled),
+                                   reason: try c.decodeIfPresent(String.self, forKey: .reason),
+                                   retryable: try c.decodeIfPresent(Bool.self, forKey: .retryable) ?? false)
+        case "prompt_status":
+            let status: PromptQueueStatus
+            switch try c.decode(String.self, forKey: .state) {
+            case "queued":
+                status = .queued(position: try c.decode(Int.self, forKey: .position),
+                                 at: try promptTime(),
+                                 recallable: try c.decode(Bool.self, forKey: .recallable))
+            case "handed": status = .handed(at: try promptTime() ?? .now)
+            case "gone": status = .gone
+            default: self = .unknown(type: type); return
+            }
+            self = .promptStatus(session: try c.decode(String.self, forKey: .session),
+                                 id: try c.decode(String.self, forKey: .id), status)
         case "prompt_reviews":
             self = .promptReviews(session: try c.decode(String.self, forKey: .session),
                                   reviews: try c.decode([PromptReview].self, forKey: .reviews))
@@ -918,6 +954,12 @@ enum ServerMsg: Decodable, Sendable {
 
 // MARK: - Phone → server
 
+enum PromptQueueStatus: Sendable {
+    case queued(position: Int, at: Date?, recallable: Bool)
+    case handed(at: Date)
+    case gone
+}
+
 enum ClientMsg: Encodable, Sendable {
     case listSessions
     case projects
@@ -928,11 +970,13 @@ enum ClientMsg: Encodable, Sendable {
     case getUsage
     case getUsageQueue
     case decideStart(id: String, choice: UsageStartChoice)
-    case subscribe(session: String, sinceSeq: UInt64, tail: UInt32? = nil, background: Bool = false)
+    case subscribe(session: String, sinceSeq: UInt64, tail: UInt32? = nil, background: Bool = false,
+                   promptIDs: [String] = [])
     case getHistoryPage(session: String, beforeSeq: UInt64, limit: UInt32)
     case unsubscribe(session: String)
     case resolvePermission(session: String, request: String, option: String)
     case sendPrompt(session: String, text: String, id: String? = nil)
+    case recallPrompt(session: String, id: String)
     case reviewPrompt(session: String, batch: String, retry: Bool)
     case registerPush(token: String, env: String)
     case stopSharing(session: String)
@@ -1053,7 +1097,7 @@ enum ClientMsg: Encodable, Sendable {
     case revertTurn(session: String, seq: UInt64)
 
     private enum K: String, CodingKey {
-        case batch, retry
+        case batch, retry, promptIDs = "prompt_ids"
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit
         case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
@@ -1101,10 +1145,11 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(to, forKey: .to)
         case .listSessions:
             try c.encode("list_sessions", forKey: .type)
-        case .subscribe(let s, let since, let tail, let background):
+        case .subscribe(let s, let since, let tail, let background, let promptIDs):
             try c.encode("subscribe", forKey: .type); try c.encode(s, forKey: .session); try c.encode(since, forKey: .sinceSeq)
             try c.encodeIfPresent(tail, forKey: .tail)
             if background { try c.encode(background, forKey: .background) }
+            if !promptIDs.isEmpty { try c.encode(promptIDs, forKey: .promptIDs) }
         case .getHistoryPage(let s, let before, let limit):
             try c.encode("get_history_page", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(before, forKey: .beforeSeq); try c.encode(limit, forKey: .limit)
@@ -1241,6 +1286,10 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encode("send_prompt", forKey: .type)
             try cmd.encode(text, forKey: .text)
             try cmd.encodeIfPresent(id, forKey: .id)
+        case .recallPrompt(let session, let id):
+            try c.encode("recall_prompt", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(id, forKey: .id)
         case .reviewPrompt(let session, let batch, let retry):
             try c.encode("command", forKey: .type)
             try c.encode(session, forKey: .session)
