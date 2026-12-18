@@ -365,7 +365,7 @@ struct MacConversationView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(Theme.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(theme.isCode ? Theme.border : Color(nsColor: .separatorColor), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(Theme.selected.isCode ? Theme.border : Color(nsColor: .separatorColor), lineWidth: 1))
         }
         .buttonStyle(.plain)
     }
