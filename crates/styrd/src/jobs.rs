@@ -3493,7 +3493,8 @@ prompt = 'Read files'
     async fn settle(d: &Arc<Daemon>, id: &str) -> JobRun {
         for _ in 0..200 {
             let r = d.job_run_row(id).unwrap();
-            if r.run.outcome != JobOutcome::Running {
+            // Queued: waiting for this Mac's workload slot, still to run.
+            if !matches!(r.run.outcome, JobOutcome::Running | JobOutcome::Queued) {
                 return r.run;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
