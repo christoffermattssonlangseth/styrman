@@ -666,6 +666,7 @@ mod tests {
             worker: false,
             notify_replies: false,
             status: SessionStatus::Waiting,
+            waiting_on: Vec::new(),
             checkout_activity: None,
             created_ms: 100,
             updated_ms: 100,

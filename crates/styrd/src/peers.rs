@@ -54,6 +54,42 @@ pub struct Peers {
     helpers: Mutex<HashMap<(SessionId, AgentKind), SessionId>>,
 }
 
+struct PendingAsk<'a> {
+    daemon: &'a Daemon,
+    pair: PeerPair,
+}
+
+impl<'a> PendingAsk<'a> {
+    fn new(daemon: &'a Daemon, asker: &SessionId, target: &SessionId) -> Self {
+        daemon
+            .peer_state
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(target.clone(), asker.clone());
+        let pair = (asker.clone(), target.clone());
+        daemon.set_session_wait(&pair, true);
+        Self { daemon, pair }
+    }
+}
+
+impl Drop for PendingAsk<'_> {
+    fn drop(&mut self) {
+        {
+            let mut pending = self
+                .daemon
+                .peer_state
+                .pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if pending.get(&self.pair.1) == Some(&self.pair.0) {
+                pending.remove(&self.pair.1);
+            }
+        }
+        self.daemon.set_session_wait(&self.pair, false);
+    }
+}
+
 struct FollowUp {
     daemon: Weak<Daemon>,
     pair: PeerPair,
@@ -80,6 +116,7 @@ impl FollowUp {
         // A newer ask drops our sender before it can register its own.
         if self.is_current() {
             late.remove(&self.pair);
+            daemon.set_session_wait(&self.pair, false);
             deliver(&daemon, &self.pair.0);
         }
     }
@@ -334,12 +371,7 @@ impl Daemon {
                         agent_label(target.agent)
                     );
                 }
-                let mut depth = 0;
-                let mut at = f.id.clone();
-                while let Some(up) = pending.get(&at) {
-                    depth += 1;
-                    at = up.clone();
-                }
+                let depth = chain_depth(&f.id, |id| pending.get(id).cloned());
                 if depth >= MAX_DEPTH {
                     bail!(
                         "too many agents are already waiting on each other; answer what you were asked first"
@@ -545,11 +577,15 @@ impl Daemon {
     ) -> Option<FollowUp> {
         let pair = (from.id.clone(), target.id.clone());
         if !wait {
-            late.remove(&pair);
+            if late.remove(&pair).is_some() {
+                self.set_session_wait(&pair, false);
+            }
             return None;
         }
         let (cancel, cancelled) = oneshot::channel();
-        late.insert(pair.clone(), cancel);
+        if late.insert(pair.clone(), cancel).is_none() {
+            self.set_session_wait(&pair, true);
+        }
         Some(FollowUp {
             daemon: Arc::downgrade(self),
             pair,
@@ -569,13 +605,7 @@ impl Daemon {
         pickup: Option<Duration>,
         follow_up: Option<FollowUp>,
     ) -> AskOutcome {
-        if let Some(f) = from {
-            self.peer_state
-                .pending
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(target.id.clone(), f.id.clone());
-        }
+        let pending = from.map(|asker| PendingAsk::new(self, &asker.id, &target.id));
         let mut reply = ReplyWait::default();
         let end = reply
             .wait(&mut bus, &target.id, Some(message), limit, pickup, None)
@@ -598,11 +628,7 @@ impl Daemon {
             }
             (end, _, _) => end.outcome(),
         };
-        self.peer_state
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&target.id);
+        drop(pending);
         if let Some(f) = from {
             match &outcome {
                 AskOutcome::Reply(r) => {

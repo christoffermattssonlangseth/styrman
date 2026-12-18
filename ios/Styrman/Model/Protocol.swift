@@ -101,6 +101,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     let model: String?
     let shared: Bool
     let status: SessionStatus
+    var waitingOn: [String] = []
     var checkoutActivity: CheckoutActivity? = nil
     let createdMs: Int64
     let updatedMs: Int64
@@ -153,6 +154,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, agent, cwd, title, model, shared, status
+        case waitingOn = "waiting_on"
         case checkoutActivity = "checkout_activity"
         case nativeId = "native_id", createdMs = "created_ms", updatedMs = "updated_ms", lastSeq = "last_seq"
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
@@ -186,6 +188,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model)
         shared = try c.decode(Bool.self, forKey: .shared)
         status = try c.decode(SessionStatus.self, forKey: .status)
+        waitingOn = try c.decodeIfPresent([String].self, forKey: .waitingOn) ?? []
         checkoutActivity = try? c.decodeIfPresent(CheckoutActivity.self, forKey: .checkoutActivity)
         createdMs = try c.decode(Int64.self, forKey: .createdMs)
         updatedMs = try c.decode(Int64.self, forKey: .updatedMs)

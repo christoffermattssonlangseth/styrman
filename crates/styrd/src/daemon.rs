@@ -218,6 +218,9 @@ struct Inner {
     projects: projects::Projects,
     trackers: HashMap<SessionId, StatusTracker>,
     shared_sessions: HashMap<SessionId, session_updates::SharedSession>,
+    // A foreground ask and its follow-up can briefly hold the same edge.
+    waits: HashMap<(SessionId, SessionId), usize>,
+    waiting_on: HashMap<SessionId, Vec<SessionId>>,
     ingest_publications: HashMap<SessionId, VecDeque<IngestPublication>>,
     /// Ended sessions have no visible activity or pending requests. Replay
     /// their full tracker only if a hook/event changes them again.
@@ -229,6 +232,16 @@ struct Inner {
     /// The agent's texts this turn, per session: the same reply can come from the
     /// transcript (as it's written) and from the end-of-turn hook; keep the first.
     said: HashMap<SessionId, std::collections::HashSet<String>>,
+}
+
+impl Inner {
+    fn waiting_on(&self, id: &SessionId, status: styr_core::SessionStatus) -> Vec<SessionId> {
+        if status.needs_user() {
+            self.waiting_on.get(id).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 enum IngestChange {
@@ -364,6 +377,8 @@ impl Daemon {
             store,
             trackers: HashMap::new(),
             shared_sessions: HashMap::new(),
+            waits: HashMap::new(),
+            waiting_on: HashMap::new(),
             ingest_publications: HashMap::new(),
             deferred_ended: HashSet::new(),
             reopening: HashSet::new(),
@@ -1592,6 +1607,8 @@ impl Daemon {
             inner.store.set_title_if_empty(&rec.id, &t)?;
         }
         let session_gone = tracker.status() == styr_core::SessionStatus::Done;
+        let wait_visibility_changed =
+            shared != rec.shared || session_gone != (old_status == styr_core::SessionStatus::Done);
         let wake_pipeline = rec.worker && (old_status != tracker.status() || shared != rec.shared);
         urgent |= old_status != tracker.status();
         let change = if let Some(visibility) = inner.shared_sessions.get_mut(&rec.id) {
@@ -1642,6 +1659,9 @@ impl Daemon {
                 });
             Some(ready)
         };
+        if wait_visibility_changed {
+            self.refresh_waiting_on(&mut g);
+        }
         drop(g);
         if session_gone {
             self.clear_long_session(&rec.id);
@@ -1805,6 +1825,7 @@ impl Daemon {
             worker: rec.worker,
             notify_replies: false,
             status,
+            waiting_on: inner.waiting_on(&rec.id, status),
             checkout_activity: None,
             created_ms: rec.created_ms,
             updated_ms: rec.updated_ms,
@@ -2190,6 +2211,7 @@ impl Daemon {
         let mut summary = Self::summary_of(&g, record.clone());
         if let Some(seed) = seed {
             summary.status = seed.status;
+            summary.waiting_on = g.waiting_on(id, seed.status);
             summary.activity.clone_from(&seed.activity);
         }
         Self::load_summary_tokens(&mut g.store, &mut summary, &prices);
@@ -2212,7 +2234,10 @@ impl Daemon {
     }
 
     fn notify_session(&self, id: &SessionId, immediate: bool) {
-        let mut g = self.lock();
+        self.queue_session_change(&mut self.lock(), id, immediate);
+    }
+
+    fn queue_session_change(&self, g: &mut Inner, id: &SessionId, immediate: bool) {
         let Some(shared) = g.shared_sessions.get(id) else {
             return;
         };
@@ -2231,6 +2256,81 @@ impl Daemon {
             self.session_changes.immediate(id, valid, None);
         } else {
             self.session_changes.ordinary(id, valid);
+        }
+    }
+
+    pub(crate) fn set_session_wait(&self, pair: &(SessionId, SessionId), waiting: bool) {
+        let mut g = self.lock();
+        let changed = if waiting {
+            let count = g.waits.entry(pair.clone()).or_default();
+            *count += 1;
+            *count == 1
+        } else if let Some(count) = g.waits.get_mut(pair) {
+            *count -= 1;
+            if *count == 0 {
+                g.waits.remove(pair);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.refresh_waiting_on(&mut g);
+        }
+    }
+
+    fn refresh_waiting_on(&self, g: &mut Inner) {
+        if g.waits.is_empty() && g.waiting_on.is_empty() {
+            return;
+        }
+        let visible = |id: &SessionId| {
+            g.shared_sessions.contains_key(id)
+                && !g.deferred_ended.contains(id)
+                && g.trackers
+                    .get(id)
+                    .is_some_and(|t| t.status() != styr_core::SessionStatus::Done)
+        };
+        let mut direct: HashMap<&SessionId, Vec<&SessionId>> = HashMap::new();
+        for (asker, target) in g.waits.keys() {
+            if visible(asker) && visible(target) {
+                direct.entry(target).or_default().push(asker);
+            }
+        }
+        for askers in direct.values_mut() {
+            askers.sort_unstable();
+        }
+        let mut updated = HashMap::new();
+        for root in direct.keys().copied() {
+            // Visit direct waiters first, then the sessions waiting on them.
+            let mut seen = HashSet::from([root]);
+            let mut todo = VecDeque::from([root]);
+            let mut waiting = Vec::new();
+            while let Some(session) = todo.pop_front() {
+                for &asker in direct.get(session).into_iter().flatten() {
+                    if seen.insert(asker) {
+                        todo.push_back(asker);
+                        waiting.push(asker.clone());
+                    }
+                }
+            }
+            if !waiting.is_empty() {
+                updated.insert(root.clone(), waiting);
+            }
+        }
+        let previous = std::mem::replace(&mut g.waiting_on, updated);
+        let changed: HashSet<_> = previous
+            .keys()
+            .chain(g.waiting_on.keys())
+            .filter(|id| {
+                previous.get(*id) != g.waiting_on.get(*id)
+                    && g.trackers.get(*id).is_some_and(|t| t.status().needs_user())
+            })
+            .cloned()
+            .collect();
+        for id in changed {
+            self.queue_session_change(g, &id, true);
         }
     }
 
@@ -2277,6 +2377,7 @@ impl Daemon {
             let existed = g.store.delete_session(id)?;
             g.shared_sessions.remove(id);
             g.ingest_publications.remove(id);
+            self.refresh_waiting_on(&mut g);
             if existed {
                 self.session_changes.remove(id, true);
             }

@@ -240,3 +240,41 @@ struct WaitingBadge: View {
             }
     }
 }
+
+/// The dependent sessions attached to an Inbox card on iOS and macOS.
+struct InboxUnblocks: View {
+    let waitingOn: [String]
+    let connection: DaemonConnection
+    let open: (String) -> Void
+    @State private var expanded = false
+
+    static func caption(waitingOn: [String]) -> String? {
+        waitingOn.isEmpty ? nil : "Unblocks \(waitingOn.count + 1) agents"
+    }
+
+    var body: some View {
+        if let caption = Self.caption(waitingOn: waitingOn) {
+            DisclosureGroup(isExpanded: $expanded) {
+                if expanded {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(waitingOn, id: \.self) { id in
+                            if let session = connection.session(id) {
+                                Button {
+                                    open(id)
+                                } label: {
+                                    Text("\(session.agent.displayName) · \(session.name ?? session.title ?? session.repoName)")
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } label: {
+                Text(caption)
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+        }
+    }
+}

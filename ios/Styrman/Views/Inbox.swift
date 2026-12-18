@@ -116,6 +116,9 @@ enum InboxFilter {
             }
             .sorted { a, b in
                 if a.urgent != b.urgent { return a.urgent }
+                if a.urgent && a.session.waitingOn.count != b.session.waitingOn.count {
+                    return a.session.waitingOn.count > b.session.waitingOn.count
+                }
                 if a.session.updatedMs != b.session.updatedMs { return a.session.updatedMs > b.session.updatedMs }
                 return a.session.id < b.session.id
             }
@@ -496,6 +499,7 @@ struct InboxView: View {
                                 permission: projection.openPermissions[session.id],
                                 machine: machineName,
                                 open: { open(session.id) },
+                                openWaitingSession: open,
                                 markDone: {
                                     withAnimation(Theme.Motion.snappy) {
                                         cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs,
@@ -679,6 +683,7 @@ private struct InboxCard: View {
     let permission: PermissionItem?
     let machine: String?
     let open: () -> Void
+    let openWaitingSession: (String) -> Void
     let markDone: () -> Void
     let openClaim: () -> Void
 
@@ -722,6 +727,8 @@ private struct InboxCard: View {
 
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             header(tint: tint)
+
+            InboxUnblocks(waitingOn: session.waitingOn, connection: connection, open: openWaitingSession)
 
             if let p = permission {
                 Divider().overlay(Theme.hairline)

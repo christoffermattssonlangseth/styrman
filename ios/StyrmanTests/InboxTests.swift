@@ -45,6 +45,41 @@ import Testing
         #expect(visible.map(\.id) == ["wait-with-perm", "wait-newer"])
     }
 
+    @Test func prioritizesUrgentCardsByWaitingCountThenRecency() throws {
+        var most = try session("most", status: "needs_approval", updatedMs: 1_000)
+        most.waitingOn = ["a", "c"]
+        var recent = try session("recent", status: "needs_approval", updatedMs: 5_000)
+        recent.waitingOn = ["a"]
+        var older = try session("older", updatedMs: 3_000)
+        older.waitingOn = ["c"]
+        let single = try session("single", status: "needs_approval", updatedMs: 8_000)
+        let waitingNew = try session("waiting-new", updatedMs: 9_000)
+        var waitingOld = try session("waiting-old", updatedMs: 2_000)
+        waitingOld.waitingOn = ["a", "b", "c"]
+
+        let visible = InboxFilter.visible(
+            [waitingOld, recent, single, waitingNew, older, most],
+            openPermissions: ["older"], cleared: InboxCleared()
+        )
+        #expect(visible.map(\.id) == ["most", "recent", "older", "single", "waiting-new", "waiting-old"])
+
+        most.waitingOn = ["b", "d"]
+        let updated = InboxFilter.visible([most, recent], cleared: InboxCleared())
+        #expect(updated.map(\.id) == ["most", "recent"])
+    }
+
+    @MainActor @Test func showsUnblocksCaptionOnlyForOtherWaitingAgents() throws {
+        let oldDaemon = try session("old-daemon")
+        #expect(oldDaemon.waitingOn.isEmpty)
+        #expect(InboxUnblocks.caption(waitingOn: oldDaemon.waitingOn) == nil)
+        #expect(InboxUnblocks.caption(waitingOn: ["a"]) == "Unblocks 2 agents")
+        #expect(InboxUnblocks.caption(waitingOn: ["a", "c"]) == "Unblocks 3 agents")
+
+        let json = #"{"id":"b","agent":"claude","native_id":"n","shared":true,"status":"needs_approval","created_ms":1,"updated_ms":2,"last_seq":3,"waiting_on":["a","c"]}"#
+        let current = try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+        #expect(current.waitingOn == ["a", "c"])
+    }
+
     @MainActor private func fixtureConnection() throws -> DaemonConnection {
         DaemonConnection(fixtureCredentials: Credentials(
             wsURL: try #require(URL(string: "ws://localhost/v1/ws")),

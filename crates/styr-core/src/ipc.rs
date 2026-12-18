@@ -1274,6 +1274,9 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub notify_replies: bool,
     pub status: SessionStatus,
+    /// Other live sessions waiting, directly or indirectly, for this session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_on: Vec<SessionId>,
     /// Advisory activity scoped to the phone receiving this summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_activity: Option<CheckoutActivity>,

@@ -86,6 +86,38 @@ fn staged_session_snapshots_wire_shape() {
 }
 
 #[test]
+fn waiting_on_is_additive_in_core_sessions_and_updates() {
+    let old = json!({
+        "id":"B", "agent":"claude", "native_id":"n", "shared":true,
+        "status":"needs_approval", "created_ms":1, "updated_ms":2, "last_seq":3
+    });
+    let summary: styr_core::ipc::SessionSummary = serde_json::from_value(old.clone()).unwrap();
+    assert!(summary.waiting_on.is_empty());
+    assert!(
+        serde_json::to_value(summary)
+            .unwrap()
+            .get("waiting_on")
+            .is_none()
+    );
+
+    let mut current = old;
+    current["waiting_on"] = json!(["A", "C"]);
+    for msg in [
+        json!({"type":"sessions_core", "sessions":[current.clone()]}),
+        json!({"type":"session_updated", "session":current}),
+    ] {
+        let decoded: ServerMsg = serde_json::from_value(msg).unwrap();
+        let encoded = serde_json::to_value(decoded).unwrap();
+        let session = if encoded["type"] == "sessions_core" {
+            &encoded["sessions"][0]
+        } else {
+            &encoded["session"]
+        };
+        assert_eq!(session["waiting_on"], json!(["A", "C"]));
+    }
+}
+
+#[test]
 fn notify_replies_wire_shape_is_additive() {
     let update = json!({
         "type": "session_updated",

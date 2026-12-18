@@ -233,6 +233,134 @@ fn append(daemon: &Daemon, name: &str, count: usize) -> u64 {
 }
 
 #[tokio::test(start_paused = true)]
+async fn inbox_waiting_on_follows_peer_asks_and_late_replies() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let daemon = &server.daemon;
+    let (a_script, a) = share(&server, "a", home.path()).await;
+    let (mut b_script, b) = share(&server, "b", home.path()).await;
+    let (c_script, c) = share(&server, "c", home.path()).await;
+    for (name, script) in [("a", &a_script), ("b", &b_script), ("c", &c_script)] {
+        let mut start = hook(script.start());
+        start.launch_id = Some(name.into());
+        start.launched_by_styr = true;
+        daemon.handle_hook(start).await;
+    }
+    let ask = |from: &str, to: &SessionId, wait_secs| {
+        let request = Request::Ask {
+            launch_id: Some(from.into()),
+            to: to.to_string(),
+            text: format!("question from {from}"),
+            wait_secs: Some(wait_secs),
+            cmux_workspace: None,
+            size: None,
+            model: None,
+            effort: None,
+        };
+        let daemon = daemon.clone();
+        tokio::spawn(async move { daemon.handle_as_test_owner(request).await })
+    };
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let a_asks_b = ask("a", &b, 5);
+    let action = timeout(Duration::from_secs(2), daemon.attach_terminal("b", false))
+        .await
+        .unwrap()
+        .unwrap();
+    let styrd::terminals::TerminalAction::Type(prompt) = action else {
+        panic!("expected peer prompt");
+    };
+    let mut pickup = hook(b_script.prompt(&prompt));
+    pickup.launch_id = Some("b".into());
+    pickup.launched_by_styr = true;
+    daemon.handle_hook(pickup).await;
+    daemon
+        .ingest(
+            &SessionUpdate::for_native(native("b")),
+            EventSource::Hook,
+            vec![fake_request("inbox-request", "AskUserQuestion")],
+        )
+        .unwrap();
+
+    async fn update(phone: &mut Phone, id: &SessionId, expected: &[SessionId]) {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let ServerMsg::SessionUpdated { session } = phone.recv().await
+                    && &session.id == id
+                    && session.status.needs_user()
+                    && session.waiting_on == expected
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing waiting_on {expected:?} for {id}"));
+    }
+    update(&mut phone, &b, std::slice::from_ref(&a)).await;
+
+    let c_asks_a = ask("c", &a, 90);
+    let chain = vec![a.clone(), c.clone()];
+    update(&mut phone, &b, &chain).await;
+
+    let mut fresh = server.connect_with_enrichment(true).await;
+    assert!(matches!(fresh.recv().await, ServerMsg::Hello { .. }));
+    let ServerMsg::SessionsCore { sessions } = fresh.recv().await else {
+        panic!("expected core session list");
+    };
+    assert_eq!(
+        sessions.iter().find(|s| s.id == b).unwrap().waiting_on,
+        chain
+    );
+    drop(fresh);
+
+    assert!(matches!(
+        a_asks_b.await.unwrap(),
+        Response::AskReply {
+            timed_out: true,
+            reply: Some(_)
+        }
+    ));
+
+    // With A's request now in the background, B can ask C, closing the cycle.
+    let mut b_asks_c = ask("b", &c, 90);
+    let cycle = vec![c.clone(), b.clone()];
+    tokio::select! {
+        result = &mut b_asks_c => panic!("cycle-closing ask ended early: {result:?}"),
+        () = update(&mut phone, &a, &cycle) => {}
+    }
+    assert_eq!(daemon.summary(&b).unwrap().unwrap().waiting_on, chain);
+    b_asks_c.abort();
+    assert!(b_asks_c.await.unwrap_err().is_cancelled());
+
+    daemon
+        .ingest(
+            &SessionUpdate::for_native(native("c")),
+            EventSource::Hook,
+            vec![EventKind::SessionEnded { reason: None }],
+        )
+        .unwrap();
+    update(&mut phone, &b, &[a]).await;
+    c_asks_a.abort();
+    assert!(c_asks_a.await.unwrap_err().is_cancelled());
+
+    daemon
+        .ingest(
+            &SessionUpdate::for_native(native("b")),
+            EventSource::Hook,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("answered".into()),
+            }],
+        )
+        .unwrap();
+    update(&mut phone, &b, &[]).await;
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn phone_sets_notify_replies_and_it_survives_restart() {
     let home = tempfile::tempdir().unwrap();
     let db = Paths::in_dir(home.path()).db;

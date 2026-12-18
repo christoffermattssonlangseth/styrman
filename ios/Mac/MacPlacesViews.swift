@@ -18,6 +18,9 @@ struct MacInboxView: View {
             let pa = a.1.status == .needsApproval ? 0 : 1
             let pb = b.1.status == .needsApproval ? 0 : 1
             if pa != pb { return pa < pb }
+            if pa == 0 && a.1.waitingOn.count != b.1.waitingOn.count {
+                return a.1.waitingOn.count > b.1.waitingOn.count
+            }
             return a.1.updatedMs > b.1.updatedMs
         }
     }
@@ -71,6 +74,10 @@ struct MacInboxView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
+                            }
+
+                            InboxUnblocks(waitingOn: session.waitingOn, connection: conn) { id in
+                                appState.selection = .session(id)
                             }
 
                             if let perm = tl.openPermissions.last {
