@@ -66,6 +66,87 @@ struct DemoConnectionTests {
 
 @MainActor
 struct DaemonReconnectTests {
+    @Test func inboxCatchUpReplacesAndDismissesOneMachinesCard() async throws {
+        let first = try TestConnection()
+        let second = try TestConnection()
+        defer {
+            first.cleanUp()
+            second.cleanUp()
+        }
+        let session = stopSession("S", status: .needsApproval)
+        let firstSocket = try await connectForStopAll(first, sessions: [session])
+        let secondSocket = try await connectForStopAll(second, sessions: [session])
+        let machines = Machines(offline: [first.connection, second.connection])
+        #expect(machines.catchUpInbox.isEmpty)
+
+        firstSocket.push(catchUpFrame(until: 121_000, waiting: 2))
+        secondSocket.push(catchUpFrame(until: 122_000, waiting: 1))
+        try await wait { machines.catchUpInbox.count == 2 }
+        #expect(first.connection.catchUp?.inboxSections.map(\.title) == ["2 agents waiting on you"])
+
+        firstSocket.push(catchUpFrame(until: 123_000, waiting: 1))
+        try await wait { machines.catchUpInbox.first?.summary.untilMs == 123_000 }
+        #expect(machines.catchUpInbox.count == 2)
+        first.connection.clearCatchUp()
+        #expect(machines.catchUpInbox.map(\.key) == [ObjectIdentifier(second.connection)])
+    }
+
+    @Test func inboxCatchUpClearsWhenASessionIsRemovedOrTheReplacementListShrinks() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let shown = stopSession("S", status: .needsApproval)
+        let unseen = stopSession("other", status: .needsApproval)
+        let socket = try await connectForStopAll(test, sessions: [shown, unseen])
+        let machines = Machines(offline: [test.connection])
+
+        socket.push(catchUpFrame(until: 121_000, waiting: 1))
+        try await wait { machines.catchUpInbox.count == 1 }
+        socket.push(#"{"type":"session_removed","id":"S"}"#)
+        try await wait { test.connection.session("S") == nil }
+        #expect(machines.catchUpInbox.isEmpty)
+
+        socket.sessions([shown, unseen], core: true)
+        socket.push(catchUpFrame(until: 122_000, waiting: 22))
+        try await wait { machines.catchUpInbox.count == 1 }
+        socket.sessions([shown], core: true)
+        try await wait { test.connection.session("other") == nil }
+        #expect(machines.catchUpInbox.isEmpty)
+
+        socket.sessions([], core: true)
+        socket.push(catchUpFrame(until: 123_000, waiting: 1))
+        socket.sessions([unseen], core: true)
+        try await wait { test.connection.session("other") != nil }
+        #expect(machines.catchUpInbox.isEmpty)
+    }
+
+    @Test func inboxCatchUpStaysHiddenOnAReconnectWithNoSummary() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let session = stopSession("S", status: .needsApproval)
+        let socket = try await connectForStopAll(test, sessions: [session])
+        let machines = Machines(offline: [test.connection])
+        socket.push(catchUpFrame(until: 121_000, waiting: 1))
+        try await wait { machines.catchUpInbox.count == 1 }
+
+        test.connection.disconnect()
+        test.connection.connect()
+        try await wait { test.sockets.count == 2 }
+        test.sockets[1].hello()
+        try await wait { test.connection.state == .connected }
+        #expect(machines.catchUpInbox.isEmpty)
+        test.sockets[1].sessions([])
+        try await wait { test.connection.sessionsLoaded }
+        #expect(machines.catchUpInbox.isEmpty)
+    }
+
+    private func catchUpFrame(until: Int, waiting: Int) -> String {
+        """
+        {"type":"catch_up","since_ms":1000,"until_ms":\(until),
+         "items":{"answered":[],"expired":[],"waiting":[{"session":"S","title":"Run tests","since_ms":1000,"question":false}]},
+         "counts":{"answered":0,"expired":0,"waiting":\(waiting)}}
+        """
+    }
+
     @Test func stopAllInterruptsOnlyEligibleSessionsOnEachConnectedMachine() async throws {
         let first = try TestConnection()
         let second = try TestConnection()

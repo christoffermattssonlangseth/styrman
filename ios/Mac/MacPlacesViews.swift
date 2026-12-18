@@ -26,8 +26,16 @@ struct MacInboxView: View {
     }
 
     var body: some View {
+        let catchUpInbox = machines.catchUpInbox
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                ForEach(catchUpInbox, id: \.key) { entry in
+                    CatchUpCard(summary: entry.summary, connection: entry.connection,
+                                machine: machines.several ? entry.connection.host : nil) { id in
+                        machines.request(id, on: entry.connection)
+                    }
+                    .id(entry.summary.untilMs)
+                }
                 ForEach(machines.branchInbox, id: \.key) { entry in
                     VStack(alignment: .leading, spacing: 4) {
                         Text("\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready")
@@ -47,7 +55,7 @@ struct MacInboxView: View {
                     .buttonStyle(.plain)
                 }
                 MacTaskSection()
-                if waiting.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty
+                if catchUpInbox.isEmpty && waiting.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty
                     && machines.openTasks.isEmpty && machines.closedTasks.isEmpty {
                     ContentUnavailableView(
                         "All Caught Up",

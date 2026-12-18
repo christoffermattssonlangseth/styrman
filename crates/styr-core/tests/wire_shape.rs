@@ -9,6 +9,25 @@ use styr_core::ipc::{Request, Response};
 use styr_core::phone::{AllowRule, ClientMsg, ServerMsg};
 
 #[test]
+fn catch_up_wire_shape() {
+    let wire = json!({
+        "type": "catch_up",
+        "since_ms": 1000,
+        "until_ms": 121000,
+        "items": {
+            "answered": [{"session":"S1","request":"R1","title":"Run tests","decision":"Allowed","by":"Terminal"}],
+            "expired": [{"session":"S2","request":"R2","title":"Edit files","reason":"Timed out"}],
+            "waiting": [{"session":"S3","title":"Pick a branch","since_ms":110000,"question":true,"terminal":true}]
+        },
+        "counts": {"answered":22,"expired":1,"waiting":1}
+    });
+    let msg: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(&msg, ServerMsg::CatchUp { counts, items, .. }
+        if counts.answered == 22 && items.answered.len() == 1));
+    assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+}
+
+#[test]
 fn prompt_recall_and_receipt_wire_shape() {
     let recall = json!({"type":"recall_prompt","session":"S","id":"P"});
     let msg: ClientMsg = serde_json::from_value(recall.clone()).unwrap();

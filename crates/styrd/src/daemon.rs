@@ -72,6 +72,7 @@ mod auto_helpers;
 mod briefs;
 #[path = "caller.rs"]
 pub(crate) mod caller;
+pub(crate) mod catch_up;
 #[path = "context_packs.rs"]
 pub(crate) mod context_packs;
 #[path = "digest.rs"]
@@ -179,8 +180,6 @@ pub struct Daemon {
     data_dir: Mutex<Option<std::path::PathBuf>>,
     token_prices: Mutex<tokens::PriceCache>,
     token_refresh: Mutex<HashSet<SessionId>>,
-    /// Device id → open WebSocket count (a connected app is in the foreground).
-    live: Mutex<HashMap<String, usize>>,
     /// Transcripts followed for replies as they're written.
     pub(crate) follower: crate::follow::Follower,
     /// Read-aloud audio for the phone (Kokoro on this Mac).
@@ -215,6 +214,8 @@ pub struct Daemon {
 
 struct Inner {
     store: Store,
+    /// Device id → open WebSocket count (a connected app is in the foreground).
+    live: HashMap<String, catch_up::LivePhone>,
     projects: projects::Projects,
     trackers: HashMap<SessionId, StatusTracker>,
     shared_sessions: HashMap<SessionId, session_updates::SharedSession>,
@@ -373,6 +374,7 @@ impl Daemon {
         #[cfg(test)]
         crate::test_limits::allow_parallel_test_files();
         let mut inner = Inner {
+            live: HashMap::new(),
             projects: projects::Projects::new(store.projects()?),
             store,
             trackers: HashMap::new(),
@@ -497,7 +499,6 @@ impl Daemon {
             data_dir: Mutex::new(None),
             token_prices: Mutex::new(tokens::PriceCache::default()),
             token_refresh: Mutex::new(HashSet::new()),
-            live: Mutex::new(HashMap::new()),
             follower: Default::default(),
             speech: Default::default(),
             agent_watch: Default::default(),
@@ -2672,24 +2673,8 @@ impl Daemon {
         Ok(())
     }
 
-    pub fn device_connected(&self, device: &str, up: bool) {
-        let mut g = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        let n = g.entry(device.to_owned()).or_insert(0);
-        if up {
-            *n += 1;
-        } else {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                g.remove(device);
-            }
-        }
-    }
-
     pub fn is_device_live(&self, device: &str) -> bool {
-        self.live
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(device)
+        self.lock().live.contains_key(device)
     }
 
     pub(crate) fn deliver_terminal_prompt(&self, session: &SessionId, idle: bool) -> bool {
@@ -4098,7 +4083,7 @@ impl Daemon {
         (crate::api::Need<'a>, Option<&'a SessionId>, policy::Denied),
     > {
         use crate::api::Need;
-        use policy::{Action, Denied, WorkspaceAccess, WorkspaceAction};
+        use policy::{Action, Denied, WorkspaceAction};
 
         let mut checks = checks.into_iter().peekable();
         let first = checks.peek().copied().unwrap_or((Need::Read, None));
@@ -4220,15 +4205,10 @@ impl Daemon {
                         }
                         _ => None,
                     };
-                    if action
-                        .as_ref()
-                        .is_some_and(|tool| tool.name == mail::APPROVAL_TOOL)
-                        && mail::team_owner(&g.store).ok().flatten().as_deref()
-                            != Some(actor.id.as_str())
-                    {
-                        return Err(denied(Denied::new(
-                            "only the Mac owner can approve mail access",
-                        )));
+                    if let Some(tool) = action {
+                        Self::authorize_permission(&g.store, actor, session, &tool)
+                            .map_err(denied)?;
+                        continue;
                     }
                     if actor.role == policy::Role::Owner {
                         continue;
@@ -4237,13 +4217,10 @@ impl Daemon {
                         Self::session_workspaces(&g.store, session).map_err(|_| {
                             denied(Denied::new("couldn't look up the session workspace"))
                         })?;
-                    let action = match action {
-                        Some(tool) if tool.name == "AskUserQuestion" => WorkspaceAction::Steer,
-                        Some(tool) => WorkspaceAction::Permission {
-                            allow_listed: Self::members_may_approve(&workspaces, &tool),
-                        },
-                        None if need == Need::Commit => WorkspaceAction::Commit,
-                        None => WorkspaceAction::Steer,
+                    let action = if need == Need::Commit {
+                        WorkspaceAction::Commit
+                    } else {
+                        WorkspaceAction::Steer
                     };
                     (
                         action,
@@ -4253,20 +4230,71 @@ impl Daemon {
                 }
             };
             let (action, workspaces, own_session) = scoped;
-            // Every workspace the session is in must allow it (the stricter wins).
-            let accesses: Vec<WorkspaceAccess> = if workspaces.is_empty() {
-                vec![WorkspaceAccess::for_person(None, actor)]
-            } else {
-                workspaces
-                    .iter()
-                    .map(|w| WorkspaceAccess::for_person(Some(w), actor))
-                    .collect()
-            };
-            for access in accesses {
-                policy::authorize_workspace(actor, action, access, own_session).map_err(denied)?;
-            }
+            Self::authorize_in_workspaces(actor, action, &workspaces, own_session)
+                .map_err(denied)?;
         }
         Ok((person, mode))
+    }
+
+    fn authorize_in_workspaces(
+        actor: &policy::Person,
+        action: policy::WorkspaceAction,
+        workspaces: &[styr_core::ipc::WorkspaceInfo],
+        own_session: bool,
+    ) -> Result<(), policy::Denied> {
+        use policy::WorkspaceAccess;
+        if workspaces.is_empty() {
+            return policy::authorize_workspace(
+                actor,
+                action,
+                WorkspaceAccess::for_person(None, actor),
+                own_session,
+            );
+        }
+        // Every workspace must allow it (the stricter wins).
+        for workspace in workspaces {
+            policy::authorize_workspace(
+                actor,
+                action,
+                WorkspaceAccess::for_person(Some(workspace), actor),
+                own_session,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Team-mode authorization shared by a permission reply and the catch-up
+    /// reader. The caller supplies the tool from the request it is checking.
+    fn authorize_permission(
+        store: &Store,
+        actor: &policy::Person,
+        session: &SessionId,
+        tool: &ToolInfo,
+    ) -> Result<(), policy::Denied> {
+        use policy::{Denied, Role, WorkspaceAction};
+        if tool.name == mail::APPROVAL_TOOL
+            && mail::team_owner(store).ok().flatten().as_deref() != Some(actor.id.as_str())
+        {
+            return Err(Denied::new("only the Mac owner can approve mail access"));
+        }
+        if actor.role == Role::Owner {
+            return Ok(());
+        }
+        let (workspaces, owner) = Self::session_workspaces(store, session)
+            .map_err(|_| Denied::new("couldn't look up the session workspace"))?;
+        let action = if tool.name == "AskUserQuestion" {
+            WorkspaceAction::Steer
+        } else {
+            WorkspaceAction::Permission {
+                allow_listed: Self::members_may_approve(&workspaces, tool),
+            }
+        };
+        Self::authorize_in_workspaces(
+            actor,
+            action,
+            &workspaces,
+            owner.as_deref() == Some(actor.id.as_str()),
+        )
     }
 
     /// Whether a non-approver workspace member may approve `tool` on their own session.

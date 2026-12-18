@@ -252,6 +252,7 @@ struct InboxView: View {
         )
         let anyTeamMode = projection.anyTeamMode
         let items = projection.items
+        let catchUpInbox = machines.catchUpInbox
         let branchInbox = machines.branchInbox
         let jobInbox = machines.jobInbox
         let jobFileInbox = machines.jobFileInbox
@@ -268,12 +269,20 @@ struct InboxView: View {
         let noTaskEntries = openTaskEntries.isEmpty && closedTaskEntries.isEmpty
 
         Group {
-            if !anyTeamMode && items.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
                 emptyState
             } else {
                 ScrollView {
                     LazyVStack(spacing: Theme.Spacing.md) {
+                        ForEach(catchUpInbox, id: \.key) { entry in
+                            CatchUpCard(summary: entry.summary, connection: entry.connection,
+                                        machine: machines.several ? entry.connection.host : nil) { id in
+                                if let openJobSession { openJobSession(id, entry.connection) }
+                                else { open(id) }
+                            }
+                            .id(entry.summary.untilMs)
+                        }
                         if anyTeamMode {
                             Picker("Filter", selection: $claimFilter) {
                                 ForEach(InboxClaimFilter.allCases) { mode in
@@ -290,7 +299,7 @@ struct InboxView: View {
                             NoteProposalCard(connection: entry.connection, note: entry.note,
                                              machine: machines.several ? entry.connection.host : nil)
                         }
-                        if items.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        if items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty && openTaskEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"

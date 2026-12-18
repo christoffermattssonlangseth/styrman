@@ -28,6 +28,49 @@ pub const LAN_PORT: u16 = 4720;
 /// URL scheme of pairing links: `styrman://pair?url=…&code=…&name=…`.
 pub const PAIR_SCHEME: &str = "styrman";
 
+/// Changes to requests while a paired device was away.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpItems {
+    pub answered: Vec<CatchUpAnswer>,
+    pub expired: Vec<CatchUpExpiry>,
+    pub waiting: Vec<CatchUpWait>,
+}
+
+/// Totals before trimming the lists for the phone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpCounts {
+    pub answered: usize,
+    pub expired: usize,
+    pub waiting: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpAnswer {
+    pub session: SessionId,
+    pub request: RequestId,
+    pub title: String,
+    pub decision: String,
+    pub by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpExpiry {
+    pub session: SessionId,
+    pub request: RequestId,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpWait {
+    pub session: SessionId,
+    pub title: String,
+    pub since_ms: TimestampMs,
+    pub question: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+}
+
 /// A model the phone can switch a session to (`ServerMsg::Models`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelChoice {
@@ -938,6 +981,15 @@ pub enum ServerMsg {
         items: Vec<DigestItem>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tasks: Vec<crate::task::TaskSummary>,
+    },
+    CatchUp {
+        since_ms: TimestampMs,
+        until_ms: TimestampMs,
+        items: CatchUpItems,
+        counts: CatchUpCounts,
+        /// Historical counts are lower bounds if the resolution scan reached its budget.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_limited: bool,
     },
     MorningBrief {
         brief: crate::morning::MorningBrief,

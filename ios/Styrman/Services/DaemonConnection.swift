@@ -177,6 +177,7 @@ final class DaemonConnection {
     /// "While you were away" digest from this Mac.
     private(set) var digest: Digest?
     private(set) var digestSupported = true
+    private(set) var catchUp: CatchUpSummary?
     /// This Mac's morning brief, once asked for (`requestMorningBrief`).
     private(set) var morningBrief: MorningBrief?
     /// False when this Mac's Styrman predates the morning brief.
@@ -624,6 +625,7 @@ final class DaemonConnection {
             outboxDefaults.removeObject(forKey: "outbox-\(creds.deviceId)")
         }
         credentials = nil
+        clearCatchUp()
         pendingRecalls.removeAll()
         refusedRecalls.removeAll()
         replaceSessions([])
@@ -1029,6 +1031,13 @@ final class DaemonConnection {
     }
 
     private func handleSessionList(_ list: [SessionSummary], awaitingEnrichment: Bool) {
+        if let catchUp {
+            let visible = Set(list.lazy.filter(\.shared).map(\.id))
+            if !catchUp.sessionIDs.isSubset(of: visible)
+                || (catchUp.isCapped && sessionRows.contains { $0.shared && !visible.contains($0.id) }) {
+                clearCatchUp()
+            }
+        }
         let busy = awaitingEnrichment ? Set(list.lazy.filter {
             $0.shared && ($0.status == .working || $0.status == .needsApproval)
         }.map(\.id)) : []
@@ -1096,6 +1105,7 @@ final class DaemonConnection {
             self.host = host
             self.warnings = warnings
             resetOlderClosedTasks()
+            clearCatchUp()
             state = .connected
             self.workloadSupported = workloadSupported
             workload.reset()
@@ -1138,6 +1148,7 @@ final class DaemonConnection {
                 reply.finish()
             }
         case .sessionUpdated(let s):
+            if !s.shared { invalidateCatchUp(removing: s.id) }
             reconcileMovedPrompts(s)
             let before = session(s.id)
             if sessionBranchesSupported,
@@ -1147,6 +1158,7 @@ final class DaemonConnection {
             updateSession(s)
             if wantsSubscription(s.id), timelines[s.id]?.isLive != true { subscribe(s.id) }
         case .sessionRemoved(let id):
+            invalidateCatchUp(removing: id)
             if session(id)?.ownBranch != nil { getSessionBranches() }
             watched.remove(id)
             preloaded.remove(id)
@@ -1319,6 +1331,9 @@ final class DaemonConnection {
             briefs = Dictionary(list.map { ($0.session, $0) }, uniquingKeysWith: { $1 })
         case .digest(let sinceMs, let items):
             digest = items.isEmpty ? nil : Digest(sinceMs: sinceMs, items: items)
+        case .catchUp(let summary):
+            catchUp = !resubscribe && !summary.isEmpty
+                && summary.sessionIDs.allSatisfy { session($0)?.shared == true } ? summary : nil
         case .morningBrief(let brief):
             morningBrief = brief
         case .ideas(let list):
@@ -1554,6 +1569,16 @@ final class DaemonConnection {
     func clearDigest() {
         pendingDigestSinceMs = nil
         digest = nil
+    }
+
+    func clearCatchUp() {
+        catchUp = nil
+    }
+
+    private func invalidateCatchUp(removing id: String) {
+        if let catchUp, catchUp.isCapped || catchUp.sessionIDs.contains(id) {
+            clearCatchUp()
+        }
     }
 
     private static let ideaMessages = ["get_ideas", "save_idea", "delete_idea"]

@@ -17,14 +17,14 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use styr_core::audit::{AuditEntry, AuditKind};
-use styr_core::event::{Event, OptionKind};
+use styr_core::event::{Event, OptionKind, now_ms};
 use styr_core::ids::{RequestId, SessionId};
 use styr_core::ipc::{CheckoutActivity, SessionSummary};
 use styr_core::phone::{
@@ -78,6 +78,7 @@ async fn until_stopped(stop: &mut watch::Receiver<bool>) {
 }
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const PHONE_IDLE: Duration = Duration::from_secs(60);
+const CATCH_UP_GAP: Duration = Duration::from_secs(120);
 // A slow phone (a big history to decode, a weak network) can take a while to read a
 // frame; a gone phone is caught by `PHONE_IDLE` on the reading side. 20 s cut off busy
 // iPhones that then reconnected and asked for the same history again.
@@ -395,6 +396,17 @@ pub fn router(daemon: Arc<Daemon>, stop: watch::Receiver<bool>) -> Router {
 /// `pairing`: offer `/v1/pair` (not on the local-network fallback, where the
 /// phone has no pinned certificate yet).
 pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bool) -> Router {
+    router_with_catch_up_gap(daemon, stop, pairing, CATCH_UP_GAP)
+}
+
+/// Allows connection tests to simulate an absence without a two-minute wait.
+#[doc(hidden)]
+pub fn router_with_catch_up_gap(
+    daemon: Arc<Daemon>,
+    stop: watch::Receiver<bool>,
+    pairing: bool,
+    catch_up_gap: Duration,
+) -> Router {
     let mut r = Router::new().route("/v1/health", get(health));
     if pairing {
         r = r
@@ -407,7 +419,7 @@ pub fn router_with(daemon: Arc<Daemon>, stop: watch::Receiver<bool>, pairing: bo
                 post(pair_challenge).layer(axum::extract::DefaultBodyLimit::max(1024)),
             );
     }
-    r.route("/v1/ws", get(ws))
+    r.route("/v1/ws", get(ws).layer(Extension(catch_up_gap)))
         .route("/v1/reauth/challenge", post(reauth_challenge))
         .route(
             "/v1/reauth",
@@ -1668,7 +1680,12 @@ async fn prompt_from_notification(
     }
 }
 
-async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+async fn ws(
+    State(st): State<AppState>,
+    Extension(catch_up_gap): Extension<Duration>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
     if st.daemon.auth_throttle.blocked() {
         return error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1692,9 +1709,15 @@ async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUp
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
             tracing::info!(%device, "phone connected");
-            if let Err(e) = Connection::new(st, device.clone(), session_enrichment, prompt_receipts)
-                .run(socket, disconnect)
-                .await
+            if let Err(e) = Connection::new(
+                st,
+                device.clone(),
+                session_enrichment,
+                prompt_receipts,
+                catch_up_gap,
+            )
+            .run(socket, disconnect)
+            .await
             {
                 tracing::debug!(%device, "phone connection ended: {e:#}");
             }
@@ -1804,6 +1827,7 @@ struct Connection {
     daemon: Arc<Daemon>,
     stop: watch::Receiver<bool>,
     device: String,
+    catch_up_gap: Duration,
     session_enrichment: bool,
     prompt_receipts: bool,
     workload_subscribed: bool,
@@ -1903,12 +1927,19 @@ async fn send(tx: &mut Tx, msg: &ServerMsg) -> anyhow::Result<()> {
 async fn read_phone(
     mut rx: futures_util::stream::SplitStream<WebSocket>,
     commands: mpsc::Sender<axum::extract::ws::Utf8Bytes>,
+    daemon: &Daemon,
+    device: &str,
 ) -> anyhow::Result<()> {
+    let mut next_seen = tokio::time::Instant::now() + HEARTBEAT;
     loop {
-        match tokio::time::timeout(PHONE_IDLE, rx.next())
+        let frame = tokio::time::timeout(PHONE_IDLE, rx.next())
             .await
-            .context("phone went idle")?
-        {
+            .context("phone went idle")?;
+        if matches!(&frame, Some(Ok(_))) && tokio::time::Instant::now() >= next_seen {
+            daemon.phone_seen(device);
+            next_seen = tokio::time::Instant::now() + HEARTBEAT;
+        }
+        match frame {
             Some(Ok(Message::Text(text))) => {
                 tokio::time::timeout(PHONE_WRITE_TIMEOUT, commands.send(text))
                     .await
@@ -1946,12 +1977,19 @@ impl Connection {
         }
     }
 
-    fn new(st: AppState, device: String, session_enrichment: bool, prompt_receipts: bool) -> Self {
+    fn new(
+        st: AppState,
+        device: String,
+        session_enrichment: bool,
+        prompt_receipts: bool,
+        catch_up_gap: Duration,
+    ) -> Self {
         let (jobs, done) = mpsc::unbounded_channel();
         Self {
             daemon: st.daemon,
             stop: st.stop,
             device,
+            catch_up_gap,
             session_enrichment,
             prompt_receipts,
             workload_subscribed: false,
@@ -2031,6 +2069,7 @@ impl Connection {
         };
         let mut stop = self.stop.clone();
         let device = self.device.clone();
+        let daemon = self.daemon.clone();
         let invalidated = async {
             loop {
                 if !matches!(
@@ -2049,7 +2088,7 @@ impl Connection {
             _ = invalidated => Ok(()),
             result = async {
                 tokio::select! {
-                    result = read_phone(rx, commands) => result,
+                    result = read_phone(rx, commands, &daemon, &device) => result,
                     result = self.serve(&mut tx, inbox) => result,
                 }
             } => result,
@@ -2071,11 +2110,14 @@ impl Connection {
             audit_denial(&self.daemon, &self.device, Need::Read, None, &denied);
             return send(tx, &denial_message(&denied)).await;
         }
-        self.daemon.device_connected(&self.device, true);
+        let connected_at = now_ms();
+        let has_catch_up =
+            self.daemon
+                .phone_connected(&self.device, connected_at, self.catch_up_gap);
         struct Live(Arc<Daemon>, String);
         impl Drop for Live {
             fn drop(&mut self) {
-                self.0.device_connected(&self.1, false);
+                self.0.phone_disconnected(&self.1);
             }
         }
         let _live = Live(self.daemon.clone(), self.device.clone());
@@ -2125,6 +2167,15 @@ impl Connection {
             self.send_session_list(tx, with_projects, sessions).await?;
             (None, None)
         };
+        let start_catch_up = |connection: &Self| {
+            Box::pin(connection.daemon.clone().phone_catch_up(
+                connection.device.clone(),
+                connected_at,
+                connection.known.keys().cloned().collect(),
+            ))
+        };
+        let mut catch_up = has_catch_up.then(|| start_catch_up(&self));
+        let mut retry_catch_up = true;
         loop {
             let history = self
                 .paged
@@ -2272,6 +2323,26 @@ impl Connection {
                     } else {
                         // A session changed checkout while roots were being resolved.
                         checkout = Some(self.start_initial_checkout());
+                    }
+                }
+                result = async { catch_up.as_mut().expect("pending catch-up").await }, if catch_up.is_some() => {
+                    catch_up = None;
+                    match result {
+                        Ok(Some(delivery)) if self.daemon.catch_up_is_current(
+                            &self.device, &delivery, |id| self.known.contains_key(id),
+                        ) => {
+                            if let Some(message) = &delivery.message {
+                                send(tx, message).await?;
+                            }
+                            self.daemon.finish_catch_up(&self.device, delivery.since_ms);
+                        }
+                        Ok(Some(delivery)) if retry_catch_up => {
+                            drop(delivery);
+                            retry_catch_up = false;
+                            catch_up = Some(start_catch_up(&self));
+                        }
+                        Ok(_) => {}
+                        Err(error) => tracing::warn!(device = %self.device, %error, "could not build phone catch-up"),
                     }
                 }
                 Some(msgs) = done.recv() => {

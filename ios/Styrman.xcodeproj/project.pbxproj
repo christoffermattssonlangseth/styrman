@@ -222,6 +222,7 @@
 		AC0FEEDC368BD3D2720DCE22 /* Budget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CE0CD04F38C153B1937EAD2 /* Budget.swift */; };
 		ADB3687475557B845C142F81 /* RulesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DAC1EEBF1E2FC04AA00D0E1 /* RulesView.swift */; };
 		ADB73A0BB76F2FB24B56C2E5 /* NightsAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EAB76CDA574F9DEFE35F6A3 /* NightsAPI.swift */; };
+		AEA07E5CC90F0C2FACB1A1EF /* CatchUpCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 169621D92B5A21794CB226C4 /* CatchUpCard.swift */; };
 		AEB1F4A7E13A7824AB3DE8EE /* AgentTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40987FE97A9CD7318119D592 /* AgentTypes.swift */; };
 		AF2C4E0CA3DDF9876828B373 /* NightsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE249A226A5282C0806F86F0 /* NightsView.swift */; };
 		B1124A9E0F0DB07D8C351326 /* MacNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8C8F42DA9214ECF04D8676F /* MacNotifications.swift */; };
@@ -230,6 +231,7 @@
 		B36FCA697986990EDF4837B9 /* LiveTerminal.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6CF4946AFF7A56760D950A7 /* LiveTerminal.swift */; };
 		B40DF3B644FE6FB57942EAE2 /* ResumeProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6B8F6D9F0A6FFFF84258730 /* ResumeProtocol.swift */; };
 		B59C3A266900F15B1CBA7061 /* DemoFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 403240DDCD185603E39DCF2B /* DemoFiles.swift */; };
+		B6169C35CAFC2516E79D0468 /* CatchUpCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 169621D92B5A21794CB226C4 /* CatchUpCard.swift */; };
 		B7D679A0256E8742F74E4372 /* ChecksTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 131D7A1F5F9BDF5E9A51B81D /* ChecksTests.swift */; };
 		B8D51CFCC604595F377799B0 /* SessionOrderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 075DFA2F9E92477A8492EF1B /* SessionOrderTests.swift */; };
 		B9DC3972BB68960A43A2A018 /* InboxTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FFEB482370D74B0E0C71672 /* InboxTests.swift */; };
@@ -406,6 +408,7 @@
 		131D7A1F5F9BDF5E9A51B81D /* ChecksTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChecksTests.swift; sourceTree = "<group>"; };
 		1575695445BC68301A1B6229 /* Jobs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Jobs.swift; sourceTree = "<group>"; };
 		1688F05C3DFB1ECA2AF2AE9B /* MacInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacInspectorView.swift; sourceTree = "<group>"; };
+		169621D92B5A21794CB226C4 /* CatchUpCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatchUpCard.swift; sourceTree = "<group>"; };
 		17D8B20D1F6F5343E87CAF62 /* TaskProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskProtocolTests.swift; sourceTree = "<group>"; };
 		1A0755C0E7A1091D8729594B /* MacHelpers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacHelpers.swift; sourceTree = "<group>"; };
 		1AB7EB4717460B2D9939D24F /* AskAnotherTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AskAnotherTests.swift; sourceTree = "<group>"; };
@@ -877,6 +880,7 @@
 				01CACE2BB995E04B15D7EF46 /* BoatGame.swift */,
 				04D0C3EA2ADF12D067355C9A /* BriefView.swift */,
 				C1CE1A3D32E96D8B05A4C022 /* BudgetView.swift */,
+				169621D92B5A21794CB226C4 /* CatchUpCard.swift */,
 				4BF41EF17F772721F413BA82 /* ChangesView.swift */,
 				345607C48DDFAC6ADCBB0675 /* CheckoutWarning.swift */,
 				9189912064BD3FBA4223C3DF /* ChecksRow.swift */,
@@ -1223,6 +1227,7 @@
 				4E1DEC5EAAC23C9625D47EF3 /* AllowRules.swift in Sources */,
 				5CEA478F2CDBFECEA2B7C00A /* BackgroundGrace.swift in Sources */,
 				AC0FEEDC368BD3D2720DCE22 /* Budget.swift in Sources */,
+				B6169C35CAFC2516E79D0468 /* CatchUpCard.swift in Sources */,
 				AAE8FA6A95DED034EADEE1A8 /* ChecksAPI.swift in Sources */,
 				1D239A3D2749494CF66BF969 /* ChecksRow.swift in Sources */,
 				9EDA38C5A6EFFB07351E5D6E /* ClaimProtocol.swift in Sources */,
@@ -1391,6 +1396,7 @@
 				DB68AFDFB96B82769C6D4907 /* BriefView.swift in Sources */,
 				7EE4FD00555935D371B63621 /* Budget.swift in Sources */,
 				E5522C0E4D1486BD865160D4 /* BudgetView.swift in Sources */,
+				AEA07E5CC90F0C2FACB1A1EF /* CatchUpCard.swift in Sources */,
 				7266636D52A1EDC23A40CD0D /* ChangesView.swift in Sources */,
 				F7C63BA6C1083FD7E991F8B7 /* CheckoutWarning.swift in Sources */,
 				88A479FE521B82B869583315 /* ChecksAPI.swift in Sources */,

@@ -746,6 +746,7 @@ enum ServerMsg: Decodable, Sendable {
     case briefs([Brief])
     /// "While you were away" digest since `sinceMs`.
     case digest(sinceMs: Int64, items: [DigestItem])
+    case catchUp(CatchUpSummary)
     /// The morning brief (what worked, what waits for you, what broke).
     case morningBrief(MorningBrief)
     /// Per-turn git checkpoints for `session`, newest first.
@@ -934,6 +935,7 @@ enum ServerMsg: Decodable, Sendable {
                                     suggestion: try c.decode(AllowSuggestion.self, forKey: .suggestion))
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
+        case "catch_up": self = .catchUp(try CatchUpSummary(from: decoder))
         case "digest": self = .digest(sinceMs: try c.decode(Int64.self, forKey: .sinceMs),
                                       items: try c.decode(Lossy<DigestItem>.self, forKey: .items).values)
         case "morning_brief": self = .morningBrief(try c.decode(MorningBrief.self, forKey: .brief))
@@ -1565,6 +1567,113 @@ struct DigestItem: Codable, Hashable, Sendable, Identifiable {
 struct Digest: Equatable, Sendable {
     let sinceMs: Int64
     let items: [DigestItem]
+}
+
+struct CatchUpSummary: Decodable, Equatable, Sendable {
+    struct Answer: Decodable, Equatable, Sendable {
+        let session: String
+        let request: String
+        let title: String
+        let decision: String
+        let by: String
+    }
+
+    struct Expiry: Decodable, Equatable, Sendable {
+        let session: String
+        let request: String
+        let title: String
+        let reason: String
+    }
+
+    struct Waiting: Decodable, Equatable, Sendable {
+        let session: String
+        let title: String
+        let sinceMs: Int64
+        let question: Bool
+        let terminal: Bool?
+
+        private enum CodingKeys: String, CodingKey {
+            case session, title, question, terminal
+            case sinceMs = "since_ms"
+        }
+    }
+
+    struct Items: Decodable, Equatable, Sendable {
+        let answered: [Answer]
+        let expired: [Expiry]
+        let waiting: [Waiting]
+    }
+
+    struct Counts: Decodable, Equatable, Sendable {
+        let answered: Int
+        let expired: Int
+        let waiting: Int
+    }
+
+    let sinceMs: Int64
+    let untilMs: Int64
+    let items: Items
+    let counts: Counts
+    let historyLimited: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case sinceMs = "since_ms", untilMs = "until_ms", items, counts
+        case historyLimited = "history_limited"
+    }
+
+    var isEmpty: Bool { counts.answered == 0 && counts.expired == 0 && counts.waiting == 0 }
+
+    var sessionIDs: Set<String> {
+        Set(items.answered.map(\.session) + items.expired.map(\.session) + items.waiting.map(\.session))
+    }
+
+    var isCapped: Bool {
+        historyLimited == true || counts.answered > items.answered.count || counts.expired > items.expired.count
+            || counts.waiting > items.waiting.count
+    }
+
+    struct Row: Identifiable {
+        let id: String
+        let session: String
+        let title: String
+        let detail: String
+        var sinceMs: Int64? = nil
+    }
+
+    struct InboxSection: Identifiable {
+        enum Kind: Hashable { case answered, expired, waiting }
+        let id: Kind
+        let count: Int
+        let rows: [Row]
+        var lowerBound = false
+
+        var title: String {
+            let total = lowerBound ? "\(count)+" : "\(count)"
+            return switch id {
+            case .answered: "\(total) answered elsewhere"
+            case .expired: "\(total) expired"
+            case .waiting: count == 1 ? "1 agent waiting on you" : "\(count) agents waiting on you"
+            }
+        }
+    }
+
+    var inboxSections: [InboxSection] {
+        [
+            InboxSection(id: .answered, count: counts.answered, rows: items.answered.map {
+                Row(id: "\($0.session)/\($0.request)", session: $0.session, title: $0.title,
+                    detail: "\($0.decision) · \($0.by)")
+            }, lowerBound: historyLimited == true),
+            InboxSection(id: .expired, count: counts.expired, rows: items.expired.map {
+                Row(id: "\($0.session)/\($0.request)", session: $0.session, title: $0.title, detail: $0.reason)
+            }, lowerBound: historyLimited == true),
+            InboxSection(id: .waiting, count: counts.waiting, rows: items.waiting.map {
+                let detail = $0.terminal == true ? "Waiting in the terminal"
+                    : ($0.question ? "Needs an answer" : "Needs approval")
+                return Row(id: $0.session, session: $0.session, title: $0.title,
+                           detail: detail, sinceMs: $0.sinceMs)
+            }),
+        ].filter { $0.count > 0 }
+    }
 }
 
 /// Standing instructions given to agents at SessionStart (`scope == ""` = everywhere).

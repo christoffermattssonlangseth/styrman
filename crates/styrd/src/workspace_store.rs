@@ -192,7 +192,7 @@ impl Store {
         session: &SessionId,
         request: &RequestId,
     ) -> Result<Option<(ToolInfo, Vec<PermissionOption>)>> {
-        let Some((_, body)) = self.permission_row(session, request)? else {
+        let Some((_, _, body)) = self.permission_row(session, request)? else {
             return Ok(None);
         };
         let EventKind::PermissionRequested { tool, options, .. } = serde_json::from_str(&body)?
@@ -209,20 +209,20 @@ impl Store {
     ) -> Result<Option<u64>> {
         Ok(self
             .permission_row(session, request)?
-            .map(|(seq, _)| seq as u64))
+            .map(|(seq, _, _)| seq as u64))
     }
 
-    fn permission_row(
+    pub(crate) fn permission_row(
         &self,
         session: &SessionId,
         request: &RequestId,
-    ) -> Result<Option<(i64, String)>> {
+    ) -> Result<Option<(i64, i64, String)>> {
         Ok(self.conn.query_row(
-            "SELECT seq, body FROM events WHERE session_id = ?1 AND kind = 'permission_requested'
+            "SELECT seq, at_ms, body FROM events WHERE session_id = ?1 AND kind = 'permission_requested'
              AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END) = ?2
              ORDER BY seq DESC LIMIT 1",
             params![session.as_str(), request.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?)
     }
 }

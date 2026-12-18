@@ -82,6 +82,14 @@ final class Machines {
             ?? (all.count == 1 ? all.first : nil)
     }
 
+    var catchUpInbox: [(key: ObjectIdentifier, summary: CatchUpSummary, connection: DaemonConnection)] {
+        all.compactMap { connection in
+            guard connection.state == .connected, let summary = connection.catchUp else { return nil }
+            return (ObjectIdentifier(connection), summary, connection)
+        }
+        .sorted { $0.summary.untilMs > $1.summary.untilMs }
+    }
+
     var branchInbox: [(key: String, branch: SessionBranch, connection: DaemonConnection)] {
         all.filter { $0.state == .connected }.flatMap { connection in
             connection.sessionBranches.filter(\.ready).map { branch in

@@ -47,7 +47,7 @@ pub struct StatusTracker {
     asking: Option<String>,
     /// A permission or question the phone didn't answer in time: the agent now asks
     /// in its terminal, and waits for you there until it moves on.
-    asking_in_terminal: Option<String>,
+    asking_in_terminal: Option<(RequestId, String)>,
     /// The open requests came between turns (a dialog of the agent's own, say
     /// "switch to a cheaper model?"): answering them leaves it waiting, not working.
     asked_while_waiting: bool,
@@ -142,13 +142,14 @@ impl StatusTracker {
                 if self.open_requests.remove(request)
                     && *outcome == crate::event::PermissionOutcome::TimedOut
                 {
-                    self.asking_in_terminal = Some(
+                    self.asking_in_terminal = Some((
+                        request.clone(),
                         self.asking
                             .clone()
                             .map_or("Asking in the terminal".into(), |a| {
                                 format!("In the terminal: {a}")
                             }),
-                    );
+                    ));
                 }
                 if self.open_requests.is_empty() {
                     self.asking = None;
@@ -203,7 +204,11 @@ impl StatusTracker {
         }
         self.asking
             .clone()
-            .or_else(|| self.asking_in_terminal.clone())
+            .or_else(|| {
+                self.asking_in_terminal
+                    .as_ref()
+                    .map(|(_, title)| title.clone())
+            })
             .or_else(|| self.activity.clone())
     }
 
@@ -214,6 +219,11 @@ impl StatusTracker {
     /// Permission requests that never got a `PermissionResolved`.
     pub fn open_requests(&self) -> impl Iterator<Item = &RequestId> {
         self.open_requests.iter()
+    }
+
+    /// The request that timed out on the phone and is still in the agent's terminal.
+    pub fn terminal_request(&self) -> Option<&RequestId> {
+        self.asking_in_terminal.as_ref().map(|(request, _)| request)
     }
 
     pub fn replay<'a>(events: impl IntoIterator<Item = &'a EventKind>) -> Self {

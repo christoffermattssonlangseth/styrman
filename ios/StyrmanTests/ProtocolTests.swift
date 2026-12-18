@@ -15,6 +15,45 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 }
 
 @Suite struct ProtocolTests {
+    @Test func decodesCatchUpWithTotalsAndRequestDetails() throws {
+        let frame = """
+        {
+          "type": "catch_up",
+          "since_ms": 1000,
+          "until_ms": 121000,
+          "items": {
+            "answered": [{"session":"S1","request":"R1","title":"Run tests","decision":"Allowed","by":"Terminal"}],
+            "expired": [{"session":"S2","request":"R2","title":"Edit files","reason":"Timed out"}],
+            "waiting": [{"session":"S3","title":"Pick a branch","since_ms":110000,"question":true,"terminal":true}]
+          },
+          "counts": {"answered":22,"expired":1,"waiting":1}
+        }
+        """
+        guard case .catchUp(let summary) = try decode(ServerMsg.self, frame) else {
+            Issue.record("Expected catch-up")
+            return
+        }
+        #expect(summary.sinceMs == 1000)
+        #expect(summary.untilMs == 121000)
+        #expect(summary.inboxSections.map(\.title) == ["22 answered elsewhere", "1 expired", "1 agent waiting on you"])
+        #expect(summary.inboxSections.map { $0.rows.count } == [1, 1, 1])
+        #expect(summary.inboxSections.flatMap(\.rows).map(\.session) == ["S1", "S2", "S3"])
+        #expect(summary.items.answered.first?.decision == "Allowed")
+        #expect(summary.items.answered.first?.by == "Terminal")
+        #expect(summary.items.expired.first?.reason == "Timed out")
+        #expect(summary.items.waiting.first?.sinceMs == 110000)
+        #expect(summary.items.waiting.first?.question == true)
+        #expect(summary.inboxSections.last?.rows.first?.detail == "Waiting in the terminal")
+
+        let limitedFrame = frame.replacingOccurrences(of: #""type": "catch_up","#,
+                                                       with: #""type": "catch_up", "history_limited": true,"#)
+        guard case .catchUp(let limited) = try decode(ServerMsg.self, limitedFrame) else {
+            Issue.record("Expected catch-up with lower bounds")
+            return
+        }
+        #expect(limited.inboxSections.map(\.title) == ["22+ answered elsewhere", "1+ expired", "1 agent waiting on you"])
+    }
+
     @Test func notifyRepliesIsAdditive() throws {
         let off = #"{"id":"S","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0}"#
         let on = #"{"id":"S","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":0,"notify_replies":true}"#

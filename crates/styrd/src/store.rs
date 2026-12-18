@@ -11,6 +11,8 @@ use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
+pub(crate) mod catch_up;
+
 pub(crate) struct TurnBaselineRecord {
     pub session: SessionId,
     pub seq: u64,
@@ -99,6 +101,17 @@ CREATE INDEX IF NOT EXISTS events_prompt_id ON events(
     session_id, (CASE WHEN json_valid(body) THEN json_extract(body, '$.prompt_id') END)
 ) WHERE kind = 'user_message';
 CREATE INDEX IF NOT EXISTS events_at_ms ON events(at_ms);
+CREATE INDEX IF NOT EXISTS events_catch_up_time ON events(
+    at_ms, session_id, seq,
+    (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END),
+    (CASE WHEN json_valid(body) THEN json_extract(body, '$.outcome.outcome') END),
+    (CASE WHEN json_valid(body) THEN json_extract(body, '$.by.by') END),
+    (CASE WHEN json_valid(body) THEN json_extract(body, '$.by.device') END),
+    source
+) WHERE kind = 'permission_resolved';
+CREATE INDEX IF NOT EXISTS events_resolution_request ON events(
+    session_id, (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END), seq
+) WHERE kind = 'permission_resolved';
 "#;
 
 /// v2: paired phones. Only a SHA-256 of each device secret is stored.
@@ -110,6 +123,11 @@ CREATE TABLE IF NOT EXISTS devices (
     created_ms   INTEGER NOT NULL,
     last_seen_ms INTEGER,
     revoked      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS device_connections (
+    device_id TEXT PRIMARY KEY NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    last_connected_ms INTEGER NOT NULL,
+    pending_since_ms INTEGER
 );
 "#;
 

@@ -58,6 +58,10 @@ struct Server {
 
 impl Server {
     fn open(db: &Path) -> Self {
+        Self::open_with_gap(db, Duration::from_secs(120))
+    }
+
+    fn open_with_gap(db: &Path, gap: Duration) -> Self {
         let mut store = Store::open(db).unwrap();
         if store.device(DEVICE).unwrap().is_none() {
             store
@@ -67,7 +71,8 @@ impl Server {
         let daemon = Daemon::open(store, styrd::default_adapters()).unwrap();
         let (connections, streams) = mpsc::channel(4);
         let (stop, stopped) = watch::channel(false);
-        let router = styrd::api::router(daemon.clone(), stopped.clone());
+        let router =
+            styrd::api::router_with_catch_up_gap(daemon.clone(), stopped.clone(), true, gap);
         let task = tokio::spawn(async move {
             axum::serve(MemoryListener(streams), router)
                 .with_graceful_shutdown(async move {
@@ -172,6 +177,47 @@ impl Phone {
         };
         assert!(matches!(self.recv().await, ServerMsg::Sessions { .. }));
         pending_requests
+    }
+
+    async fn disconnect(mut self) {
+        self.0.close(None).await.unwrap();
+        timeout(Duration::from_secs(5), async {
+            while let Some(Ok(message)) = self.0.next().await {
+                if matches!(message, Message::Close(_)) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("phone disconnect");
+    }
+
+    async fn assert_no_catch_up(&mut self) {
+        self.send(json!({"type": "list_sessions"})).await;
+        loop {
+            match self.recv().await {
+                ServerMsg::CatchUp { .. } => panic!("unexpected catch-up"),
+                ServerMsg::Sessions { .. } => break,
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        // The socket can serve the list command while its catch-up job runs.
+        let _ = timeout(Duration::from_millis(100), async {
+            loop {
+                assert!(!matches!(self.recv().await, ServerMsg::CatchUp { .. }));
+            }
+        })
+        .await;
+    }
+
+    async fn catch_up(&mut self) -> ServerMsg {
+        loop {
+            let message = self.recv().await;
+            if matches!(message, ServerMsg::CatchUp { .. }) {
+                return message;
+            }
+        }
     }
 
     async fn subscribe(&mut self, session: &SessionId, since: u64) {
@@ -2119,6 +2165,644 @@ fn fake_request(name: &str, tool: &str) -> EventKind {
         }],
         expires_at_ms: None,
     }
+}
+
+#[tokio::test]
+async fn catch_up_reports_terminal_answers_expirations_and_open_requests_from_visible_sessions() {
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open_with_gap(&db, Duration::from_millis(10));
+    let (script, visible) = share(&server, "catch-up", home.path()).await;
+    let (_, hidden) = share(&server, "other-person", home.path()).await;
+    let mut store = Store::open(&db).unwrap();
+    store
+        .add_person("owner", "Owner", Role::Owner, now_ms())
+        .unwrap();
+    store
+        .add_person("other", "Other person", Role::Member, now_ms())
+        .unwrap();
+    store.link_device_to_person(DEVICE, Some("owner")).unwrap();
+    store
+        .set_session_started_by(&hidden, Some("other"))
+        .unwrap();
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+
+    let update = SessionUpdate::for_native(native("catch-up"));
+    let hidden_update = SessionUpdate::for_native(native("other-person"));
+    server
+        .daemon
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![
+                fake_request("terminal", "Bash"),
+                fake_request("interrupted", "AskUserQuestion"),
+                fake_request("own-device", "Read"),
+            ],
+        )
+        .unwrap();
+    let mut first = server.connect().await;
+    assert_eq!(first.hello().await.len(), 3);
+    first.assert_no_catch_up().await;
+    first.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    server
+        .daemon
+        .handle_hook(hook(script.post_tool(
+            "call",
+            "Bash",
+            json!({"command": "pwd"}),
+            json!({"stdout": "ok"}),
+        )))
+        .await;
+    let allow = PermissionOutcome::Selected {
+        option: "allow".into(),
+        kind: OptionKind::AllowOnce,
+    };
+    server
+        .daemon
+        .ingest(
+            &update,
+            EventSource::Daemon,
+            vec![
+                EventKind::PermissionResolved {
+                    request: "own-device".into(),
+                    outcome: allow.clone(),
+                    by: Resolver::Phone(DEVICE.into()),
+                },
+                EventKind::TurnEnded {
+                    turn: None,
+                    reason: TurnEndReason::Interrupted,
+                    last_message: None,
+                },
+                fake_request("waiting", "AskUserQuestion"),
+                fake_request("also-waiting", "Read"),
+            ],
+        )
+        .unwrap();
+    server
+        .daemon
+        .ingest(
+            &hidden_update,
+            EventSource::Daemon,
+            vec![
+                fake_request("hidden-answer", "Bash"),
+                EventKind::PermissionResolved {
+                    request: "hidden-answer".into(),
+                    outcome: allow,
+                    by: Resolver::Terminal,
+                },
+                fake_request("hidden-waiting", "Read"),
+            ],
+        )
+        .unwrap();
+    server
+        .daemon
+        .set_sharing(&native("other-person"), false)
+        .unwrap();
+
+    let mut phone = server.connect().await;
+    assert_eq!(phone.hello().await.len(), 2);
+    let ServerMsg::CatchUp {
+        since_ms,
+        until_ms,
+        items,
+        counts,
+        history_limited,
+    } = phone.recv().await
+    else {
+        panic!("expected catch-up after the list");
+    };
+    assert!(until_ms - since_ms >= 10);
+    assert!(!history_limited);
+    assert_eq!(
+        counts,
+        styr_core::phone::CatchUpCounts {
+            answered: 1,
+            expired: 1,
+            waiting: 1
+        }
+    );
+    assert_eq!(
+        (
+            items.answered[0].session.clone(),
+            items.answered[0].request.as_str(),
+            items.answered[0].title.as_str(),
+            items.answered[0].by.as_str()
+        ),
+        (visible.clone(), "terminal", "Bash", "Terminal")
+    );
+    assert_eq!(items.answered[0].decision, "Answered");
+    assert_eq!(
+        (
+            items.expired[0].session.clone(),
+            items.expired[0].request.as_str(),
+            items.expired[0].reason.as_str()
+        ),
+        (visible.clone(), "interrupted", "Cancelled")
+    );
+    assert_eq!(items.waiting[0].session, visible);
+    assert!(items.waiting[0].question);
+    assert!((since_ms..=until_ms).contains(&items.waiting[0].since_ms));
+    phone.assert_no_catch_up().await;
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_skips_short_gaps_and_empty_long_gaps() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_, id) = share(&server, "short-gap", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("short-gap")),
+            EventSource::Hook,
+            vec![fake_request("waiting", "Bash")],
+        )
+        .unwrap();
+    let mut phone = server.connect().await;
+    assert_eq!(phone.hello().await[0].session, id);
+    phone.assert_no_catch_up().await;
+    phone.disconnect().await;
+    // Hide the session before restarting, so there is no visible work to report.
+    server
+        .daemon
+        .set_sharing(&native("short-gap"), false)
+        .unwrap();
+    server.stop().await;
+    let server = Server::open_with_gap(&db, Duration::ZERO);
+    let mut phone = server.connect().await;
+    assert!(phone.hello().await.is_empty());
+    phone.assert_no_catch_up().await;
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_preserves_the_gap_across_restart_and_caps_items() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open_with_gap(&db, Duration::from_millis(10));
+    Store::open(&db)
+        .unwrap()
+        .insert_device(
+            "other-phone",
+            "Other phone",
+            &auth::hash_secret(SECRET),
+            now_ms(),
+        )
+        .unwrap();
+    let (_, id) = share(&server, "persistent-gap", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut events = Vec::new();
+    for i in 0..520 {
+        let request = format!("request-{i}");
+        events.push(fake_request(&request, "Bash"));
+        events.push(EventKind::PermissionResolved {
+            request: request.into(),
+            outcome: PermissionOutcome::TimedOut,
+            by: Resolver::Daemon,
+        });
+    }
+    // A later withdrawal of an already timed-out request should count only once.
+    events.push(EventKind::PermissionResolved {
+        request: "request-0".into(),
+        outcome: PermissionOutcome::Cancelled,
+        by: Resolver::Terminal,
+    });
+    for (request, by, notice) in [
+        ("remote", Resolver::Phone("other-phone".into()), None),
+        (
+            "learned",
+            Resolver::Daemon,
+            Some("Allowed by your rule: test"),
+        ),
+        (
+            "policy",
+            Resolver::Daemon,
+            Some("Allowed by workspace rule `test`"),
+        ),
+        ("slack", Resolver::Phone("slack:U123".into()), None),
+    ] {
+        events.push(fake_request(request, "Bash"));
+        events.push(EventKind::PermissionResolved {
+            request: request.into(),
+            outcome: PermissionOutcome::Selected {
+                option: "allow".into(),
+                kind: OptionKind::AllowOnce,
+            },
+            by,
+        });
+        if let Some(text) = notice {
+            events.push(EventKind::Notice {
+                level: Level::Info,
+                text: text.into(),
+            });
+        }
+    }
+    events.push(EventKind::TurnEnded {
+        turn: None,
+        reason: TurnEndReason::Interrupted,
+        last_message: None,
+    });
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("persistent-gap")),
+            EventSource::Daemon,
+            events,
+        )
+        .unwrap();
+    server.stop().await;
+
+    let server = Server::open_with_gap(&db, Duration::from_millis(10));
+    let mut phone = server.connect().await;
+    assert!(phone.hello().await.is_empty());
+    let ServerMsg::CatchUp { counts, items, .. } = phone.recv().await else {
+        panic!("expected catch-up after daemon restart");
+    };
+    assert_eq!(counts.expired, 520);
+    assert_eq!(counts.answered, 4);
+    assert_eq!(counts.waiting, 0);
+    assert_eq!(items.expired.len(), 20);
+    assert!(
+        items
+            .expired
+            .iter()
+            .all(|item| item.session == id && item.reason == "Timed out")
+    );
+    assert_eq!(
+        items
+            .answered
+            .iter()
+            .map(|item| item.by.as_str())
+            .collect::<Vec<_>>(),
+        ["Slack", "Workspace policy", "Learned rule", "Other phone"]
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_waits_for_the_last_socket_to_disconnect() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open_with_gap(&db, Duration::ZERO);
+    let (_, id) = share(&server, "overlap", home.path()).await;
+    let mut first = server.connect().await;
+    first.hello().await;
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("overlap")),
+            EventSource::Hook,
+            vec![fake_request("waiting", "Bash")],
+        )
+        .unwrap();
+
+    let mut second = server.connect().await;
+    second.hello().await;
+    second.assert_no_catch_up().await;
+    first.disconnect().await;
+    let mut third = server.connect().await;
+    third.hello().await;
+    third.assert_no_catch_up().await;
+    second.disconnect().await;
+    third.disconnect().await;
+
+    let mut reconnected = server.connect().await;
+    reconnected.hello().await;
+    let ServerMsg::CatchUp { counts, items, .. } = reconnected.recv().await else {
+        panic!("expected catch-up once all sockets had disconnected");
+    };
+    assert_eq!(counts.waiting, 1);
+    assert_eq!(items.waiting[0].session, id);
+    drop(reconnected);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_survives_a_socket_dropped_during_the_initial_list() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open_with_gap(&Paths::in_dir(home.path()).db, Duration::ZERO);
+    let (_, waiting) = share(&server, "retry-gap", home.path()).await;
+    let mut first = server.connect().await;
+    first.hello().await;
+    first.disconnect().await;
+    for i in 0..80 {
+        server
+            .daemon
+            .set_sharing(&native(&format!("row-{i}-{}", "x".repeat(256))), true)
+            .unwrap();
+    }
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("retry-gap")),
+            EventSource::Hook,
+            vec![fake_request("waiting", "Bash")],
+        )
+        .unwrap();
+
+    // The oversized list cannot fit in the fake socket's 16 KiB buffer.
+    let mut interrupted = server.connect_with_enrichment(true).await;
+    assert!(matches!(interrupted.recv().await, ServerMsg::Hello { .. }));
+    let mut retry = server.connect().await;
+    drop(interrupted);
+    retry.hello().await;
+    let ServerMsg::CatchUp { counts, items, .. } = retry.catch_up().await else {
+        unreachable!()
+    };
+    assert_eq!(counts.waiting, 1);
+    assert_eq!(items.waiting[0].session, waiting);
+    retry.assert_no_catch_up().await;
+    drop(retry);
+    server.stop().await;
+}
+
+#[test]
+fn catch_up_worker_yields_to_subscribe_and_rechecks_visibility_before_send() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let home = tempfile::tempdir().unwrap();
+        let server = Server::open_with_gap(&Paths::in_dir(home.path()).db, Duration::ZERO);
+        let (_, visible) = share(&server, "still-visible", home.path()).await;
+        let (_, hidden) = share(&server, "hidden-before-send", home.path()).await;
+        let mut first = server.connect().await;
+        first.hello().await;
+        first.disconnect().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for name in ["still-visible", "hidden-before-send"] {
+            server
+                .daemon
+                .ingest(
+                    &SessionUpdate::for_native(native(name)),
+                    EventSource::Daemon,
+                    vec![
+                        fake_request(name, "Bash"),
+                        EventKind::PermissionResolved {
+                            request: name.into(),
+                            outcome: PermissionOutcome::Cancelled,
+                            by: Resolver::Daemon,
+                        },
+                    ],
+                )
+                .unwrap();
+        }
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _ = entered.send(());
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+        });
+        entry.await.unwrap();
+
+        let mut phone = server.connect_with_enrichment(true).await;
+        assert!(matches!(phone.recv().await, ServerMsg::Hello { .. }));
+        let ServerMsg::SessionsCore { sessions } = phone.recv().await else {
+            panic!("expected initial list")
+        };
+        assert!(sessions.iter().any(|session| session.id == hidden));
+        let head = sessions
+            .iter()
+            .find(|session| session.id == visible)
+            .unwrap()
+            .last_seq;
+        phone.subscribe(&visible, head).await;
+        loop {
+            match phone.recv().await {
+                ServerMsg::Subscribed { session, .. } if session == visible => break,
+                ServerMsg::CatchUp { .. } => panic!("catch-up bypassed the blocked worker"),
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        server
+            .daemon
+            .set_sharing(&native("hidden-before-send"), false)
+            .unwrap();
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        let ServerMsg::CatchUp { counts, items, .. } = phone.catch_up().await else {
+            unreachable!()
+        };
+        assert_eq!(counts.expired, 1);
+        assert_eq!(items.expired[0].session, visible);
+        drop(phone);
+        server.stop().await;
+    });
+}
+
+#[tokio::test]
+async fn catch_up_reports_hook_disconnect_and_keyboard_menu_as_terminal_answers() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open_with_gap(&Paths::in_dir(home.path()).db, Duration::ZERO);
+    let (script, session) = share(&server, "terminal-answers", home.path()).await;
+    let native = native("terminal-answers");
+    let launch = "keyboard-wrapper";
+    let mut start = hook(script.start());
+    start.launch_id = Some(launch.into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+
+    let requested = fake_request("hook-killed", "Bash");
+    let EventKind::PermissionRequested {
+        request, options, ..
+    } = &requested
+    else {
+        unreachable!()
+    };
+    let hook_wait = server.daemon.wait_for_permission(
+        session.clone(),
+        native.clone(),
+        request.clone(),
+        options.clone(),
+        Duration::from_secs(60),
+    );
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Hook,
+            vec![requested],
+        )
+        .unwrap();
+    let mut first = server.connect().await;
+    first.hello().await;
+    first.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    drop(hook_wait);
+    server
+        .daemon
+        .terminal_prompt(
+            launch,
+            Some(TerminalPrompt {
+                title: "Trust this folder?".into(),
+                detail: home.path().to_string_lossy().into(),
+                options: vec!["Yes, proceed".into(), "No, exit".into()],
+                selected: 0,
+                keys: vec![],
+            }),
+            None,
+        )
+        .unwrap();
+    server.daemon.terminal_prompt(launch, None, None).unwrap();
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let ServerMsg::CatchUp { counts, items, .. } = phone.catch_up().await else {
+        unreachable!()
+    };
+    assert_eq!(counts.answered, 2);
+    assert_eq!(counts.expired, 0);
+    assert!(
+        items.answered.iter().all(|row| row.session == session
+            && row.by == "Terminal"
+            && row.decision == "Answered")
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_includes_timed_out_questions_until_the_agent_moves_on() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open_with_gap(&Paths::in_dir(home.path()).db, Duration::ZERO);
+    let (script, id) = share(&server, "terminal-wait", home.path()).await;
+    let (_, seqs) = server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("terminal-wait")),
+            EventSource::Hook,
+            vec![
+                fake_request("question", "AskUserQuestion"),
+                EventKind::PermissionResolved {
+                    request: "question".into(),
+                    outcome: PermissionOutcome::TimedOut,
+                    by: Resolver::Daemon,
+                },
+            ],
+        )
+        .unwrap();
+    let at = server.daemon.events(&id, seqs[0] - 1, 1).unwrap()[0].at_ms;
+    let mut first = server.connect().await;
+    assert!(first.hello().await.is_empty());
+    first.disconnect().await;
+    let mut second = server.connect().await;
+    second.hello().await;
+    let ServerMsg::CatchUp { counts, items, .. } = second.catch_up().await else {
+        unreachable!()
+    };
+    assert_eq!(counts.expired, 0);
+    assert_eq!(counts.waiting, 1);
+    let waiting = &items.waiting[0];
+    assert_eq!(waiting.since_ms, at);
+    assert!(waiting.terminal && waiting.question && waiting.title == "AskUserQuestion");
+    server
+        .daemon
+        .handle_hook(hook(script.post_tool(
+            "call",
+            "Bash",
+            json!({"command":"pwd"}),
+            json!({}),
+        )))
+        .await;
+    second.disconnect().await;
+    let mut third = server.connect().await;
+    third.hello().await;
+    third.assert_no_catch_up().await;
+    drop(third);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_waiting_requires_permission_for_each_request() {
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open_with_gap(&db, Duration::ZERO);
+    let (_, session) = share(&server, "team-wait", home.path()).await;
+    let mut store = Store::open(&db).unwrap();
+    for (device, role) in [("viewer", Role::Viewer), ("member", Role::Member)] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        store
+            .insert_device(device, device, &auth::hash_secret(SECRET), now_ms())
+            .unwrap();
+        store.link_device_to_person(device, Some(device)).unwrap();
+    }
+    store
+        .set_session_started_by(&session, Some("member"))
+        .unwrap();
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    server
+        .daemon
+        .handle(Request::AddWorkspace {
+            path: home.path().to_path_buf(),
+            name: Some("review".into()),
+        })
+        .await;
+    server
+        .daemon
+        .handle(Request::SetWorkspacePerson {
+            workspace: "review".into(),
+            person: "member".into(),
+            approver: false,
+            remove: false,
+        })
+        .await;
+    for device in ["viewer", "member"] {
+        let mut phone = server.connect_device(device, false, false).await;
+        phone.hello().await;
+        phone.disconnect().await;
+    }
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("team-wait")),
+            EventSource::Hook,
+            vec![
+                fake_request("restricted", "Bash"),
+                fake_request("question", "AskUserQuestion"),
+            ],
+        )
+        .unwrap();
+    let mut viewer = server.connect_device("viewer", false, false).await;
+    assert_eq!(viewer.hello().await.len(), 2);
+    viewer.assert_no_catch_up().await;
+    let mut member = server.connect_device("member", false, false).await;
+    member.hello().await;
+    let ServerMsg::CatchUp { counts, items, .. } = member.catch_up().await else {
+        unreachable!()
+    };
+    assert_eq!(counts.waiting, 1);
+    assert!(
+        items.waiting[0].question,
+        "the older approval requires an approver"
+    );
+    assert_eq!(items.waiting[0].session, session);
+    drop(viewer);
+    drop(member);
+    server.stop().await;
 }
 
 #[tokio::test]

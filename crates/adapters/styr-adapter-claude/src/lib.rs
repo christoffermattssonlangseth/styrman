@@ -104,7 +104,7 @@ fn close_open_requests(view: &SessionView, events: &mut Vec<EventKind>) {
         events.push(EventKind::PermissionResolved {
             request: request.clone(),
             outcome: PermissionOutcome::Cancelled,
-            by: Resolver::Terminal,
+            by: Resolver::Daemon,
         });
     }
 }
