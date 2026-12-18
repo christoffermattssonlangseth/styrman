@@ -3754,12 +3754,19 @@ impl Connection {
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::SendPrompt { text, id },
-            } => match self.daemon.send_app_prompt(
-                &session,
-                &text,
-                self.device.as_str().into(),
-                id.clone(),
-            ) {
+            } => match if self.prompt_receipts {
+                self.daemon.send_app_prompt(
+                    &session,
+                    &text,
+                    self.device.as_str().into(),
+                    id.clone(),
+                )
+            } else {
+                // Legacy acknowledgements allow the same id to be sent again
+                // after the client dismisses an unconfirmed offer.
+                self.daemon
+                    .send_prompt(&session, &text, self.device.as_str().into(), id.clone())
+            } {
                 Ok(_) if self.prompt_receipts && id.is_some() => {
                     self.send_app_prompt_status(tx, &session, id.as_deref().expect("checked above"))
                         .await
@@ -3785,16 +3792,6 @@ impl Connection {
                         crate::prompts::Delivery::Queued(position) => position,
                         crate::prompts::Delivery::Delivered => 1,
                     };
-                    let at_ms = id.as_deref().and_then(|id| {
-                        match self
-                            .daemon
-                            .app_prompt_status(&session, id, &self.device)
-                            .ok()?
-                        {
-                            styr_core::phone::PromptStatus::Queued { at_ms, .. } => at_ms,
-                            _ => None,
-                        }
-                    });
                     send(
                         tx,
                         &ServerMsg::PromptQueued {
@@ -3802,7 +3799,7 @@ impl Connection {
                             text: text.trim().to_owned(),
                             position: position as u32,
                             id,
-                            at_ms,
+                            at_ms: None,
                         },
                     )
                     .await

@@ -1300,7 +1300,7 @@ async fn prompt_recall_and_terminal_dispatch_have_one_winner() {
     start.launch_id = Some("recall-wrapper".into());
     start.launched_by_styr = true;
     server.daemon.handle_hook(start).await;
-    let mut phone = server.connect().await;
+    let mut phone = server.connect_with_features(false, true).await;
     phone.hello().await;
     prompt(&mut phone, &session).await;
 
@@ -1473,6 +1473,11 @@ async fn prompt_recall_read_receipt_rejects_a_terminal_substring() {
         }
     }
     assert_eq!(reads, [(None, false), (Some("exact".into()), true)]);
+    let history = server.daemon.events(&session, 0, 100).unwrap();
+    assert!(history.iter().any(|event| {
+        event.app_prompt_read
+            && matches!(&event.kind, EventKind::UserMessage { prompt_id: Some(id), .. } if id == "exact")
+    }));
     drop(phone);
     server.stop().await;
 }
@@ -1536,7 +1541,7 @@ async fn durable_prompt_review_requires_an_explicit_retry_after_restart() {
     {
         let server = Server::open(&paths.db);
         (script, session) = share(&server, "review", home.path()).await;
-        let mut phone = server.connect().await;
+        let mut phone = server.connect_with_features(false, true).await;
         phone.hello().await;
         prompt(&mut phone, &session).await;
         let mut wait = hook(script.stop(""));
@@ -1550,7 +1555,7 @@ async fn durable_prompt_review_requires_an_explicit_retry_after_restart() {
     }
 
     let server = Server::open(&paths.db);
-    let mut phone = server.connect().await;
+    let mut phone = server.connect_with_features(false, true).await;
     phone.hello().await;
     phone.subscribe(&session, 0).await;
     let ServerMsg::PromptReviews {
@@ -1566,7 +1571,11 @@ async fn durable_prompt_review_requires_an_explicit_retry_after_restart() {
     assert_eq!(reviews[0].text, "fake phone prompt");
 
     // An ordinary reconnect resend with the same id must leave the batch parked.
-    prompt(&mut phone, &session).await;
+    send_identified(&mut phone, &session, "retry-me", "fake phone prompt").await;
+    assert!(matches!(
+        prompt_status(&mut phone, &session, "retry-me").await,
+        PromptStatus::Handed { .. }
+    ));
     assert!(
         server
             .daemon

@@ -3076,6 +3076,7 @@ final class DaemonConnection {
     init(fixtureCredentials: Credentials) {
         makeSocket = nil
         eventCache = .shared
+        recallDrafts = ComposerDrafts(defaults: nil)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData

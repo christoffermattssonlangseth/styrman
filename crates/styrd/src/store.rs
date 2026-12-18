@@ -362,13 +362,23 @@ impl Store {
                 PRIMARY KEY (session, id)
              );",
         )?;
-        if !conn
+        // Builds that stored the receipt in a column can keep that schema.
+        // Copy their flags into the JSON body without rebuilding the events table.
+        if conn
             .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'app_prompt_read'")?
             .exists([])?
+            && !conn
+                .prepare("SELECT 1 FROM meta WHERE key = 'app_prompt_read_in_body'")?
+                .exists([])?
         {
-            conn.execute_batch(
-                "ALTER TABLE events ADD COLUMN app_prompt_read INTEGER NOT NULL DEFAULT 0;",
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "UPDATE events SET body = json_set(body, '$.app_prompt_read', json('true'))
+                 WHERE app_prompt_read = 1 AND kind = 'user_message' AND json_valid(body)
+                   AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'app_prompt_read_in_body');
+                 INSERT OR IGNORE INTO meta (key, value) VALUES ('app_prompt_read_in_body', '1');",
             )?;
+            tx.commit()?;
         }
         if version < 4 {
             let tx = conn.unchecked_transaction()?;
@@ -1638,16 +1648,22 @@ impl Store {
             app_prompt_read,
             kind,
         };
+        let body = if app_prompt_read {
+            let mut body = serde_json::to_value(&event.kind)?;
+            body["app_prompt_read"] = true.into();
+            body.to_string()
+        } else {
+            serde_json::to_string(&event.kind)?
+        };
         conn.execute(
-            "INSERT INTO events (session_id, seq, at_ms, source, kind, body, app_prompt_read) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO events (session_id, seq, at_ms, source, kind, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 session.as_str(),
                 seq,
                 at_ms,
                 enum_str(&source),
                 event.kind.name(),
-                serde_json::to_string(&event.kind)?,
-                app_prompt_read
+                body
             ],
         )?;
         Ok(event)
@@ -1676,7 +1692,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Event>> {
         let mut st = self.conn.prepare(
-            "SELECT seq, at_ms, source, body, app_prompt_read FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            "SELECT seq, at_ms, source, body FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
         let mut out = Vec::new();
         let mut after = since_seq;
@@ -1688,17 +1704,14 @@ impl Store {
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, bool>(4)?,
                 ))
             })?;
             let mut fetched = 0;
             for row in rows {
-                let (seq, at_ms, source, body, app_prompt_read) = row?;
+                let (seq, at_ms, source, body) = row?;
                 fetched += 1;
                 after = seq as u64;
-                if let Some(event) =
-                    Self::decode_event(session, seq, at_ms, source, &body, app_prompt_read)
-                {
+                if let Some(event) = Self::decode_event(session, seq, at_ms, source, &body) {
                     out.push(event);
                 }
             }
@@ -1716,19 +1729,34 @@ impl Store {
         at_ms: i64,
         source: String,
         body: &str,
-        app_prompt_read: bool,
     ) -> Option<Event> {
         let decoded = serde_json::from_value(serde_json::Value::String(source))
             .and_then(|source| Ok((source, serde_json::from_str(body)?)));
         match decoded {
-            Ok((source, kind)) => Some(Event {
-                session: session.clone(),
-                seq: seq as u64,
-                at_ms,
-                source,
-                app_prompt_read,
-                kind,
-            }),
+            Ok((source, kind)) => {
+                // Only user messages carrying a prompt id can have a read receipt.
+                #[derive(serde::Deserialize)]
+                struct Receipt {
+                    #[serde(default)]
+                    app_prompt_read: bool,
+                }
+                let app_prompt_read = matches!(
+                    kind,
+                    EventKind::UserMessage {
+                        prompt_id: Some(_),
+                        ..
+                    }
+                ) && serde_json::from_str::<Receipt>(body)
+                    .is_ok_and(|r| r.app_prompt_read);
+                Some(Event {
+                    session: session.clone(),
+                    seq: seq as u64,
+                    at_ms,
+                    source,
+                    app_prompt_read,
+                    kind,
+                })
+            }
             Err(e) => {
                 tracing::warn!(%session, seq, "skipping an event that doesn't decode: {e}");
                 None
@@ -1744,7 +1772,7 @@ impl Store {
         through: u64,
     ) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, at_ms, source, body, app_prompt_read FROM events
+            "SELECT seq, at_ms, source, body FROM events
              WHERE session_id=?1 AND seq BETWEEN ?2 AND ?3 ORDER BY seq",
         )?;
         let mut rows = stmt.query(params![session.as_str(), from as i64, through as i64])?;
@@ -1756,7 +1784,6 @@ impl Store {
                 row.get(1)?,
                 row.get(2)?,
                 &row.get::<_, String>(3)?,
-                row.get(4)?,
             ) {
                 events.push(event);
             }
@@ -3019,6 +3046,60 @@ mod tests {
         assert_eq!(evs.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 3]);
         let evs = s.events_since(&rec.id, 3, 10).unwrap();
         assert_eq!(evs.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn prompt_recall_receipt_migrates_existing_column_and_keeps_old_events() {
+        use styr_core::event::Origin;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let (session, _) = store.upsert_session(&upd("read-receipt"), 1).unwrap();
+        for id in ["old", "marked"] {
+            store
+                .append(
+                    &session.id,
+                    EventSource::Hook,
+                    EventKind::UserMessage {
+                        text: id.into(),
+                        origin: Origin::Remote("phone".into()),
+                        prompt_id: Some(id.into()),
+                    },
+                    2,
+                )
+                .unwrap();
+        }
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE events ADD COLUMN app_prompt_read INTEGER NOT NULL DEFAULT 0;
+             UPDATE events SET app_prompt_read = 1 WHERE seq = 2;",
+            )
+            .unwrap();
+        drop(store);
+
+        for _ in 0..2 {
+            let store = Store::open(&db).unwrap();
+            let expected = [false, true];
+            assert_eq!(
+                store
+                    .events_since(&session.id, 0, 10)
+                    .unwrap()
+                    .iter()
+                    .map(|event| event.app_prompt_read)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                store
+                    .events_between(&session.id, 1, 2)
+                    .unwrap()
+                    .iter()
+                    .map(|event| event.app_prompt_read)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

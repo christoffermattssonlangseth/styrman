@@ -2923,10 +2923,7 @@ impl Daemon {
                     .app_prompt_owner(session, key)
                     .context(crate::prompts::SAVE_ERROR)?
                 {
-                    anyhow::ensure!(
-                        app && owner == device.as_str(),
-                        "Prompt belongs to another sender"
-                    );
+                    anyhow::ensure!(owner == device.as_str(), "Prompt belongs to another sender");
                     return Ok(
                         match g.store.app_prompt_status(session, key, device.as_str())? {
                             PromptStatus::Queued { position, .. } => {
