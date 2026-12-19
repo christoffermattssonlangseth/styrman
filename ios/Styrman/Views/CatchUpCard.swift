@@ -86,7 +86,6 @@ struct CatchUpCard: View {
                 }
             }
             Spacer(minLength: 0)
-            CodeWorkingBar(status: session.status, color: Theme.color(for: session.agent))
             Image(systemName: "chevron.right")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(Theme.textSecondary)

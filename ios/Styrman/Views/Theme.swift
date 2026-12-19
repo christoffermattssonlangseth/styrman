@@ -59,7 +59,6 @@ enum AppTheme: String, CaseIterable, Identifiable {
         #endif
     }
 
-    func showsWorkingBar(for status: SessionStatus) -> Bool { isCode && status == .working }
 
     func reasoningLabel(noteCount: Int) -> String {
         if isCode { return "// reasoning · \(noteCount) notes" }
@@ -438,46 +437,6 @@ struct CodeBlockCursor: View {
     }
 }
 
-struct CodeWorkingBar: View {
-    let status: SessionStatus
-    /// The agent's colour (Claude orange, Codex green, agy blue); green without one.
-    var color: Color? = nil
-
-    var body: some View {
-        if Theme.selected.showsWorkingBar(for: status) { Indicator(color: color ?? Theme.Palette.live.code) }
-    }
-
-    nonisolated static func text(phase: Int) -> String {
-        let filled = Int(phase.magnitude % 5) + 1
-        return String(repeating: "▓", count: filled) + String(repeating: "░", count: 5 - filled)
-    }
-
-    private struct Indicator: View {
-        let color: Color
-        @Environment(\.accessibilityReduceMotion) private var reduceMotion
-        @Environment(\.scenePhase) private var scenePhase
-        // On screen until a scroll view says otherwise: outside one (or before its
-        // first report) the bar would otherwise never move.
-        @State private var visible = true
-
-        var body: some View {
-            let paused = reduceMotion || !visible || scenePhase != .active
-            TimelineView(.animation(minimumInterval: 0.5, paused: paused)) { context in
-                Text(CodeWorkingBar.text(phase: paused ? 2 : Int(context.date.timeIntervalSinceReferenceDate * 2)))
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(color)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .layoutPriority(1)
-            }
-            .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
-            .onAppear { visible = true }
-            .onDisappear { visible = false }
-            .accessibilityHidden(true)
-        }
-    }
-}
-
 /// Primary action button: solid ink fill, contrasting text, 10pt radius, >= 44pt tap target on iOS;
 /// compact Mac-sized button on Mac Catalyst.
 struct StyrmanPrimaryButtonStyle: ButtonStyle {
@@ -587,8 +546,6 @@ struct WheelMark: View {
 
 struct StatusChip: View {
     let status: SessionStatus
-    var showsWorkingBar = false
-    var barColor: Color? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption2) private var dotSize: CGFloat = 7
 
@@ -602,7 +559,6 @@ struct StatusChip: View {
                 .opacity(status == .working && !reduceMotion ? 0.85 : 1)
             Text(Theme.label(for: status)).font(.caption.weight(.medium))
                 .lineLimit(1)
-            if showsWorkingBar { CodeWorkingBar(status: status, color: barColor) }
         }
         .padding(.horizontal, Theme.Spacing.sm).padding(.vertical, Theme.Spacing.xs)
         .background(highlighted ? tint.opacity(0.12) : Color.clear, in: Capsule())
