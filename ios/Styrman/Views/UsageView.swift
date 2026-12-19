@@ -130,7 +130,6 @@ struct HeadroomCard: View {
                             Text("\(p.shortName) · \(UsageText.compact(at.timeIntervalSince(now)))")
                                 .font(.caption.monospaced()).lineLimit(1)
                         }
-                        .fixedSize()
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .overlay(Capsule().strokeBorder(Theme.hairline))
                     }
@@ -185,13 +184,13 @@ struct ProviderCard: View {
                 AgentSquareAvatar(agent: provider.agent, size: 34, radius: 10)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: Theme.Spacing.sm) {
-                        Text(provider.shortName).font(.headline.weight(.semibold)).lineLimit(1)
+                        Text(provider.shortName).font(.headline.weight(.semibold)).lineLimit(1).layoutPriority(1)
                         if let plan = provider.planName, !plan.isEmpty {
                             Text(plan.uppercased())
                                 .font(.caption2.weight(.semibold).monospaced()).foregroundStyle(Theme.textSecondary)
+                                .lineLimit(1)
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(Theme.bubble, in: Capsule())
-                                .fixedSize()
                         }
                     }
                     Text([provider.statusNote ?? (provider.estimated ? "Estimated from activity" : nil),
@@ -367,6 +366,7 @@ struct UsageLine: View {
                     Text(Self.short(w.title)).foregroundStyle(.tertiary)
                     Text(UsageText.percent(left)).monospacedDigit()
                         .foregroundStyle(left < 0.1 ? AnyShapeStyle(.orange) : AnyShapeStyle(Theme.textSecondary))
+                        .layoutPriority(1)
                     Bar(fraction: left, color: left < 0.1 ? .orange : c.opacity(0.8))
                         .frame(width: 22)
                 }
@@ -374,7 +374,6 @@ struct UsageLine: View {
         }
         .font(.caption2.weight(.medium))
         .lineLimit(1)
-        .fixedSize()
         .padding(.vertical, 8)
         .contentShape(Rectangle())
         .accessibilityElement()

@@ -285,7 +285,8 @@ struct SessionDetailView: View {
             // Remember a completion even if the cached history is later evicted.
             guard let resolved, resolved.ready != nil,
                   let saved = drafts.followUp(for: sessionId), saved.ready == nil,
-                  saved.turnStart == resolved.turnStart, saved.text == resolved.text else { return }
+                  saved.turnStart == resolved.turnStart, saved.text == resolved.text,
+                  saved.attachmentPaths == resolved.attachmentPaths else { return }
             drafts.saveFollowUp(resolved, for: sessionId)
         }
 
@@ -443,7 +444,10 @@ struct SessionDetailView: View {
                              followUpReplyId: followUpReplyId)
                         .padding(.horizontal, Theme.Spacing.lg)
                         .padding(.vertical, Theme.Spacing.md)
-                        .frame(maxWidth: terminalLook ? .infinity : Theme.readingWidth, alignment: .leading)
+                        .containerRelativeFrame(.horizontal, alignment: .leading) { width, _ in
+                            terminalLook ? width : min(width, Theme.readingWidth)
+                        }
+                        .clipped()
                         .frame(maxWidth: .infinity)
                         .transition(.opacity)
                 }
@@ -831,6 +835,7 @@ struct SessionDetailView: View {
                                 Text("·").foregroundStyle(.tertiary)
                             }
                             Text(Theme.label(for: summary.status))
+                                .lineLimit(1)
                                 .foregroundStyle(summary.status == .needsApproval ? AnyShapeStyle(Theme.attention)
                                                  : summary.status == .error ? AnyShapeStyle(Theme.error)
                                                  : AnyShapeStyle(Theme.textSecondary))
@@ -838,14 +843,16 @@ struct SessionDetailView: View {
                             if let mode = summary.mode.flatMap(PermissionMode.init), mode != .manual {
                                 Text("·").foregroundStyle(.tertiary)
                                 Text(mode.short)
-                                    .fixedSize()
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
                                     .foregroundStyle(mode == .bypassPermissions ? AnyShapeStyle(Theme.error) : AnyShapeStyle(Theme.textSecondary))
                                     .accessibilityLabel("\(mode.label) mode")
                             }
                             if let size = summary.size?.size {
                                 Text("·").foregroundStyle(.tertiary)
                                 Text(size.label)
-                                    .fixedSize()
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
                                     .foregroundStyle(Theme.textSecondary)
                                     .accessibilityLabel("\(size.label) task")
                             }
@@ -2538,7 +2545,7 @@ struct Composer: View, Equatable {
         let input = input
         let transcript = $takesTranscript
         let dictation = dictation
-        drafts.registerEditor(recallEditorID, for: sessionId, text: { input.text }) { prompt in
+        drafts.registerEditor(recallEditorID, for: sessionId, text: { input.text }, clear: { input.text = "" }) { prompt in
             if transcript.wrappedValue {
                 transcript.wrappedValue = false
                 dictation?.stop()
@@ -2566,11 +2573,15 @@ struct Composer: View, Equatable {
     /// sent. Recognition hands over its final words a moment after it stops; once
     /// sent, they'd put the message back in the box.
     @State private var takesTranscript = false
-    @State private var attachments: [Attachment] = []
+    private var attachments: [Attachment] {
+        get { drafts.localAttachments(for: sessionId) }
+        nonmutating set { drafts.saveLocalAttachments(newValue, for: sessionId) }
+    }
+    private var attachmentPaths: [String] { drafts.attachmentPaths(for: sessionId) }
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var pickingFiles = false
     @State private var pickingPhotos = false
-    @State private var sending = false
+    private var sending: Bool { drafts.isUploading(for: sessionId) }
     /// The session an attachment send is for (nil once you switch away).
     @State private var sendingFor: String?
     /// When the composer became eligible to flip from Send to Stop (delayed by 1.5 s
@@ -2610,7 +2621,8 @@ struct Composer: View, Equatable {
     private var canPrepareFollowUp: Bool {
         followUp == nil && (status == .working || status == .needsApproval)
             && !sending
-            && input.content == .text
+            && (input.content == .text || !attachmentPaths.isEmpty || !attachments.isEmpty)
+            && (attachments.isEmpty || connection.state == .connected)
             && followUpTimeline?.activeFollowUpTurn != nil
     }
 
@@ -2622,9 +2634,13 @@ struct Composer: View, Equatable {
         takesTranscript = false
         dictation?.stop()
         walk?.boxSent()
-        drafts.saveFollowUp(FollowUpDraft(text: text, turnStart: turnStart), for: sessionId)
-        drafts.saveText("", for: sessionId)
-        text = ""
+        let draftText = text
+        withUploadedAttachments { paths in
+            guard drafts.followUp(for: sessionId) == nil else { return false }
+            drafts.saveFollowUp(FollowUpDraft(text: draftText, turnStart: turnStart, attachmentPaths: paths), for: sessionId)
+            drafts.clearText(ifUnchanged: draftText, for: sessionId)
+            return true
+        }
     }
 
     private func sendFollowUp(_ draft: FollowUpDraft) {
@@ -2645,12 +2661,13 @@ struct Composer: View, Equatable {
         dictation?.stop()
         text = draft.editing(existingText: text)
         drafts.saveText(text, for: sessionId)
+        drafts.addAttachmentPaths(draft.attachmentPaths, for: sessionId)
         drafts.saveFollowUp(nil, for: sessionId)
         focused = true
     }
 
     private var isEmpty: Bool {
-        input.content != .text && attachments.isEmpty && quote == nil
+        input.content != .text && attachments.isEmpty && attachmentPaths.isEmpty && quote == nil
     }
 
     private var showsStop: Bool {
@@ -2682,51 +2699,49 @@ struct Composer: View, Equatable {
         stopReady = false
     }
 
-    /// Upload the attachments to the Mac, then send the message with their paths.
     private func send() {
+        guard canSend else { return }
         takesTranscript = false
         dictation?.stop()
         walk?.boxSent()
+        let draftText = text
         let sentQuote = quote
-        let message = QuoteReply.compose(excerpt: sentQuote, text: text)
-        guard !attachments.isEmpty else {
-            if connection.sendPrompt(session: sessionId, text: message) {
-                drafts.clearSentQuote(sentQuote, for: sessionId)
-                drafts.saveText("", for: sessionId)
-                text = ""
-                armStopDelay()
-            }
+        let message = QuoteReply.compose(excerpt: sentQuote, text: draftText)
+        withUploadedAttachments { paths in
+            guard connection.sendPrompt(session: sessionId, text: AttachedFiles.compose(message, paths: paths)) else { return false }
+            drafts.clearSentQuote(sentQuote, for: sessionId)
+            drafts.clearText(ifUnchanged: draftText, for: sessionId)
+            if !sending || sendingFor == sessionId { armStopDelay() }
+            return true
+        }
+    }
+
+    /// Keep the composer intact until every upload and the requested action succeed.
+    private func withUploadedAttachments(_ finish: @escaping ([String]) -> Bool) {
+        let savedPaths = attachmentPaths
+        let files = attachments
+        if files.isEmpty {
+            if finish(savedPaths) { drafts.removeAttachmentPaths(savedPaths, for: sessionId) }
             return
         }
-        sending = true
-        sendingFor = sessionId
         let target = sessionId
-        let files = attachments
-        let textAtSend = text
+        drafts.setUploading(true, for: target)
+        sendingFor = target
         Task {
-            defer { sending = false }
-            var paths: [String] = []
+            defer { drafts.setUploading(false, for: target) }
+            var paths = savedPaths
             for f in files {
                 do {
                     paths.append(try await connection.upload(session: target, name: f.name, data: f.data))
                 } catch {
-                    connection.lastError = "Couldn't send \(f.name): \(error.localizedDescription)"
+                    connection.lastError = "Couldn't upload \(f.name): \(error.localizedDescription)"
                     return
                 }
             }
-            if connection.sendPrompt(session: target, text: AttachedFiles.compose(message, paths: paths)) {
-                drafts.clearSentQuote(sentQuote, for: target)
-                // Switched away meanwhile: the box now holds the other session's
-                // draft, so only the sent session's saved draft goes.
-                if drafts.text(for: target) == textAtSend {
-                    drafts.saveText("", for: target)
-                }
-                if sendingFor == target {
-                    if text == textAtSend { text = "" }
-                    attachments = []
-                    armStopDelay()
-                }
-            }
+            guard finish(paths) else { return }
+            let uploadedIDs = Set(files.map(\.id))
+            attachments.removeAll { uploadedIDs.contains($0.id) }
+            drafts.removeAttachmentPaths(savedPaths, for: target)
         }
     }
 
@@ -2930,13 +2945,27 @@ struct Composer: View, Equatable {
                 .padding(.horizontal, 12).padding(.top, 6)
                 // Pasted and attached files inside the box, above your text (outside it
                 // they floated over the conversation, off to the left).
-                if !attachments.isEmpty {
+                if !attachments.isEmpty || !attachmentPaths.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(attachments) { a in
                                 AttachmentChip(attachment: a) { attachments.removeAll { $0.id == a.id } }
                             }
+                            ForEach(attachmentPaths, id: \.self) { path in
+                                let name = AttachedFiles.displayName(path)
+                                HStack(spacing: 6) {
+                                    AttachedFileChip(name: name)
+                                    Button {
+                                        drafts.removeAttachmentPaths([path], for: sessionId)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Remove \(name)")
+                                }
+                            }
                         }
+                        .disabled(sending)
                         .padding(.vertical, 2)
                     }
                     .padding(.horizontal, 10).padding(.top, 6)
@@ -2990,6 +3019,7 @@ struct Composer: View, Equatable {
                         }
                         .onDisappear {
                             if let recallEditorID { drafts.unregisterEditor(recallEditorID, for: sessionId) }
+                            sendingFor = nil
                             disarmStop()
                         }
                         .onChange(of: prefill) { _, incoming in
@@ -3003,7 +3033,6 @@ struct Composer: View, Equatable {
                             takesTranscript = false
                             dictation?.stop()
                             beforeDictation = ""
-                            attachments = []
                             text = drafts.text(for: sessionId)
                             if let recallEditorID { drafts.unregisterEditor(recallEditorID, for: previous) }
                             registerRecallEditor()
@@ -3120,11 +3149,16 @@ private struct FollowUpPreview: View {
             Label(draft.ready?.outcome.title ?? "Follow-up prepared", systemImage: "text.bubble")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
-            ViewThatFits(in: .vertical) {
-                draftText
-                ScrollView { draftText }
+            if !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ViewThatFits(in: .vertical) {
+                    draftText
+                    ScrollView { draftText }
+                }
+                .frame(maxHeight: 100)
             }
-            .frame(maxHeight: 100)
+            if !draft.attachmentPaths.isEmpty {
+                AttachedFilesRow(files: draft.attachmentPaths.map(AttachedFiles.displayName))
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) { actions }
                 VStack(alignment: .leading, spacing: 8) { actions }
@@ -3208,14 +3242,6 @@ extension Composer {
     #endif
 }
 
-/// An image or file waiting to go with the next message.
-struct Attachment: Identifiable {
-    let id = UUID()
-    let name: String
-    let data: Data
-    let isImage: Bool
-}
-
 private struct AttachmentChip: View {
     let attachment: Attachment
     let remove: () -> Void
@@ -3238,46 +3264,36 @@ private struct AttachmentChip: View {
     }
 }
 
-/// How attachments ride along in a message: their paths on the Mac, after the text.
-enum AttachedFiles {
-    static let marker = "Attached (saved on this Mac):"
-
-    static func compose(_ text: String, paths: [String]) -> String {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let list = paths.map { "- \($0)" }.joined(separator: "\n")
-        return (t.isEmpty ? "" : t + "\n\n") + marker + "\n" + list
-    }
-
-    /// The text and the files' names (without the Mac's time stamp), if it has any.
-    static func split(_ message: String) -> (text: String, files: [String])? {
-        guard let r = message.range(of: marker) else { return nil }
-        let text = message[..<r.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        let files = message[r.upperBound...].split(separator: "\n").compactMap { line -> String? in
-            let p = line.trimmingCharacters(in: .whitespaces)
-            guard p.hasPrefix("- ") else { return nil }
-            let name = (String(p.dropFirst(2)) as NSString).lastPathComponent
-            // "20261125-223812-photo-1.jpg" → "photo-1.jpg"
-            if let m = name.range(of: #"^\d{8}-\d{6}-"#, options: .regularExpression) { return String(name[m.upperBound...]) }
-            return name
-        }
-        return (text, files)
-    }
-}
-
 /// Files that went with a message, as small chips.
 struct AttachedFilesRow: View {
     let files: [String]
+
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            chips.fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal, showsIndicators: false) { chips }
+        }
+    }
+
+    private var chips: some View {
         HStack(spacing: 6) {
             ForEach(Array(files.enumerated()), id: \.offset) { _, f in
-                let image = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains((f as NSString).pathExtension.lowercased())
-                Label(f, systemImage: image ? "photo" : "doc")
-                    .font(.caption)
-                    .lineLimit(1)
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
+                AttachedFileChip(name: f)
             }
         }
+    }
+}
+
+private struct AttachedFileChip: View {
+    let name: String
+
+    var body: some View {
+        let image = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains((name as NSString).pathExtension.lowercased())
+        Label(name, systemImage: image ? "photo" : "doc")
+            .font(.caption)
+            .lineLimit(1)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(Color(.tertiarySystemFill), in: Capsule())
     }
 }
 
@@ -3422,6 +3438,7 @@ struct StepsRow: View, Equatable {
                 .frame(width: 18)
                 if running {
                     Shimmer(text: Self.doing((tools.last ?? tools[0]).tool.kind), color: .secondary)
+                        .lineLimit(1)
                 } else {
                     Text(tools.count == 1 ? Self.title(tools[0], cwd: cwd) : Self.summary(tools))
                         .lineLimit(1).truncationMode(.tail)
@@ -3707,7 +3724,7 @@ struct ConversationWorkingFooter: View {
                 }
                 if count > 0 {
                     RunningTasksLink(timeline: timeline, cwd: cwd, count: count)
-                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                         .id("tasks")
                 }
             }
@@ -3752,28 +3769,27 @@ struct WorkingRow: View {
         return HStack(spacing: 8) {
             WorkingHelm(color: tint).frame(width: 18)
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                if let activity {
-                    HStack(spacing: 0) {
-                        Shimmer(text: activity, color: tint).lineLimit(1).truncationMode(.tail)
-                        let extra = Int(ctx.date.timeIntervalSince(since))
-                        if let time = Self.timeLine(status, extra: extra,
-                                                    thinkingFor: thinkingSince.map { ctx.date.timeIntervalSince($0) }) {
-                            Text(" · \(time)")
-                                .foregroundStyle(Theme.textSecondary).monospacedDigit().fixedSize()
-                        } else if let secs = status?.elapsedSecs {
-                            Text(" · \(WorkStatus.duration(secs + max(0, extra)))")
-                                .foregroundStyle(Theme.textSecondary).monospacedDigit().fixedSize()
-                        }
+                let context = Self.thinkingNote(status, thinkingFor: thinkingSince.map { ctx.date.timeIntervalSince($0) })
+                let elapsed = status?.elapsedSecs.map {
+                    WorkStatus.duration($0 + max(0, Int(ctx.date.timeIntervalSince(since))))
+                }
+                let phrase = activity ?? (context == nil || elapsed == nil ? Seaway.label(status?.label) : nil)
+                HStack(spacing: 0) {
+                    if let phrase {
+                        Shimmer(text: phrase, color: tint).lineLimit(1)
                     }
-                } else if let time = Self.timeLine(status, extra: Int(ctx.date.timeIntervalSince(since)),
-                                            thinkingFor: thinkingSince.map { ctx.date.timeIntervalSince($0) }) {
-                    Text(time).foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 0) {
-                        Shimmer(text: Seaway.label(status?.label), color: tint)
-                        if let secs = status?.elapsedSecs {
-                            Text(" · \(WorkStatus.duration(secs + max(0, Int(ctx.date.timeIntervalSince(since)))))")
-                                .foregroundStyle(Theme.textSecondary).monospacedDigit()
+                    if let elapsed {
+                        let time = phrase == nil ? elapsed : " · \(elapsed)"
+                        Text(time)
+                            .foregroundStyle(phrase == nil ? Color.secondary : Theme.textSecondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                        if let context {
+                            Text(" · \(context)")
+                                .foregroundStyle(phrase == nil ? Color.secondary : Theme.textSecondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
                         }
                     }
                 }
@@ -3788,10 +3804,14 @@ struct WorkingRow: View {
     /// While it thinks or right after: "26s · still thinking…", "22s · thought for 1s".
     /// Nil otherwise (the word shows).
     static func timeLine(_ s: WorkStatus?, extra: Int, thinkingFor: TimeInterval?) -> String? {
-        guard let s, let secs = s.elapsedSecs else { return nil }
+        guard let secs = s?.elapsedSecs, let note = thinkingNote(s, thinkingFor: thinkingFor) else { return nil }
         let time = WorkStatus.duration(secs + max(0, extra))
-        if s.thinking { return "\(time) · \((thinkingFor ?? 0) >= 8 ? "still thinking…" : "thinking…")" }
-        if let note = s.note, note.hasPrefix("thought for") { return "\(time) · \(note)" }
+        return "\(time) · \(note)"
+    }
+
+    private static func thinkingNote(_ status: WorkStatus?, thinkingFor: TimeInterval?) -> String? {
+        if status?.thinking == true { return (thinkingFor ?? 0) >= 8 ? "still thinking…" : "thinking…" }
+        if let note = status?.note, note.hasPrefix("thought for") { return note }
         return nil
     }
 }
@@ -4212,7 +4232,9 @@ struct RunningTasksLink: View {
 
     var body: some View {
         Button { open = true } label: {
-            Text(count == 1 ? "1 running task" : "\(count) running tasks").underline()
+            Text(count == 1 ? "1 running task" : "\(count) running tasks")
+                .underline()
+                .lineLimit(1)
         }
         .buttonStyle(.plain)
         .foregroundStyle(.blue)

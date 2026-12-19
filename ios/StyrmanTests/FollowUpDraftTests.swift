@@ -121,7 +121,7 @@ struct FollowUpDraftTests {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let first = ComposerDrafts(defaults: defaults)
-        let draft = FollowUpDraft(text: "Waiting for the answer", turnStart: 3)
+        let draft = FollowUpDraft(text: "Waiting for the answer", turnStart: 3, attachmentPaths: ["/uploads/photo.jpg"])
         let ready = FollowUpDraft(text: "Second draft", turnStart: 9, ready: .init(replyID: "12", outcome: .interrupted))
         first.saveText("Ordinary draft", for: "a")
         first.stageQuote("Staged quote", for: "a")
@@ -145,5 +145,48 @@ struct FollowUpDraftTests {
         #expect(draft.message(quote: nil) == draft.text)
         #expect(draft.editing(existingText: "Unrelated thought") == "Unrelated thought\n\nPlease add coverage")
         #expect(draft.editing(existingText: "") == draft.text)
+    }
+
+    @Test func decodesOldDraftsAndRoundTripsAttachmentPaths() throws {
+        let oldData = Data(#"{"text":"An old draft","turnStart":42,"ready":{"outcome":"finished"}}"#.utf8)
+        let old = try JSONDecoder().decode(FollowUpDraft.self, from: oldData)
+        #expect(old == FollowUpDraft(text: "An old draft", turnStart: 42, ready: .init(replyID: nil, outcome: .finished)))
+
+        let draft = FollowUpDraft(text: "See these", turnStart: 43,
+                                  attachmentPaths: ["/uploads/one.jpg", "/uploads/a b.png"])
+        let encoded = try JSONEncoder().encode(draft)
+        #expect(try JSONDecoder().decode(FollowUpDraft.self, from: encoded) == draft)
+        #expect(draft.message(quote: "Previous reply") ==
+                "> Previous reply\n\nSee these\n\nAttached (saved on this Mac):\n- /uploads/one.jpg\n- /uploads/a b.png")
+
+        let filesOnly = FollowUpDraft(text: " ", turnStart: 44, attachmentPaths: ["/uploads/one.jpg"])
+        #expect(filesOnly.message(quote: nil) == "Attached (saved on this Mac):\n- /uploads/one.jpg")
+        #expect(filesOnly.editing(existingText: "Keep typing") == "Keep typing")
+    }
+
+    @MainActor @Test func recalledFilesPersistAndCanBeResentWithoutUploading() throws {
+        let suite = "FollowUpDraftTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let drafts = ComposerDrafts(defaults: defaults)
+        let editor = UUID()
+        let receipt = UUID()
+        let first = "/uploads/20261219-120000-one.jpg"
+        let second = "/uploads/a b.png"
+        drafts.saveText("Keep typing", for: "a")
+        let prompt = AttachedFiles.compose("Recalled text", paths: [first])
+        #expect(drafts.restoreRecalled(prompt, for: "a", editorID: editor, recallID: receipt))
+        let reopened = ComposerDrafts(defaults: defaults)
+        #expect(reopened.restoreRecalled(prompt, for: "a", editorID: editor, recallID: receipt))
+        #expect(reopened.restoreRecalled(AttachedFiles.compose("", paths: [second]), for: "a", editorID: editor))
+        #expect(reopened.text(for: "a") == "Keep typing\nRecalled text")
+        #expect(reopened.attachmentPaths(for: "a") == [first, second])
+        #expect(reopened.attachmentPaths(for: "b").isEmpty)
+
+        reopened.removeAttachmentPaths([second], for: "a")
+        let resent = AttachedFiles.compose(reopened.text(for: "a"), paths: reopened.attachmentPaths(for: "a"))
+        #expect(AttachedFiles.split(resent)?.paths == [first])
+        #expect(AttachedFiles.split(resent)?.files == ["one.jpg"])
     }
 }

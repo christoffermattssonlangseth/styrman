@@ -291,7 +291,8 @@ struct CrewStripView: View {
         Label("\(number)", systemImage: icon)
             .font(.caption2.monospacedDigit())
             .foregroundStyle(color)
-            .fixedSize()
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
             .accessibilityLabel("\(number) helpers: \(label)")
     }
 

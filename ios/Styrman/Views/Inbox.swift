@@ -838,7 +838,7 @@ private struct InboxCard: View {
                             Text("·")
                             Text(updatedDate, format: .relative(presentation: .named))
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                             CodeWorkingBar(status: session.status)
                         }
                         .font(.caption)
@@ -982,7 +982,7 @@ private struct AdminApprovalCard: View {
                         Text("·")
                         Text(request.createdAt, format: .relative(presentation: .named))
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                     }
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
@@ -1127,7 +1127,7 @@ private struct DigestRow: View {
                         Text(Date(timeIntervalSince1970: Double(item.lastMs) / 1000),
                              format: .relative(presentation: .named))
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                     }
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)

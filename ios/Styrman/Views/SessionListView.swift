@@ -1635,7 +1635,7 @@ struct SessionQuickApproval: View {
         let theme = Theme.selected
         return HStack(spacing: Theme.Spacing.sm) {
             Button { answer(allow) } label: {
-                if theme.isCode {
+                if theme.isCode && !compact {
                     Text(theme.approvalLabel("Allow once", allow: true)).fixedSize()
                 } else {
                     Label("Allow once", systemImage: "checkmark")
@@ -1647,7 +1647,7 @@ struct SessionQuickApproval: View {
             .accessibilityLabel(theme.approvalLabel("Allow once", allow: true))
             if let deny {
                 Button(role: .destructive) { answer(deny) } label: {
-                    if theme.isCode {
+                    if theme.isCode && !compact {
                         Text(theme.approvalLabel("Deny", allow: false)).fixedSize()
                     } else {
                         Label("Deny", systemImage: "xmark")

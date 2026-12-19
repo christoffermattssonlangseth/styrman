@@ -56,6 +56,7 @@ final class ComposerDrafts: Observable {
     private struct Editor {
         let id: UUID
         let text: () -> String
+        let clear: (() -> Void)?
         let append: (String) -> String
     }
     private var editors: [String: [Editor]] = [:]
@@ -86,11 +87,19 @@ final class ComposerDrafts: Observable {
         }
     }
 
-    func registerEditor(_ id: UUID, for session: String, text: @escaping () -> String,
+    func registerEditor(_ id: UUID, for session: String, text: @escaping () -> String, clear: (() -> Void)? = nil,
                         append: @escaping (String) -> String) {
         editors[session, default: []].removeAll { $0.id == id }
-        editors[session, default: []].append(Editor(id: id, text: text, append: append))
+        editors[session, default: []].append(Editor(id: id, text: text, clear: clear, append: append))
         showRecoveredRecalls(for: session)
+    }
+
+    func clearText(ifUnchanged original: String, for session: String) {
+        let open = editors[session] ?? []
+        guard open.allSatisfy({ $0.text() == original }),
+              !open.isEmpty || text(for: session) == original else { return }
+        saveText("", for: session)
+        for editor in open { editor.clear?() }
     }
 
     func unregisterEditor(_ id: UUID, for session: String) {
@@ -103,17 +112,28 @@ final class ComposerDrafts: Observable {
     func restoreRecalled(_ prompt: String, for session: String, editorID: UUID, recallID: UUID = UUID()) -> Bool {
         let receipt = "restoredPromptRecall.\(recallID)"
         if defaults?.bool(forKey: receipt) != true {
-            if let editor = recallEditor(for: session, preferred: editorID) {
-                saveText(editor.append(prompt), for: session)
-            } else {
-                let pending = recoveries(for: session)
-                if !pending.contains(where: { $0.id == recallID }) {
-                    let draft = Self.appending(prompt, to: text(for: session))
-                    let recovery = RecallRecovery(id: recallID, editorID: editorID, text: prompt)
-                    guard saveRecoveries(pending + [recovery], for: session) else { return false }
-                    saveText(draft, for: session)
+            #if os(iOS)
+            let parts = AttachedFiles.split(prompt)
+            let restoredText = parts?.text ?? prompt
+            #else
+            let restoredText = prompt
+            #endif
+            if !restoredText.isEmpty {
+                if let editor = recallEditor(for: session, preferred: editorID) {
+                    saveText(editor.append(restoredText), for: session)
+                } else {
+                    let pending = recoveries(for: session)
+                    if !pending.contains(where: { $0.id == recallID }) {
+                        let draft = Self.appending(restoredText, to: text(for: session))
+                        let recovery = RecallRecovery(id: recallID, editorID: editorID, text: restoredText)
+                        guard saveRecoveries(pending + [recovery], for: session) else { return false }
+                        saveText(draft, for: session)
+                    }
                 }
             }
+            #if os(iOS)
+            if let parts { addAttachmentPaths(parts.paths, for: session) }
+            #endif
             defaults?.set(true, forKey: receipt)
         }
         return defaults?.synchronize() ?? true
@@ -173,6 +193,63 @@ final class ComposerDrafts: Observable {
         if draft.isEmpty { return prompt }
         return draft + (draft.hasSuffix("\n") ? "" : "\n") + prompt
     }
+
+    #if os(iOS)
+    private var uploadedPaths: [String: [String]] = [:]
+    private var localFiles: [String: [Attachment]] = [:]
+    private var uploading: Set<String> = []
+
+    func attachmentPaths(for session: String) -> [String] {
+        observation.access(self, keyPath: \.uploadedPaths)
+        if let defaults { return defaults.stringArray(forKey: "draftAttachmentPaths.\(session)") ?? [] }
+        return uploadedPaths[session] ?? []
+    }
+
+    func addAttachmentPaths(_ paths: [String], for session: String) {
+        guard !paths.isEmpty else { return }
+        let existing = attachmentPaths(for: session)
+        var taken = Set(existing)
+        saveAttachmentPaths(existing + paths.filter { taken.insert($0).inserted }, for: session)
+    }
+
+    func removeAttachmentPaths(_ paths: [String], for session: String) {
+        guard !paths.isEmpty else { return }
+        let removed = Set(paths)
+        saveAttachmentPaths(attachmentPaths(for: session).filter { !removed.contains($0) }, for: session)
+    }
+
+    private func saveAttachmentPaths(_ paths: [String], for session: String) {
+        observation.withMutation(of: self, keyPath: \.uploadedPaths) {
+            if let defaults {
+                defaults.set(paths.isEmpty ? nil : paths, forKey: "draftAttachmentPaths.\(session)")
+            } else {
+                uploadedPaths[session] = paths.isEmpty ? nil : paths
+            }
+        }
+    }
+
+    func localAttachments(for session: String) -> [Attachment] {
+        observation.access(self, keyPath: \.localFiles)
+        return localFiles[session] ?? []
+    }
+
+    func saveLocalAttachments(_ files: [Attachment], for session: String) {
+        observation.withMutation(of: self, keyPath: \.localFiles) {
+            localFiles[session] = files.isEmpty ? nil : files
+        }
+    }
+
+    func isUploading(for session: String) -> Bool {
+        observation.access(self, keyPath: \.uploading)
+        return uploading.contains(session)
+    }
+
+    func setUploading(_ active: Bool, for session: String) {
+        observation.withMutation(of: self, keyPath: \.uploading) {
+            if active { uploading.insert(session) } else { uploading.remove(session) }
+        }
+    }
+    #endif
 
     func quote(for session: String) -> String? {
         observation.access(self, keyPath: \.quotes)

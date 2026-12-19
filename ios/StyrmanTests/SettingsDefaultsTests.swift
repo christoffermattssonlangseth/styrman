@@ -103,7 +103,7 @@ final class AppThemeTests: XCTestCase {
             (.textPrimary, 0xC9D4C6), (.ownMessage, 0xE6EDF3), (.textSecondary, 0x8A978D),
             (.accent, 0x7EE787), (.live, 0x7EE787), (.attention, 0xE3B341), (.error, 0xFF7B72),
             (.reasoning, 0x8A978D), (.diffAdded, 0x7EE787), (.diffRemoved, 0xFF7B72),
-            (.claude, 0xFF9E6B), (.codex, 0x79C0FF), (.antigravity, 0xD2A8FF)
+            (.claude, 0xFF9E6B), (.codex, 0x4CC79A), (.antigravity, 0x7AA7FF)
         ]
         for (swatch, expected) in colors {
             let color = UIColor(swatch.color(in: .code))

@@ -188,8 +188,8 @@ enum Theme {
         static let accent = Palette(0x141413, 0xF5F4EE, 0x7EE787)
         static let border = Palette(0xE5E3DA, 0x3C3B38, 0x3A4A3F)
         static let claude = Palette(0xB4532A, 0xF0936B, 0xFF9E6B)
-        static let antigravity = Palette(0x1F5FD1, 0x7AA7FF, 0xD2A8FF)
-        static let codex = Palette(0x0F7B5A, 0x4CC79A, 0x79C0FF)
+        static let antigravity = Palette(0x1F5FD1, 0x7AA7FF, 0x7AA7FF)
+        static let codex = Palette(0x0F7B5A, 0x4CC79A, 0x4CC79A)
         static let unknownAgent = Palette(0x5E6168, 0xA6A9B0, 0x8A978D)
         let standard: Color
         let code: Color
@@ -396,7 +396,7 @@ struct CodeWorkingBar: View {
         if Theme.selected.showsWorkingBar(for: status) { Indicator() }
     }
 
-    static func text(phase: Int) -> String {
+    nonisolated static func text(phase: Int) -> String {
         let filled = Int(phase.magnitude % 5) + 1
         return String(repeating: "▓", count: filled) + String(repeating: "░", count: 5 - filled)
     }
@@ -412,7 +412,9 @@ struct CodeWorkingBar: View {
                 Text(CodeWorkingBar.text(phase: paused ? 2 : Int(context.date.timeIntervalSinceReferenceDate * 2)))
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(Theme.Palette.live.code)
-                    .fixedSize()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                    .layoutPriority(1)
             }
             .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
             .onDisappear { visible = false }
@@ -543,6 +545,7 @@ struct StatusChip: View {
                 .frame(width: dotSize, height: dotSize)
                 .opacity(status == .working && !reduceMotion ? 0.85 : 1)
             Text(Theme.label(for: status)).font(.caption.weight(.medium))
+                .lineLimit(1)
             if showsWorkingBar { CodeWorkingBar(status: status) }
         }
         .padding(.horizontal, Theme.Spacing.sm).padding(.vertical, Theme.Spacing.xs)
