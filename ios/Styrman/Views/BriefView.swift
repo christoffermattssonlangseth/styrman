@@ -114,6 +114,9 @@ struct BriefView: View {
     @Environment(Machines.self) private var machines
     let session: String
     let open: (String) -> Void
+    // Watch acquisition creates missing timelines. Publishing the target makes
+    // those timelines visible to the body without observing the registry.
+    @State private var watchedMembers: (connection: DaemonConnection, ids: Set<String>)?
 
     private var connection: DaemonConnection {
         machines.connection(for: session)
@@ -137,11 +140,35 @@ struct BriefView: View {
 
     private var openDecisions: [(member: SessionSummary, permission: PermissionItem)] {
         members.flatMap { member in
-            connection.timeline(for: member.id).openPermissions.map { (member, $0) }
+            (memberTimeline(member.id)?.openPermissions ?? []).map { (member, $0) }
         }
     }
 
+    private func memberTimeline(_ id: String) -> SessionTimeline? {
+        guard let watchedMembers, watchedMembers.connection === connection,
+              watchedMembers.ids.contains(id) else { return nil }
+        return watchedMembers.connection.existingTimeline(for: id)
+    }
+
+    private func syncMemberWatches(connection: DaemonConnection, ids: Set<String>) {
+        let previous = watchedMembers
+        let previousIDs = previous?.ids ?? []
+        let sameConnection = previous?.connection === connection
+        if sameConnection, previousIDs == ids { return }
+        if let previous {
+            let removed = sameConnection ? previousIDs.subtracting(ids) : previousIDs
+            for id in removed {
+                previous.connection.unwatch(id)
+            }
+        }
+        let added = sameConnection ? ids.subtracting(previousIDs) : ids
+        for id in added { connection.watch(id) }
+        watchedMembers = (connection, ids)
+    }
+
     var body: some View {
+        let connection = connection
+        let memberIDs = Set(members.map(\.id))
         GeometryReader { proxy in
             if BriefModel.usesColumns(memberCount: members.count, availableWidth: proxy.size.width) {
                 wideBody
@@ -151,6 +178,16 @@ struct BriefView: View {
         }
         .background(Theme.canvas)
         .navigationTitle(BriefModel.title(lead: leadSession))
+        .onAppear { syncMemberWatches(connection: connection, ids: memberIDs) }
+        .onChange(of: memberIDs) { _, ids in syncMemberWatches(connection: connection, ids: ids) }
+        .onChange(of: ObjectIdentifier(connection)) { _, _ in
+            syncMemberWatches(connection: connection, ids: memberIDs)
+        }
+        .onDisappear {
+            guard let watchedMembers else { return }
+            for id in watchedMembers.ids { watchedMembers.connection.unwatch(id) }
+            self.watchedMembers = nil
+        }
     }
 
     private var stackedBody: some View {
@@ -201,6 +238,7 @@ struct BriefView: View {
                         ScrollView {
                             BriefMemberRow(
                                 member: member,
+                                timeline: memberTimeline(member.id),
                                 brief: brief,
                                 isHelper: member.id != session,
                                 open: { open(member.id) }
@@ -269,6 +307,7 @@ struct BriefView: View {
             ForEach(members) { member in
                 BriefMemberRow(
                     member: member,
+                    timeline: memberTimeline(member.id),
                     brief: brief,
                     isHelper: member.id != session,
                     open: { open(member.id) }
@@ -504,32 +543,20 @@ private struct BriefGoalCard: View {
 private struct BriefMemberRow: View {
     @Environment(DaemonConnection.self) private var connection
     let member: SessionSummary
+    let timeline: SessionTimeline?
     let brief: Brief?
     let isHelper: Bool
     let open: () -> Void
 
     @State private var reply = ""
     @State private var expanded = false
-    @State private var sent = false
+    @State private var replyID: UUID?
     @State private var pickedStepsFor: String? = nil
 
-    private var timeline: SessionTimeline {
-        connection.timeline(for: member.id)
-    }
-
-    private var latestAnswer: String? {
-        for item in timeline.items.reversed() {
-            if case .assistant(_, let text, _) = item {
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return text
-                }
-            }
-        }
-        return nil
-    }
-
-    private var revState: BriefRevState {
-        BriefModel.revState(brief: brief, member: member, hasAnswer: latestAnswer != nil)
+    private var replyStatus: BriefReplyStatus? {
+        guard let replyID else { return nil }
+        let pending = timeline?.pending.first { $0.id == replyID }
+        return BriefReplyStatus(pending: pending)
     }
 
     private var canSend: Bool {
@@ -540,15 +567,22 @@ private struct BriefMemberRow: View {
     private func send() {
         let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard member.acceptsPrompts, !trimmed.isEmpty else { return }
-        if connection.sendPrompt(session: member.id, text: trimmed) {
+        if sendReply(trimmed) {
             reply = ""
-            withAnimation(.snappy(duration: 0.2)) { sent = true }
         }
+    }
+
+    @discardableResult
+    private func sendReply(_ text: String) -> Bool {
+        guard let id = connection.sendTrackedPrompt(session: member.id, text: text) else { return false }
+        withAnimation(.snappy(duration: 0.2)) { replyID = id }
+        return true
     }
 
     var body: some View {
         let tint = Theme.color(for: member.agent)
-        let state = revState
+        let latestAnswer = timeline?.latestNonemptyReply
+        let state = BriefModel.revState(brief: brief, member: member, hasAnswer: latestAnswer != nil)
 
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             header(tint: tint, state: state)
@@ -557,7 +591,7 @@ private struct BriefMemberRow: View {
                 staleBanner(note: note, isStale: state.isStale)
             }
 
-            answerBody
+            answerBody(latestAnswer)
 
             if member.acceptsPrompts {
                 replyBar
@@ -567,7 +601,7 @@ private struct BriefMemberRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .styrmanCard(accentBar: state.isStale ? Theme.attention : (member.status == .error ? Theme.error : nil))
         .onChange(of: member.updatedMs) { _, _ in
-            if sent { sent = false }
+            if replyStatus == .sent { replyID = nil }
         }
     }
 
@@ -664,8 +698,8 @@ private struct BriefMemberRow: View {
     }
 
     @ViewBuilder
-    private var answerBody: some View {
-        if let text = latestAnswer {
+    private func answerBody(_ answer: String?) -> some View {
+        if let text = answer {
             let parsed = NextSteps.split(text)
             let bodyText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : text
             let needsMore = bodyText.count > 320 || bodyText.components(separatedBy: .newlines).count > 7
@@ -673,7 +707,7 @@ private struct BriefMemberRow: View {
                 && member.acceptsPrompts
                 && member.status != .working
                 && pickedStepsFor != text
-                && !sent
+                && replyID == nil
             VStack(alignment: .leading, spacing: 8) {
                 ReplyText(raw: bodyText, selectable: true)
                     .lineLimit(expanded ? nil : 8)
@@ -689,10 +723,9 @@ private struct BriefMemberRow: View {
                 }
                 if showSteps {
                     NextStepsBar(steps: parsed.steps, agent: member.agent) { step in
-                        if connection.sendPrompt(session: member.id, text: step) {
+                        if sendReply(step) {
                             withAnimation(.snappy(duration: 0.2)) {
                                 pickedStepsFor = text
-                                sent = true
                             }
                         }
                     }
@@ -711,14 +744,12 @@ private struct BriefMemberRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 QuickPromptButton(disabled: !member.acceptsPrompts) { prompt in
-                    if connection.sendPrompt(session: member.id, text: prompt) {
-                        withAnimation(.snappy(duration: 0.2)) { sent = true }
-                    }
+                    sendReply(prompt)
                 }
-                if sent {
-                    Label("Sent", systemImage: "checkmark.circle.fill")
+                if let replyStatus {
+                    Label(replyStatus.rawValue, systemImage: replyStatus.icon)
                         .font(.footnote.weight(.medium))
-                        .foregroundStyle(Theme.live)
+                        .foregroundStyle(replyStatus == .sent ? Theme.live : Theme.attention)
                         .transition(.opacity)
                 }
             }
@@ -729,7 +760,7 @@ private struct BriefMemberRow: View {
                     .padding(.vertical, 9)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
                     .onChange(of: reply) { _, new in
-                        if !new.isEmpty, sent { sent = false }
+                        if !new.isEmpty, replyID != nil { replyID = nil }
                     }
                 Button(action: send) {
                     Image(systemName: "arrow.up")
@@ -742,6 +773,28 @@ private struct BriefMemberRow: View {
                 .disabled(!canSend)
                 .accessibilityLabel("Send reply")
             }
+        }
+    }
+}
+
+enum BriefReplyStatus: String {
+    case queued = "Queued"
+    case sent = "Sent"
+    case unconfirmed = "Send unconfirmed"
+    case failed = "Send failed"
+
+    init(pending: SessionTimeline.PendingPrompt?) {
+        if pending?.failed != nil { self = .failed }
+        else if pending?.outbox == true { self = .queued }
+        else if pending?.unconfirmed == true { self = .unconfirmed }
+        else { self = .sent }
+    }
+
+    var icon: String {
+        switch self {
+        case .queued: "clock"
+        case .sent: "checkmark.circle.fill"
+        case .unconfirmed, .failed: "exclamationmark.circle"
         }
     }
 }

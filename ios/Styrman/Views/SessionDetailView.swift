@@ -351,8 +351,6 @@ struct SessionDetailView: View {
             if let prev = watchedTarget {
                 prev.connection.unwatch(prev.id)
                 watchedTarget = nil
-            } else {
-                connection.unwatch(sessionId)
             }
             speaker.stop()
         }
@@ -4812,10 +4810,22 @@ struct ExchangeThread: View {
     let repo: String
     let sessionId: String
     let exchanges: [PeerExchange]
+    private let roundStarts: [String: (number: Int, round: [PeerExchange])]
     /// How many of the latest exchanges show: a long thread (hundreds) all at once,
     /// each reply selectable text, used enough memory for iOS to close the app.
     @State private var shown = Self.page
+    @State private var watchedHelper: (connection: DaemonConnection, id: String)?
     static let page = 20
+
+    init(asker: AgentKind, agent: AgentKind, repo: String, sessionId: String, exchanges: [PeerExchange]) {
+        self.asker = asker
+        self.agent = agent
+        self.repo = repo
+        self.sessionId = sessionId
+        self.exchanges = exchanges
+        roundStarts = Dictionary(uniqueKeysWithValues: PeerExchange.rounds(exchanges).enumerated()
+            .compactMap { i, round in round.first.map { ($0.id, (number: i + 1, round: round)) } })
+    }
 
     /// The helper's session: the one started for this session, else any of that
     /// agent in that repo.
@@ -4823,11 +4833,34 @@ struct ExchangeThread: View {
         PeerNote.helper(agent, repo: repo, asker: sessionId, in: connection.sessions)
     }
 
+    private func syncHelperWatch(_ id: String?, connection: DaemonConnection) {
+        if let watchedHelper, watchedHelper.id == id, watchedHelper.connection === connection { return }
+        releaseHelperWatch()
+        if let id {
+            connection.watch(id)
+            watchedHelper = (connection, id)
+        }
+    }
+
+    private func releaseHelperWatch() {
+        guard let watchedHelper else { return }
+        watchedHelper.connection.unwatch(watchedHelper.id)
+        self.watchedHelper = nil
+    }
+
     var body: some View {
         let c = Theme.color(for: agent)
         let mine = Theme.color(for: asker)
         let helper = helper
-        let helperItems = helper.map { connection.timeline(for: $0.id).items } ?? []
+        let visible = exchanges.suffix(shown)
+        let clipped = Set(visible.filter(\.cutShort).map(\.answer))
+        let helperID = clipped.isEmpty ? nil : helper?.id
+        let fullAnswers: [String: String] = if let helperID, let watchedHelper,
+            watchedHelper.id == helperID, watchedHelper.connection === connection {
+            connection.existingTimeline(for: helperID)?.fullExchangeAnswers(for: clipped) ?? [:]
+        } else {
+            [:]
+        }
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
@@ -4837,11 +4870,9 @@ struct ExchangeThread: View {
                                 .font(.footnote.weight(.semibold))
                                 .buttonStyle(.bordered).buttonBorderShape(.capsule)
                         }
-                        let starts = Dictionary(uniqueKeysWithValues: PeerExchange.rounds(exchanges).enumerated()
-                            .compactMap { i, r in r.first.map { ($0.id, (number: i + 1, round: r)) } })
-                        ForEach(exchanges.suffix(shown)) { x in
+                        ForEach(visible) { x in
                           VStack(spacing: 14) {
-                            if let start = starts[x.id], x.at != .distantPast {
+                            if let start = roundStarts[x.id], x.at != .distantPast {
                                 RoundHeader(number: start.number, round: start.round)
                             }
                             HStack(alignment: .bottom, spacing: 8) {
@@ -4854,7 +4885,7 @@ struct ExchangeThread: View {
                             HStack(alignment: .bottom, spacing: 8) {
                                 AgentAvatar(agent: agent, size: 26)
                                 VStack(alignment: .leading, spacing: 6) {
-                                    let full = PeerExchange.full(x.answer, in: helperItems)
+                                    let full = x.cutShort ? fullAnswers[x.answer] : nil
                                     ReplyText(raw: full ?? x.answer, selectable: true)
                                     if x.cutShort, full == nil {
                                         Text(helper == nil
@@ -4900,9 +4931,10 @@ struct ExchangeThread: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        // For replies cut short: the helper's conversation has them whole.
-        .onAppear { if let h = helper, exchanges.contains(where: \.cutShort) { connection.watch(h.id) } }
-        .onDisappear { if let h = helper, exchanges.contains(where: \.cutShort) { connection.unwatch(h.id) } }
+        .onAppear { syncHelperWatch(helperID, connection: connection) }
+        .onChange(of: helperID) { _, id in syncHelperWatch(id, connection: connection) }
+        .onChange(of: ObjectIdentifier(connection)) { _, _ in syncHelperWatch(helperID, connection: connection) }
+        .onDisappear { releaseHelperWatch() }
     }
 }
 

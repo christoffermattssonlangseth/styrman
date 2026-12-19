@@ -588,6 +588,34 @@ struct DaemonReconnectTests {
         #expect(test.defaults.data(forKey: "outbox-\(test.credentials.deviceId)") == nil)
     }
 
+    @Test func onlinePromptSubscribesToAnUnwatchedSessionAndFlushesItsOutbox() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.connect()
+        try await wait { test.sockets.count == 1 }
+        let socket = test.sockets[0]
+        socket.hello(historyWindows: true)
+        socket.sessions(a: 0, b: 0)
+        try await wait { connection.state == .connected && connection.sessionsLoaded }
+        #expect(connection.existingTimeline(for: "a") == nil)
+
+        let id = try #require(connection.sendTrackedPrompt(session: "a", text: "Reply from Brief"))
+        let timeline = try #require(connection.existingTimeline(for: "a"))
+        #expect(timeline.pending.first?.id == id && timeline.pending.first?.outbox == true)
+        #expect(socket.commands(of: "send_prompt").isEmpty)
+
+        try await wait { socket.messages(of: "subscribe").count == 1 }
+        let subscription = try #require(socket.messages(of: "subscribe").first)
+        #expect(subscription["session"] as? String == "a")
+        #expect(subscription["background"] == nil)
+        socket.subscribed("a", at: 0)
+        socket.subscribed("a", at: 0)
+        try await wait { timeline.isLive }
+        #expect(timeline.pending.first?.outbox == false)
+        #expect(socket.commands(of: "send_prompt").compactMap { $0["id"] as? String } == [id.uuidString])
+    }
+
     @Test func newestWindowIsLiveBeforeFetchingEarlierAndReopenUsesTheCachedHead() async throws {
         let test = try TestConnection(cacheLimit: 256 * 1024)
         defer { test.cleanUp() }
@@ -595,6 +623,8 @@ struct DaemonReconnectTests {
         let key = SessionEventCache.Key(machine: test.credentials.deviceId, session: "a")
         connection.preload(["b", "a"])
         connection.watch("a")
+        connection.watch("a")
+        connection.unwatch("a") // One of two views closed; keep the other one's foreground watch.
         connection.connect()
         try await wait { test.sockets.count == 1 }
         let socket = test.sockets[0]

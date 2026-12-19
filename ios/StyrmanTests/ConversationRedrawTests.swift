@@ -84,6 +84,43 @@ import UIKit
         #expect(t.latestReply?.text == "Done.")
     }
 
+    @Test func exchangeAnswersFollowThrottledReplyChanges() async throws {
+        let t = try timeline(tools: SessionTimeline.throttledAbove + 10)
+        let head = "Checking the retry limit"
+        let clipped: Set<String> = [head + "…"]
+        let seq = t.lastSeq + 1
+        let initial = try fires({ _ = t.fullExchangeAnswers(for: clipped) }, when: {
+            t.apply([try event(seq, #"{"type":"assistant_message","message":"m","text":"\#(head)","mode":"delta"}"#)])
+        })
+        for _ in 0..<20 where !initial.fired { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(initial.fired)
+        #expect(t.fullExchangeAnswers(for: clipped).isEmpty)
+
+        let complete = fires({ _ = t.fullExchangeAnswers(for: []) }, when: {})
+        let changed = try fires({ _ = t.fullExchangeAnswers(for: clipped) }, when: {
+            t.apply([try toolCall(seq + 1)])
+        })
+        #expect(!changed.fired)
+        t.apply([try event(seq + 2, #"{"type":"assistant_message","message":"m","text":" is complete.","mode":"delta"}"#)])
+        #expect(!changed.fired, "a large helper's reply update must use the throttled refresh")
+        #expect(t.fullExchangeAnswers(for: clipped).isEmpty)
+        for _ in 0..<20 where !changed.fired { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(changed.fired)
+        #expect(!complete.fired)
+        #expect(t.fullExchangeAnswers(for: clipped) == [head + "…": head + " is complete."])
+
+        let history = fires({ _ = t.hasContent }, when: {})
+        let toolsOnly = try fires({ _ = t.fullExchangeAnswers(for: clipped) }, when: {
+            t.apply([try toolCall(seq + 3)])
+        })
+        for _ in 0..<20 where !history.fired { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(history.fired)
+        #expect(!toolsOnly.fired)
+
+        t.resetHistory()
+        #expect(t.fullExchangeAnswers(for: clipped).isEmpty)
+    }
+
     @Test func growingReplyDoesNotInvalidateItsIdentity() throws {
         let t = try timeline(tools: 3)
         let arrived = try fires({ _ = t.latestReplyID }, when: {

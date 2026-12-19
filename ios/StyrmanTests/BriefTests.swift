@@ -110,4 +110,21 @@ import Testing
         #expect(BriefModel.usesColumns(memberCount: 2, availableWidth: 700))
         #expect(BriefModel.usesColumns(memberCount: 3, availableWidth: 1200))
     }
+
+    @Test @MainActor func replyStatusFollowsTheTrackedPrompt() {
+        let timeline = SessionTimeline(sessionId: "lead")
+        timeline.addPending("An earlier reply", outbox: true)
+        let id = timeline.addPending("Current reply", outbox: true)
+        func status() -> BriefReplyStatus {
+            BriefReplyStatus(pending: timeline.pending.first { $0.id == id })
+        }
+
+        #expect(status() == .queued)
+        _ = timeline.prepareRetry(id)
+        #expect(status() == .sent)
+        timeline.markUnconfirmed(id)
+        #expect(status() == .unconfirmed)
+        #expect(timeline.markFailed(id: id.uuidString, "session ended"))
+        #expect(status() == .failed)
+    }
 }

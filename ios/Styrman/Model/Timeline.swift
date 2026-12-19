@@ -660,6 +660,32 @@ final class SessionTimeline {
         return nil
     }
 
+    var latestNonemptyReply: String? {
+        _ = repliesRevision
+        for case let .assistant(_, text, _) in storedItems.reversed()
+        where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        return nil
+    }
+
+    /// Only recorded answer changes invalidate the exchange sheet. Publish
+    /// them on the same cadence as the history, without building conversation rows.
+    private var answerRefresh = 0
+    @ObservationIgnored private var answersRefreshedAt = Date.distantPast
+    @ObservationIgnored private var cachedFullAnswers: (revision: Int, answers: Set<String>, full: [String: String])?
+
+    func fullExchangeAnswers(for clipped: Set<String>) -> [String: String] {
+        guard !clipped.isEmpty else { return [:] }
+        let revision = answerRefresh
+        if let cachedFullAnswers, cachedFullAnswers.revision == revision, cachedFullAnswers.answers == clipped {
+            return cachedFullAnswers.full
+        }
+        let full = PeerExchange.fullAnswers(for: clipped, in: storedItems)
+        cachedFullAnswers = (revision, clipped, full)
+        return full
+    }
+
     /// Tool calls that just arrived live, shown a moment later: the text the agent
     /// wrote before a tool often arrives just after it (Claude writes it to its
     /// transcript late), and would otherwise land above a card already on screen,
@@ -786,18 +812,27 @@ final class SessionTimeline {
     /// `historyThrottle` has passed since the last rebuild.
     private func historyChanged() {
         guard storedItems.count > Self.throttledAbove else {
-            historyRefresh &+= 1
+            publishHistoryRefresh()
             return
         }
         guard !historyRefreshPending else { return }
         historyRefreshPending = true
-        let wait = Self.historyThrottle - Date().timeIntervalSince(historyBuiltAt)
+        let wait = Self.historyThrottle - Date().timeIntervalSince(max(historyBuiltAt, answersRefreshedAt))
         Task { @MainActor [weak self] in
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
             guard let self else { return }
             self.historyRefreshPending = false
-            self.historyRefresh &+= 1
+            self.publishHistoryRefresh()
         }
+    }
+
+    private func publishHistoryRefresh() {
+        if answerRefresh != repliesRevision {
+            // An exchange can follow this history even when no conversation builds its rows.
+            if cachedFullAnswers != nil { answersRefreshedAt = .now }
+            answerRefresh = repliesRevision
+        }
+        historyRefresh &+= 1
     }
 
     /// Back-to-back dividers ("Session started", "Shared with this phone") read as one line.
@@ -932,6 +967,7 @@ final class SessionTimeline {
         // A user-requested prepend needs its new rows at the next layout for
         // ScrollViewReader to place the anchor. Live appends still use the throttle.
         historyBuiltAt = .distantPast
+        answersRefreshedAt = .distantPast
         replaceItems(rebuilt.storedItems, refreshHistory: true)
         loadingEarlier = false
         historyBefore = rebuilt.historyBefore
@@ -966,6 +1002,7 @@ final class SessionTimeline {
         rowAliases.removeAll()
         projectedThrough = 0
         replyPlacements.removeAll()
+        repliesRevision &+= 1
         replaceItems([], refreshHistory: true)
         lastSeq = 0
         historyBefore = nil
@@ -987,7 +1024,6 @@ final class SessionTimeline {
         recentReplies.removeAll()
         lastPreview = nil
         permissionsRevision &+= 1
-        repliesRevision &+= 1
         latestReplyID = nil
     }
 
@@ -1055,6 +1091,7 @@ final class SessionTimeline {
             }
         }
 
+        if repliesChanged { repliesRevision &+= 1 }
         let slotChanged = previousPreviewID != liveReply?.id || previousReasoningSlot != reasoningSlotID
         if itemsChanged {
             // A held step doesn't change the recorded rows yet. In a long
@@ -1066,7 +1103,6 @@ final class SessionTimeline {
         }
         if permissionsChanged { permissionsRevision &+= 1 }
         if repliesChanged {
-            repliesRevision &+= 1
             let id = latestReply?.id
             if latestReplyID != id { latestReplyID = id }
         }

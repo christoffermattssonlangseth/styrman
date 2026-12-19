@@ -1189,15 +1189,20 @@ struct ExchangeTests {
 
     /// An old reply, cut at 400 characters, is found whole in the helper's conversation.
     @Test func aReplyCutShortIsFoundWhole() {
-        let whole = "The parser drops the last row when the file has no trailing newline. Fix in read_rows."
-        let cut = String(whole.prefix(40)) + "…"
+        let head = "The parser drops the last row when the file"
+        let whole = head + " has no trailing newline. Fix in read_rows."
+        let cut = head + "…"
+        let other = "The unit test needs a second fixture to exercise a trailing newline."
+        let otherCut = String(other.prefix(40)) + "…"
+        let missing = "Nothing like it in there, not at all, no…"
         let helper: [TimelineItem] = [
-            .assistant(id: "a", text: "Something else entirely, said earlier on.", at: .now),
-            .assistant(id: "b", text: whole, at: .now),
+            .assistant(id: "a", text: head + " is empty.", at: .now),
+            .assistant(id: "b", text: "  " + whole + "\n", at: .now),
+            .assistant(id: "c", text: other, at: .now),
+            .assistant(id: "d", text: head, at: .now),
         ]
-        #expect(PeerExchange.full(cut, in: helper) == whole)
-        #expect(PeerExchange.full(whole, in: helper) == nil, "not cut short")
-        #expect(PeerExchange.full("Nothing like it in there, not at all, no…", in: helper) == nil)
+        #expect(PeerExchange.fullAnswers(for: [cut, otherCut, missing, whole, "short…"], in: helper)
+                == [cut: whole, otherCut: other])
     }
 
     @Test func aLongAnswerFolds() {

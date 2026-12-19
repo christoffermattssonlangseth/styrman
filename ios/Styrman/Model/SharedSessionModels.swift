@@ -148,15 +148,23 @@ struct PeerExchange: Identifiable, Equatable {
 
     var folds: Bool { answer.count > 180 || answer.split(whereSeparator: \.isNewline).count > 4 }
 
-    static func full(_ answer: String, in items: [TimelineItem]) -> String? {
-        guard answer.hasSuffix("…") else { return nil }
-        let head = String(answer.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard head.count >= 20 else { return nil }
+    static func fullAnswers(for answers: Set<String>, in items: [TimelineItem]) -> [String: String] {
+        var unresolved: [String: String] = [:]
+        for answer in answers where answer.hasSuffix("…") {
+            let head = String(answer.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if head.count >= 20 { unresolved[answer] = head }
+        }
+        guard !unresolved.isEmpty else { return [:] }
+        var found: [String: String] = [:]
         for case let .assistant(_, text, _) in items.reversed() {
             let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.count > head.count, t.hasPrefix(head) { return t }
+            for (answer, head) in unresolved where t.hasPrefix(head) && t.count > head.count {
+                found[answer] = t
+                unresolved.removeValue(forKey: answer)
+            }
+            if unresolved.isEmpty { break }
         }
-        return nil
+        return found
     }
 }
 

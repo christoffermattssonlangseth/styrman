@@ -358,7 +358,8 @@ final class DaemonConnection {
     }
     @ObservationIgnored private var incomingWindows: [String: IncomingWindow] = [:]
     @ObservationIgnored private var cachedWindows: Set<String> = []
-    @ObservationIgnored private var watched: Set<String> = []
+    /// Open views can watch the same conversation independently.
+    @ObservationIgnored private var watched: [String: Int] = [:]
     /// Recently opened sessions kept subscribed (most recent first) so switching
     /// back doesn't wait on a round trip or flip `isLive`.
     @ObservationIgnored private var recent: [String] = []
@@ -590,7 +591,7 @@ final class DaemonConnection {
         adminRequests = []
         replaceSessions([])
         timelines = [:]
-        watched = []
+        watched = [:]
         preloaded = []
         recent = []
         usage = nil
@@ -630,7 +631,7 @@ final class DaemonConnection {
         refusedRecalls.removeAll()
         replaceSessions([])
         timelines = [:]
-        watched = []
+        watched = [:]
         preloaded = []
         recent = []
         usage = nil
@@ -1063,7 +1064,7 @@ final class DaemonConnection {
         replaceSessions(rows.sorted { $0.updatedMs > $1.updatedMs })
         sessionsLoaded = true
         let ids = Set(list.map(\.id))
-        watched.formIntersection(ids)
+        watched = watched.filter { ids.contains($0.key) }
         preloaded.formIntersection(ids)
         recent.removeAll { !ids.contains($0) }
         let first = resubscribe
@@ -1077,7 +1078,7 @@ final class DaemonConnection {
                     resetHistory(summary.id, timeline: tl)
                 }
             }
-            let live = watched.union(preloaded).union(recent)
+            let live = preloaded.union(watched.keys).union(recent)
             // Messages still to go for a session that isn't open: subscribing
             // sends them (see `.subscribed`). One no longer shared can't take them.
             for (id, tl) in timelines where tl.hasResendable && !live.contains(id) {
@@ -1165,7 +1166,7 @@ final class DaemonConnection {
         case .sessionRemoved(let id):
             invalidateCatchUp(removing: id)
             if session(id)?.ownBranch != nil { getSessionBranches() }
-            watched.remove(id)
+            watched.removeValue(forKey: id)
             preloaded.remove(id)
             recent.removeAll { $0 == id }
             subscriptions.removeValue(forKey: id)
@@ -1927,14 +1928,15 @@ final class DaemonConnection {
     }
 
     func watch(_ id: String) {
+        watched[id, default: 0] += 1
         touchRecent(id)
         let alreadyLive = timeline(for: id).isLive
-        watched.insert(id)
         if state == .connected, !alreadyLive { subscribe(id) }
     }
 
     func unwatch(_ id: String) {
-        watched.remove(id)
+        guard let count = watched[id] else { return }
+        watched[id] = count > 1 ? count - 1 : nil
         // Keep recently opened sessions subscribed (up to `recentLimit`), so
         // switching away and back is instant even for Done sessions.
         touchRecent(id)
@@ -1947,7 +1949,7 @@ final class DaemonConnection {
         recent.insert(id, at: 0)
         while recent.count > Self.recentLimit {
             let evicted = recent.removeLast()
-            if !watched.contains(evicted) && !preloaded.contains(evicted) {
+            if watched[evicted] == nil && !preloaded.contains(evicted) {
                 unsubscribe(evicted)
             }
         }
@@ -1960,7 +1962,7 @@ final class DaemonConnection {
     /// Keep the conversations of `ids` loaded and live; drop the ones no longer in it.
     func preload(_ ids: [String]) {
         let want = Set(ids)
-        let kept = watched.union(recent)
+        let kept = Set(watched.keys).union(recent)
         for id in preloaded.subtracting(want) where !kept.contains(id) {
             unsubscribe(id)
         }
@@ -1977,7 +1979,7 @@ final class DaemonConnection {
     }
 
     private func wantsSubscription(_ id: String) -> Bool {
-        watched.contains(id) || preloaded.contains(id) || recent.contains(id) || timelines[id]?.hasResendable == true
+        watched[id] != nil || preloaded.contains(id) || recent.contains(id) || timelines[id]?.hasResendable == true
     }
 
     private func unsubscribe(_ id: String) {
@@ -1990,6 +1992,7 @@ final class DaemonConnection {
     }
 
     private func subscribeWanted() {
+        let watched = Set(self.watched.keys)
         let wanted = watched.union(recent).union(preloaded)
             .union(timelines.keys.filter { timelines[$0]?.hasResendable == true })
         for id in watched { subscribe(id) }
@@ -2002,7 +2005,7 @@ final class DaemonConnection {
     private func subscribe(_ id: String) {
         guard state == .connected, sessionsLoaded, let socket = task, let summary = session(id),
               wantsSubscription(id), subscriptions[id] == nil else { return }
-        let background = historyWindowsSupported && !watched.contains(id)
+        let background = historyWindowsSupported && watched[id] == nil
             && summary.status != .needsApproval && timelines[id]?.hasResendable != true
         if background, let active = backgroundSubscription, active != id { return }
         let tl = timeline(for: id)
@@ -2039,10 +2042,10 @@ final class DaemonConnection {
             return
         }
         timeline.isLive = true
-        if !watched.contains(id) {
+        if watched[id] == nil {
             Task(priority: .utility) { @MainActor [weak self, weak timeline] in
                 await Task.yield()
-                guard let self, let timeline, !self.watched.contains(id) else { return }
+                guard let self, let timeline, self.watched[id] == nil else { return }
                 let status = self.session(id)?.status
                 let textFirst = self.historyWindowsSupported
                     && ((UserDefaults.standard.object(forKey: TextFirst.key) as? Bool) ?? TextFirst.defaultOn)
@@ -2795,18 +2798,24 @@ final class DaemonConnection {
     /// Send a message to a session. While the Mac isn't connected it waits on the
     /// phone and goes once it is.
     func sendPrompt(session: String, text: String) -> Bool {
+        sendTrackedPrompt(session: session, text: text) != nil
+    }
+
+    /// Return the local prompt ID so the sender can follow its outbox state.
+    func sendTrackedPrompt(session: String, text: String) -> UUID? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
+        guard !text.isEmpty else { return nil }
         let tl = timeline(for: session)
         guard state == .connected, tl.isLive else {
-            tl.addPending(text, outbox: true)
+            let id = tl.addPending(text, outbox: true)
             saveOutbox()
-            return true
+            if state == .connected { subscribe(session) }
+            return id
         }
         let id = tl.addPending(text)
         saveOutbox()
         if let p = tl.pending.first(where: { $0.id == id }) { transmit(session: session, tl, p) }
-        return true
+        return id
     }
 
     func recallPrompt(session: String, _ id: UUID, editorID: UUID) {
