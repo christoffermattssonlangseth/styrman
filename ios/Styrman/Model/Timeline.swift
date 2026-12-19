@@ -295,14 +295,20 @@ final class SessionTimeline {
         words(text.hasPrefix("…") ? String(text.dropFirst()) : text)
     }
 
-    /// A preview may end in an unfinished word. Match all of its normalized
-    /// text, starting at a word boundary, so sharing an opening is insufficient.
+    /// A preview may end in an unfinished word. Match its full normalized text
+    /// at a word boundary. When the start has scrolled off, the sample can also
+    /// start inside the reply and still end mid-word.
     private nonisolated static func covers(_ preview: String, in reply: String) -> Bool {
         let body = previewWords(preview)
         guard !body.isEmpty else { return false }
-        let reply = words(reply)
-        return (body.contains(" ") && reply.hasPrefix(body))
-            || (" " + reply + " ").contains(" " + body + " ")
+        // The text being compared can itself be the previous terminal sample.
+        let reply = " " + previewWords(reply)
+        let sample = " " + body
+        if body.contains(" ") {
+            if preview.hasPrefix("…") { return reply.contains(sample) }
+            if reply.hasPrefix(sample) { return true }
+        }
+        return (reply + " ").contains(sample + " ")
     }
 
     /// Compare the words, since the terminal and transcript mark up replies differently.

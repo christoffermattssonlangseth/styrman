@@ -73,6 +73,109 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.preview == nil, "no echo of what's already there")
     }
 
+    // The incident export contains the event IDs and a reply excerpt, but no
+    // user text or terminal frames. Use one shared excerpt for both text fields.
+    private static let duplicateReplyTurn: [Event] = {
+        let session = "78884703-7858-4d84-81f3-39fbf6974661"
+        let turn = "57fb7591-67e5-492e-bed3-0d1463cf78cc"
+        let reply = """
+        Probably, yes. Two changes we made a few days ago could each show the same text twice:
+        - **Text between steps:** we started keeping the short messages an agent writes between tool steps, so that nothing it wrote gets dropped. If the same text also comes in as the final reply, it can show up twice.
+        - **Live text in place:** we made the live text turn into the finished message in the same spot. If the finished message arrives under a different ID than the live text, both can stay on screen.
+
+        We fixed one such case on 16 December (the last remark repeated under the reply),
+        """
+        return [
+            Event(session: session, seq: 4509, atMs: 1_000, source: "hook", kind: .turnStarted),
+            Event(session: session, seq: 4510, atMs: 1_010, source: "hook",
+                  kind: .userMessage(text: "Could those changes explain the duplicate?", fromPhone: false)),
+            Event(session: session, seq: 4511, atMs: 2_000, source: "hook",
+                  kind: .assistantMessage(id: "\(session):\(turn)", text: reply, delta: false)),
+            Event(session: session, seq: 4512, atMs: 2_010, source: "hook",
+                  kind: .turnEnded(reason: "end_turn", lastMessage: reply)),
+        ]
+    }()
+
+    @Test(arguments: [false, true])
+    func scrolledClaudePreviewBecomesTheFinalReply(reconnecting: Bool) throws {
+        let events = Self.duplicateReplyTurn
+        let t = SessionTimeline(sessionId: events[0].session)
+        t.isLive = true
+        t.apply(events.prefix(2))
+        // The beginning has scrolled off when the phone sees the stream.
+        t.showPreview("…we made the live text turn into")
+        let liveID = try #require(t.conversationHistory.liveReply?.id)
+        t.showPreview("…we made the live text turn into the finished mess")
+        #expect(t.conversationHistory.liveReply?.id == liveID)
+        #expect(t.preview?.hasSuffix("finished mess") == true)
+        let before = t.conversationHistory.rows.map(\.id)
+        #expect(before.last == liveID)
+        #expect(t.textRows(working: true).map(\.id) == before)
+
+        if reconnecting {
+            t.isLive = false
+            // Catch-up can overlap the events the phone already has.
+            t.apply(events)
+            t.isLive = true
+        } else {
+            t.apply([events[2]])
+            #expect(t.conversationHistory.rows.map(\.id) == before)
+            t.apply(events.suffix(1))
+        }
+
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.conversationHistory.rows.map(\.id) == before)
+        #expect(t.textRows(working: false).map(\.id) == before)
+        #expect(t.conversationHistory.recordedIDs[liveID] == "4511")
+        #expect(t.latestReply?.id == "4511")
+    }
+
+    @Test(arguments: [false, true])
+    func claudeHistoryWindowHasOneReply(reconnecting: Bool) {
+        let events = Self.duplicateReplyTurn
+        let t = SessionTimeline(sessionId: events[0].session)
+        if reconnecting {
+            t.acceptWindow(Array(events.prefix(3)), from: 4509, through: 4511)
+            #expect(t.conversationHistory.rows.map(\.id) == ["4510", "4511"])
+            t.apply(events)
+        } else {
+            t.acceptWindow(events, from: 4509, through: 4512)
+        }
+        t.isLive = true
+
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.conversationHistory.rows.map(\.id) == ["4510", "4511"])
+        #expect(t.textRows(working: false).map(\.id) == ["4510", "4511"])
+        #expect(t.lastSeq == 4512)
+    }
+
+    @Test func differentFinalReplyKeepsTheRemarkBetweenSteps() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply(try [
+            event(1, ms: 1_000, #"{"type":"user_message","text":"go","origin":{"from":"terminal"}}"#),
+            event(2, ms: 2_000, tool),
+            event(3, ms: 3_000, #"{"type":"assistant_message","message":"remark","text":"The logs show a retry.","mode":"final"}"#),
+            event(4, ms: 4_000, #"{"type":"tool_call","call":"c2","tool":{"name":"Bash","kind":"execute","title":"Run tests","input":{}},"status":"completed"}"#),
+        ])
+        t.showPreview("…the retries never exceeded the lim")
+        let liveID = try #require(t.conversationHistory.liveReply?.id)
+        let reply = "The tests passed and the retries never exceeded the limit."
+        t.apply(try [
+            event(5, ms: 5_000, #"{"type":"assistant_message","message":"answer","text":"\#(reply)","mode":"final"}"#),
+            event(6, ms: 6_000, #"{"type":"turn_ended","last_message":"\#(reply)"}"#),
+        ])
+
+        let rows = t.textRows(working: false)
+        #expect(rows.map(\.id) == ["1", "2", "3", "4", liveID])
+        #expect(t.conversationHistory.rows.map(\.id) == rows.map(\.id))
+        #expect(t.conversationHistory.liveReply == nil)
+        let replies = rows.compactMap { row -> String? in
+            if case .item(.assistant(_, let text, _)) = row { return text }
+            return nil
+        }
+        #expect(replies == ["The logs show a retry.", reply])
+    }
+
     @Test func aReplyCanTakeOverAfterTurnEndAndGrowUnderTheSameID() throws {
         let t = SessionTimeline(sessionId: "S")
         t.showPreview("Checking the logs")
