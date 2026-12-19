@@ -414,7 +414,7 @@ impl Daemon {
         };
         let request = RequestId::from(request);
         let g = self.lock();
-        if !self.broker.is_pending(&request)
+        if !self.broker.is_pending(session, &request)
             || !Self::pending_permission(&g, session, &request)?
                 .is_some_and(|(tool, options)| binary_approval(&tool, &options))
         {
@@ -465,7 +465,7 @@ impl Daemon {
         let Some((tool, options)) = Self::pending_permission(&g, session, request)? else {
             return Ok(Answer::AlreadyAnswered);
         };
-        if !self.broker.is_pending(request) {
+        if !self.broker.is_pending(session, request) {
             return Ok(Answer::AlreadyAnswered);
         }
         let owner = local_owner(&g)?;
@@ -575,7 +575,6 @@ mod tests {
         ];
         let wait = daemon.wait_for_permission(
             session.clone(),
-            native,
             request.clone(),
             options.clone(),
             Duration::from_secs(5),
@@ -636,7 +635,7 @@ mod tests {
                 .unwrap(),
             Answer::UseApp
         ));
-        assert!(daemon.broker.is_pending(&request));
+        assert!(daemon.broker.is_pending(&session, &request));
 
         daemon
             .lock()

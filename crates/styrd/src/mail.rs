@@ -879,7 +879,6 @@ impl Daemon {
         ];
         let wait = self.wait_for_permission(
             session.clone(),
-            native.clone(),
             request.clone(),
             options.clone(),
             APPROVAL_WAIT,

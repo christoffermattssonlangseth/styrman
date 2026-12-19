@@ -664,12 +664,6 @@ pub(crate) fn earns_suggestion(counts: DecisionCounts) -> bool {
 
 /// The agent's plain "allow once" option: never one that allows for good.
 pub(crate) fn allow_once(options: &[PermissionOption]) -> Option<PermissionOutcome> {
-    if options.is_empty() {
-        return Some(PermissionOutcome::Selected {
-            option: "allow_once".into(),
-            kind: OptionKind::AllowOnce,
-        });
-    }
     options
         .iter()
         .find(|o| o.kind == OptionKind::AllowOnce)
@@ -773,7 +767,7 @@ impl Daemon {
 
     /// In personal mode, a shared session's request one of the user's rules
     /// covers: answered "allow once", with the timeline's notice. Called with the
-    /// store locked, from `auto_decide_permission`.
+    /// store locked, after `auto_decide_permission` checks effective sharing.
     pub(crate) fn learned_decision(
         store: &Store,
         session: &SessionId,
@@ -781,7 +775,7 @@ impl Daemon {
         tool: &ToolInfo,
         options: &[PermissionOption],
     ) -> Result<Option<(PermissionOutcome, String, bool)>> {
-        if !enabled(store)? || !store.session(session)?.is_some_and(|s| s.shared) {
+        if !enabled(store)? {
             return Ok(None);
         }
         let folder = match cwd {
@@ -1588,12 +1582,6 @@ mod tests {
         );
         // Only "always": not answered.
         assert_eq!(allow_once(&options[..1]), None);
-        assert_eq!(
-            allow_once(&[]),
-            Some(PermissionOutcome::Selected {
-                option: "allow_once".into(),
-                kind: OptionKind::AllowOnce
-            })
-        );
+        assert_eq!(allow_once(&[]), None);
     }
 }

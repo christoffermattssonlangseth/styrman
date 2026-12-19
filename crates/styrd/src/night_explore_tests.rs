@@ -1563,12 +1563,12 @@ async fn an_explore_night_runs_its_attempts_and_writes_the_notebook() {
 #[tokio::test]
 async fn only_the_nights_own_sessions_get_unattended_answers() {
     let tmp = tempfile::tempdir().unwrap();
-    let r = repo(tmp.path());
+    let r = tmp.path().canonicalize().unwrap();
     let data = tmp.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let d = daemon(&data, Arc::new(|_, _, _, _, _| None));
     let mine = d
-        .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "night-one"), true)
+        .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "night-one"), false)
         .unwrap();
     let other = d
         .set_sharing(
@@ -1628,7 +1628,9 @@ async fn only_the_nights_own_sessions_get_unattended_answers() {
         },
     ];
     let ask = |s: &SessionId, cmd: &str| {
-        d.auto_decide_permission(s, None, &bash(cmd), &options)
+        let g = d.lock();
+        let shared = g.store.session(s).unwrap().unwrap().shared;
+        d.auto_decide_permission(&g.store, s, shared, None, &bash(cmd), &options)
             .unwrap()
     };
     let (outcome, text, warning) = ask(&mine, "git push").unwrap();

@@ -4407,7 +4407,8 @@ pub(crate) enum Need<'a> {
     Start,
     TaskEdit,
     Prompt,
-    Answer,
+    /// Send unrestricted input to an agent terminal or change its permission mode.
+    ControlTerminal,
     Approve,
     Permission(&'a RequestId),
     Commit,
@@ -4527,14 +4528,14 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::DecideCache { session, .. }
         | ClientMsg::Handoff { session, .. }
         | ClientMsg::RecallPrompt { session, .. }
-        | ClientMsg::TerminalInput { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
+        ClientMsg::TerminalInput { session, .. } => (Need::ControlTerminal, Some(session), ""),
         ClientMsg::Commit { session, .. } | ClientMsg::RevertTurn { session, .. } => {
             (Need::Commit, Some(session), "")
         }
         ClientMsg::Command { session, command } => match command {
             C::ResolvePermission { request, .. } => (Need::Permission(request), Some(session), ""),
-            C::PressKeys { .. } => (Need::Answer, Some(session), ""),
+            C::PressKeys { .. } | C::SetMode { .. } => (Need::ControlTerminal, Some(session), ""),
             _ => (Need::Prompt, Some(session), ""),
         },
     }

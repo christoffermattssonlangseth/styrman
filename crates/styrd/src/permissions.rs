@@ -13,29 +13,27 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use styr_core::event::{
-    EventKind, EventSource, OptionKind, PermissionOption, PermissionOutcome, Resolver,
-};
-use styr_core::ids::{DeviceId, NativeSessionRef, RequestId, SessionId};
-use styr_core::ipc::SessionUpdate;
+use styr_core::event::{OptionKind, PermissionOption, PermissionOutcome, Resolver};
+use styr_core::ids::{DeviceId, RequestId, SessionId};
 use tokio::sync::oneshot;
 
-#[derive(Debug)]
-pub struct Answer {
-    pub option: String,
-    pub kind: OptionKind,
-    pub device: DeviceId,
+struct Answer {
+    option: String,
+    kind: OptionKind,
+    device: DeviceId,
+    committed: oneshot::Sender<bool>,
 }
 
 struct Pending {
-    session: SessionId,
     options: Vec<PermissionOption>,
     tx: oneshot::Sender<Answer>,
 }
 
+type PendingRequests = HashMap<(SessionId, RequestId), Pending>;
+
 #[derive(Default)]
 pub struct Broker {
-    pending: Mutex<HashMap<RequestId, Pending>>,
+    pending: Mutex<PendingRequests>,
     stopping: AtomicBool,
 }
 
@@ -52,11 +50,10 @@ impl Broker {
         self.stopping.store(true, Ordering::Release);
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Pending>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PendingRequests> {
         self.pending.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Answer a pending request from the phone.
     pub fn resolve(
         &self,
         session: &SessionId,
@@ -64,6 +61,18 @@ impl Broker {
         option: &str,
         device: DeviceId,
     ) -> Result<(), ResolveError> {
+        self.resolve_with_receipt(session, request, option, device)
+            .map(drop)
+    }
+
+    /// Offer a phone answer and return a receipt for its durable resolution.
+    pub(crate) fn resolve_with_receipt(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+        device: DeviceId,
+    ) -> Result<oneshot::Receiver<bool>, ResolveError> {
         self.resolve_option(session, request, option, device, None)
     }
 
@@ -79,6 +88,7 @@ impl Broker {
             return Err(ResolveError::BadOption(option.id.clone()));
         }
         self.resolve_option(session, request, &option.id, device, Some(option.kind))
+            .map(drop)
     }
 
     fn resolve_option(
@@ -88,12 +98,10 @@ impl Broker {
         option: &str,
         device: DeviceId,
         expected_kind: Option<OptionKind>,
-    ) -> Result<(), ResolveError> {
+    ) -> Result<oneshot::Receiver<bool>, ResolveError> {
         let mut map = self.lock();
-        let p = map
-            .get(request)
-            .filter(|p| &p.session == session)
-            .ok_or(ResolveError::NotPending)?;
+        let key = (session.clone(), request.clone());
+        let p = map.get(&key).ok_or(ResolveError::NotPending)?;
         let kind = p
             .options
             .iter()
@@ -108,59 +116,56 @@ impl Broker {
             .filter(|o| expected_kind.is_none_or(|kind| o.kind == kind))
             .map(|o| o.kind)
             .ok_or_else(|| ResolveError::BadOption(option.to_owned()))?;
-        let p = map.remove(request).expect("present");
+        let p = map.remove(&key).expect("present");
+        let (committed, receipt) = oneshot::channel();
         p.tx.send(Answer {
             option: option.to_owned(),
             kind,
             device,
+            committed,
         })
-        .map_err(|_| ResolveError::NotPending)
+        .map_err(|_| ResolveError::NotPending)?;
+        Ok(receipt)
     }
 
-    pub fn is_pending(&self, request: &RequestId) -> bool {
-        self.lock().contains_key(request)
+    pub(crate) fn close(&self, session: &SessionId, request: &RequestId) {
+        self.lock().remove(&(session.clone(), request.clone()));
+    }
+
+    pub fn is_pending(&self, session: &SessionId, request: &RequestId) -> bool {
+        self.lock()
+            .contains_key(&(session.clone(), request.clone()))
     }
 
     /// Whether a hook is waiting for the phone's answer in `session`.
     pub fn has_pending(&self, session: &SessionId) -> bool {
-        self.lock().values().any(|p| &p.session == session)
+        self.lock().keys().any(|(s, _)| s == session)
     }
 }
 
-/// Records the resolution exactly once, including when the wait is cancelled.
+/// Completes the waiter even when the hook disconnects before getting an answer.
 struct Recorder {
     daemon: Arc<Daemon>,
-    native: NativeSessionRef,
+    session: SessionId,
     request: RequestId,
     done: bool,
 }
 
 impl Recorder {
-    fn record(&mut self, outcome: PermissionOutcome, by: Resolver) {
+    fn record(&mut self, outcome: PermissionOutcome, by: Resolver) -> bool {
         if std::mem::replace(&mut self.done, true) {
-            return;
+            return false;
         }
-        self.daemon.broker.lock().remove(&self.request);
-        // The adapter may already have closed it (e.g. PostToolUse arrived first).
-        let still_open = self
+        let result = self
             .daemon
-            .session_view(&self.native)
-            .map(|v| v.open_requests.contains(&self.request))
-            .unwrap_or(true);
-        if !still_open {
-            return;
-        }
-        let ev = EventKind::PermissionResolved {
-            request: self.request.clone(),
-            outcome,
-            by,
-        };
-        if let Err(e) = self.daemon.ingest(
-            &SessionUpdate::for_native(self.native.clone()),
-            EventSource::Daemon,
-            vec![ev],
-        ) {
-            tracing::warn!("recording permission resolution failed: {e:#}");
+            .persist_hook_resolution(&self.session, &self.request, outcome, by);
+        self.daemon.broker.close(&self.session, &self.request);
+        match result {
+            Ok(committed) => committed,
+            Err(error) => {
+                tracing::warn!(%error, "recording permission resolution failed");
+                false
+            }
         }
     }
 }
@@ -180,23 +185,17 @@ impl Daemon {
     pub fn wait_for_permission(
         self: &Arc<Self>,
         session: SessionId,
-        native: NativeSessionRef,
         request: RequestId,
         options: Vec<PermissionOption>,
         timeout: Duration,
     ) -> impl Future<Output = PermissionOutcome> + use<> {
         let (tx, rx) = oneshot::channel();
-        self.broker.lock().insert(
-            request.clone(),
-            Pending {
-                session,
-                options,
-                tx,
-            },
-        );
+        self.broker
+            .lock()
+            .insert((session.clone(), request.clone()), Pending { options, tx });
         let rec = Recorder {
             daemon: self.clone(),
-            native,
+            session,
             request,
             done: false,
         };
@@ -208,16 +207,24 @@ impl Daemon {
                         option: a.option,
                         kind: a.kind,
                     };
-                    rec.record(outcome.clone(), Resolver::Phone(a.device));
-                    outcome
+                    let committed = rec.record(outcome.clone(), Resolver::Phone(a.device));
+                    let _ = a.committed.send(committed);
+                    if committed {
+                        outcome
+                    } else {
+                        PermissionOutcome::Cancelled
+                    }
                 }
                 Ok(Err(_)) => {
                     rec.record(PermissionOutcome::Cancelled, Resolver::Daemon);
                     PermissionOutcome::Cancelled
                 }
                 Err(_) => {
-                    rec.record(PermissionOutcome::TimedOut, Resolver::Daemon);
-                    PermissionOutcome::TimedOut
+                    if rec.record(PermissionOutcome::TimedOut, Resolver::Daemon) {
+                        PermissionOutcome::TimedOut
+                    } else {
+                        PermissionOutcome::Cancelled
+                    }
                 }
             }
         }
@@ -237,9 +244,8 @@ mod tests {
         let request = RequestId::generate();
         let (tx, _rx) = oneshot::channel();
         b.lock().insert(
-            request.clone(),
+            (session.clone(), request.clone()),
             Pending {
-                session: session.clone(),
                 options: vec![PermissionOption {
                     id: styr_core::event::ANSWER_OPTION.into(),
                     kind: OptionKind::Other,
@@ -248,18 +254,18 @@ mod tests {
                 tx,
             },
         );
-        assert_eq!(
+        assert!(matches!(
             b.resolve(&session, &request, "answer", "phone".into()),
-            Err(ResolveError::BadOption("answer".into()))
-        );
-        assert_eq!(
+            Err(ResolveError::BadOption(option)) if option == "answer"
+        ));
+        assert!(
             b.resolve(
                 &session,
                 &request,
                 r#"answer:{"Which?":"A"}"#,
                 "phone".into()
-            ),
-            Ok(())
+            )
+            .is_ok()
         );
     }
 }

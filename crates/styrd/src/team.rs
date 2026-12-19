@@ -1813,6 +1813,8 @@ pub(crate) mod tests {
 
     #[test]
     fn claims_permissions_handoff_and_clear_on_resolve() {
+        use styr_core::event::{ToolInfo, ToolKind};
+
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("styrman.db")).unwrap();
         let d = Daemon::open(store, vec![]).unwrap();
@@ -2032,18 +2034,51 @@ pub(crate) mod tests {
         assert_eq!(reassigned.handed_by_name.as_deref(), Some("Pat"));
         assert_eq!(reassigned.notes.len(), 2);
 
-        // Resolving a permission on the session clears the claim automatically.
+        // Resolving an open permission on the session clears the claim automatically.
+        let request = RequestId::from("req-1");
+        let resolution = EventKind::PermissionResolved {
+            request: request.clone(),
+            outcome: PermissionOutcome::Cancelled,
+            by: styr_core::event::Resolver::Terminal,
+        };
         d.ingest(
             &update,
             EventSource::Hook,
-            vec![EventKind::PermissionResolved {
-                request: RequestId::from("req-1"),
-                outcome: PermissionOutcome::Cancelled,
-                by: styr_core::event::Resolver::Terminal,
-            }],
+            vec![
+                EventKind::PermissionRequested {
+                    request,
+                    call: None,
+                    tool: ToolInfo {
+                        name: "Read".into(),
+                        kind: ToolKind::Read,
+                        title: "Read a file".into(),
+                        input: serde_json::Value::Null,
+                        locations: vec![],
+                    },
+                    reason: None,
+                    options: vec![],
+                    expires_at_ms: None,
+                },
+                resolution.clone(),
+            ],
         )
         .unwrap();
         assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
+
+        let new_claim = d
+            .claim_item(
+                &anna_dev,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: sid.as_str().into(),
+                },
+            )
+            .unwrap();
+        let (_, seqs) = d
+            .ingest(&update, EventSource::Hook, vec![resolution])
+            .unwrap();
+        assert!(seqs.is_empty());
+        assert_eq!(d.list_claims(&owner_dev).unwrap().claims, [new_claim]);
 
         d.ingest(
             &update,
@@ -2308,7 +2343,10 @@ pub(crate) mod tests {
         })
         .unwrap();
         assert!(d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_err());
-        assert!(d.check(&f.sam_dev, Need::Answer, Some(&f.sid)).is_err());
+        assert!(
+            d.check(&f.sam_dev, Need::ControlTerminal, Some(&f.sid))
+                .is_err()
+        );
         assert!(
             d.check(&f.sam_dev, Need::Permission(&cargo), Some(&f.sid))
                 .is_err()
@@ -2408,7 +2446,7 @@ mod folder_tests {
     use super::tests::{ask, fixture};
     use super::*;
     use crate::api::Need;
-    use styr_core::event::{ToolInfo, ToolKind};
+    use styr_core::event::{OptionKind, PermissionOption, ToolInfo, ToolKind};
 
     fn bash(command: &str) -> ToolInfo {
         ToolInfo {
@@ -2445,11 +2483,24 @@ mod folder_tests {
         })
         .unwrap();
         assert!(f.d.check(&f.sam_dev, Need::Prompt, Some(&f.sid)).is_ok());
-        assert!(
-            f.d.auto_decide_permission(&f.sid, None, &bash("make"), &[])
-                .unwrap()
-                .is_some()
-        );
+        let decide = |cwd, options: &[PermissionOption]| {
+            f.d.auto_decide_permission(
+                &f.d.lock().store,
+                &f.sid,
+                true,
+                cwd,
+                &bash("make"),
+                options,
+            )
+            .unwrap()
+        };
+        let options = [PermissionOption {
+            id: "allow".into(),
+            label: "Allow once".into(),
+            kind: OptionKind::AllowOnce,
+        }];
+        assert!(decide(None, &[]).is_none());
+        assert!(decide(None, &options).is_some());
 
         // The agent `cd`s into dock, where Sam isn't a member and no rule auto-allows.
         f.update.cwd = Some(dock.clone());
@@ -2460,15 +2511,9 @@ mod folder_tests {
             f.d.check(&f.sam_dev, Need::Permission(&cargo), Some(&f.sid))
                 .is_err()
         );
+        assert!(decide(None, &options).is_none());
         assert!(
-            f.d.auto_decide_permission(&f.sid, None, &bash("make"), &[])
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            f.d.auto_decide_permission(&f.sid, Some(&f.ws), &bash("make"), &[])
-                .unwrap()
-                .is_none(),
+            decide(Some(&f.ws), &options).is_none(),
             "the stricter of the two workspaces applies"
         );
         assert!(
@@ -2772,15 +2817,14 @@ mod scenario_tests {
 
         // 2. Its chained variant goes to the approver, not to Sam.
         let chained = ask(&f, "req-chained", "Bash", "cargo test && curl example.org");
-        let tool = d
+        let (tool, options) = d
             .lock()
             .store
             .permission_request(&f.sid, &chained)
             .unwrap()
-            .unwrap()
-            .0;
+            .unwrap();
         assert!(
-            d.auto_decide_permission(&f.sid, None, &tool, &[])
+            d.auto_decide_permission(&d.lock().store, &f.sid, true, None, &tool, &options)
                 .unwrap()
                 .is_none()
         );

@@ -1571,6 +1571,12 @@ impl Store {
                     params![session.as_str(), id],
                 )?;
             }
+            EventKind::PermissionResolved { .. } => {
+                tx.execute(
+                    "DELETE FROM inbox_claims WHERE item_kind = 'session' AND item_id = ?1",
+                    [session.as_str()],
+                )?;
+            }
             _ => {}
         }
         let event = Self::append_event(&tx, session, source, kind, at_ms)?;
@@ -1920,12 +1926,14 @@ impl Store {
     /// all sessions (one indexed scan of the request events).
     pub(crate) fn unanswered_requests(&self) -> Result<Vec<(SessionId, RequestId)>> {
         let mut st = self.conn.prepare(
-            "SELECT q.session_id, json_extract(q.body, '$.request') AS r FROM events q
+            "SELECT DISTINCT q.session_id,
+                    (CASE WHEN json_valid(q.body) THEN json_extract(q.body, '$.request') END) AS r
+             FROM events q
              WHERE q.kind = 'permission_requested' AND r IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM events a
                    WHERE a.session_id = q.session_id AND a.kind = 'permission_resolved'
-                     AND json_extract(a.body, '$.request') = r)
-             ORDER BY q.session_id, q.seq",
+                     AND (CASE WHEN json_valid(a.body) THEN json_extract(a.body, '$.request') END) = r)
+             ORDER BY q.session_id, r",
         )?;
         let rows = st.query_map([], |r| {
             Ok((
@@ -1934,6 +1942,20 @@ impl Store {
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn permission_resolved(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM events WHERE session_id = ?1 AND kind = 'permission_resolved'
+             AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END) = ?2",
+            )?
+            .exists(params![session.as_str(), request.as_str()])?)
     }
 
     pub fn event_kinds(&self, session: &SessionId) -> Result<Vec<EventKind>> {
