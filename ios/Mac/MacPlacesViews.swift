@@ -37,20 +37,22 @@ struct MacInboxView: View {
                     .id(entry.summary.untilMs)
                 }
                 ForEach(machines.branchInbox, id: \.key) { entry in
+                    let title = "\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready"
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready")
-                            .font(.headline)
+                        if !Theme.selected.isCode { Text(title).font(.headline) }
                         SessionBranchBar(sessionId: entry.branch.session).environment(entry.connection)
                     }
+                    .codeCard(title: title)
                 }
                 ForEach(machines.jobInbox, id: \.key) { entry in
                     Button {
                         selectedJobConnection = entry.connection
                         selectedJob = entry.run
                     } label: {
-                        JobRunRow(run: entry.run, machine: machines.several ? entry.connection.host : nil)
+                        JobRunRow(run: entry.run, machine: machines.several ? entry.connection.host : nil, inboxCard: true)
                             .padding(Theme.Spacing.lg)
                             .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.control))
+                            .codeOutline(title: entry.run.rowTitle)
                     }
                     .buttonStyle(.plain)
                 }
@@ -65,13 +67,15 @@ struct MacInboxView: View {
                     .padding(.top, 60)
                 } else {
                     ForEach(waiting, id: \.1.id) { conn, session in
-                        let tl = conn.timeline(for: session.id)
+                        let tl = conn.existingTimeline(for: session.id)
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 8) {
                                 AgentSquareAvatar(agent: session.agent, size: 24, radius: 6)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(session.name ?? session.repoName)
-                                        .font(.headline)
+                                    if !Theme.selected.isCode {
+                                        Text(session.name ?? session.repoName)
+                                            .font(.headline)
+                                    }
                                     Text("\(session.agent.displayName) · \(conn.host.isEmpty ? "Mac" : conn.host)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -88,20 +92,24 @@ struct MacInboxView: View {
                                 appState.selection = .session(id)
                             }
 
-                            if let perm = tl.openPermissions.last {
+                            if let perm = tl?.openPermissions.last {
                                 MacApprovalCard(item: perm, sessionId: session.id, cwd: session.cwd, helperBanner: nil)
                                     .environment(conn)
-                            } else if let reply = latestReply(tl) {
+                            } else if let tl, let reply = latestReply(tl) {
                                 ReplyText(raw: reply, selectable: true)
                                     .lineLimit(5)
                             }
                         }
                         .padding(14)
-                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                        )
+                        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous))
+                        .overlay {
+                            if !Theme.selected.isCode {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                            }
+                        }
+                        .codeOutline(title: session.name ?? session.repoName)
+                        .onAppear { _ = conn.timeline(for: session.id) }
                     }
                 }
             }

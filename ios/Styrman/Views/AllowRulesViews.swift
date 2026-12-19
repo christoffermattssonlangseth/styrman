@@ -9,16 +9,21 @@ struct AllowSuggestionCard: View {
     let pending: PendingAllowSuggestion
     /// The Mac's name, when there are several.
     var machine: String? = nil
+    var inboxCard = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+        let title = machine.map { "Always allow? · \($0)" } ?? "Always allow?"
+        let inlineTitle = inboxCard && Theme.selected.isCode
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.shield")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
-                Text(machine.map { "Always allow? · \($0)" } ?? "Always allow?")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                if !inlineTitle {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                }
             }
             Text(LocalizedStringKey(pending.suggestion.question))
                 .font(.callout)
@@ -42,7 +47,7 @@ struct AllowSuggestionCard: View {
         }
         .padding(Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .styrmanCard()
+        .styrmanCard(codeTitle: inboxCard ? title : nil)
         .accessibilityElement(children: .contain)
     }
 }

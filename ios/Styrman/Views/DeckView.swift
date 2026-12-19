@@ -1092,6 +1092,7 @@ struct DeckSummaryRow: View {
     let connection: DaemonConnection
     var isHidden = false
     var visibilityAction: (() -> Void)? = nil
+    var inboxCard = false
     let open: () -> Void
 
     @State private var sharing = DeckSharing()
@@ -1106,11 +1107,13 @@ struct DeckSummaryRow: View {
                     .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(deck.summaryLine)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                    if !inboxCard || !Theme.selected.isCode {
+                        Text(deck.summaryLine)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
 
                     if let machine, !machine.isEmpty {
                         Text(machine)
@@ -1132,7 +1135,7 @@ struct DeckSummaryRow: View {
             }
             .padding(Theme.Spacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .styrmanCard(accentBar: Theme.accent)
+            .styrmanCard(accentBar: Theme.accent, codeTitle: inboxCard ? deck.summaryLine : nil)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Card deck: \(deck.summaryLine)")

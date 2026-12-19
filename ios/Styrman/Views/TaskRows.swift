@@ -212,6 +212,7 @@ struct TaskSummaryRow: View {
     /// The current person on this Mac (for "Claimed by you"); nil outside team mode.
     var myPersonId: String? = nil
     var teamMode: Bool = false
+    var inboxCard = false
     let open: () -> Void
 
     var body: some View {
@@ -226,11 +227,13 @@ struct TaskSummaryRow: View {
                     .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(task.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                    if !inboxCard || !Theme.selected.isCode {
+                        Text(task.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
                     Text(task.detailLine)
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
@@ -251,7 +254,7 @@ struct TaskSummaryRow: View {
             }
             .padding(Theme.Spacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .styrmanCard(accentBar: overdue ? Theme.error : Theme.accent)
+            .styrmanCard(accentBar: overdue ? Theme.error : Theme.accent, codeTitle: inboxCard ? task.title : nil)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityText(now: now))

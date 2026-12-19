@@ -1526,11 +1526,13 @@ struct TimelineRow: View, Equatable {
                         ReplyText(raw: text, selectable: true, ownPrompt: true)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                            .codeOutline()
                     } else if !text.isEmpty {
                         Text(Theme.selected.promptPrefix + text).textSelection(.enabled)
                             .foregroundStyle(Theme.ownMessage)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                            .codeOutline()
                     }
                     if fromPhone {
                         Image(systemName: "iphone").font(.caption2).foregroundStyle(.tertiary)
@@ -1643,6 +1645,7 @@ struct ReplyView: View {
             })
             .allowsHitTesting(liveReply == nil)
             .accessibilityHint(liveReply == nil ? "" : "\(agent.displayName) is writing")
+            .codeCard()
             if liveReply == nil {
                 // Under every reply, as in the Claude app (a long-press selects text).
                 HStack(spacing: 2) {
@@ -1925,6 +1928,7 @@ struct PermissionCard: View {
             .font(terminalFont)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 5)
+            .codeCard(title: item.isOpen ? "Allow this?" : "Permission")
             .conversationSheet(isPresented: $showTerminalDetails) {
                 ScrollView {
                     PermissionCard(item: item, title: title, sessionId: sessionId, cwd: cwd)
@@ -1941,9 +1945,11 @@ struct PermissionCard: View {
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.raised.fill").font(.caption.weight(.medium)).foregroundStyle(Theme.attention)
-                    Text(item.isOpen ? "Allow this?" : "Permission")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
+                    if embedded || !Theme.selected.isCode {
+                        Text(item.isOpen ? "Allow this?" : "Permission")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
+                    }
                 }
                 Spacer()
                 if item.isOpen, let expires = item.expiresAt {
@@ -2080,7 +2086,8 @@ struct PermissionCard: View {
         }
         .padding(embedded ? 0 : Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(OptionalCardChrome(enabled: !embedded, accentBar: item.isOpen ? Theme.attention : nil, filled: item.isOpen))
+        .modifier(OptionalCardChrome(enabled: !embedded, accentBar: item.isOpen ? Theme.attention : nil,
+                                     filled: item.isOpen, codeTitle: item.isOpen ? "Allow this?" : "Permission"))
         .sensoryFeedback(.success, trigger: item.isOpen) { wasOpen, isOpen in wasOpen && !isOpen && sent != nil }
         .sensoryFeedback(.impact(weight: .medium), trigger: sent) { _, new in new != nil }
         .conversationSheet(isPresented: $showWorkspaceRule) {
@@ -2156,10 +2163,11 @@ struct PermissionCard: View {
         let enabled: Bool
         let accentBar: Color?
         let filled: Bool
+        let codeTitle: String
 
         @ViewBuilder func body(content: Content) -> some View {
             if enabled {
-                content.styrmanCard(accentBar: accentBar, filled: filled)
+                content.styrmanCard(accentBar: accentBar, filled: filled, codeTitle: codeTitle)
             } else {
                 content
             }
@@ -2291,7 +2299,9 @@ struct PlanCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Plan", systemImage: "list.bullet").font(.subheadline.weight(.semibold))
+            if !Theme.selected.isCode {
+                Label("Plan", systemImage: "list.bullet").font(.subheadline.weight(.semibold))
+            }
             ForEach(Array(entries.enumerated()), id: \.offset) { _, e in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: e.status == "completed" ? "checkmark.circle.fill" : e.status == "in_progress" ? "circle.dotted" : "circle")
@@ -2303,7 +2313,8 @@ struct PlanCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 12))
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: Theme.selected.radius(12)))
+        .codeOutline(title: "Plan")
     }
 }
 
@@ -2935,16 +2946,16 @@ struct Composer: View, Equatable {
                 // (and side by side the buttons squeezed the text into a column).
                 HStack(alignment: .bottom, spacing: 4) {
                     // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
-                    if terminal || Theme.selected.isCode {
-                        Text(Theme.selected.isCode ? "$" : "❯").font(terminal ? terminalFont : Theme.mono)
-                            .foregroundStyle(Theme.selected.isCode ? Theme.accent : terminalAccent)
+                    if terminal && !Theme.selected.isCode {
+                        Text("❯").font(terminalFont)
+                            .foregroundStyle(terminalAccent)
                             .padding(.vertical, 7)
                     }
                     ComposerDraftField(input: input, drafts: drafts, sessionId: sessionId) { draft in
                         MessageField(placeholder: "Reply to \(agent)…", text: draft, lines: 1...8,
                                      focus: $focused, onReturn: { if canSend { send() } },
                                      autoFocusRequest: focusRequest, isComposer: true, inputFocused: $inputFocused,
-                                     previousAgent: focusBlocked ? nil : previousAgent, nextAgent: focusBlocked ? nil : nextAgent)
+                                     previousAgent: focusBlocked ? nil : previousAgent, nextAgent: focusBlocked ? nil : nextAgent, codePrompt: true)
                     }
                         .padding(.vertical, 7)
                         .disabled(status == .done)
@@ -3009,8 +3020,8 @@ struct Composer: View, Equatable {
             // A tap anywhere in the box that isn't a control goes to the text field.
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
             .onTapGesture { if status != .done { focused = true } }
-            .background(terminal ? Theme.canvas : Theme.surface, in: RoundedRectangle(cornerRadius: terminal ? 0 : Theme.Radius.composer, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: terminal ? 0 : Theme.Radius.composer, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+            .background(terminal ? Theme.canvas : Theme.surface, in: RoundedRectangle(cornerRadius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
             .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
             .frame(maxWidth: .infinity)
         }
@@ -3306,7 +3317,8 @@ struct PendingPromptRow: View {
                         .padding(.horizontal, 16).padding(.vertical, 11)
                         .background(Theme.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous)
-                            .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                            .strokeBorder(Theme.selected.isCode ? Theme.border : Theme.hairline,
+                                          style: StrokeStyle(lineWidth: 1, dash: theme.isCode ? [] : [4, 3])))
                 } else if !shown.isEmpty {
                     Text(theme.promptPrefix + shown)
                         .textSelection(.enabled)
@@ -3314,7 +3326,8 @@ struct PendingPromptRow: View {
                         .padding(.horizontal, 16).padding(.vertical, 11)
                         .background(Theme.bubble.opacity(0.6), in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous)
-                            .strokeBorder(Theme.hairline, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                            .strokeBorder(Theme.selected.isCode ? Theme.border : Theme.hairline,
+                                          style: StrokeStyle(lineWidth: 1, dash: theme.isCode ? [] : [4, 3])))
                 }
                 status(alignment: .trailing)
             }
@@ -3363,15 +3376,20 @@ struct AgentMessageRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 AgentAvatar(agent: message.agent, size: 18)
-                Text("From \(message.sender)").font(.caption.weight(.semibold)).foregroundStyle(c)
+                if !Theme.selected.isCode {
+                    Text("From \(message.sender)").font(.caption.weight(.semibold)).foregroundStyle(c)
+                }
                 Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.secondary)
             }
             ReplyText(raw: message.body, selectable: true)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(c.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(c.opacity(0.35)))
+        .background(c.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.selected.radius(14)))
+        .overlay(RoundedRectangle(cornerRadius: Theme.selected.radius(14)).strokeBorder(Theme.selected.isCode ? Theme.border : c.opacity(0.35)))
+        .overlay(alignment: .topLeading) {
+            if Theme.selected.isCode { CodeBorderTitle(title: "From \(message.sender)") }
+        }
     }
 }
 
@@ -4442,15 +4460,16 @@ struct PeerCard: View {
 
     var body: some View {
         let c = Theme.color(for: note.agent)
+        let code = Theme.selected.isCode
         switch note.kind {
         case .asked(let started):
+            let title = started ? "Started \(note.agent.displayName) and asked" : "Asked \(note.agent.displayName)"
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     AgentAvatar(agent: asker, size: 20)
                     Image(systemName: "arrow.right").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
                     AgentAvatar(agent: note.agent, size: 20)
-                    Text(started ? "Started \(note.agent.displayName) and asked" : "Asked \(note.agent.displayName)")
-                        .font(.footnote.weight(.semibold))
+                    if !code { Text(title).font(.footnote.weight(.semibold)) }
                     Text(note.repo).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Text(ReplyText.inline(note.text))
@@ -4461,14 +4480,16 @@ struct PeerCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
-            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: Theme.selected.radius(16), style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.selected.radius(16), style: .continuous).strokeBorder(code ? .clear : Color.primary.opacity(0.08)))
+            .codeOutline(title: title)
         case .replied:
+            let title = "\(note.agent.displayName) replied"
             let long = note.text.count > 420
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     AgentAvatar(agent: note.agent, size: 24)
-                    Text("\(note.agent.displayName) replied").font(.subheadline.weight(.semibold)).foregroundStyle(c)
+                    if !code { Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(c) }
                     Text(note.repo).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
                     if let helper { open(helper, c) }
@@ -4489,8 +4510,9 @@ struct PeerCard: View {
                 }
             }
             .padding(14)
-            .background(c.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(c.opacity(0.3)))
+            .background(c.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.selected.radius(18), style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Theme.selected.radius(18), style: .continuous).strokeBorder(code ? .clear : c.opacity(0.3)))
+            .codeOutline(title: title)
         case .noReply:
             Label("No reply from \(note.agent.displayName) in time", systemImage: "clock.badge.exclamationmark")
                 .font(.footnote).foregroundStyle(.secondary)
@@ -4552,6 +4574,7 @@ struct ExchangeCard: View {
     var body: some View {
         let c = Theme.color(for: exchange.agent)
         let mine = Theme.color(for: asker)
+        let code = Theme.selected.isCode
         let helper = PeerNote.helper(exchange.agent, repo: exchange.repo, asker: sessionId, in: connection.sessions)
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
@@ -4560,8 +4583,10 @@ struct ExchangeCard: View {
                 AgentAvatar(agent: exchange.agent, size: 20)
                 // The helper's name and "Open" always show in full; the folder
                 // and the count give way on a narrow screen.
-                Text(exchange.agent.displayName).fontWeight(.semibold)
-                    .font(.footnote).lineLimit(1).fixedSize()
+                if !code {
+                    Text(exchange.agent.displayName).fontWeight(.semibold)
+                        .font(.footnote).lineLimit(1).fixedSize()
+                }
                 Text("· \(exchange.repo)").foregroundStyle(.secondary)
                     .font(.footnote).lineLimit(1).truncationMode(.tail)
                     .layoutPriority(-1)
@@ -4595,7 +4620,10 @@ struct ExchangeCard: View {
                 Text(ReplyText.inline(exchange.question))
                     .font(.subheadline).lineLimit(2)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(mine.opacity(0.16), in: BubbleShape(mine: true))
+                    .background(mine.opacity(0.16), in: code
+                                ? AnyShape(RoundedRectangle(cornerRadius: 6))
+                                : AnyShape(BubbleShape(mine: true)))
+                    .codeOutline()
             }
             // The answer: the helper's, on the left.
             HStack(alignment: .bottom, spacing: 8) {
@@ -4603,7 +4631,10 @@ struct ExchangeCard: View {
                 Text(ReplyText.inline(exchange.answer))
                     .font(.subheadline).lineLimit(expanded ? nil : 4)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(c.opacity(0.14), in: BubbleShape(mine: false))
+                    .background(c.opacity(0.14), in: code
+                                ? AnyShape(RoundedRectangle(cornerRadius: 6))
+                                : AnyShape(BubbleShape(mine: false)))
+                    .codeOutline()
                 Spacer(minLength: 24)
             }
             if exchange.folds {
@@ -4615,8 +4646,9 @@ struct ExchangeCard: View {
         }
         .multilineTextAlignment(.leading)
         .padding(12)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: Theme.selected.radius(18), style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.selected.radius(18), style: .continuous).strokeBorder(code ? .clear : Color.primary.opacity(0.08)))
+        .codeOutline(title: exchange.agent.displayName)
         .contentShape(Rectangle())
         // The buttons inside win over this.
         .onTapGesture { open = true }

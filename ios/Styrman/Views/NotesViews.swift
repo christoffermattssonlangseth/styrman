@@ -204,17 +204,22 @@ struct NoteProposalCard: View {
     let note: Note
     /// The Mac's name, when there are several.
     var machine: String? = nil
+    var inboxCard = false
     @State private var editing: NoteEditing?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+        let title = machine.map { "\(NoteBook.suggestion(note)) · \($0)" } ?? NoteBook.suggestion(note)
+        let inlineTitle = inboxCard && Theme.selected.isCode
+        return VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack(spacing: 6) {
                 Image(systemName: "note.text")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textSecondary)
-                Text(machine.map { "\(NoteBook.suggestion(note)) · \($0)" } ?? NoteBook.suggestion(note))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textPrimary)
+                if !inlineTitle {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                }
             }
             Text(note.text)
                 .font(.callout)
@@ -240,7 +245,7 @@ struct NoteProposalCard: View {
         }
         .padding(Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .styrmanCard()
+        .styrmanCard(codeTitle: inboxCard ? title : nil)
         .accessibilityElement(children: .contain)
         .waitingSheet(item: $editing) { item in
             NoteEditorSheet(connection: connection, editing: item)

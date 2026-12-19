@@ -180,12 +180,15 @@ struct JobsFileBanner: View {
     var machine: String?
     /// Off where the screen around it already shows the connection's errors.
     var showsErrors = true
+    var inboxCard = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
-            Label(pending.headline, systemImage: "exclamationmark.triangle")
-                .font(.headline)
-                .foregroundStyle(Theme.attention)
+            if !inboxCard || !Theme.selected.isCode {
+                Label(pending.headline, systemImage: "exclamationmark.triangle")
+                    .font(.headline)
+                    .foregroundStyle(Theme.attention)
+            }
             Text([pending.first
                   ? "Nothing in .styrman/jobs.toml runs until you accept it."
                   : "It changed since it was accepted (a pull or an edit). Nothing in it runs until you accept it.",
@@ -254,12 +257,15 @@ private struct PromptDiff: View {
 struct JobRunRow: View {
     let run: JobRun
     var machine: String?
+    var inboxCard = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-            Text(run.rowTitle)
-                .font(.headline)
-                .foregroundStyle(run.outcome == .failed && run.review == nil ? Theme.error : Theme.textPrimary)
+            if !inboxCard || !Theme.selected.isCode {
+                Text(run.rowTitle)
+                    .font(.headline)
+                    .foregroundStyle(run.outcome == .failed && run.review == nil ? Theme.error : Theme.textPrimary)
+            }
             Text([run.repoName, machine, jobDate(run.finishedMs ?? run.startedMs).formatted(.relative(presentation: .named))]
                 .compactMap { $0 }.joined(separator: " · "))
                 .font(.caption)

@@ -186,6 +186,7 @@ struct MacConversationView: View {
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 8)
                                             .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous))
+                                            .codeOutline()
                                         pendingPromptStatus(p, alignment: .trailing)
                                     }
                                 }
@@ -430,7 +431,7 @@ private struct MacTimelineRow: View {
         case .tool(_, let t) where terminal:
             TerminalToolRow(item: t, cwd: cwd, agent: agent)
         case .assistant(_, let text, _) where terminal:
-            replyText(liveReply?.text ?? text)
+            replyText(liveReply?.text ?? text).codeCard()
         case .permission(_, let p) where terminal && p.isQuestion:
             QuestionCard(item: p, sessionId: sessionId)
         case .permission(_, let p) where terminal && p.isOpen:
@@ -451,13 +452,14 @@ private struct MacTimelineRow: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous))
+                    .codeOutline()
                     if let readAt { PromptReadReceipt(at: readAt) }
                 }
             }
 
         case .assistant(_, let text, _):
             VStack(alignment: .leading, spacing: 6) {
-                replyText(liveReply?.text ?? text)
+                replyText(liveReply?.text ?? text).codeCard()
                 if liveReply == nil {
                     HStack(spacing: 8) {
                         Button {
@@ -699,6 +701,7 @@ struct MacApprovalCard: View {
             }
             .font(terminalFont)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .codeCard(title: "Allow this?")
             .sheet(isPresented: $showTerminalDetails) {
                 VStack {
                     MacApprovalCard(item: item, sessionId: sessionId, cwd: cwd, helperBanner: helperBanner)
@@ -744,8 +747,10 @@ struct MacApprovalCard: View {
             HStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill")
                     .foregroundStyle(Theme.attention)
-                Text("Allow this?")
-                    .font(.headline)
+                if !Theme.selected.isCode {
+                    Text("Allow this?")
+                        .font(.headline)
+                }
                 Spacer()
                 if let deadline = item.expiresAt {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
@@ -840,8 +845,11 @@ struct MacApprovalCard: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: Theme.selected.radius(10), style: .continuous)
-                .strokeBorder(Theme.attention.opacity(0.45), lineWidth: 1)
+                .strokeBorder(Theme.selected.isCode ? Theme.border : Theme.attention.opacity(0.45), lineWidth: 1)
         )
+        .overlay(alignment: .topLeading) {
+            if Theme.selected.isCode { CodeBorderTitle(title: "Allow this?") }
+        }
         .waitingSheet(isPresented: $showWorkspaceRule) {
             if let ws {
                 MacAlwaysAllowRuleSheet(
@@ -1008,33 +1016,53 @@ struct MacComposerView: View {
             let composerHeight = min(max(36, CGFloat(lineCount) * 18 + 18), 110)
             HStack(alignment: .bottom, spacing: 10) {
                 let theme = Theme.selected
-                if terminal || theme.isCode {
-                    Text(theme.isCode ? "$" : "❯").font(terminal ? terminalFont : Theme.mono)
-                        .foregroundStyle(theme.isCode ? Theme.accent : Theme.color(for: agent))
+                if terminal && !theme.isCode {
+                    Text("❯").font(terminalFont)
+                        .foregroundStyle(Theme.color(for: agent))
                         .padding(.bottom, 12)
                 }
-                MacComposerTextView(
-                    text: Binding(get: { text }, set: {
-                        text = $0
-                        drafts.saveText($0, for: sessionId)
-                    }),
-                    placeholder: "Reply to \(agent.displayName)… (⏎ to send, ⇧⏎ for new line)",
-                    terminal: terminal,
-                    theme: theme,
-                    onSend: { send() },
-                    previousAgent: previousAgent, nextAgent: nextAgent, canFocus: status != .done, inputFocused: $inputFocused,
-                    onPasteImages: { imgs in
-                        for img in imgs {
-                            attachments.append(MacPastedImage(image: img))
+                let showsCursor = theme.isCode && status != .done && text.isEmpty && inputFocused
+                let fieldFont = Font.system(size: NSFont.systemFontSize, design: .monospaced)
+                HStack(alignment: .top, spacing: 4) {
+                    if theme.isCode {
+                        Text(">")
+                            .font(fieldFont)
+                            .foregroundStyle(Theme.Palette.accent.code)
+                            .padding(.top, 4)
+                            .accessibilityHidden(true)
+                    }
+                    MacComposerTextView(
+                        text: Binding(get: { text }, set: {
+                            text = $0
+                            drafts.saveText($0, for: sessionId)
+                        }),
+                        placeholder: "Reply to \(agent.displayName)… (⏎ to send, ⇧⏎ for new line)",
+                        hidesCaret: showsCursor,
+                        terminal: terminal,
+                        theme: theme,
+                        onSend: { send() },
+                        previousAgent: previousAgent, nextAgent: nextAgent, canFocus: status != .done, inputFocused: $inputFocused,
+                        onPasteImages: { imgs in
+                            for img in imgs {
+                                attachments.append(MacPastedImage(image: img))
+                            }
+                        }
+                    )
+                    .frame(height: composerHeight)
+                    .overlay(alignment: .topLeading) {
+                        if showsCursor {
+                            CodeBlockCursor()
+                                .font(fieldFont)
+                                .padding(.leading, 7)
+                                .padding(.top, 4)
                         }
                     }
-                )
-                .frame(height: composerHeight)
+                }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
-                .background(theme.isCode ? Theme.surface : (terminal ? Theme.canvas : Color(nsColor: .controlBackgroundColor)), in: RoundedRectangle(cornerRadius: terminal ? 0 : theme.radius(8), style: .continuous))
+                .background(theme.isCode ? Theme.surface : (terminal ? Theme.canvas : Color(nsColor: .controlBackgroundColor)), in: RoundedRectangle(cornerRadius: terminal && !theme.isCode ? 0 : theme.radius(8), style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: terminal ? 0 : theme.radius(8), style: .continuous)
+                    RoundedRectangle(cornerRadius: terminal && !theme.isCode ? 0 : theme.radius(8), style: .continuous)
                         .strokeBorder(theme.isCode ? Theme.border : Color(nsColor: .separatorColor), lineWidth: 1)
                 )
 
@@ -1128,6 +1156,7 @@ private struct MacPastedImage: Identifiable {
 private struct MacComposerTextView: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
+    let hidesCaret: Bool
     let terminal: Bool
     let theme: AppTheme
     let onSend: () -> Void
@@ -1197,7 +1226,19 @@ private struct MacComposerTextView: NSViewRepresentable {
         }
         tv.onSend = onSend
         tv.onPasteImages = onPasteImages
-        tv.placeholderText = placeholder
+        let shownPlaceholder = hidesCaret ? "" : placeholder
+        if tv.placeholderText != shownPlaceholder {
+            tv.placeholderText = shownPlaceholder
+            tv.needsDisplay = true
+        }
+        let coordinator = context.coordinator
+        if hidesCaret, coordinator.caretColor == nil {
+            coordinator.caretColor = tv.insertionPointColor
+            tv.insertionPointColor = .clear
+        } else if !hidesCaret, let caretColor = coordinator.caretColor {
+            tv.insertionPointColor = caretColor
+            coordinator.caretColor = nil
+        }
         if tv.font != inputFont { tv.font = inputFont }
         if tv.textColor != inputColor { tv.textColor = inputColor }
         if tv.string != text {
@@ -1208,6 +1249,7 @@ private struct MacComposerTextView: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MacComposerTextView
+        var caretColor: NSColor?
         init(_ parent: MacComposerTextView) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {

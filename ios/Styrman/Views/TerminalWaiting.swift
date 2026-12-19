@@ -18,12 +18,17 @@ struct TerminalWaitingCard: View {
     private var screen: String { item.tool.input["screen"]?.string ?? "" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let code = Theme.selected.isCode
+        let radius = Theme.selected.radius(16)
+        let title = item.isOpen ? "Waiting for you in the terminal" : "Was waiting in the terminal"
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "terminal.fill").font(.caption).foregroundStyle(Theme.attention)
-                Text(item.isOpen ? "Waiting for you in the terminal" : "Was waiting in the terminal")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
+                if !code {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
+                }
             }
             if item.isOpen {
                 // The bottom of the screen, where the question is; short, so the
@@ -47,15 +52,18 @@ struct TerminalWaitingCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(item.isOpen ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairline))
+        .background(item.isOpen ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(code ? Theme.border : Theme.hairline))
         .overlay(alignment: .leading) {
             if item.isOpen {
-                UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, style: .continuous)
+                UnevenRoundedRectangle(topLeadingRadius: radius, bottomLeadingRadius: radius, style: .continuous)
                     .fill(Theme.attention).frame(width: 3)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(alignment: .topLeading) {
+            if code { CodeBorderTitle(title: title) }
+        }
         .waitingSheet(isPresented: $open) { TerminalSheet(sessionId: sessionId, agent: agent) }
     }
 }

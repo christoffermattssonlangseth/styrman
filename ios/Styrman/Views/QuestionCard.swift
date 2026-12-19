@@ -77,14 +77,19 @@ struct QuestionCard: View {
     private var oneTap: Bool { questions.count == 1 && !questions[0].multiSelect }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let code = Theme.selected.isCode
+        let title = terminal ? "? Question" : item.isOpen ? "Claude asks" : "Question"
+        let radius: CGFloat = code ? 6 : terminal ? 0 : 16
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 if !terminal {
                     Image(systemName: "questionmark.bubble.fill").font(.caption).foregroundStyle(Theme.attention)
                 }
-                Text(terminal ? "? Question" : item.isOpen ? "Claude asks" : "Question")
-                    .font(terminal ? terminalFont.weight(.semibold) : .subheadline.weight(.semibold))
-                    .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
+                if !code {
+                    Text(title)
+                        .font(terminal ? terminalFont.weight(.semibold) : .subheadline.weight(.semibold))
+                        .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
+                }
                 Spacer()
                 if pinned && item.isOpen {
                     Text("or answer in the terminal").font(.caption2).foregroundStyle(.tertiary)
@@ -115,17 +120,18 @@ struct QuestionCard: View {
                 answered
             }
         }
-        .padding(terminal ? 0 : 14)
+        .padding(terminal && !code ? 0 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(item.isOpen && !terminal ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: terminal ? 0 : 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: terminal ? 0 : 16, style: .continuous).strokeBorder(terminal ? Color.clear : Theme.hairline))
+        .background(item.isOpen && !terminal ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(terminal || code ? Color.clear : Theme.hairline))
         .overlay(alignment: .leading) {
             if item.isOpen && !terminal {
-                UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: 16, style: .continuous)
+                UnevenRoundedRectangle(topLeadingRadius: radius, bottomLeadingRadius: radius, style: .continuous)
                     .fill(Theme.attention).frame(width: 3)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: terminal ? 0 : 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .codeOutline(title: title)
         #if !os(macOS)
         .sensoryFeedback(.impact(weight: .medium), trigger: sending) { _, new in new }
         #endif

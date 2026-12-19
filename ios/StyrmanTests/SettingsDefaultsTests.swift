@@ -134,6 +134,16 @@ final class AppThemeTests: XCTestCase {
         XCTAssertEqual(code.approvalLabel("Deny", allow: false), "[ Deny ]")
     }
 
+    func testCodeWorkingBarPhasesAndTheme() {
+        XCTAssertEqual((0...5).map(CodeWorkingBar.text(phase:)),
+                       ["▓░░░░", "▓▓░░░", "▓▓▓░░", "▓▓▓▓░", "▓▓▓▓▓", "▓░░░░"])
+        XCTAssertTrue(AppTheme.code.showsWorkingBar(for: .working))
+        XCTAssertFalse(AppTheme.standard.showsWorkingBar(for: .working))
+        for status in [SessionStatus.needsApproval, .waiting, .error, .done, .unknown] {
+            XCTAssertFalse(AppTheme.code.showsWorkingBar(for: status))
+        }
+    }
+
     private func hex(_ color: UIColor, in style: UIUserInterfaceStyle) -> UInt32 {
         let resolved = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
         var red: CGFloat = 0

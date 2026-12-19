@@ -402,6 +402,7 @@ struct MacMainView: View {
                         .foregroundStyle(needsApproval ? Theme.attention : (s.status == .error ? Theme.error : .secondary))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    CodeWorkingBar(status: s.status)
                     if helperCount > 0 && !expandedLeads.contains(s.id) {
                         Text("· \(helperCount)")
                             .font(.caption2)

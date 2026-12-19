@@ -293,11 +293,11 @@ struct InboxView: View {
                         }
                         ForEach(allowSuggestionEntries, id: \.pending.suggestion.identity) { entry in
                             AllowSuggestionCard(connection: entry.connection, pending: entry.pending,
-                                                machine: machines.several ? entry.connection.host : nil)
+                                                machine: machines.several ? entry.connection.host : nil, inboxCard: true)
                         }
                         ForEach(noteProposalEntries, id: \.key) { entry in
                             NoteProposalCard(connection: entry.connection, note: entry.note,
-                                             machine: machines.several ? entry.connection.host : nil)
+                                             machine: machines.several ? entry.connection.host : nil, inboxCard: true)
                         }
                         if items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty && openTaskEntries.isEmpty {
@@ -312,20 +312,26 @@ struct InboxView: View {
                         }
                         ForEach(jobFileInbox, id: \.key) { entry in
                             JobsFileBanner(connection: entry.connection, pending: entry.pending,
-                                           machine: machines.several ? entry.connection.host : nil)
+                                           machine: machines.several ? entry.connection.host : nil, inboxCard: true)
                                 .padding(Theme.Spacing.lg)
-                                .styrmanCard(accentBar: Theme.attention)
+                                .styrmanCard(accentBar: Theme.attention, codeTitle: entry.pending.headline)
                         }
                         ForEach(branchInbox, id: \.key) { entry in
+                            let title = "\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready"
                             Button {
                                 selectedBranchConnection = entry.connection
                                 selectedBranch = entry.branch
                             } label: {
-                                Label("\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready",
-                                      systemImage: "arrow.triangle.branch")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(Theme.Spacing.lg)
-                                    .styrmanCard(accentBar: Theme.attention)
+                                Group {
+                                    if Theme.selected.isCode {
+                                        Image(systemName: "arrow.triangle.branch").accessibilityLabel(title)
+                                    } else {
+                                        Label(title, systemImage: "arrow.triangle.branch")
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(Theme.Spacing.lg)
+                                .styrmanCard(accentBar: Theme.attention, codeTitle: title)
                             }
                             .buttonStyle(.plain)
                         }
@@ -334,9 +340,10 @@ struct InboxView: View {
                                 selectedJobConnection = entry.connection
                                 selectedJob = entry.run
                             } label: {
-                                JobRunRow(run: entry.run, machine: machines.several ? entry.connection.host : nil)
+                                JobRunRow(run: entry.run, machine: machines.several ? entry.connection.host : nil, inboxCard: true)
                                     .padding(Theme.Spacing.lg)
-                                    .styrmanCard(accentBar: entry.run.outcome == .failed ? Theme.error : Theme.attention)
+                                    .styrmanCard(accentBar: entry.run.outcome == .failed ? Theme.error : Theme.attention,
+                                                 codeTitle: entry.run.rowTitle)
                             }
                             .buttonStyle(.plain)
                         }
@@ -345,7 +352,8 @@ struct InboxView: View {
                                 DeckSummaryRow(
                                     deck: entry.deck,
                                     machine: machines.several ? entry.connection.host : nil,
-                                    connection: entry.connection
+                                    connection: entry.connection,
+                                    inboxCard: true
                                 ) {
                                     if let openDeck {
                                         openDeck(entry.deck, entry.connection)
@@ -377,7 +385,8 @@ struct InboxView: View {
                                     task: entry.task,
                                     machine: machines.several ? entry.connection.host : nil,
                                     myPersonId: entry.connection.currentTeamPerson?.id,
-                                    teamMode: entry.connection.teamModeSupported
+                                    teamMode: entry.connection.teamModeSupported,
+                                    inboxCard: true
                                 ) {
                                     openTaskEntry(entry.task, entry.connection)
                                 }
@@ -402,7 +411,8 @@ struct InboxView: View {
                                 ForEach(closedTaskEntries, id: \.task.id) { entry in
                                     TaskSummaryRow(
                                         task: entry.task,
-                                        machine: machines.several ? entry.connection.host : nil
+                                        machine: machines.several ? entry.connection.host : nil,
+                                        inboxCard: true
                                     ) {
                                         openTaskEntry(entry.task, entry.connection)
                                     }
@@ -421,7 +431,8 @@ struct InboxView: View {
                                 ForEach(hiddenTaskEntries, id: \.task.id) { entry in
                                     TaskSummaryRow(
                                         task: entry.task,
-                                        machine: machines.several ? entry.connection.host : nil
+                                        machine: machines.several ? entry.connection.host : nil,
+                                        inboxCard: true
                                     ) {
                                         openTaskEntry(entry.task, entry.connection)
                                     }
@@ -445,7 +456,8 @@ struct InboxView: View {
                                     DeckSummaryRow(
                                         deck: entry.deck,
                                         machine: machines.several ? entry.connection.host : nil,
-                                        connection: entry.connection
+                                        connection: entry.connection,
+                                        inboxCard: true
                                     ) {
                                         if let openDeck {
                                             openDeck(entry.deck, entry.connection)
@@ -470,7 +482,8 @@ struct InboxView: View {
                                             withAnimation {
                                                 hiddenDeckIds = HiddenDecks.removing(entry.deck.id, from: hiddenDeckIds)
                                             }
-                                        }
+                                        },
+                                        inboxCard: true
                                     ) {
                                         if let openDeck {
                                             openDeck(entry.deck, entry.connection)
@@ -610,9 +623,11 @@ struct InboxView: View {
     private func digestSection(_ digestEntries: [(item: DigestItem, session: SessionSummary?)]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("While you were away")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Theme.textSecondary)
+                if !Theme.selected.isCode {
+                    Text("While you were away")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.textSecondary)
+                }
                 Spacer()
                 Button("Clear") {
                     withAnimation(.snappy(duration: 0.22)) {
@@ -637,7 +652,7 @@ struct InboxView: View {
                     }
                 }
             }
-            .styrmanCard()
+            .styrmanCard(codeTitle: "While you were away")
         }
     }
 
@@ -783,7 +798,8 @@ private struct InboxCard: View {
         }
         .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .styrmanCard(accentBar: permission != nil ? Theme.attention : (session.status == .error ? Theme.error : nil))
+        .styrmanCard(accentBar: permission != nil ? Theme.attention : (session.status == .error ? Theme.error : nil),
+                     codeTitle: InboxLabel.primary(session))
         .onChange(of: session.updatedMs) { _, _ in
             if sent { sent = false }
         }
@@ -802,10 +818,12 @@ private struct InboxCard: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
-                            Text(InboxLabel.primary(session))
-                                .font(.headline.weight(.semibold))
-                                .foregroundStyle(Theme.textPrimary)
-                                .lineLimit(1)
+                            if !Theme.selected.isCode {
+                                Text(InboxLabel.primary(session))
+                                    .font(.headline.weight(.semibold))
+                                    .foregroundStyle(Theme.textPrimary)
+                                    .lineLimit(1)
+                            }
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(Theme.textSecondary.opacity(0.6))
@@ -813,12 +831,15 @@ private struct InboxCard: View {
 
                         HStack(spacing: 4) {
                             Text(InboxLabel.secondary(session, machine: machine))
+                                .accessibilityLabel(InboxLabel.primary(session) + " · " + InboxLabel.secondary(session, machine: machine),
+                                                    isEnabled: Theme.selected.isCode)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             Text("·")
                             Text(updatedDate, format: .relative(presentation: .named))
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
+                            CodeWorkingBar(status: session.status)
                         }
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
@@ -903,11 +924,12 @@ private struct InboxCard: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 MessageField(placeholder: "Reply to \(session.agent.displayName)…", text: $reply,
-                             lines: 1...5, style: .callout, onReturn: send)
+                             lines: 1...5, style: .callout, onReturn: send, codePrompt: true)
                     .padding(.horizontal, Theme.Spacing.md)
                     .padding(.vertical, 10)
                     .frame(minHeight: 44)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
+                    .codeOutline()
                     .onChange(of: reply) { _, new in
                         if !new.isEmpty, sent { sent = false }
                     }
@@ -947,10 +969,12 @@ private struct AdminApprovalCard: View {
                     .background(Theme.attention.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Team administration")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
+                    if !Theme.selected.isCode {
+                        Text("Team administration")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                    }
                     HStack(spacing: 4) {
                         Text(subtitle)
                             .lineLimit(1)
@@ -1021,7 +1045,7 @@ private struct AdminApprovalCard: View {
         }
         .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .styrmanCard(accentBar: Theme.attention)
+        .styrmanCard(accentBar: Theme.attention, codeTitle: "Team administration")
     }
 
     private var subtitle: String {

@@ -184,6 +184,7 @@ struct TerminalUserRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .font(terminalFont)
+        .codeConversationCard()
     }
 }
 

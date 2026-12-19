@@ -38,6 +38,8 @@ enum AppTheme: String, CaseIterable, Identifiable {
 
     var promptPrefix: String { isCode ? "$ " : "" }
 
+    func showsWorkingBar(for status: SessionStatus) -> Bool { isCode && status == .working }
+
     func reasoningLabel(noteCount: Int) -> String {
         if isCode { return "// reasoning · \(noteCount) notes" }
         return noteCount == 1 ? "Reasoning" : "Reasoning · \(noteCount) notes"
@@ -282,18 +284,24 @@ struct StyrmanCardModifier: ViewModifier {
     var accentBar: Color? = nil
     var radius: CGFloat = Theme.Radius.card
     var filled: Bool = true
+    var codeTitle: String? = nil
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Theme.selected.radius(radius), style: .continuous)
+        let theme = Theme.selected
+        let outlined = theme.isCode && codeTitle != nil
+        let shape = RoundedRectangle(cornerRadius: theme.radius(radius), style: .continuous)
         content
             .background(filled ? Theme.surface : Color.clear, in: shape)
-            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 1))
+            .overlay(shape.strokeBorder(outlined ? Theme.Palette.border.code : Theme.hairline, lineWidth: 1))
             .overlay(alignment: .leading) {
                 if let accentBar {
                     Rectangle().fill(accentBar).frame(width: 3)
                 }
             }
             .clipShape(shape)
+            .overlay(alignment: .topLeading) {
+                if theme.isCode, let codeTitle { CodeBorderTitle(title: codeTitle) }
+            }
     }
 }
 
@@ -301,9 +309,97 @@ extension View {
     func styrmanCard(
         accentBar: Color? = nil,
         radius: CGFloat = Theme.Radius.card,
-        filled: Bool = true
+        filled: Bool = true,
+        codeTitle: String? = nil
     ) -> some View {
-        modifier(StyrmanCardModifier(accentBar: accentBar, radius: radius, filled: filled))
+        modifier(StyrmanCardModifier(accentBar: accentBar, radius: radius, filled: filled,
+                                     codeTitle: codeTitle))
+    }
+
+    func codeOutline(title: String? = nil) -> some View {
+        overlay {
+            if Theme.selected.isCode {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Theme.Palette.border.code, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if Theme.selected.isCode, let title { CodeBorderTitle(title: title) }
+        }
+    }
+
+    func codeCard(title: String? = nil) -> some View {
+        let code = Theme.selected.isCode
+        return padding(code ? 10 : 0)
+            .background {
+                if code { RoundedRectangle(cornerRadius: 6).fill(Theme.Palette.surface.code) }
+            }
+            .codeOutline(title: title)
+    }
+}
+
+struct CodeBorderTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(.caption, design: .monospaced).weight(.medium))
+            .foregroundStyle(Theme.Palette.textSecondary.code)
+            .lineLimit(1)
+            .padding(.horizontal, 4)
+            .background(Theme.Palette.surface.code)
+            .padding(.horizontal, 10)
+            .alignmentGuide(.top) { $0.height / 2 }
+            .allowsHitTesting(false)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+struct CodeBlockCursor: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.5, paused: reduceMotion || scenePhase != .active)) { context in
+            Text("█")
+                .foregroundStyle(Theme.Palette.accent.code)
+                .opacity(reduceMotion || scenePhase != .active || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0 ? 1 : 0)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+struct CodeWorkingBar: View {
+    let status: SessionStatus
+
+    var body: some View {
+        if Theme.selected.showsWorkingBar(for: status) { Indicator() }
+    }
+
+    static func text(phase: Int) -> String {
+        let filled = Int(phase.magnitude % 5) + 1
+        return String(repeating: "▓", count: filled) + String(repeating: "░", count: 5 - filled)
+    }
+
+    private struct Indicator: View {
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.scenePhase) private var scenePhase
+        @State private var visible = false
+
+        var body: some View {
+            let paused = reduceMotion || !visible || scenePhase != .active
+            TimelineView(.animation(minimumInterval: 0.5, paused: paused)) { context in
+                Text(CodeWorkingBar.text(phase: paused ? 2 : Int(context.date.timeIntervalSinceReferenceDate * 2)))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(Theme.Palette.live.code)
+                    .fixedSize()
+            }
+            .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+            .onDisappear { visible = false }
+            .accessibilityHidden(true)
+        }
     }
 }
 
@@ -416,6 +512,7 @@ struct WheelMark: View {
 
 struct StatusChip: View {
     let status: SessionStatus
+    var showsWorkingBar = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption2) private var dotSize: CGFloat = 7
 
@@ -428,6 +525,7 @@ struct StatusChip: View {
                 .frame(width: dotSize, height: dotSize)
                 .opacity(status == .working && !reduceMotion ? 0.85 : 1)
             Text(Theme.label(for: status)).font(.caption.weight(.medium))
+            if showsWorkingBar { CodeWorkingBar(status: status) }
         }
         .padding(.horizontal, Theme.Spacing.sm).padding(.vertical, Theme.Spacing.xs)
         .background(highlighted ? tint.opacity(0.12) : Color.clear, in: Capsule())

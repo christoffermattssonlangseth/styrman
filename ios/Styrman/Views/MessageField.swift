@@ -57,6 +57,7 @@ struct ComposerDraftField<Field: View>: View {
 struct MessageField: View {
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
+    @Environment(\.isEnabled) private var enabled
     let placeholder: String
     @Binding var text: String
     var lines: ClosedRange<Int> = 1...5
@@ -69,7 +70,25 @@ struct MessageField: View {
     var inputFocused: Binding<Bool>? = nil
     var previousAgent: (() -> Void)? = nil
     var nextAgent: (() -> Void)? = nil
+    var codePrompt = false
     @State private var hardwareKeyboard = GCKeyboard.coalesced != nil
+    @State private var nativeFocused = false
+    @FocusState private var localFocus: Bool
+
+    private var showsCodePrompt: Bool { codePrompt && Theme.selected.isCode }
+
+    private var usesNativeField: Bool {
+        #if targetEnvironment(macCatalyst)
+        true
+        #else
+        isComposer && hardwareKeyboard
+        #endif
+    }
+
+    private var showsCursor: Bool {
+        showsCodePrompt && enabled && text.isEmpty &&
+            (usesNativeField ? nativeFocused : (focus?.wrappedValue ?? localFocus))
+    }
 
     static var otherTextInputFocused: Bool {
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -86,11 +105,32 @@ struct MessageField: View {
     }
 
     var body: some View {
+        Group {
+            if showsCodePrompt {
+                HStack(alignment: .top, spacing: 4) {
+                    Text(">")
+                        .font(terminal ? terminalFont : .system(style, design: .monospaced))
+                        .foregroundStyle(Theme.Palette.accent.code)
+                        .accessibilityHidden(true)
+                    field.overlay(alignment: .topLeading) {
+                        if showsCursor {
+                            CodeBlockCursor()
+                                .font(terminal ? terminalFont : .system(style, design: .monospaced))
+                        }
+                    }
+                }
+            } else {
+                field
+            }
+        }
+    }
+
+    @ViewBuilder private var field: some View {
         #if targetEnvironment(macCatalyst)
         nativeField
         #else
         Group {
-            if isComposer && hardwareKeyboard { nativeField } else { swiftUIField }
+            if usesNativeField { nativeField } else { swiftUIField }
         }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in hardwareKeyboard = true }
         .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in hardwareKeyboard = GCKeyboard.coalesced != nil }
@@ -98,9 +138,9 @@ struct MessageField: View {
     }
 
     private var nativeField: some View {
-        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, theme: Theme.selected, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, previousAgent: previousAgent, nextAgent: nextAgent)
+        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, theme: Theme.selected, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, nativeFocused: codePrompt ? $nativeFocused : nil, hidesCaret: showsCursor, previousAgent: previousAgent, nextAgent: nextAgent)
             .overlay(alignment: .topLeading) {
-                if text.isEmpty {
+                if text.isEmpty && !showsCursor {
                     Text(placeholder)
                         .font(terminal ? terminalFont : .system(style))
                         .foregroundStyle(Theme.textSecondary)
@@ -111,13 +151,17 @@ struct MessageField: View {
     }
 
     @ViewBuilder private var swiftUIField: some View {
-        let field = TextField(placeholder, text: $text, axis: .vertical)
+        let entry = TextField(placeholder, text: $text, prompt: showsCursor ? Text("") : nil, axis: .vertical)
             .textFieldStyle(.plain)
             .font(terminal ? terminalFont : .system(style))
             .foregroundStyle(Theme.textPrimary)
             .lineLimit(lines)
+        let styledEntry = Group {
+            if showsCodePrompt { entry.tint(showsCursor ? .clear : Theme.Palette.accent.code) }
+            else { entry }
+        }
         if let focus {
-            field.focused(focus)
+            styledEntry.focused(focus)
                 .onKeyPress(keys: [.leftArrow, .rightArrow], phases: .down) { press in
                     guard press.modifiers == .command || press.modifiers == [.command, .option],
                           AgentNavigation.shouldSwitch(text: text, forced: press.modifiers.contains(.option)),
@@ -125,7 +169,11 @@ struct MessageField: View {
                     action()
                     return .handled
                 }
-        } else { field }
+        } else if showsCodePrompt {
+            styledEntry.focused($localFocus)
+        } else {
+            styledEntry
+        }
     }
 }
 
@@ -166,6 +214,8 @@ private struct MacMessageText: UIViewRepresentable {
     let autoFocusRequest: Int
     let isComposer: Bool
     let inputFocused: Binding<Bool>?
+    let nativeFocused: Binding<Bool>?
+    let hidesCaret: Bool
     let previousAgent: (() -> Void)?
     let nextAgent: (() -> Void)?
 
@@ -215,6 +265,11 @@ private struct MacMessageText: UIViewRepresentable {
         if view.font != font { view.font = font }
         let color = UIColor(Theme.Palette.textPrimary.color(in: theme))
         if view.textColor != color { view.textColor = color }
+        let tint: UIColor? = hidesCaret ? .clear : nil
+        if coordinator.hidesCaret != hidesCaret {
+            view.tintColor = tint
+            coordinator.hidesCaret = hidesCaret
+        }
         if let agentView = view as? AgentMessageTextView {
             agentView.previousAgent = previousAgent
             agentView.nextAgent = nextAgent
@@ -259,6 +314,7 @@ private struct MacMessageText: UIViewRepresentable {
         var parent: MacMessageText
         var wantedFocus = false
         var autoFocusRequest = 0
+        var hidesCaret = false
         var sizing = MessageFieldSizing()
         init(_ parent: MacMessageText) { self.parent = parent }
 
@@ -277,11 +333,17 @@ private struct MacMessageText: UIViewRepresentable {
         }
 
         func textViewDidBeginEditing(_ view: UITextView) {
-            later { $0.parent.inputFocused?.wrappedValue = true }
+            later {
+                $0.parent.inputFocused?.wrappedValue = true
+                $0.parent.nativeFocused?.wrappedValue = true
+            }
         }
 
         func textViewDidEndEditing(_ view: UITextView) {
-            later { $0.parent.inputFocused?.wrappedValue = false }
+            later {
+                $0.parent.inputFocused?.wrappedValue = false
+                $0.parent.nativeFocused?.wrappedValue = false
+            }
         }
 
         func textViewDidChange(_ view: UITextView) {

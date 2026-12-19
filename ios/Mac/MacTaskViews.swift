@@ -76,7 +76,8 @@ struct MacTaskSection: View {
             task: entry.task,
             machine: machines.several ? entry.connection.host : nil,
             myPersonId: entry.connection.currentTeamPerson?.id,
-            teamMode: entry.connection.teamModeSupported
+            teamMode: entry.connection.teamModeSupported,
+            inboxCard: true
         ) {
             opened = ActiveTask(task: entry.task, connection: entry.connection)
         }

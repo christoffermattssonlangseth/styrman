@@ -10,8 +10,10 @@ struct CatchUpCard: View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("While you were away · \(timeRange)")
-                        .font(.headline)
+                    if !Theme.selected.isCode {
+                        Text("While you were away · \(timeRange)")
+                            .font(.headline)
+                    }
                     if let machine, !machine.isEmpty {
                         Text(machine)
                             .font(.caption)
@@ -60,7 +62,7 @@ struct CatchUpCard: View {
         }
         .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .styrmanCard()
+        .styrmanCard(codeTitle: "While you were away · \(timeRange)")
     }
 
     private func rowLabel(_ row: CatchUpSummary.Row, session: SessionSummary) -> some View {
@@ -84,6 +86,7 @@ struct CatchUpCard: View {
                 }
             }
             Spacer(minLength: 0)
+            CodeWorkingBar(status: session.status)
             Image(systemName: "chevron.right")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(Theme.textSecondary)
