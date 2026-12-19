@@ -38,6 +38,21 @@ enum AppTheme: String, CaseIterable, Identifiable {
 
     var promptPrefix: String { isCode ? "$ " : "" }
 
+    /// Monospaced text runs wide, so on the iPhone the Code theme sets text one
+    /// size smaller than the system's text size. Standard, the iPad and the Mac keep it.
+    static func typeSize(_ size: DynamicTypeSize, code: Bool, phone: Bool) -> DynamicTypeSize {
+        guard code, phone, let i = DynamicTypeSize.allCases.firstIndex(of: size), i > 0 else { return size }
+        return DynamicTypeSize.allCases[i - 1]
+    }
+
+    static var isPhone: Bool {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
     func showsWorkingBar(for status: SessionStatus) -> Bool { isCode && status == .working }
 
     func reasoningLabel(noteCount: Int) -> String {
@@ -86,9 +101,12 @@ extension View {
 }
 
 private struct AppThemeAppearance: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     func body(content: Content) -> some View {
         let theme = Theme.selected
         content
+            .dynamicTypeSize(AppTheme.typeSize(typeSize, code: theme.isCode, phone: AppTheme.isPhone))
             .fontDesign(theme.isCode ? .monospaced : nil)
             .preferredColorScheme(theme.isCode ? .dark : nil)
             .background {

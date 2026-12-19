@@ -144,6 +144,13 @@ final class AppThemeTests: XCTestCase {
         }
     }
 
+    func testCodeThemeTextOneSizeSmallerOnPhoneOnly() {
+        XCTAssertEqual(AppTheme.typeSize(.large, code: true, phone: true), .medium)
+        XCTAssertEqual(AppTheme.typeSize(.xSmall, code: true, phone: true), .xSmall)
+        XCTAssertEqual(AppTheme.typeSize(.large, code: false, phone: true), .large)
+        XCTAssertEqual(AppTheme.typeSize(.large, code: true, phone: false), .large)
+    }
+
     private func hex(_ color: UIColor, in style: UIUserInterfaceStyle) -> UInt32 {
         let resolved = color.resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
         var red: CGFloat = 0
