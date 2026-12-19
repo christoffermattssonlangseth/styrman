@@ -3694,7 +3694,12 @@ struct ConversationWorkingFooter: View {
     var body: some View {
         let count = timeline.runningTasks.count
         if working || count > 0 {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            // Code's wide monospaced text left the working phrase a narrow, wrapped
+            // column beside the link; there the link goes on its own line instead.
+            let layout = Theme.selected.isCode
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+            layout {
                 if working {
                     WorkingRow(status: timeline.status, since: timeline.statusAt,
                                thinkingSince: timeline.thinkingSince, agent: agent,
