@@ -117,7 +117,7 @@ final class AppThemeTests: XCTestCase {
         let text = ReplyText.inlineProse("Reply `code` [link](https://example.com)")
         let tint = Theme.Palette.claude.color(in: .code)
         let base = Theme.Palette.textPrimary.color(in: .code)
-        let hinted = UIColor(Theme.agentHint(base, tint, by: 0.28))
+        let hinted = UIColor(Theme.agentHint(base, tint, by: 0.50))
         let code = SelectableText.render(text, theme: .code, codeAgentTint: tint)
         let codeText = code.string as NSString
 
