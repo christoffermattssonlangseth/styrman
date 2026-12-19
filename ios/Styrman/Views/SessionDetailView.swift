@@ -1197,7 +1197,7 @@ struct SessionDetailView: View {
                     WalkBanner(walk: walk)
                 }
                 if summary.acceptsPrompts {
-                    Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName,
+                    Composer(sessionId: sessionId, status: summary.status, agent: summary.agent.displayName, agentKind: summary.agent,
                              folder: summary.cwd,
                              checkoutActivity: summary.checkoutActivity,
                              walk: walk, voiceControls: voiceControls,
@@ -2505,6 +2505,8 @@ struct Composer: View, Equatable {
     let sessionId: String
     let status: SessionStatus
     let agent: String
+    /// Its agent, for Code's tint on the box (Claude orange, Codex green, agy blue).
+    var agentKind: AgentKind? = nil
     /// The session's folder (for ideas kept for it). Passed in: reading the session
     /// list here redrew the box whenever any session changed.
     var folder: String? = nil
@@ -2833,7 +2835,7 @@ struct Composer: View, Equatable {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.onSolid)
                         .frame(width: 32, height: 32)
-                        .background(Theme.solid, in: Circle())
+                        .background(codeTint ?? Theme.solid, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Stop \(agent)")
@@ -2849,12 +2851,18 @@ struct Composer: View, Equatable {
                     }
                     .foregroundStyle(canSend || sending ? Theme.onSolid : Theme.textSecondary)
                     .frame(width: 32, height: 32)
-                    .background(canSend || sending ? Theme.solid : Theme.bubble, in: Circle())
+                    .background(canSend || sending ? (codeTint ?? Theme.solid) : Theme.bubble, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
                 .accessibilityLabel("Send")
             }
+    }
+
+    /// In Code the box takes its agent's colour; Standard keeps its own.
+    private var codeTint: Color? {
+        guard Theme.selected.isCode, let agentKind else { return nil }
+        return Theme.color(for: agentKind)
     }
 
     var body: some View { keyboardBehavior(composerContent) }
@@ -2999,7 +3007,8 @@ struct Composer: View, Equatable {
                         MessageField(placeholder: "Reply to \(agent)…", text: draft, lines: 1...8,
                                      focus: $focused, onReturn: { if canSend { send() } },
                                      autoFocusRequest: focusRequest, isComposer: true, inputFocused: $inputFocused,
-                                     previousAgent: focusBlocked ? nil : previousAgent, nextAgent: focusBlocked ? nil : nextAgent, codePrompt: true)
+                                     previousAgent: focusBlocked ? nil : previousAgent, nextAgent: focusBlocked ? nil : nextAgent, codePrompt: true,
+                                     promptTint: codeTint)
                     }
                         .padding(.vertical, 7)
                         .disabled(status == .done)

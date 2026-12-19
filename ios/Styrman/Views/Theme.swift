@@ -415,13 +415,14 @@ struct CodeBorderTitle: View {
 }
 
 struct CodeBlockCursor: View {
+    var color: Color? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 0.5, paused: reduceMotion || scenePhase != .active)) { context in
             Text("█")
-                .foregroundStyle(Theme.Palette.accent.code)
+                .foregroundStyle(color ?? Theme.Palette.accent.code)
                 .opacity(reduceMotion || scenePhase != .active || Int(context.date.timeIntervalSinceReferenceDate * 2) % 2 == 0 ? 1 : 0)
         }
         .allowsHitTesting(false)

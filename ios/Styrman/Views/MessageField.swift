@@ -71,6 +71,8 @@ struct MessageField: View {
     var previousAgent: (() -> Void)? = nil
     var nextAgent: (() -> Void)? = nil
     var codePrompt = false
+    /// Code's prompt, cursor and caret colour (the agent's); green without one.
+    var promptTint: Color? = nil
     @State private var hardwareKeyboard = GCKeyboard.coalesced != nil
     @State private var nativeFocused = false
     @FocusState private var localFocus: Bool
@@ -110,11 +112,11 @@ struct MessageField: View {
                 HStack(alignment: .top, spacing: 4) {
                     Text(">")
                         .font(terminal ? terminalFont : .system(style, design: .monospaced))
-                        .foregroundStyle(Theme.Palette.accent.code)
+                        .foregroundStyle(promptTint ?? Theme.Palette.accent.code)
                         .accessibilityHidden(true)
                     field.overlay(alignment: .topLeading) {
                         if showsCursor {
-                            CodeBlockCursor()
+                            CodeBlockCursor(color: promptTint)
                                 .font(terminal ? terminalFont : .system(style, design: .monospaced))
                         }
                     }
@@ -157,7 +159,7 @@ struct MessageField: View {
             .foregroundStyle(Theme.textPrimary)
             .lineLimit(lines)
         let styledEntry = Group {
-            if showsCodePrompt { entry.tint(showsCursor ? .clear : Theme.Palette.accent.code) }
+            if showsCodePrompt { entry.tint(showsCursor ? .clear : (promptTint ?? Theme.Palette.accent.code)) }
             else { entry }
         }
         if let focus {

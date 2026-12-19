@@ -1027,7 +1027,7 @@ struct MacComposerView: View {
                     if theme.isCode {
                         Text(">")
                             .font(fieldFont)
-                            .foregroundStyle(Theme.Palette.accent.code)
+                            .foregroundStyle(Theme.color(for: agent))
                             .padding(.top, 4)
                             .accessibilityHidden(true)
                     }
@@ -1051,7 +1051,7 @@ struct MacComposerView: View {
                     .frame(height: composerHeight)
                     .overlay(alignment: .topLeading) {
                         if showsCursor {
-                            CodeBlockCursor()
+                            CodeBlockCursor(color: Theme.color(for: agent))
                                 .font(fieldFont)
                                 .padding(.leading, 7)
                                 .padding(.top, 4)
