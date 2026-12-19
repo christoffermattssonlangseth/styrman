@@ -212,7 +212,7 @@ enum Theme {
     static var bubble: Color { Palette.bubble.color(in: selected) }
     static var hairline: Color { Palette.hairline.color(in: selected) }
     /// Code's line-drawn card outlines, softened so the screen reads less boxy.
-    static let codeOutlineOpacity: Double = 0.45
+    static let codeOutlineOpacity: Double = 0.25
     static var textPrimary: Color { Palette.textPrimary.color(in: selected) }
     static var textSecondary: Color { Palette.textSecondary.color(in: selected) }
     static var reasoning: Color { Palette.reasoning.color(in: selected) }
