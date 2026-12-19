@@ -1193,7 +1193,9 @@ impl Daemon {
                 let tree = checkpoints::capture_turn_tree(&root);
                 // Checks also detect HEAD changes and use a read-only comparison
                 // after the turn. Keep that fingerprint tied to the same barrier.
-                let fingerprint = check_changes.then(|| checks::fingerprint(&root)).flatten();
+                let fingerprint = check_changes
+                    .then(|| checks::fingerprint(&root).and_then(checks::Fingerprint::complete))
+                    .flatten();
                 (root, tree, fingerprint)
             });
             #[cfg(test)]

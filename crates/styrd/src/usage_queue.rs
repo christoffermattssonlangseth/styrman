@@ -702,7 +702,12 @@ impl Daemon {
                     let result = tokio::task::spawn_blocking(move || match admission {
                         Ok(permit) => {
                             let result = d.perform_queued(&entry, Some(permit));
-                            d.complete_usage_start(&entry.start.id, now_ms(), result)
+                            match result {
+                                Err(error) if error.is::<super::jobs::JobConfigChanged>() => {
+                                    d.cancel_dispatched_job(&entry.start.id, error.to_string())
+                                }
+                                result => d.complete_usage_start(&entry.start.id, now_ms(), result),
+                            }
                         }
                         Err(error) => d.cancel_dispatched_job(&entry.start.id, error.to_string()),
                     })
