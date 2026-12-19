@@ -1751,7 +1751,7 @@ struct SelectableText: UIViewRepresentable {
         let textColor = (ownPrompt ? Theme.Palette.ownMessage : Theme.Palette.textPrimary).color(in: theme)
         let proseTint = theme.isCode && !ownPrompt ? codeAgentTint : nil
         let baseColor = UIColor(textColor)
-        let proseColor = proseTint.map { UIColor(Theme.agentHint(textColor, $0, by: 0.12)) } ?? baseColor
+        let proseColor = proseTint.map { UIColor(Theme.agentHint(textColor, $0, by: Theme.codeProseTint)) } ?? baseColor
         let codeFill = Theme.Palette.codeFill.color(in: theme)
         let para = NSMutableParagraphStyle()
         para.lineSpacing = terminalSize == nil ? 3 : 0
@@ -3771,7 +3771,7 @@ struct SessionBackground: View {
     let codeAgentTint: Color?
     var body: some View {
         ZStack(alignment: .top) {
-            Theme.agentHint(Theme.canvas, codeAgentTint, by: 0.04)
+            Theme.agentHint(Theme.canvas, codeAgentTint, by: Theme.codeConversationTint)
         }
         .ignoresSafeArea()
     }

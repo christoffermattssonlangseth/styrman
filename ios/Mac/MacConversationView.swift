@@ -330,7 +330,7 @@ struct MacConversationView: View {
             }
         }
         .background(terminalLook || theme.isCode
-                    ? Theme.agentHint(Theme.canvas, codeAgentTint, by: 0.04)
+                    ? Theme.agentHint(Theme.canvas, codeAgentTint, by: Theme.codeConversationTint)
                     : Color(nsColor: .textBackgroundColor))
         .environment(\.terminalLook, terminalLook)
         .environment(\.terminalFont, terminalSize.font)

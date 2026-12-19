@@ -246,7 +246,10 @@ enum Theme {
     static var surface: Color { Palette.surface.color(in: selected) }
     static var bubble: Color { Palette.bubble.color(in: selected) }
     static var hairline: Color { Palette.hairline.color(in: selected) }
-    /// Code's slightest hint of an agent's colour on a text or background colour.
+    static let codeConversationTint = 0.08
+    static let codeProseTint = 0.28
+
+    /// Blend an agent's colour into a Code theme colour.
     static func agentHint(_ base: Color, _ tint: Color?, by amount: Double) -> Color {
         guard let tint else { return base }
         return base.mix(with: tint, by: amount)

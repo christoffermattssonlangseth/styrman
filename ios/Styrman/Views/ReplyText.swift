@@ -155,7 +155,7 @@ struct ReplyText: View {
 
     private static func tintedProse(_ text: AttributedString, base: Color, tint: Color?) -> AttributedString {
         guard let tint else { return text }
-        let color = Theme.agentHint(base, tint, by: 0.12)
+        let color = Theme.agentHint(base, tint, by: Theme.codeProseTint)
         var result = text
         for run in text.runs where run.link == nil && run.foregroundColor == nil
             && run.inlinePresentationIntent?.contains(.code) != true {
