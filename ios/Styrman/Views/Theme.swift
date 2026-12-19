@@ -251,7 +251,7 @@ enum Theme {
 
     /// Blend an agent's colour into a Code theme colour.
     static func agentHint(_ base: Color, _ tint: Color?, by amount: Double) -> Color {
-        guard let tint else { return base }
+        guard let tint, amount > 0 else { return base }
         return base.mix(with: tint, by: amount)
     }
     /// Code's line-drawn card outlines, softened so the screen reads less boxy.
