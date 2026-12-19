@@ -51,6 +51,8 @@ struct MacConversationView: View {
     var body: some View {
         let tl = timeline
         let sum = summary
+        let theme = Theme.selected
+        let codeAgentTint = theme.isCode ? sum.map { Theme.color(for: $0.agent) } : nil
         let busy = sum?.status == .working || sum?.status == .needsApproval
         let quoteDrafts = sum?.acceptsPrompts != false && sum?.status != .done ? drafts : nil
         let history = tl.conversationHistory
@@ -223,6 +225,7 @@ struct MacConversationView: View {
                     .frame(maxWidth: terminalLook ? .infinity : 820, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
+                .environment(\.codeAgentTint, codeAgentTint)
                 .onChange(of: sessionId) { _, _ in
                     shown = 40
                     proxy.scrollTo("bottom", anchor: .bottom)
@@ -326,7 +329,9 @@ struct MacConversationView: View {
                 }
             }
         }
-        .background(terminalLook || Theme.selected.isCode ? Theme.canvas : Color(nsColor: .textBackgroundColor))
+        .background(terminalLook || theme.isCode
+                    ? Theme.agentHint(Theme.canvas, codeAgentTint, by: 0.04)
+                    : Color(nsColor: .textBackgroundColor))
         .environment(\.terminalLook, terminalLook)
         .environment(\.terminalFont, terminalSize.font)
         .onAppear { syncWatch() }
@@ -413,11 +418,13 @@ private struct MacTimelineRow: View {
     var liveReply: SessionTimeline.LiveReply? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.terminalLook) private var terminal
+    @Environment(\.codeAgentTint) private var codeAgentTint
 
     private func replyText(_ text: String) -> some View {
-        ReplyText(raw: text, selectable: true, onQuote: quoteDrafts.map { drafts in
-            { drafts.stageQuote($0, for: sessionId) }
-        })
+        ReplyText(raw: text, selectable: true, codeAgentTint: codeAgentTint,
+                  onQuote: quoteDrafts.map { drafts in
+                      { drafts.stageQuote($0, for: sessionId) }
+                  })
     }
 
     var body: some View {

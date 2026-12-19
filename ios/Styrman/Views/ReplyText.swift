@@ -18,16 +18,19 @@ struct ReplyText: View {
     @Environment(\.terminalTextSize) private var terminalTextSize
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     private let ownPrompt: Bool
+    private let codeAgentTint: Color?
     @State private var codeChoice: String?
     @AppStorage(ReplyFont.key) private var replyFont = ReplyFont.defaultValue
 
     init(raw: String, selectable: Bool = false, sessionReply: Bool = false, ownPrompt: Bool = false,
+         codeAgentTint: Color? = nil,
          onQuote: ((String) -> Void)? = nil) {
         self.raw = raw
         self.selectable = selectable
         self.onQuote = onQuote
         self.sessionReply = sessionReply
         self.ownPrompt = ownPrompt
+        self.codeAgentTint = codeAgentTint
     }
 
     var body: some View {
@@ -62,17 +65,18 @@ struct ReplyText: View {
                              captureText: ((ReplyCaptureAction, String?) -> Void)? = nil) -> some View {
         let theme = Theme.selected
         let textColor = ownPrompt && theme.isCode ? Theme.ownMessage : Theme.textPrimary
+        let proseTint = theme.isCode && !ownPrompt ? codeAgentTint : nil
         let content = VStack(alignment: .leading, spacing: terminal ? 3 : 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
                 #if os(iOS) && !targetEnvironment(macCatalyst)
                 case .text(let text) where terminal && selectable && captureText != nil:
                     InlineSelectableText(text: text, replyFont: replyFont, terminalSize: terminalTextSize,
-                                         theme: theme, ownPrompt: ownPrompt,
+                                         theme: theme, ownPrompt: ownPrompt, codeAgentTint: proseTint,
                                          quoteReply: quoteReply, quoteSelection: onQuote, captureText: captureText)
                 #endif
                 case .text(let text) where terminal:
-                    Text(text).font(terminalFont).lineSpacing(0)
+                    Text(Self.tintedProse(text, base: textColor, tint: proseTint)).font(terminalFont).lineSpacing(0)
                         .foregroundStyle(textColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -80,22 +84,23 @@ struct ReplyText: View {
                     #if targetEnvironment(macCatalyst) || os(macOS)
                     // The Mac: SwiftUI's text selects ranges there, and a UIKit text
                     // view per reply made opening a session stall (~0.3 s for 30).
-                    Text(text).font(replyFont.font).lineSpacing(3)
+                    Text(Self.tintedProse(text, base: textColor, tint: proseTint)).font(replyFont.font).lineSpacing(3)
                         .foregroundStyle(textColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #else
                     InlineSelectableText(text: text, replyFont: replyFont, theme: theme, ownPrompt: ownPrompt,
+                                         codeAgentTint: proseTint,
                                          quoteReply: quoteReply, quoteSelection: onQuote, captureText: captureText)
                     #endif
                 case .text(let text):
                     #if targetEnvironment(macCatalyst) || os(macOS)
-                    Text(text).font(replyFont.font).lineSpacing(3)
+                    Text(Self.tintedProse(text, base: textColor, tint: proseTint)).font(replyFont.font).lineSpacing(3)
                         .foregroundStyle(textColor)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #else
-                    Text(text).font(replyFont.font).lineSpacing(3)
+                    Text(Self.tintedProse(text, base: textColor, tint: proseTint)).font(replyFont.font).lineSpacing(3)
                         .foregroundStyle(textColor)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     #endif
@@ -146,6 +151,17 @@ struct ReplyText: View {
         } else {
             content
         }
+    }
+
+    private static func tintedProse(_ text: AttributedString, base: Color, tint: Color?) -> AttributedString {
+        guard let tint else { return text }
+        let color = Theme.agentHint(base, tint, by: 0.12)
+        var result = text
+        for run in text.runs where run.link == nil && run.foregroundColor == nil
+            && run.inlinePresentationIntent?.contains(.code) != true {
+            result[run.range].foregroundColor = color
+        }
+        return result
     }
 
     private var canRun: Bool { codeRunSession != nil && connection != nil }
@@ -522,6 +538,7 @@ struct InlineSelectableText: UIViewRepresentable {
     var terminalSize: TerminalLook.Size? = nil
     var theme: AppTheme = .defaultValue
     var ownPrompt = false
+    var codeAgentTint: Color? = nil
     var quoteReply: (() -> Void)? = nil
     var quoteSelection: ((String) -> Void)? = nil
     var captureText: ((ReplyCaptureAction, String?) -> Void)? = nil
@@ -563,7 +580,8 @@ struct InlineSelectableText: UIViewRepresentable {
                 || coordinator.replyFont != replyFont
                 || coordinator.terminalSize != terminalSize
                 || coordinator.theme != theme
-                || coordinator.ownPrompt != ownPrompt else { return }
+                || coordinator.ownPrompt != ownPrompt
+                || coordinator.codeAgentTint != codeAgentTint else { return }
         coordinator.text = text
         coordinator.dynamicTypeSize = dynamicTypeSize
         coordinator.replyFont = replyFont
@@ -571,8 +589,10 @@ struct InlineSelectableText: UIViewRepresentable {
         coordinator.measuredSize = nil
         coordinator.theme = theme
         coordinator.ownPrompt = ownPrompt
+        coordinator.codeAgentTint = codeAgentTint
         view.attributedText = SelectableText.render(text, replyFont: replyFont, terminalSize: terminalSize,
-                                                    theme: theme, ownPrompt: ownPrompt, typeSize: dynamicTypeSize)
+                                                    theme: theme, ownPrompt: ownPrompt,
+                                                    codeAgentTint: codeAgentTint, typeSize: dynamicTypeSize)
         view.tintColor = theme.isCode ? UIColor(Theme.Palette.accent.color(in: theme)) : nil
     }
 
@@ -596,6 +616,7 @@ final class LinkTaps: NSObject, UITextViewDelegate {
     var terminalSize: TerminalLook.Size?
     var theme: AppTheme?
     var ownPrompt = false
+    var codeAgentTint: Color?
     var measuredSize: CGSize?
     var quoteReply: (() -> Void)?
     var quoteSelection: ((String) -> Void)?
@@ -864,6 +885,7 @@ private struct QuoteSelectionText: UIViewRepresentable {
 extension EnvironmentValues {
     /// The session whose terminal "Run in terminal" on a code block uses.
     @Entry var codeRunSession: String? = nil
+    @Entry var codeAgentTint: Color? = nil
     @Entry var replyCaptureContext: ReplyCaptureContext? = nil
 }
 

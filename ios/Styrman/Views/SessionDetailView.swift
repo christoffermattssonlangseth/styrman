@@ -432,7 +432,8 @@ struct SessionDetailView: View {
 
     private func conversation(_ timeline: SessionTimeline, summary: SessionSummary?, agent: AgentKind,
                               latestReplyId: String?, followUpReplyId: String?) -> some View {
-        ScrollViewReader { proxy in
+        let codeAgentTint = Theme.selected.isCode ? summary.map { Theme.color(for: $0.agent) } : nil
+        return ScrollViewReader { proxy in
             ScrollView {
                 if !timeline.loaded {
                     // First load: a calm placeholder, not a black screen and a jumping list.
@@ -548,7 +549,8 @@ struct SessionDetailView: View {
                 }
                 }
             }
-            .background(SessionBackground(agent: agent))
+            .environment(\.codeAgentTint, codeAgentTint)
+            .background(SessionBackground(codeAgentTint: codeAgentTint))
             #if !targetEnvironment(macCatalyst)
             // Like the Claude app: drag the conversation down to pull the keyboard away,
             // or tap the conversation to dismiss it. On the Mac there's no keyboard to
@@ -1632,6 +1634,7 @@ struct ReplyView: View {
     @State private var copied = false
     @State private var pickedFor: String? = nil
     @Environment(\.terminalLook) private var terminal
+    @Environment(\.codeAgentTint) private var codeAgentTint
 
     var body: some View {
         let playing = liveReply == nil && speaker.speakingId == id
@@ -1650,9 +1653,10 @@ struct ReplyView: View {
         }
 
         VStack(alignment: .leading, spacing: 6) {
-            ReplyText(raw: displayText, selectable: true, sessionReply: true, onQuote: quoteDrafts.map { drafts in
-                { drafts.stageQuote($0, for: sid) }
-            })
+            ReplyText(raw: displayText, selectable: true, sessionReply: true,
+                      codeAgentTint: codeAgentTint, onQuote: quoteDrafts.map { drafts in
+                          { drafts.stageQuote($0, for: sid) }
+                      })
             .allowsHitTesting(liveReply == nil)
             .accessibilityHint(liveReply == nil ? "" : "\(agent.displayName) is writing")
             if liveReply == nil {
@@ -1741,9 +1745,13 @@ struct SelectableText: UIViewRepresentable {
     /// Markdown's inline styles (bold, italic, code, links) as UIKit attributes.
     static func render(_ text: AttributedString, replyFont: ReplyFont = .defaultValue,
                        terminalSize: TerminalLook.Size? = nil, theme: AppTheme = .defaultValue,
-                       ownPrompt: Bool = false, typeSize: DynamicTypeSize? = nil) -> NSAttributedString {
+                       ownPrompt: Bool = false, codeAgentTint: Color? = nil,
+                       typeSize: DynamicTypeSize? = nil) -> NSAttributedString {
         let body = terminalSize?.uiFont ?? replyFont.uiFont(in: theme, typeSize: typeSize)
         let textColor = (ownPrompt ? Theme.Palette.ownMessage : Theme.Palette.textPrimary).color(in: theme)
+        let proseTint = theme.isCode && !ownPrompt ? codeAgentTint : nil
+        let baseColor = UIColor(textColor)
+        let proseColor = proseTint.map { UIColor(Theme.agentHint(textColor, $0, by: 0.12)) } ?? baseColor
         let codeFill = Theme.Palette.codeFill.color(in: theme)
         let para = NSMutableParagraphStyle()
         para.lineSpacing = terminalSize == nil ? 3 : 0
@@ -1762,7 +1770,8 @@ struct SelectableText: UIViewRepresentable {
                     font = UIFont(descriptor: d, size: 0)
                 }
             }
-            var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor(textColor),
+            let color = intent.contains(.code) || run.link != nil ? baseColor : proseColor
+            var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color,
                                                          .paragraphStyle: para]
             if terminalSize == nil, intent.contains(.code) { attrs[.backgroundColor] = UIColor(codeFill) }
             if let link = run.link {
@@ -3757,12 +3766,12 @@ struct Shimmer: View {
     }
 }
 
-/// The grouped background with a faint wash of the agent's colour at the top.
+/// The conversation canvas with a faint agent tint in Code.
 struct SessionBackground: View {
-    let agent: AgentKind
+    let codeAgentTint: Color?
     var body: some View {
         ZStack(alignment: .top) {
-            Theme.canvas
+            Theme.agentHint(Theme.canvas, codeAgentTint, by: 0.04)
         }
         .ignoresSafeArea()
     }
