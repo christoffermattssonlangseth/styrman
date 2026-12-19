@@ -211,6 +211,8 @@ enum Theme {
     static var surface: Color { Palette.surface.color(in: selected) }
     static var bubble: Color { Palette.bubble.color(in: selected) }
     static var hairline: Color { Palette.hairline.color(in: selected) }
+    /// Code's line-drawn card outlines, softened so the screen reads less boxy.
+    static let codeOutlineOpacity: Double = 0.45
     static var textPrimary: Color { Palette.textPrimary.color(in: selected) }
     static var textSecondary: Color { Palette.textSecondary.color(in: selected) }
     static var reasoning: Color { Palette.reasoning.color(in: selected) }
@@ -310,7 +312,7 @@ struct StyrmanCardModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: theme.radius(radius), style: .continuous)
         content
             .background(filled ? Theme.surface : Color.clear, in: shape)
-            .overlay(shape.strokeBorder(outlined ? Theme.Palette.border.code : Theme.hairline, lineWidth: 1))
+            .overlay(shape.strokeBorder(outlined ? Theme.Palette.border.code.opacity(Theme.codeOutlineOpacity) : Theme.hairline, lineWidth: 1))
             .overlay(alignment: .leading) {
                 if let accentBar {
                     Rectangle().fill(accentBar).frame(width: 3)
@@ -338,7 +340,7 @@ extension View {
         overlay {
             if Theme.selected.isCode {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Theme.Palette.border.code, lineWidth: 1)
+                    .strokeBorder(Theme.Palette.border.code.opacity(Theme.codeOutlineOpacity), lineWidth: 1)
                     .allowsHitTesting(false)
             }
         }
