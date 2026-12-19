@@ -158,16 +158,6 @@ final class AppThemeTests: XCTestCase {
         XCTAssertEqual(code.approvalLabel("Deny", allow: false), "[ Deny ]")
     }
 
-    func testCodeWorkingBarPhasesAndTheme() {
-        XCTAssertEqual((0...5).map(CodeWorkingBar.text(phase:)),
-                       ["▓░░░░", "▓▓░░░", "▓▓▓░░", "▓▓▓▓░", "▓▓▓▓▓", "▓░░░░"])
-        XCTAssertTrue(AppTheme.code.showsWorkingBar(for: .working))
-        XCTAssertFalse(AppTheme.standard.showsWorkingBar(for: .working))
-        for status in [SessionStatus.needsApproval, .waiting, .error, .done, .unknown] {
-            XCTAssertFalse(AppTheme.code.showsWorkingBar(for: status))
-        }
-    }
-
     func testReplyFontFollowsTheViewsTextSize() {
         let large = ReplyFont.sans.uiFont(in: .code, typeSize: .large).pointSize
         let medium = ReplyFont.sans.uiFont(in: .code, typeSize: .medium).pointSize
