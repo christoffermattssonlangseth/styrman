@@ -444,7 +444,9 @@ struct CodeWorkingBar: View {
     private struct Indicator: View {
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @Environment(\.scenePhase) private var scenePhase
-        @State private var visible = false
+        // On screen until a scroll view says otherwise: outside one (or before its
+        // first report) the bar would otherwise never move.
+        @State private var visible = true
 
         var body: some View {
             let paused = reduceMotion || !visible || scenePhase != .active
@@ -457,6 +459,7 @@ struct CodeWorkingBar: View {
                     .layoutPriority(1)
             }
             .onScrollVisibilityChange(threshold: 0.01) { visible = $0 }
+            .onAppear { visible = true }
             .onDisappear { visible = false }
             .accessibilityHidden(true)
         }

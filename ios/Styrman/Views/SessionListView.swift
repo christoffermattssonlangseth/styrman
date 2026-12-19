@@ -1909,7 +1909,14 @@ struct SessionStatusPill: View {
 
     var body: some View {
         if Theme.selected.isCode {
-            StatusChip(status: status, showsWorkingBar: showsWorkingBar)
+            HStack(spacing: 4) {
+                // The same turning wheel Standard shows, whatever the agent is doing
+                // (thinking, writing or running a command).
+                if status == .working {
+                    WorkingHelm(color: Theme.color(for: agent)).frame(width: 15, height: 15)
+                }
+                StatusChip(status: status, showsWorkingBar: showsWorkingBar)
+            }
         } else {
             standardPill
         }
@@ -2220,10 +2227,9 @@ struct SessionCard: View {
         switch session.status {
         case .working:
             HStack(spacing: 4) {
+                WorkingHelm(color: tint).frame(width: 15, height: 15)
                 if Theme.selected.isCode {
                     CodeWorkingBar(status: session.status)
-                } else {
-                    WorkingHelm(color: tint).frame(width: 15, height: 15)
                 }
                 time
             }
