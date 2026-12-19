@@ -588,7 +588,9 @@ struct DaemonReconnectTests {
         #expect(test.defaults.data(forKey: "outbox-\(test.credentials.deviceId)") == nil)
     }
 
-    @Test func onlinePromptSubscribesToAnUnwatchedSessionAndFlushesItsOutbox() async throws {
+    @Test(arguments: [false, true], [false, true])
+    func onlinePromptKeepsAnUnwatchedSubscriptionThroughItsOutcome(watchDuringSend: Bool,
+                                                                    refusesPrompt: Bool) async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
         let connection = test.connection
@@ -614,6 +616,81 @@ struct DaemonReconnectTests {
         try await wait { timeline.isLive }
         #expect(timeline.pending.first?.outbox == false)
         #expect(socket.commands(of: "send_prompt").compactMap { $0["id"] as? String } == [id.uuidString])
+        #expect(BriefReplyStatus(pending: timeline.pending.first)?.label == "Sending…")
+
+        if watchDuringSend { connection.watch("a") }
+        socket.updateSession("a", updatedMs: 1)
+        try await wait { connection.session("a")?.updatedMs == 1 }
+        #expect(socket.messages(of: "unsubscribe").isEmpty)
+
+        if refusesPrompt {
+            socket.push(#"{"type":"error","id":"\#(id.uuidString)","message":"session ended"}"#)
+            try await wait { timeline.pending.first?.failed == "session ended" }
+            #expect(BriefReplyStatus(pending: timeline.pending.first)?.label == "Not sent: session ended")
+        } else {
+            socket.push(#"{"type":"prompt_queued","session":"a","text":"Reply from Brief","position":1,"id":"\#(id.uuidString)"}"#)
+            try await wait { timeline.pending.first?.queued == true }
+            #expect(timeline.isLive)
+            let echo = Self.event("a", 1, "Reply from Brief", promptID: id.uuidString)
+            socket.push(Self.live(echo))
+            try await wait { timeline.pending.isEmpty }
+        }
+
+        #expect(timeline.isLive == watchDuringSend)
+        #expect(socket.messages(of: "unsubscribe").compactMap { $0["session"] as? String }
+                == (watchDuringSend ? [] : ["a"]))
+        if watchDuringSend { connection.unwatch("a") }
+    }
+
+    @Test(arguments: [false, true])
+    func watchOwnersSurviveRemovalAndResharing(useSnapshot: Bool) async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        let others = (1...13).map { "other-\($0)" }
+        let otherRows = others.map { TestSocket.sessionRow($0) }
+        let allRows = [TestSocket.sessionRow("a")] + otherRows
+        connection.watch("a")
+        connection.connect()
+        try await wait { test.sockets.count == 1 }
+        let socket = test.sockets[0]
+        socket.hello()
+        socket.sessions(allRows)
+        func messagesForA(_ type: String) -> Int {
+            socket.messages(of: type).filter { $0["session"] as? String == "a" }.count
+        }
+        func fillRecents() {
+            for other in others {
+                connection.watch(other)
+                connection.unwatch(other)
+            }
+        }
+        let timeline = try #require(connection.existingTimeline(for: "a"))
+        try await wait { messagesForA("subscribe") == 1 }
+        socket.subscribed("a", at: 0)
+        try await wait { timeline.isLive }
+
+        if useSnapshot { socket.sessions(otherRows) }
+        else { socket.push(#"{"type":"session_removed","id":"a"}"#) }
+        try await wait { connection.session("a") == nil && !timeline.isLive }
+        let removals = messagesForA("unsubscribe")
+
+        if useSnapshot { socket.sessions(allRows) }
+        else { socket.updateSession("a") }
+        try await wait { messagesForA("subscribe") == 2 }
+        socket.subscribed("a", at: 0)
+        try await wait { timeline.isLive }
+
+        connection.watch("a") // A second view mounts after the session is re-shared.
+        connection.unwatch("a") // The original view closes.
+        fillRecents()
+        #expect(timeline.isLive)
+        #expect(messagesForA("unsubscribe") == removals)
+
+        connection.unwatch("a")
+        fillRecents()
+        #expect(!timeline.isLive)
+        #expect(messagesForA("unsubscribe") == removals + 1)
     }
 
     @Test func newestWindowIsLiveBeforeFetchingEarlierAndReopenUsesTheCachedHead() async throws {
@@ -851,10 +928,15 @@ private final class TestSocket: DaemonSocket {
     }
 
     func sessions(a: Int, b: Int) {
-        let rows = [("a", a), ("b", b)].map { id, seq in
-            #"{"id":"\#(id)","agent":"codex","native_id":"\#(id)","shared":true,"status":"waiting","created_ms":0,"updated_ms":0,"last_seq":\#(seq)}"#
-        }
-        sessions(rows)
+        sessions([Self.sessionRow("a", seq: a), Self.sessionRow("b", seq: b)])
+    }
+
+    static func sessionRow(_ id: String, seq: Int = 0, updatedMs: Int = 0) -> String {
+        #"{"id":"\#(id)","agent":"codex","native_id":"\#(id)","shared":true,"status":"waiting","created_ms":0,"updated_ms":\#(updatedMs),"last_seq":\#(seq)}"#
+    }
+
+    func updateSession(_ id: String, updatedMs: Int = 0) {
+        push(#"{"type":"session_updated","session":\#(Self.sessionRow(id, updatedMs: updatedMs))}"#)
     }
 
     func sessions(_ rows: [String], core: Bool = false) {

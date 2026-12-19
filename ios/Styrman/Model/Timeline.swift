@@ -454,6 +454,12 @@ final class SessionTimeline {
     /// Some prompt still has to go (again) once the Mac is back.
     var hasResendable: Bool { pending.contains { $0.outbox || $0.unconfirmed } }
 
+    /// Keep a send's subscription through the transcript echo, even after
+    /// the Mac queues it or hands it to the agent.
+    var hasOutstandingPrompt: Bool {
+        pending.contains { !$0.startup && !$0.recallRefused && $0.reviewBatch == nil && $0.failed == nil }
+    }
+
     /// A prompt kept on the phone from before the app last quit, with its id.
     func restore(id: UUID, text: String, unconfirmed: Bool, failed: String? = nil) {
         guard !pending.contains(where: { $0.id == id }) else { return }

@@ -115,16 +115,22 @@ import Testing
         let timeline = SessionTimeline(sessionId: "lead")
         timeline.addPending("An earlier reply", outbox: true)
         let id = timeline.addPending("Current reply", outbox: true)
-        func status() -> BriefReplyStatus {
+        func status() -> BriefReplyStatus? {
             BriefReplyStatus(pending: timeline.pending.first { $0.id == id })
         }
 
-        #expect(status() == .queued)
+        #expect(status()?.label == "Sends when your Mac is connected")
         _ = timeline.prepareRetry(id)
-        #expect(status() == .sent)
+        #expect(status()?.label == "Sending…")
         timeline.markUnconfirmed(id)
-        #expect(status() == .unconfirmed)
+        #expect(status()?.label == "Delivery unconfirmed")
+        timeline.markQueued("Current reply", id: id.uuidString)
+        #expect(status()?.label.hasPrefix("Queued on Mac") == true)
+        timeline.markDelivered("Current reply", id: id.uuidString)
+        #expect(status()?.label == "Sent")
         #expect(timeline.markFailed(id: id.uuidString, "session ended"))
-        #expect(status() == .failed)
+        #expect(status()?.label == "Not sent: session ended")
+        timeline.dropPending("Current reply", promptId: id.uuidString)
+        #expect(status() == nil)
     }
 }

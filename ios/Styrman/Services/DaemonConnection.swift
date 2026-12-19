@@ -572,6 +572,7 @@ final class DaemonConnection {
         }
         tl.dismissUnconfirmed(id)
         saveOutbox()
+        releaseSubscriptionIfIdle(session)
     }
 
     // MARK: Pairing
@@ -1038,10 +1039,10 @@ final class DaemonConnection {
     }
 
     private func handleSessionList(_ list: [SessionSummary], awaitingEnrichment: Bool) {
+        let available = Set(list.lazy.filter(\.shared).map(\.id))
         if let catchUp {
-            let visible = Set(list.lazy.filter(\.shared).map(\.id))
-            if !catchUp.sessionIDs.isSubset(of: visible)
-                || (catchUp.isCapped && sessionRows.contains { $0.shared && !visible.contains($0.id) }) {
+            if !catchUp.sessionIDs.isSubset(of: available)
+                || (catchUp.isCapped && sessionRows.contains { $0.shared && !available.contains($0.id) }) {
                 clearCatchUp()
             }
         }
@@ -1061,12 +1062,13 @@ final class DaemonConnection {
             }
             return row
         }
+        for summary in sessionRows where summary.shared && !available.contains(summary.id) {
+            sessionBecameUnavailable(summary.id, notifyDaemon: true)
+        }
         replaceSessions(rows.sorted { $0.updatedMs > $1.updatedMs })
         sessionsLoaded = true
-        let ids = Set(list.map(\.id))
-        watched = watched.filter { ids.contains($0.key) }
-        preloaded.formIntersection(ids)
-        recent.removeAll { !ids.contains($0) }
+        preloaded.formIntersection(available)
+        recent.removeAll { !available.contains($0) }
         let first = resubscribe
         if first {
             resubscribe = false
@@ -1078,14 +1080,10 @@ final class DaemonConnection {
                     resetHistory(summary.id, timeline: tl)
                 }
             }
-            let live = preloaded.union(watched.keys).union(recent)
-            // Messages still to go for a session that isn't open: subscribing
-            // sends them (see `.subscribed`). One no longer shared can't take them.
-            for (id, tl) in timelines where tl.hasResendable && !live.contains(id) {
-                if !ids.contains(id) {
-                    for p in tl.takeResendable() { _ = tl.markFailed(id: p.wireId, "this session is no longer shared") }
-                    saveOutbox()
-                }
+            // An open view can still own a watch for a session that can't receive prompts.
+            for (id, tl) in timelines where tl.hasResendable && !available.contains(id) {
+                for p in tl.takeResendable() { _ = tl.markFailed(id: p.wireId, "this session is no longer shared") }
+                saveOutbox()
             }
         }
         subscribeWanted()
@@ -1154,30 +1152,26 @@ final class DaemonConnection {
                 reply.finish()
             }
         case .sessionUpdated(let s):
-            if !s.shared { invalidateCatchUp(removing: s.id) }
-            reconcileMovedPrompts(s)
             let before = session(s.id)
+            if !s.shared {
+                invalidateCatchUp(removing: s.id)
+                if before?.shared == true { sessionBecameUnavailable(s.id, notifyDaemon: true) }
+            }
+            reconcileMovedPrompts(s)
             if sessionBranchesSupported,
                s.ownBranch != before?.ownBranch || (s.ownBranch != nil && s.status != before?.status) {
                 getSessionBranches()
             }
             updateSession(s)
-            if wantsSubscription(s.id), timelines[s.id]?.isLive != true { subscribe(s.id) }
+            if s.shared {
+                if wantsSubscription(s.id), timelines[s.id]?.isLive != true { subscribe(s.id) }
+            } else if before?.shared == true, historyWindowsSupported {
+                subscribeWanted()
+            }
         case .sessionRemoved(let id):
             invalidateCatchUp(removing: id)
             if session(id)?.ownBranch != nil { getSessionBranches() }
-            watched.removeValue(forKey: id)
-            preloaded.remove(id)
-            recent.removeAll { $0 == id }
-            subscriptions.removeValue(forKey: id)
-            incomingWindows.removeValue(forKey: id)
-            if backgroundSubscription == id { backgroundSubscription = nil }
-            cacheLoads.removeValue(forKey: id)?.cancel()
-            if let tl = timelines[id] {
-                resetHistory(id, timeline: tl)
-            } else if let key = cacheKey(id) {
-                queueCacheWork { await $0.remove(key) }
-            }
+            sessionBecameUnavailable(id, notifyDaemon: false)
             removeSession(id)
             if historyWindowsSupported { subscribeWanted() }
         case .events(let sid, let events):
@@ -1226,6 +1220,7 @@ final class DaemonConnection {
                     self.queueCacheWork { await $0.appendHistoryPage(frame, to: key, head: head) }
                 }
                 if tl.hasResendable { self.resendPendingPrompts(session: sid) }
+                self.releaseSubscriptionIfIdle(sid)
             }
         case .event(let e):
             applyEvents([e], session: e.session, frame: frame)
@@ -1238,6 +1233,7 @@ final class DaemonConnection {
         case .promptStatus(let sid, let id, let status):
             timelines[sid]?.applyPromptStatus(status, id: id)
             saveOutbox()
+            releaseSubscriptionIfIdle(sid)
         case .promptRecalled(let sid, let id, let recalled, let reason, let retryable):
             guard let uuid = UUID(uuidString: id) else { break }
             let key = RecallKey(session: sid, id: uuid)
@@ -1258,10 +1254,12 @@ final class DaemonConnection {
                 pendingRecalls.removeValue(forKey: key)
                 let saved = saveOutbox()
                 if recalled && saved && outboxDefaults.synchronize() { recallDrafts.forgetRestoredRecall(uuid) }
+                releaseSubscriptionIfIdle(sid)
             }
         case .promptReviews(let sid, let reviews):
             timeline(for: sid).applyPromptReviews(reviews)
             saveOutbox()
+            releaseSubscriptionIfIdle(sid)
         case .usage(let providers, let budget):
             usage = providers
             self.budget = budget
@@ -1511,8 +1509,9 @@ final class DaemonConnection {
                 break
             }
             // A refused message says so on its own bubble, with Retry.
-            if let id, timelines.values.contains(where: { $0.markFailed(id: id, message) }) {
+            if let id, let failed = timelines.first(where: { $0.value.markFailed(id: id, message) }) {
                 saveOutbox()
+                releaseSubscriptionIfIdle(failed.key)
                 break
             }
             lastError = message
@@ -1929,7 +1928,7 @@ final class DaemonConnection {
 
     func watch(_ id: String) {
         watched[id, default: 0] += 1
-        touchRecent(id)
+        if !sessionsLoaded || session(id)?.shared == true { touchRecent(id) }
         let alreadyLive = timeline(for: id).isLive
         if state == .connected, !alreadyLive { subscribe(id) }
     }
@@ -1939,7 +1938,7 @@ final class DaemonConnection {
         watched[id] = count > 1 ? count - 1 : nil
         // Keep recently opened sessions subscribed (up to `recentLimit`), so
         // switching away and back is instant even for Done sessions.
-        touchRecent(id)
+        if session(id)?.shared == true { touchRecent(id) }
     }
 
     /// Record `id` as most-recently-opened and drop any evicted tail that isn't
@@ -1949,9 +1948,7 @@ final class DaemonConnection {
         recent.insert(id, at: 0)
         while recent.count > Self.recentLimit {
             let evicted = recent.removeLast()
-            if watched[evicted] == nil && !preloaded.contains(evicted) {
-                unsubscribe(evicted)
-            }
+            releaseSubscriptionIfIdle(evicted)
         }
     }
 
@@ -1962,12 +1959,10 @@ final class DaemonConnection {
     /// Keep the conversations of `ids` loaded and live; drop the ones no longer in it.
     func preload(_ ids: [String]) {
         let want = Set(ids)
-        let kept = Set(watched.keys).union(recent)
-        for id in preloaded.subtracting(want) where !kept.contains(id) {
-            unsubscribe(id)
-        }
+        let removed = preloaded.subtracting(want)
         let new = want.subtracting(preloaded)
         preloaded = want
+        for id in removed { releaseSubscriptionIfIdle(id) }
         if historyWindowsSupported {
             subscribeWanted()
             return
@@ -1978,8 +1973,18 @@ final class DaemonConnection {
         }
     }
 
+    private func hasSubscriptionOwner(_ id: String) -> Bool {
+        watched[id] != nil || preloaded.contains(id) || recent.contains(id)
+    }
+
     private func wantsSubscription(_ id: String) -> Bool {
-        watched[id] != nil || preloaded.contains(id) || recent.contains(id) || timelines[id]?.hasResendable == true
+        hasSubscriptionOwner(id) || timelines[id]?.hasResendable == true
+    }
+
+    private func releaseSubscriptionIfIdle(_ id: String) {
+        guard let timeline = timelines[id], timeline.isLive, !hasSubscriptionOwner(id),
+              !timeline.hasOutstandingPrompt else { return }
+        unsubscribe(id)
     }
 
     private func unsubscribe(_ id: String) {
@@ -2004,6 +2009,7 @@ final class DaemonConnection {
 
     private func subscribe(_ id: String) {
         guard state == .connected, sessionsLoaded, let socket = task, let summary = session(id),
+              summary.shared,
               wantsSubscription(id), subscriptions[id] == nil else { return }
         let background = historyWindowsSupported && watched[id] == nil
             && summary.status != .needsApproval && timelines[id]?.hasResendable != true
@@ -2036,7 +2042,7 @@ final class DaemonConnection {
             for id in ids { timeline.dropPending("", promptId: id) }
             saveOutbox()
         }
-        guard wantsSubscription(id) else {
+        guard hasSubscriptionOwner(id) || timeline.hasOutstandingPrompt else {
             send(.unsubscribe(session: id))
             if historyWindowsSupported { subscribeWanted() }
             return
@@ -2127,12 +2133,34 @@ final class DaemonConnection {
         if let key = cacheKey(id) { queueCacheWork { await $0.remove(key) } }
     }
 
+    private func sessionBecameUnavailable(_ id: String, notifyDaemon: Bool) {
+        if notifyDaemon, subscriptions[id] != nil || timelines[id]?.isLive == true {
+            send(.unsubscribe(session: id))
+        }
+        // A mounted view still owns its watch. Only the transport and recent
+        // eligibility go away, so a later shared summary can subscribe again.
+        preloaded.remove(id)
+        recent.removeAll { $0 == id }
+        subscriptions.removeValue(forKey: id)
+        incomingWindows.removeValue(forKey: id)
+        if backgroundSubscription == id { backgroundSubscription = nil }
+        cacheLoads.removeValue(forKey: id)?.cancel()
+        if let timeline = timelines[id] {
+            resetHistory(id, timeline: timeline)
+        } else if let key = cacheKey(id) {
+            queueCacheWork { await $0.remove(key) }
+        }
+    }
+
     private func applyEvents(_ events: [Event], session id: String, frame: Data) {
         guard let tl = timelines[id], tl.isLive || subscriptions[id] != nil else { return }
         let before = tl.lastSeq
         let pendingCount = tl.pending.count
         tl.apply(events)
-        if pendingCount != tl.pending.count { saveOutbox() }
+        if pendingCount != tl.pending.count {
+            saveOutbox()
+            releaseSubscriptionIfIdle(id)
+        }
         let after = tl.lastSeq
         if !permissionAnswers.isEmpty {
             for event in events where event.seq > before {
@@ -2420,6 +2448,7 @@ final class DaemonConnection {
               let timeline = timelines[summary.id], !timeline.pending.isEmpty else { return }
         for id in ids { timeline.dropPending("", promptId: id) }
         saveOutbox()
+        releaseSubscriptionIfIdle(summary.id)
     }
 
     func freshSession(_ session: String) {

@@ -583,6 +583,7 @@ private struct BriefMemberRow: View {
         let tint = Theme.color(for: member.agent)
         let latestAnswer = timeline?.latestNonemptyReply
         let state = BriefModel.revState(brief: brief, member: member, hasAnswer: latestAnswer != nil)
+        let replyStatus = replyStatus
 
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
             header(tint: tint, state: state)
@@ -591,18 +592,15 @@ private struct BriefMemberRow: View {
                 staleBanner(note: note, isStale: state.isStale)
             }
 
-            answerBody(latestAnswer)
+            answerBody(latestAnswer, showingReplyStatus: replyStatus != nil)
 
             if member.acceptsPrompts {
-                replyBar
+                replyBar(replyStatus)
             }
         }
         .padding(Theme.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
         .styrmanCard(accentBar: state.isStale ? Theme.attention : (member.status == .error ? Theme.error : nil))
-        .onChange(of: member.updatedMs) { _, _ in
-            if replyStatus == .sent { replyID = nil }
-        }
     }
 
     private func header(tint: Color, state: BriefRevState) -> some View {
@@ -698,7 +696,7 @@ private struct BriefMemberRow: View {
     }
 
     @ViewBuilder
-    private func answerBody(_ answer: String?) -> some View {
+    private func answerBody(_ answer: String?, showingReplyStatus: Bool) -> some View {
         if let text = answer {
             let parsed = NextSteps.split(text)
             let bodyText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : text
@@ -707,7 +705,7 @@ private struct BriefMemberRow: View {
                 && member.acceptsPrompts
                 && member.status != .working
                 && pickedStepsFor != text
-                && replyID == nil
+                && !showingReplyStatus
             VStack(alignment: .leading, spacing: 8) {
                 ReplyText(raw: bodyText, selectable: true)
                     .lineLimit(expanded ? nil : 8)
@@ -734,22 +732,28 @@ private struct BriefMemberRow: View {
                 }
             }
         } else if member.status != .working {
-            Text("No answer yet")
+            Text(answerPlaceholder)
                 .font(.callout)
                 .foregroundStyle(Theme.textSecondary)
         }
     }
 
-    private var replyBar: some View {
+    private var answerPlaceholder: String {
+        if timeline?.historyBefore != nil { return "Earlier history hasn’t loaded" }
+        if connection.state == .connected, timeline?.isLive != true { return "Loading answer…" }
+        return "No answer yet"
+    }
+
+    private func replyBar(_ replyStatus: BriefReplyStatus?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 QuickPromptButton(disabled: !member.acceptsPrompts) { prompt in
                     sendReply(prompt)
                 }
                 if let replyStatus {
-                    Label(replyStatus.rawValue, systemImage: replyStatus.icon)
+                    Label(replyStatus.label, systemImage: replyStatus.icon)
                         .font(.footnote.weight(.medium))
-                        .foregroundStyle(replyStatus == .sent ? Theme.live : Theme.attention)
+                        .foregroundStyle(replyStatus.sent ? Theme.live : Theme.attention)
                         .transition(.opacity)
                 }
             }
@@ -759,9 +763,6 @@ private struct BriefMemberRow: View {
                     .padding(.horizontal, Theme.Spacing.md)
                     .padding(.vertical, 9)
                     .background(Theme.bubble, in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
-                    .onChange(of: reply) { _, new in
-                        if !new.isEmpty, replyID != nil { replyID = nil }
-                    }
                 Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.footnote.weight(.bold))
@@ -777,25 +778,19 @@ private struct BriefMemberRow: View {
     }
 }
 
-enum BriefReplyStatus: String {
-    case queued = "Queued"
-    case sent = "Sent"
-    case unconfirmed = "Send unconfirmed"
-    case failed = "Send failed"
+struct BriefReplyStatus {
+    let label: String
+    let icon: String
+    let sent: Bool
 
-    init(pending: SessionTimeline.PendingPrompt?) {
-        if pending?.failed != nil { self = .failed }
-        else if pending?.outbox == true { self = .queued }
-        else if pending?.unconfirmed == true { self = .unconfirmed }
-        else { self = .sent }
-    }
-
-    var icon: String {
-        switch self {
-        case .queued: "clock"
-        case .sent: "checkmark.circle.fill"
-        case .unconfirmed, .failed: "exclamationmark.circle"
-        }
+    init?(pending: SessionTimeline.PendingPrompt?) {
+        guard let pending else { return nil }
+        sent = pending.delivered && pending.failed == nil && !pending.outbox
+            && !pending.recallRefused && pending.reviewBatch == nil
+        label = sent ? "Sent" : pending.statusLabel
+        if sent { icon = "checkmark.circle.fill" }
+        else if pending.failed != nil || pending.unconfirmed || pending.recallRefused { icon = "exclamationmark.circle" }
+        else { icon = "clock" }
     }
 }
 
