@@ -113,11 +113,10 @@ final class AppThemeTests: XCTestCase {
     }
 
     @MainActor
-    func testSelectableReplyTintsOnlyCodeThemeProse() throws {
+    func testSelectableReplyKeepsPlainTextColorWithAgentTint() throws {
         let text = ReplyText.inlineProse("Reply `code` [link](https://example.com)")
         let tint = Theme.Palette.claude.color(in: .code)
         let base = Theme.Palette.textPrimary.color(in: .code)
-        let hinted = UIColor(Theme.agentHint(base, tint, by: 0.35))
         let code = SelectableText.render(text, theme: .code, codeAgentTint: tint)
         let codeText = code.string as NSString
 
@@ -125,13 +124,13 @@ final class AppThemeTests: XCTestCase {
             try XCTUnwrap(reply.attribute(.foregroundColor, at: index, effectiveRange: nil) as? UIColor)
         }
 
-        XCTAssertEqual(try color(in: code, at: 0), hinted)
-        XCTAssertNotEqual(hinted, UIColor(base))
+        XCTAssertEqual(try color(in: code, at: 0), UIColor(base))
         for word in ["code", "link"] {
             XCTAssertEqual(try color(in: code, at: codeText.range(of: word).location), UIColor(base))
         }
 
         let standard = SelectableText.render(text, theme: .standard, codeAgentTint: tint)
+        XCTAssertEqual(try color(in: standard, at: 0), UIColor(Theme.Palette.textPrimary.color(in: .standard)))
         XCTAssertEqual(standard, SelectableText.render(text, theme: .standard))
         let own = SelectableText.render(text, theme: .code, ownPrompt: true, codeAgentTint: tint)
         XCTAssertEqual(own, SelectableText.render(text, theme: .code, ownPrompt: true))
