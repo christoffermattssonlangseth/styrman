@@ -431,6 +431,7 @@ On the phone:
 - **The message box:** with the alias, your message is typed into the terminal and shows there as a normal prompt; Claude queues it if it's busy.
   - It's never typed while a permission prompt is open, or while you're halfway through a line in the terminal.
   - Without the alias, an idle Claude still wakes up and answers, and busy sessions get it as soon as they finish.
+  - Tap **+ → Photos and Videos** to attach a screen recording. Styrman compresses it to an MP4 and includes the path on the paired Mac in your prompt or prepared follow-up. If the compressed recording exceeds 25 MiB, trim it and try again. Through **Files**, the daemon accepts MP4 and MOV uploads up to 100 MiB, with a 25 MiB limit for other files.
 - **Notifications:**
   - *Needs your approval* arrives if a permission is still unanswered after 8 s.
   - *Finished* arrives for turns of 30 s or more by default.

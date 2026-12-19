@@ -2653,6 +2653,19 @@ final class DaemonConnection {
 
     /// Save an image or file on the Mac for a message; returns its path there.
     func upload(session: String, name: String, data: Data) async throws -> String {
+        try await upload(session: session, name: name) { request in
+            try await self.session.upload(for: request, from: data)
+        }
+    }
+
+    func upload(session: String, name: String, file: URL) async throws -> String {
+        try await upload(session: session, name: name) { request in
+            try await self.session.upload(for: request, fromFile: file)
+        }
+    }
+
+    private func upload(session: String, name: String,
+                        transfer: (URLRequest) async throws -> (Data, URLResponse)) async throws -> String {
         guard let creds = credentials else { throw QuickAnswer.Failure.status(0, "Not paired") }
         // Over the same route as the live connection (Tailscale or the local network).
         let base = httpBase(creds)
@@ -2664,11 +2677,15 @@ final class DaemonConnection {
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 60
-        let (body, resp) = try await self.session.upload(for: req, from: data)
+        let (body, resp) = try await transfer(req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         guard status == 200, let path = json?["path"] as? String else {
-            let why = status == 413 ? "\(name) is too large (25 MB at most)." : (json?["error"] as? String ?? "Upload failed (\(status)).")
+            let why = if status == 413, !Attachment.isVideo(name) {
+                "\(name) is too large (25 MB at most)."
+            } else {
+                json?["error"] as? String ?? (status == 413 ? "\(name) exceeds the Mac's upload limit." : "Upload failed (\(status)).")
+            }
             throw QuickAnswer.Failure.status(status, why)
         }
         return path

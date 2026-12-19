@@ -1,11 +1,49 @@
 import Foundation
 
-/// An image or file waiting to go with the next message.
+/// An image, movie or file waiting to go with the next message.
 struct Attachment: Identifiable {
+    enum Content {
+        case data(Data)
+        case movie(AttachmentMovie)
+    }
+
     let id = UUID()
     let name: String
-    let data: Data
+    let content: Content
     let isImage: Bool
+    let duration: Double?
+
+    init(name: String, data: Data, isImage: Bool) {
+        self.name = name
+        content = .data(data)
+        self.isImage = isImage
+        duration = nil
+    }
+
+    init(name: String, movie: AttachmentMovie, duration: Double?) {
+        self.name = name
+        content = .movie(movie)
+        isImage = false
+        self.duration = duration
+    }
+
+    static func isVideo(_ name: String) -> Bool {
+        ["mp4", "mov"].contains((name as NSString).pathExtension.lowercased())
+    }
+}
+
+/// Keep the temporary file alive while a draft or upload still owns the movie.
+final class AttachmentMovie: Sendable {
+    let url: URL
+    private let directory: URL
+
+    init(fileExtension: String) throws {
+        directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        url = directory.appending(path: "video").appendingPathExtension(fileExtension)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
 }
 
 struct FollowUpDraft: Codable, Equatable {

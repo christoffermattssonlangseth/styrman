@@ -13,8 +13,8 @@ use crate::daemon::phone_presence::PhonePresence;
 use crate::daemon::{BusMsg, Daemon, PhoneDisconnect};
 use crate::policy::{Denied, Person};
 use anyhow::Context;
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -482,12 +482,7 @@ pub fn router_with_catch_up_gap(
         )
         .route("/v1/live", get(live_snapshot))
         .route("/v1/brief/{session}", get(session_brief))
-        .route(
-            "/v1/upload/{session}",
-            post(upload).layer(axum::extract::DefaultBodyLimit::max(
-                crate::uploads::MAX_BYTES,
-            )),
-        )
+        .route("/v1/upload/{session}", post(upload))
         .route("/v1/file/{session}/{file}", get(shown_file))
         .route("/v1/checks/{session}/run", post(checks_rerun))
         .route("/v1/checks/{session}/{run}", get(checks_output))
@@ -1284,15 +1279,19 @@ struct UploadQuery {
 /// An image or file for a message: saved on this Mac, its path returned.
 async fn upload(
     State(st): State<AppState>,
-    headers: HeaderMap,
     axum::extract::Path(session): axum::extract::Path<String>,
     axum::extract::Query(q): axum::extract::Query<UploadQuery>,
-    body: axum::body::Bytes,
+    mut request: Request,
 ) -> Response {
     let session = SessionId::from(session.as_str());
-    let (device, _) = match authed(&st, &headers, Need::Prompt, Some(&session)) {
+    let (device, _) = match authed(&st, request.headers(), Need::Prompt, Some(&session)) {
         Ok(auth) => auth,
         Err(r) => return r,
+    };
+    DefaultBodyLimit::max(crate::uploads::max_bytes(&q.name)).apply(&mut request);
+    let body = match axum::body::Bytes::from_request(request, &st).await {
+        Ok(body) => body,
+        Err(r) => return r.into_response(),
     };
     match st.daemon.save_upload(&session, &q.name, &body) {
         Ok(path) => {

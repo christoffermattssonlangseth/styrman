@@ -198,6 +198,7 @@ final class ComposerDrafts: Observable {
     private var uploadedPaths: [String: [String]] = [:]
     private var localFiles: [String: [Attachment]] = [:]
     private var uploading: Set<String> = []
+    private var preparingAttachments: Set<String> = []
 
     func attachmentPaths(for session: String) -> [String] {
         observation.access(self, keyPath: \.uploadedPaths)
@@ -247,6 +248,17 @@ final class ComposerDrafts: Observable {
     func setUploading(_ active: Bool, for session: String) {
         observation.withMutation(of: self, keyPath: \.uploading) {
             if active { uploading.insert(session) } else { uploading.remove(session) }
+        }
+    }
+
+    func isPreparingAttachments(for session: String) -> Bool {
+        observation.access(self, keyPath: \.preparingAttachments)
+        return preparingAttachments.contains(session)
+    }
+
+    func setPreparingAttachments(_ active: Bool, for session: String) {
+        observation.withMutation(of: self, keyPath: \.preparingAttachments) {
+            if active { preparingAttachments.insert(session) } else { preparingAttachments.remove(session) }
         }
     }
     #endif

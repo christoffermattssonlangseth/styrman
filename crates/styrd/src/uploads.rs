@@ -7,13 +7,26 @@
 
 use crate::daemon::Daemon;
 use anyhow::{Context, Result, bail};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use styr_core::ids::SessionId;
 
-/// Largest file accepted (photos and documents; agents can't use much more anyway).
+/// Largest file accepted for photos and other non-video attachments.
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+
+pub fn max_bytes(name: &str) -> usize {
+    let name = safe_name(name);
+    match Path::new(&name).extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mov") => {
+            MAX_VIDEO_BYTES
+        }
+        _ => MAX_BYTES,
+    }
+}
 
 /// A file name that's safe to use: no directories, no hidden files, plain characters.
 pub fn safe_name(name: &str) -> String {
@@ -60,9 +73,29 @@ impl Daemon {
             .join(safe_name(session.as_str()));
         std::fs::create_dir_all(&dir)?;
         let stamp = chrono_stamp();
-        let path = dir.join(format!("{stamp}-{}", safe_name(name)));
-        std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
-        Ok(path)
+        let name = safe_name(name);
+        // Two prompts can upload the same name in the same second. Keep both paths valid.
+        let mut n = 1;
+        loop {
+            let path = if n == 1 {
+                dir.join(format!("{stamp}-{name}"))
+            } else {
+                dir.join(format!("{stamp}-{n}-{name}"))
+            };
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    n += 1;
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+            };
+            if let Err(e) = file.write_all(bytes) {
+                let _ = std::fs::remove_file(&path);
+                return Err(e).with_context(|| format!("writing {}", path.display()));
+            }
+            return Ok(path);
+        }
     }
 }
 
@@ -128,5 +161,20 @@ mod tests {
         assert_eq!(safe_name("a;rm -rf $HOME.txt"), "a_rm -rf _HOME.txt");
         assert_eq!(safe_name(""), "file");
         assert_eq!(chrono_stamp().len(), 15);
+    }
+
+    #[test]
+    fn only_mp4_and_mov_get_the_video_limit() {
+        for name in ["recording.mp4", "../Camera Roll.MOV"] {
+            assert_eq!(max_bytes(name), 100 * 1024 * 1024);
+        }
+        for name in [
+            "photo.jpg",
+            "recording.webm",
+            "recording.mp4.txt",
+            "mp4/file",
+        ] {
+            assert_eq!(max_bytes(name), 25 * 1024 * 1024);
+        }
     }
 }

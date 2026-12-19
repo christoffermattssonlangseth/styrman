@@ -1423,6 +1423,19 @@ struct FixesTests {
         #expect(Composer.unique("Shot.png", in: a) == "Shot-2.png")
         #expect(Composer.unique("notes", in: [Styrman.Attachment(name: "notes", data: Data(), isImage: false)]) == "notes-2")
     }
+
+    @MainActor @Test func recordingAttachmentNamesAndSizeMessage() throws {
+        let name = AttachmentMovie.recordingName
+        let file = try AttachmentMovie(fileExtension: "mp4")
+        let recording = Styrman.Attachment(name: name, movie: file, duration: 50)
+        #expect(!recording.isImage)
+        #expect(recording.duration == 50)
+        #expect(Composer.unique(name, in: []) == "recording.mp4")
+        #expect(Composer.unique(name, in: [recording]) == "recording-2.mp4")
+        #expect(AttachmentMovie.maxRecordingBytes == 25 * 1024 * 1024)
+        let failure = AttachmentMovie.ExportFailure.tooLarge(bytes: 50 * 1024 * 1024, duration: 100)
+        #expect(failure.localizedDescription == "Video too long: max about 50 s. Trim it and try again.")
+    }
 }
 
 struct UsagePaceTests {

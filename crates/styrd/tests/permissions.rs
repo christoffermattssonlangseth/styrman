@@ -651,11 +651,27 @@ async fn phone_uploads_a_file_for_a_message() {
     let r = http
         .post(&path)
         .bearer_auth(&token)
-        .body(big)
+        .body(big.clone())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 413);
+
+    let r = http
+        .post(format!("{base}/v1/upload/{sid}?name=recording.MOV"))
+        .bearer_auth(&token)
+        .body(big)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    let saved = std::path::Path::new(v["path"].as_str().unwrap());
+    assert!(saved.starts_with(&d.paths.data_dir));
+    assert_eq!(
+        saved.metadata().unwrap().len(),
+        styrd::uploads::MAX_BYTES as u64 + 1,
+    );
     d.stop().await;
 }
 

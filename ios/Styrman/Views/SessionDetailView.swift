@@ -1,7 +1,10 @@
+import AVFoundation
+import CoreTransferable
 import GameController
 import PhotosUI
 import QuickLook
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SessionDetailView: View {
     @Environment(DaemonConnection.self) private var connection
@@ -2582,6 +2585,7 @@ struct Composer: View, Equatable {
     @State private var pickingFiles = false
     @State private var pickingPhotos = false
     private var sending: Bool { drafts.isUploading(for: sessionId) }
+    private var preparingAttachments: Bool { drafts.isPreparingAttachments(for: sessionId) }
     /// The session an attachment send is for (nil once you switch away).
     @State private var sendingFor: String?
     /// When the composer became eligible to flip from Send to Stop (delayed by 1.5 s
@@ -2612,7 +2616,7 @@ struct Composer: View, Equatable {
     /// Text goes even while the Mac isn't connected (it waits on the phone);
     /// attachments must be uploaded first.
     private var canSend: Bool {
-        status != .done && !sending
+        status != .done && !sending && !preparingAttachments
             && (attachments.isEmpty ? !isEmpty : connection.state == .connected)
     }
 
@@ -2620,7 +2624,7 @@ struct Composer: View, Equatable {
 
     private var canPrepareFollowUp: Bool {
         followUp == nil && (status == .working || status == .needsApproval)
-            && !sending
+            && !sending && !preparingAttachments
             && (input.content == .text || !attachmentPaths.isEmpty || !attachments.isEmpty)
             && (attachments.isEmpty || connection.state == .connected)
             && followUpTimeline?.activeFollowUpTurn != nil
@@ -2732,7 +2736,12 @@ struct Composer: View, Equatable {
             var paths = savedPaths
             for f in files {
                 do {
-                    paths.append(try await connection.upload(session: target, name: f.name, data: f.data))
+                    switch f.content {
+                    case .data(let data):
+                        paths.append(try await connection.upload(session: target, name: f.name, data: data))
+                    case .movie(let file):
+                        paths.append(try await connection.upload(session: target, name: f.name, file: file.url))
+                    }
                 } catch {
                     connection.lastError = "Couldn't upload \(f.name): \(error.localizedDescription)"
                     return
@@ -2749,7 +2758,7 @@ struct Composer: View, Equatable {
             Menu {
                 // A PhotosPicker inside a Menu often never opens (the menu closes
                 // first): open it from outside instead.
-                Button { pickingPhotos = true } label: { Label("Photos", systemImage: "photo.on.rectangle") }
+                Button { pickingPhotos = true } label: { Label("Photos and Videos", systemImage: "photo.on.rectangle") }
                 Button { pickingFiles = true } label: { Label("Files", systemImage: "folder") }
             } label: {
                 Image(systemName: "plus")
@@ -2762,8 +2771,8 @@ struct Composer: View, Equatable {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .foregroundStyle(Theme.textSecondary)
-            .disabled(connection.isDemo || status == .done || sending)
-            .accessibilityLabel("Attach images or files")
+            .disabled(connection.isDemo || status == .done || sending || preparingAttachments)
+            .accessibilityLabel("Attach images, videos or files")
 
             // Ideas kept for later: one goes into this box.
             if !connection.isDemo {
@@ -2943,6 +2952,13 @@ struct Composer: View, Equatable {
                     quickPromptButton
                 }
                 .padding(.horizontal, 12).padding(.top, 6)
+                if preparingAttachments {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Preparing attachments…").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                }
                 // Pasted and attached files inside the box, above your text (outside it
                 // they floated over the conversation, off to the left).
                 if !attachments.isEmpty || !attachmentPaths.isEmpty {
@@ -3106,24 +3122,56 @@ struct Composer: View, Equatable {
         .onAppear { syncImagePaste() }
         .onChange(of: status) { _, _ in syncImagePaste() }
         #endif
-        .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: 5, matching: .images)
+        .photosPicker(isPresented: $pickingPhotos, selection: $photoItems, maxSelectionCount: 5,
+                      matching: .any(of: [.images, .videos]))
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
             photoItems = []
-            Task {
-                var failed = 0
-                for item in items {
-                    guard let data = try? await item.loadTransferable(type: Data.self),
-                          let jpeg = Self.photoJPEG(data) else { failed += 1; continue }
-                    attachments.append(Attachment(name: Self.unique("photo.jpg", in: attachments), data: jpeg, isImage: true))
-                }
-                if failed > 0 {
-                    connection.lastError = failed == 1 ? "Couldn't load that photo (is it still downloading from iCloud?)."
-                        : "Couldn't load \(failed) of the photos (are they still downloading from iCloud?)."
-                }
-            }
+            importPhotos(items)
         }
         .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true, onCompletion: importFiles)
+    }
+
+    private func importPhotos(_ items: [PhotosPickerItem]) {
+        let selection = items.map { item in
+            (item: item, isMovie: item.supportedContentTypes.contains { $0.conforms(to: .movie) })
+        }
+        let hasMovie = selection.contains { $0.isMovie }
+        if hasMovie {
+            guard !preparingAttachments else { return }
+            drafts.setPreparingAttachments(true, for: sessionId)
+        }
+        // The task keeps adding to this session's draft if the user switches away.
+        Task {
+            defer { if hasMovie { drafts.setPreparingAttachments(false, for: sessionId) } }
+            var errors: [String] = []
+            var failedPhotos = 0
+            for (item, isMovie) in selection {
+                if isMovie {
+                    do {
+                        guard let source = try await item.loadTransferable(type: AttachmentMovie.self) else {
+                            throw CocoaError(.fileReadUnknown)
+                        }
+                        let (file, duration) = try await source.exportRecording()
+                        let name = Self.unique(AttachmentMovie.recordingName, in: attachments)
+                        attachments.append(Attachment(name: name, movie: file, duration: duration))
+                    } catch {
+                        let message = (error as? AttachmentMovie.ExportFailure)?.localizedDescription
+                            ?? "Couldn't prepare that video. Check that it has downloaded from iCloud."
+                        if !errors.contains(message) { errors.append(message) }
+                    }
+                } else {
+                    guard let data = try? await item.loadTransferable(type: Data.self),
+                          let jpeg = Self.photoJPEG(data) else { failedPhotos += 1; continue }
+                    attachments.append(Attachment(name: Self.unique("photo.jpg", in: attachments), data: jpeg, isImage: true))
+                }
+            }
+            if failedPhotos > 0 {
+                errors.append(failedPhotos == 1 ? "Couldn't load that photo (is it still downloading from iCloud?)."
+                              : "Couldn't load \(failedPhotos) of the photos (are they still downloading from iCloud?).")
+            }
+            if !errors.isEmpty { connection.lastError = errors.joined(separator: "\n") }
+        }
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {
@@ -3242,19 +3290,69 @@ extension Composer {
     #endif
 }
 
+extension AttachmentMovie: Transferable {
+    static let recordingName = "recording.mp4"
+    static let maxRecordingBytes = 25 * 1024 * 1024
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            // Photos can remove the provided file as soon as the import closure returns.
+            let ext = received.file.pathExtension
+            let source = try AttachmentMovie(fileExtension: ext.isEmpty ? "mov" : ext)
+            try FileManager.default.copyItem(at: received.file, to: source.url)
+            return source
+        }
+    }
+
+    func exportRecording() async throws -> (AttachmentMovie, Double?) {
+        let asset = AVURLAsset(url: url)
+        let seconds = (try? await asset.load(.duration))?.seconds
+        let duration = seconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        try Task.checkCancellation()
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset960x540) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let output = try AttachmentMovie(fileExtension: "mp4")
+        try await exporter.export(to: output.url, as: .mp4)
+        guard let bytes = try output.url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        if bytes > Self.maxRecordingBytes { throw ExportFailure.tooLarge(bytes: bytes, duration: duration) }
+        return (output, duration)
+    }
+
+    enum ExportFailure: LocalizedError {
+        case tooLarge(bytes: Int, duration: Double?)
+
+        var errorDescription: String? {
+            switch self {
+            case .tooLarge(let bytes, let duration):
+                guard let duration else { return "Video too large after compression. Trim it and try again." }
+                let estimate = max(1, (duration * Double(AttachmentMovie.maxRecordingBytes) / Double(bytes)).rounded(.down))
+                return "Video too long: max about \(estimate.formatted(.number.grouping(.never))) s. Trim it and try again."
+            }
+        }
+    }
+}
+
 private struct AttachmentChip: View {
     let attachment: Attachment
     let remove: () -> Void
     var body: some View {
         HStack(spacing: 6) {
-            if attachment.isImage, let img = UIImage(data: attachment.data) {
+            if attachment.isImage, case .data(let data) = attachment.content, let img = UIImage(data: data) {
                 Image(uiImage: img).resizable().scaledToFill()
                     .frame(width: 30, height: 30).clipShape(RoundedRectangle(cornerRadius: 6))
             } else {
-                Image(systemName: "doc").frame(width: 30, height: 30)
+                Image(systemName: Attachment.isVideo(attachment.name) ? "film" : "doc")
+                    .frame(width: 30, height: 30)
                     .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 6))
             }
             Text(attachment.name).font(.caption).lineLimit(1).frame(maxWidth: 120)
+            if let seconds = attachment.duration {
+                Text(Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond)))
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            }
             Button(action: remove) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Remove \(attachment.name)")
@@ -3289,7 +3387,7 @@ private struct AttachedFileChip: View {
 
     var body: some View {
         let image = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains((name as NSString).pathExtension.lowercased())
-        Label(name, systemImage: image ? "photo" : "doc")
+        Label(name, systemImage: image ? "photo" : Attachment.isVideo(name) ? "film" : "doc")
             .font(.caption)
             .lineLimit(1)
             .padding(.horizontal, 8).padding(.vertical, 4)
