@@ -720,11 +720,71 @@ pub struct ScreenReaders {
     pub status: Option<StatusReader>,
 }
 
+/// Updater notices can occupy their own row or sit to the right of the footer.
+/// Match complete notices so a reply can discuss restarting or updating Claude.
+fn claude_update_notice(line: &str) -> bool {
+    let line = line.trim();
+    let notice = match line.rsplit_once("  ") {
+        Some((footer, notice))
+            if footer.starts_with(['⏸', '⏵']) || footer.starts_with("? for shortcuts") =>
+        {
+            notice
+        }
+        _ => line,
+    };
+    let notice = notice.trim_start_matches(['✓', '✔', '✗', '✘']).trim();
+    let (message, action) = notice
+        .split_once(['·', '—', '–', '!'])
+        .or_else(|| notice.split_once(" - "))
+        .map_or((notice, ""), |(message, action)| {
+            (message.trim(), action.trim())
+        });
+    // screen_lines adds Markdown markers directly against styled words.
+    let message = message.trim_matches(['*', '`']);
+    let restart = ["restart to apply", "/restart to apply", "restart to update"];
+    let matches = |text: &str, options: &[&str]| {
+        options
+            .iter()
+            .any(|option| text.eq_ignore_ascii_case(option))
+    };
+    let action = action.trim_matches(['*', '`']);
+    match action {
+        "" => {
+            matches(
+                message,
+                &["update installed", "update available", "auto-update failed"],
+            ) || matches(message, &restart)
+        }
+        _ if message.eq_ignore_ascii_case("update installed") => matches(action, &restart),
+        _ if message.eq_ignore_ascii_case("update available") => matches(
+            &action.replace(['*', '`'], ""),
+            &[
+                "run claude update",
+                "run: brew upgrade claude-code",
+                "run: brew upgrade claude-code@latest",
+                "run: winget upgrade anthropic.claudecode",
+            ],
+        ),
+        _ if message.eq_ignore_ascii_case("auto-update failed") => matches(
+            &action.replace(['*', '`'], ""),
+            &[
+                "run claude doctor",
+                "try claude doctor",
+                "try claude doctor or npm i -g @anthropic-ai/claude-code",
+            ],
+        ),
+        _ => false,
+    }
+}
+
 /// Claude's status line while it works, above its input box:
 /// `✻ Crunching… (1m 3s · ↓ 2.1k tokens · thinking)`. A long one wraps onto the
 /// next line. Nothing once the turn is over (`✻ Crunched for 1m 3s`).
 pub fn claude_status(contents: &str) -> Option<WorkStatus> {
-    let lines: Vec<&str> = contents.lines().collect();
+    let lines: Vec<&str> = contents
+        .lines()
+        .filter(|l| !claude_update_notice(l))
+        .collect();
     let rule = |l: &str| l.trim().len() >= 20 && l.trim().chars().all(|c| c == '─');
     let bottom = lines
         .iter()
@@ -819,7 +879,10 @@ fn duration_secs(s: &str) -> Option<u64> {
 /// terminal wrapped are joined back into paragraphs; lists and indented code keep
 /// their line breaks. If the start has scrolled off, it begins with "…".
 pub fn claude_preview(contents: &str) -> Option<String> {
-    let lines: Vec<&str> = contents.lines().collect();
+    let lines: Vec<&str> = contents
+        .lines()
+        .filter(|l| !claude_update_notice(l))
+        .collect();
     // The input box: a rule, the `❯` line, a rule. The reply is above it.
     let rule = |l: &str| l.trim().len() >= 20 && l.trim().chars().all(|c| c == '─');
     let bottom = lines
@@ -3054,6 +3117,66 @@ mod tests {
         assert_eq!(
             claude_preview(&scrolled).as_deref(),
             Some("…the start is gone and this goes on")
+        );
+    }
+
+    #[test]
+    fn claude_update_notices_stay_out_of_working_previews_and_status() {
+        let rule = "─".repeat(100);
+        let footer = "  ⏵⏵ auto mode on · esc to interrupt             ✔ Update installed · /restart to apply";
+        let box_ = format!("{rule}\n❯ \n{rule}\n{footer}\n");
+        let reply = "⏺ The project is small.\n";
+        // Test the normal footer and a redraw with a footer row in the reply area.
+        for stray in ["", footer, "  ✓ UPDATE INSTALLED · Restart to apply"] {
+            let screen = format!("{reply}{stray}\n✻ Crunching… (3s · thinking)\n\n{box_}");
+            assert_eq!(
+                claude_preview(&screen).as_deref(),
+                Some("The project is small.")
+            );
+            let status = claude_status(&screen).unwrap();
+            assert_eq!(status.label, "Crunching…");
+            assert!(status.thinking);
+            assert_eq!(status.note, None);
+        }
+        let wrapped = format!(
+            "{reply}\n✻ Crunching… (3s · thinking ·\n  ✓ Update installed · Restart to apply\n↓ 73.1k tokens)\n{box_}"
+        );
+        let status = claude_status(&wrapped).unwrap();
+        assert_eq!(status.tokens.as_deref(), Some("↓ 73.1k tokens"));
+        assert_eq!(status.note, None);
+    }
+
+    #[test]
+    fn claude_update_notices_stay_out_of_idle_previews_and_status() {
+        let rule = "─".repeat(60);
+        for notice in [
+            "  ✓ Update installed · Restart to update",
+            "  Update available",
+            "  Update available! Run: `brew upgrade claude-code`",
+            "  ✘ Auto-update failed · Run `claude doctor`",
+            "  Restart to apply",
+        ] {
+            let screen = format!("{rule}\n❯ \n{rule}\n  ? for shortcuts\n{notice}\n");
+            assert_eq!(claude_preview(&screen), None);
+            assert_eq!(claude_status(&screen), None);
+            // A notice left above the input while the footer redraws is not a scrolled reply.
+            let screen = format!("{notice}\n\n{screen}");
+            assert_eq!(claude_preview(&screen), None);
+            assert_eq!(claude_status(&screen), None);
+        }
+    }
+
+    #[test]
+    fn claude_update_notices_keep_restart_prose() {
+        let rule = "─".repeat(60);
+        let screen = format!(
+            "⏺ The log says \"Update available\", so restart the service.\n  Restart to apply the new config after the update.\n\n{rule}\n❯ \n{rule}\n  ✓ Update installed · Restart to apply"
+        );
+        assert_eq!(
+            claude_preview(&screen).as_deref(),
+            Some(
+                "The log says \"Update available\", so restart the service. Restart to apply the new config after the update."
+            )
         );
     }
 
