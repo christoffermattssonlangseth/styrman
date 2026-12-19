@@ -572,7 +572,7 @@ struct InlineSelectableText: UIViewRepresentable {
         coordinator.theme = theme
         coordinator.ownPrompt = ownPrompt
         view.attributedText = SelectableText.render(text, replyFont: replyFont, terminalSize: terminalSize,
-                                                    theme: theme, ownPrompt: ownPrompt)
+                                                    theme: theme, ownPrompt: ownPrompt, typeSize: dynamicTypeSize)
         view.tintColor = theme.isCode ? UIColor(Theme.Palette.accent.color(in: theme)) : nil
     }
 

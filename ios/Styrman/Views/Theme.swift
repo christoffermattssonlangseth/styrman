@@ -283,8 +283,11 @@ enum ReplyFont: String, CaseIterable, Identifiable {
     }
 
     #if canImport(UIKit)
-    func uiFont(in theme: AppTheme) -> UIFont {
-        let sans = UIFont.preferredFont(forTextStyle: .body)
+    /// `typeSize`: the text size the SwiftUI view is drawn at (Code on the iPhone
+    /// is a step below the system's); without it, the system's own size.
+    func uiFont(in theme: AppTheme, typeSize: DynamicTypeSize? = nil) -> UIFont {
+        let traits = typeSize.map { UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory($0)) }
+        let sans = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
         if theme.isCode { return UIFont.monospacedSystemFont(ofSize: sans.pointSize, weight: .regular) }
         switch self {
         case .serif:

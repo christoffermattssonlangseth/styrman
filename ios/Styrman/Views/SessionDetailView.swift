@@ -1741,8 +1741,8 @@ struct SelectableText: UIViewRepresentable {
     /// Markdown's inline styles (bold, italic, code, links) as UIKit attributes.
     static func render(_ text: AttributedString, replyFont: ReplyFont = .defaultValue,
                        terminalSize: TerminalLook.Size? = nil, theme: AppTheme = .defaultValue,
-                       ownPrompt: Bool = false) -> NSAttributedString {
-        let body = terminalSize?.uiFont ?? replyFont.uiFont(in: theme)
+                       ownPrompt: Bool = false, typeSize: DynamicTypeSize? = nil) -> NSAttributedString {
+        let body = terminalSize?.uiFont ?? replyFont.uiFont(in: theme, typeSize: typeSize)
         let textColor = (ownPrompt ? Theme.Palette.ownMessage : Theme.Palette.textPrimary).color(in: theme)
         let codeFill = Theme.Palette.codeFill.color(in: theme)
         let para = NSMutableParagraphStyle()

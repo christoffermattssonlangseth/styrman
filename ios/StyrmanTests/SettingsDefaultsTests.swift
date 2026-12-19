@@ -144,6 +144,12 @@ final class AppThemeTests: XCTestCase {
         }
     }
 
+    func testReplyFontFollowsTheViewsTextSize() {
+        let large = ReplyFont.sans.uiFont(in: .code, typeSize: .large).pointSize
+        let medium = ReplyFont.sans.uiFont(in: .code, typeSize: .medium).pointSize
+        XCTAssertLessThan(medium, large)
+    }
+
     func testCodeThemeTextOneSizeSmallerOnPhoneOnly() {
         XCTAssertEqual(AppTheme.typeSize(.large, code: true, phone: true), .medium)
         XCTAssertEqual(AppTheme.typeSize(.xSmall, code: true, phone: true), .xSmall)
