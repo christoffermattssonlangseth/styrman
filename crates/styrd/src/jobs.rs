@@ -1289,8 +1289,12 @@ impl Daemon {
         let path = Path::new(repo);
         let status = self.file_status(path)?;
         ensure!(
-            status.is_accepted() && status.sha256 == config,
-            "The job configuration changed."
+            status.sha256 == config,
+            "The job configuration changed while the run waited to start."
+        );
+        ensure!(
+            status.is_accepted(),
+            "{CONFIG_PATH} isn't accepted, so the queued run can't start; accept it (`styr jobs accept`) and run it again."
         );
         if let Some(actor) = actor {
             let person = self
@@ -1352,6 +1356,13 @@ impl Daemon {
         files: Vec<String>,
         actor: Option<&str>,
     ) -> Result<RunRow> {
+        // Every real entry point (run now, the scheduler, watches) needs the jobs
+        // file accepted first, and a run that waits for the workload slot checks
+        // it again before it starts; tests get there the same way.
+        let status = self.file_status(repo)?;
+        if status.text.is_some() && !status.is_accepted() {
+            self.accept_jobs_file(repo, None, None)?;
+        }
         self.start_job_run_with(repo, def, trigger, files, actor, None, None, now_ms())
     }
 
