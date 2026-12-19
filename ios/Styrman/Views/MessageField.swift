@@ -140,7 +140,7 @@ struct MessageField: View {
     }
 
     private var nativeField: some View {
-        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, theme: Theme.selected, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, nativeFocused: codePrompt ? $nativeFocused : nil, hidesCaret: showsCursor, previousAgent: previousAgent, nextAgent: nextAgent)
+        MacMessageText(text: $text, lines: lines, style: style, terminal: terminal, theme: Theme.selected, focus: focus, onReturn: onReturn, autoFocusRequest: autoFocusRequest, isComposer: isComposer, inputFocused: inputFocused, nativeFocused: codePrompt ? $nativeFocused : nil, hidesCaret: showsCursor, textTint: showsCodePrompt ? promptTint : nil, previousAgent: previousAgent, nextAgent: nextAgent)
             .overlay(alignment: .topLeading) {
                 if text.isEmpty && !showsCursor {
                     Text(placeholder)
@@ -156,7 +156,7 @@ struct MessageField: View {
         let entry = TextField(placeholder, text: $text, prompt: showsCursor ? Text("") : nil, axis: .vertical)
             .textFieldStyle(.plain)
             .font(terminal ? terminalFont : .system(style))
-            .foregroundStyle(Theme.textPrimary)
+            .foregroundStyle(Theme.agentHint(Theme.textPrimary, promptTint, by: 0.15))
             .lineLimit(lines)
         let styledEntry = Group {
             if showsCodePrompt { entry.tint(showsCursor ? .clear : (promptTint ?? Theme.Palette.accent.code)) }
@@ -218,6 +218,7 @@ private struct MacMessageText: UIViewRepresentable {
     let inputFocused: Binding<Bool>?
     let nativeFocused: Binding<Bool>?
     let hidesCaret: Bool
+    let textTint: Color?
     let previousAgent: (() -> Void)?
     let nextAgent: (() -> Void)?
 
@@ -250,7 +251,7 @@ private struct MacMessageText: UIViewRepresentable {
         view.backgroundColor = .clear
         view.font = inputFont
         view.adjustsFontForContentSizeCategory = true
-        view.textColor = UIColor(Theme.Palette.textPrimary.color(in: theme))
+        view.textColor = UIColor(Theme.agentHint(Theme.Palette.textPrimary.color(in: theme), textTint, by: 0.15))
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 0
         view.isScrollEnabled = true
@@ -265,7 +266,7 @@ private struct MacMessageText: UIViewRepresentable {
         coordinator.parent = self
         let font = inputFont
         if view.font != font { view.font = font }
-        let color = UIColor(Theme.Palette.textPrimary.color(in: theme))
+        let color = UIColor(Theme.agentHint(Theme.Palette.textPrimary.color(in: theme), textTint, by: 0.15))
         if view.textColor != color { view.textColor = color }
         let tint: UIColor? = hidesCaret ? .clear : nil
         if coordinator.hidesCaret != hidesCaret {

@@ -246,6 +246,11 @@ enum Theme {
     static var surface: Color { Palette.surface.color(in: selected) }
     static var bubble: Color { Palette.bubble.color(in: selected) }
     static var hairline: Color { Palette.hairline.color(in: selected) }
+    /// Code's slightest hint of an agent's colour on a text or background colour.
+    static func agentHint(_ base: Color, _ tint: Color?, by amount: Double) -> Color {
+        guard let tint else { return base }
+        return base.mix(with: tint, by: amount)
+    }
     /// Code's line-drawn card outlines, softened so the screen reads less boxy.
     static let codeOutlineOpacity: Double = 0.25
     static var textPrimary: Color { Palette.textPrimary.color(in: selected) }

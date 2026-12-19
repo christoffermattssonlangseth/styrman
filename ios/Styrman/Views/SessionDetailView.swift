@@ -3073,7 +3073,7 @@ struct Composer: View, Equatable {
             // A tap anywhere in the box that isn't a control goes to the text field.
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
             .onTapGesture { if status != .done { focused = true } }
-            .background(terminal ? Theme.canvas : Theme.surface, in: RoundedRectangle(cornerRadius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer, style: .continuous))
+            .background(Theme.agentHint(terminal ? Theme.canvas : Theme.surface, codeTint, by: 0.06), in: RoundedRectangle(cornerRadius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
             .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
             .frame(maxWidth: .infinity)
