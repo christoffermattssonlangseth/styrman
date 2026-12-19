@@ -839,7 +839,7 @@ private struct InboxCard: View {
                             Text(updatedDate, format: .relative(presentation: .named))
                                 .lineLimit(1)
                                 .layoutPriority(1)
-                            CodeWorkingBar(status: session.status)
+                            CodeWorkingBar(status: session.status, color: Theme.color(for: session.agent))
                         }
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)

@@ -1498,7 +1498,7 @@ private struct MacSidebarSessionRow: View {
                                 .foregroundStyle(needsApproval ? Theme.attention : (session.status == .error ? Theme.error : Theme.textSecondary))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            CodeWorkingBar(status: session.status)
+                            CodeWorkingBar(status: session.status, color: Theme.color(for: session.agent))
                             if !helping, helperCount > 0, helpersShut {
                                 Text("· \(helperCount) \(helperCount == 1 ? "helper" : "helpers")")
                                     .font(.caption2)
@@ -1915,7 +1915,7 @@ struct SessionStatusPill: View {
                 if status == .working {
                     WorkingHelm(color: Theme.color(for: agent)).frame(width: 15, height: 15)
                 }
-                StatusChip(status: status, showsWorkingBar: showsWorkingBar)
+                StatusChip(status: status, showsWorkingBar: showsWorkingBar, barColor: Theme.color(for: agent))
             }
         } else {
             standardPill
@@ -2229,7 +2229,7 @@ struct SessionCard: View {
             HStack(spacing: 4) {
                 WorkingHelm(color: tint).frame(width: 15, height: 15)
                 if Theme.selected.isCode {
-                    CodeWorkingBar(status: session.status)
+                    CodeWorkingBar(status: session.status, color: Theme.color(for: session.agent))
                 }
                 time
             }
