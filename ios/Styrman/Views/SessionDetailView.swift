@@ -1655,7 +1655,6 @@ struct ReplyView: View {
             })
             .allowsHitTesting(liveReply == nil)
             .accessibilityHint(liveReply == nil ? "" : "\(agent.displayName) is writing")
-            .codeCard()
             if liveReply == nil {
                 // Under every reply, as in the Claude app (a long-press selects text).
                 HStack(spacing: 2) {

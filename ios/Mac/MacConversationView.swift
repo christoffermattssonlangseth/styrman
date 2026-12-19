@@ -431,7 +431,7 @@ private struct MacTimelineRow: View {
         case .tool(_, let t) where terminal:
             TerminalToolRow(item: t, cwd: cwd, agent: agent)
         case .assistant(_, let text, _) where terminal:
-            replyText(liveReply?.text ?? text).codeCard()
+            replyText(liveReply?.text ?? text)
         case .permission(_, let p) where terminal && p.isQuestion:
             QuestionCard(item: p, sessionId: sessionId)
         case .permission(_, let p) where terminal && p.isOpen:
@@ -459,7 +459,7 @@ private struct MacTimelineRow: View {
 
         case .assistant(_, let text, _):
             VStack(alignment: .leading, spacing: 6) {
-                replyText(liveReply?.text ?? text).codeCard()
+                replyText(liveReply?.text ?? text)
                 if liveReply == nil {
                     HStack(spacing: 8) {
                         Button {
