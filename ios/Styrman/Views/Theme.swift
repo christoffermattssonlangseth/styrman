@@ -40,9 +40,15 @@ enum AppTheme: String, CaseIterable, Identifiable {
 
     /// Monospaced text runs wide, so on the iPhone the Code theme sets text one
     /// size smaller than the system's text size. Standard, the iPad and the Mac keep it.
-    static func typeSize(_ size: DynamicTypeSize, code: Bool, phone: Bool) -> DynamicTypeSize {
-        guard code, phone, let i = DynamicTypeSize.allCases.firstIndex(of: size), i > 0 else { return size }
-        return DynamicTypeSize.allCases[i - 1]
+    /// `step` is the app's own Text size setting (-2…2) on top of that.
+    static func typeSize(_ size: DynamicTypeSize, code: Bool, phone: Bool, step: Int = 0) -> DynamicTypeSize {
+        let all = DynamicTypeSize.allCases
+        guard let i = all.firstIndex(of: size) else { return size }
+        let shift = step + (code && phone ? -1 : 0)
+        guard shift != 0 else { return size }
+        // Stays within the standard sizes unless the system already uses an accessibility size.
+        let top = size.isAccessibilitySize ? all.count - 1 : (all.firstIndex(of: .xxxLarge) ?? all.count - 1)
+        return all[min(max(i + shift, 0), max(top, i))]
     }
 
     static var isPhone: Bool {
@@ -81,6 +87,33 @@ private final class AppThemePreference: Observable, Sendable {
     }
 }
 
+/// The app's own text size, a step or two from the system's (Settings > Display).
+enum AppTextSize: Int, CaseIterable, Identifiable {
+    case smallest = -2, smaller = -1, standard = 0, larger = 1, largest = 2
+    static let key = "appTextSize"
+    static let defaultValue = AppTextSize.standard
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .smallest: "Smallest"
+        case .smaller: "Smaller"
+        case .standard: "Default"
+        case .larger: "Larger"
+        case .largest: "Largest"
+        }
+    }
+}
+
+struct AppTextSizePicker: View {
+    @AppStorage(AppTextSize.key) private var size = AppTextSize.defaultValue
+
+    var body: some View {
+        Picker("Text size", selection: $size) {
+            ForEach(AppTextSize.allCases) { Text($0.label).tag($0) }
+        }
+    }
+}
+
 struct AppThemePicker: View {
     @AppStorage(AppTheme.key) private var selection = AppTheme.defaultValue
 
@@ -102,11 +135,13 @@ extension View {
 
 private struct AppThemeAppearance: ViewModifier {
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage(AppTextSize.key) private var textSize = AppTextSize.defaultValue
 
     func body(content: Content) -> some View {
         let theme = Theme.selected
         content
-            .dynamicTypeSize(AppTheme.typeSize(typeSize, code: theme.isCode, phone: AppTheme.isPhone))
+            .dynamicTypeSize(AppTheme.typeSize(typeSize, code: theme.isCode, phone: AppTheme.isPhone,
+                                               step: textSize.rawValue))
             .fontDesign(theme.isCode ? .monospaced : nil)
             .preferredColorScheme(theme.isCode ? .dark : nil)
             .background {

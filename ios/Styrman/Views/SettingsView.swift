@@ -104,6 +104,7 @@ struct SettingsView: View {
             Section {
                 Toggle("Text first", isOn: $textFirst)
                 AppThemePicker()
+                AppTextSizePicker()
                 Picker("Reply font", selection: $replyFont) {
                     ForEach(ReplyFont.allCases) { Text($0.label).tag($0) }
                 }

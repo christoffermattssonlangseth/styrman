@@ -155,6 +155,11 @@ final class AppThemeTests: XCTestCase {
         XCTAssertEqual(AppTheme.typeSize(.xSmall, code: true, phone: true), .xSmall)
         XCTAssertEqual(AppTheme.typeSize(.large, code: false, phone: true), .large)
         XCTAssertEqual(AppTheme.typeSize(.large, code: true, phone: false), .large)
+        XCTAssertEqual(AppTheme.typeSize(.large, code: false, phone: true, step: 2), .xxLarge)
+        XCTAssertEqual(AppTheme.typeSize(.large, code: true, phone: true, step: -2), .xSmall)
+        XCTAssertEqual(AppTheme.typeSize(.xxxLarge, code: false, phone: false, step: 2), .xxxLarge)
+        XCTAssertEqual(AppTheme.typeSize(.large, code: false, phone: false, step: 0), .large)
+        XCTAssertEqual(AppTextSize.defaultValue, .standard)
     }
 
     private func hex(_ color: UIColor, in style: UIUserInterfaceStyle) -> UInt32 {
