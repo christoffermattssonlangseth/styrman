@@ -1758,11 +1758,7 @@ impl Daemon {
             &saved.session,
             &saved.request,
             saved.outcome(),
-            if saved.decided_by.is_some() {
-                Resolver::Daemon
-            } else {
-                Resolver::Phone(saved.device)
-            },
+            Resolver::Phone(saved.device),
             ResolutionWrite::menu(saved.audit.as_ref(), &key, saved.decided_by),
         ) {
             Ok(recorded) => recorded,

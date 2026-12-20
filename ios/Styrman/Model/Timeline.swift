@@ -50,6 +50,10 @@ struct PermissionItem: Hashable, Sendable {
 
     var isOpen: Bool { resolution == nil }
     var decision: PermissionDecision? { isOpen ? requestDecision : resolutionDecision }
+    var isDenied: Bool {
+        guard case .selected(_, let kind) = resolution?.outcome else { return false }
+        return kind == .rejectOnce || kind == .rejectAlways
+    }
 
     var resolutionText: String? {
         guard let (outcome, by) = resolution else { return nil }

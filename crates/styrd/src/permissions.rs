@@ -33,7 +33,7 @@ struct Answer {
 
 enum AnswerBy {
     Phone(DeviceId),
-    Automatic(PermissionDecision),
+    Automatic(DeviceId, PermissionDecision),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,13 +108,14 @@ impl Broker {
         session: &SessionId,
         request: &RequestId,
         option: &str,
+        device: DeviceId,
         decided_by: PermissionDecision,
     ) -> Result<(), ResolveError> {
         self.resolve_option(
             session,
             request,
             option,
-            AnswerBy::Automatic(decided_by),
+            AnswerBy::Automatic(device, decided_by),
             None,
             None,
         )
@@ -317,7 +318,9 @@ impl Daemon {
                     };
                     let (by, decided_by) = match a.by {
                         AnswerBy::Phone(device) => (Resolver::Phone(device), None),
-                        AnswerBy::Automatic(explanation) => (Resolver::Daemon, Some(explanation)),
+                        AnswerBy::Automatic(device, explanation) => {
+                            (Resolver::Phone(device), Some(explanation))
+                        }
                     };
                     let committed = rec.record(outcome.clone(), by, a.audit, decided_by);
                     let _ = a.committed.send(committed);

@@ -550,15 +550,8 @@ impl Daemon {
         device: &str,
     ) -> Result<Vec<styr_core::ipc::WorkspaceInfo>, TeamError> {
         let g = self.lock();
-        let actor = team_actor(&g.store, device, false)?;
-        let mut workspaces = g.store.workspaces()?;
-        for workspace in &mut workspaces {
-            if !crate::policy::workspace_visible(workspace, &actor) {
-                workspace.rules.clear();
-                workspace.allow.clear();
-            }
-        }
-        Ok(workspaces)
+        team_actor(&g.store, device, false)?;
+        Ok(g.store.workspaces()?)
     }
 
     pub(crate) fn list_team_people(&self, device: &str) -> Result<TeamPeople, TeamError> {

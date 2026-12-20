@@ -1902,7 +1902,7 @@ struct PermissionCard: View {
                 if let reason { Text(reason).foregroundStyle(Theme.textSecondary) }
                 if !item.isOpen {
                     if let decision = item.decision {
-                        PermissionDecisionLine(decision: decision)
+                        PermissionDecisionLine(decision: decision, warning: item.isDenied)
                     } else {
                         Text(item.resolutionText ?? "").foregroundStyle(Theme.textSecondary)
                     }
@@ -2107,7 +2107,7 @@ struct PermissionCard: View {
                     PermissionDecisionLine(decision: decision)
                 }
             } else if let decision = item.decision {
-                PermissionDecisionLine(decision: decision)
+                PermissionDecisionLine(decision: decision, warning: item.isDenied)
             } else if let text = item.resolutionText {
                 Text(text).font(.footnote).foregroundStyle(.secondary)
             }
@@ -2285,6 +2285,7 @@ struct PermissionDecisionLine: View {
     @Environment(DaemonConnection.self) private var connection
     @State private var showRules = false
     let decision: PermissionDecision
+    var warning = false
 
     var body: some View {
         Group {
@@ -2322,7 +2323,7 @@ struct PermissionDecisionLine: View {
             }
         }
         .font(.caption)
-        .foregroundStyle(Theme.textSecondary)
+        .foregroundStyle(warning ? Color.orange : Theme.textSecondary)
     }
 }
 

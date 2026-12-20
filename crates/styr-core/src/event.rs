@@ -178,6 +178,8 @@ pub enum PermissionDecisionKind {
     PolicyMode,
     NightGuard,
     NightPlan,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +189,8 @@ pub enum PermissionDecisionScope {
     Workspace,
     Personal,
     Team,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +198,8 @@ pub enum PermissionDecisionScope {
 pub enum PermissionDecisionDestination {
     AlwaysAllow,
     WorkspaceRules,
+    #[serde(other)]
+    Unknown,
 }
 
 impl EventKind {

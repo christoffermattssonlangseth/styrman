@@ -4691,7 +4691,7 @@ impl Daemon {
             WorkspaceAction::Steer
         } else {
             WorkspaceAction::Permission {
-                allow_listed: Self::members_may_approve(&workspaces, tool),
+                allow_listed: policy::WorkspaceMemberGate::evaluate(&workspaces, tool).allows_member(),
             }
         };
         Self::authorize_in_workspaces(
@@ -4718,32 +4718,6 @@ impl Daemon {
             Self::authorize_permission(&g.store, &actor, session, tool)?;
         }
         Ok(())
-    }
-
-    /// Whether a non-approver workspace member may approve `tool` on their own session.
-    /// Workspace approval-level rules take precedence over the legacy `workspace_allow` list.
-    fn member_may_approve(
-        workspace: &styr_core::ipc::WorkspaceInfo,
-        tool: &styr_core::event::ToolInfo,
-    ) -> bool {
-        if matches!(tool.name.as_str(), "permission" | "terminal") {
-            return false;
-        }
-        if let Some(rule) = policy::evaluate_workspace_rules(&workspace.rules, tool) {
-            return matches!(
-                rule.level,
-                styr_core::team::ApprovalLevel::Member | styr_core::team::ApprovalLevel::AutoAllow
-            );
-        }
-        policy::permission_allowed(&workspace.allow, tool)
-    }
-
-    /// Whether members may approve `tool` on their own session in every one of `workspaces`.
-    fn members_may_approve(
-        workspaces: &[styr_core::ipc::WorkspaceInfo],
-        tool: &styr_core::event::ToolInfo,
-    ) -> bool {
-        !workspaces.is_empty() && workspaces.iter().all(|w| Self::member_may_approve(w, tool))
     }
 
     /// Evaluate workspace auto-allow / deny rules when a permission request arrives.
@@ -4888,54 +4862,7 @@ impl Daemon {
             return Ok(None);
         }
         let (workspaces, _) = Self::session_workspaces(store, session)?;
-        let members_may_approve = Self::members_may_approve(&workspaces, tool);
-        let required = if workspaces.is_empty() {
-            "Requires a team owner"
-        } else if members_may_approve {
-            "Members can approve their own sessions"
-        } else {
-            "Requires an approver or team owner"
-        };
-        let workspace = if members_may_approve {
-            workspaces.first()
-        } else {
-            workspaces
-                .iter()
-                .find(|w| !Self::member_may_approve(w, tool))
-        };
-        if let Some(workspace) = workspace
-            && !matches!(tool.name.as_str(), "permission" | "terminal")
-        {
-            if let Some(rule) = policy::evaluate_workspace_rules(&workspace.rules, tool) {
-                let label = rule.pattern_label();
-                return Ok(Some(policy::workspace_rule_decision(
-                    workspace,
-                    format!("{required} under workspace rule ‘{label}’"),
-                )));
-            }
-            if members_may_approve
-                && let Some(prefix) = policy::matching_permission_prefix(&workspace.allow, tool)
-            {
-                let mut explanation = policy::workspace_rule_decision(
-                    workspace,
-                    format!("{required} under workspace allow list entry ‘{prefix}’"),
-                );
-                explanation.change_at =
-                    format!("styr workspace disallow {} <prefix-or-tool>", workspace.id);
-                explanation.destination = None;
-                return Ok(Some(explanation));
-            }
-        }
-        Ok(Some(PermissionDecision {
-            kind: PermissionDecisionKind::PolicyMode,
-            text: format!("{required} in team mode"),
-            scope: PermissionDecisionScope::Team,
-            scope_name: "This machine".into(),
-            workspace_id: None,
-            change_at: "styr team off".into(),
-            changed_by: "the Mac owner".into(),
-            destination: None,
-        }))
+        Ok(policy::WorkspaceMemberGate::evaluate(&workspaces, tool).explanation())
     }
 
     fn resolve_workspace(
@@ -5118,7 +5045,7 @@ impl Daemon {
         if tool.name == "AskUserQuestion" {
             return Ok(steer);
         }
-        if Self::members_may_approve(&workspaces, &tool)
+        if policy::WorkspaceMemberGate::evaluate(&workspaces, &tool).allows_member()
             && let Some(owner) = owner.as_deref()
             && owner_active(owner)?
         {
@@ -5239,10 +5166,38 @@ impl Daemon {
             .events_since(session, since_seq, limit.min(5000))
     }
 
+    fn events_without_permission_details(
+        &self,
+        session: &SessionId,
+        since_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let mut events = self.events(session, since_seq, limit)?;
+        Self::redact_unscoped_permission_explanations(&mut events);
+        Ok(events)
+    }
+
     /// Session history is readable by teammates outside its workspace. Rule
     /// details follow the workspace that supplied the decision, including after
     /// a change of folder or membership.
     pub(crate) fn redact_permission_explanations(&self, device: &str, events: &mut [Event]) {
+        if events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::PermissionRequested { decided_by: Some(_), .. }
+                    | EventKind::PermissionResolved { decided_by: Some(_), .. }
+                    | EventKind::Notice { .. }
+            )
+        }) {
+            Self::redact_permission_explanations_in(Some((&self.lock(), device)), events);
+        }
+    }
+
+    pub(crate) fn redact_unscoped_permission_explanations(events: &mut [Event]) {
+        Self::redact_permission_explanations_in(None, events);
+    }
+
+    fn redact_permission_explanations_in(viewer: Option<(&Inner, &str)>, events: &mut [Event]) {
         fn decision(kind: &mut EventKind) -> Option<&mut Option<PermissionDecision>> {
             match kind {
                 EventKind::PermissionRequested { decided_by, .. }
@@ -5273,9 +5228,15 @@ impl Daemon {
         }) {
             return;
         }
-        let g = self.lock();
-        let access =
-            Self::check_phone_targets_in(&g, device, [(crate::api::Need::Read, None)], "").ok();
+        let access = viewer.and_then(|(g, device)| {
+            match Self::check_phone_targets_in(g, device, [(crate::api::Need::Read, None)], "") {
+                Ok(access) => Some(access),
+                Err((_, _, denied)) => {
+                    tracing::warn!(%device, error = %denied, "could not check permission explanation visibility");
+                    None
+                }
+            }
+        });
         if matches!(&access, Some((Some(person), _)) if person.role == policy::Role::Owner) {
             return;
         }
@@ -5287,16 +5248,29 @@ impl Daemon {
                 && let Some(details) = explanation
             {
                 let visible = match &details.workspace_id {
-                    Some(id) => person.as_ref().is_some_and(|person| {
+                    Some(id) => person.as_ref().zip(viewer).is_some_and(|(person, (g, _))| {
                         workspaces
-                            .get_or_insert_with(|| g.store.workspaces().unwrap_or_default())
+                            .get_or_insert_with(|| g.store.workspaces().unwrap_or_else(|error| {
+                                tracing::warn!(%error, "could not look up workspaces for permission explanation visibility");
+                                Vec::new()
+                            }))
                             .iter()
                             .any(|workspace| {
                                 &workspace.id == id && policy::workspace_visible(workspace, person)
                             })
                     }),
-                    None if details.kind == PermissionDecisionKind::PolicyMode => person.is_some(),
-                    None => personal_device,
+                    None if details.kind == PermissionDecisionKind::PolicyMode
+                        && details.scope == PermissionDecisionScope::Team =>
+                    {
+                        person.is_some()
+                    }
+                    None => {
+                        personal_device
+                            && matches!(
+                                details.scope,
+                                PermissionDecisionScope::Repo | PermissionDecisionScope::Personal
+                            )
+                    }
                 };
                 if !visible {
                     *explanation = None;
@@ -5323,6 +5297,7 @@ impl Daemon {
     /// Check sharing under the same lock as the history read.
     pub(crate) fn phone_events(
         &self,
+        device: Option<&str>,
         session: &SessionId,
         since: u64,
         limit: u32,
@@ -5331,7 +5306,9 @@ impl Daemon {
         if !g.store.session(session)?.is_some_and(|s| s.shared) {
             return Ok(None);
         }
-        Ok(Some(g.store.events_since(session, since, limit)?))
+        let mut events = g.store.events_since(session, since, limit)?;
+        Self::redact_permission_explanations_in(device.map(|device| (&*g, device)), &mut events);
+        Ok(Some(events))
     }
 
     pub(crate) fn phone_subscription(
@@ -5350,6 +5327,7 @@ impl Daemon {
 
     pub(crate) fn phone_window(
         &self,
+        device: &str,
         session: &SessionId,
         tail: u32,
     ) -> Result<Option<(u64, u64, Vec<Event>)>> {
@@ -5369,11 +5347,13 @@ impl Daemon {
             }
             older_requests.extend(g.store.events_between(session, request.seq, request.seq)?);
         }
+        Self::redact_permission_explanations_in(Some((&g, device)), &mut older_requests);
         Ok(Some((head, from, older_requests)))
     }
 
     pub(crate) fn phone_events_between(
         &self,
+        device: &str,
         session: &SessionId,
         from: u64,
         through: u64,
@@ -5382,7 +5362,9 @@ impl Daemon {
         if !g.store.session(session)?.is_some_and(|s| s.shared) {
             return Ok(None);
         }
-        Ok(Some(g.store.events_between(session, from, through)?))
+        let mut events = g.store.events_between(session, from, through)?;
+        Self::redact_permission_explanations_in(Some((&g, device)), &mut events);
+        Ok(Some(events))
     }
 
     fn phone_pending_requests(

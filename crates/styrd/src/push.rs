@@ -986,7 +986,8 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
     // Sessions whose current turn another agent asked for (`styr ask`): its reply goes
     // back to that agent, so its end isn't news for you. Approvals still notify.
     let mut asked_by_agent = HashSet::new();
-    while let Some(ev) = events.next(&daemon, &mut stop).await {
+    while let Some(mut ev) = events.next(&daemon, &mut stop).await {
+        Daemon::redact_unscoped_permission_explanations(std::slice::from_mut(&mut ev));
         // A session that just ran out of budget: one push, with who could go on.
         if daemon.take_budget_push(&ev.session) && daemon.pusher().is_some() {
             let d = daemon.clone();

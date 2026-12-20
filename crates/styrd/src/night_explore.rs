@@ -2479,7 +2479,7 @@ impl Daemon {
                 session,
                 request,
                 option,
-                device,
+                device.clone(),
                 false,
                 None,
                 Some(decided_by.clone()),
@@ -2489,7 +2489,7 @@ impl Daemon {
             return r.map(|_| ()).map_err(|e| format!("{e:#}"));
         }
         self.broker
-            .resolve_automatic(session, request, option, decided_by)
+            .resolve_automatic(session, request, option, device, decided_by)
             .map_err(|e| e.to_string())
     }
 

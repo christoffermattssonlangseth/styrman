@@ -689,11 +689,11 @@ private final class RecallTestDaemon: LocalDaemon {
             """#
         }
         let openRule = rule("Requires an approver under workspace rule ‘cargo test’")
-        let resolvedRule = rule("Allowed by workspace rule ‘cargo test’")
+        let resolvedRule = rule("Denied by workspace rule ‘cargo test’")
         let full = try events([
             #"{"type":"permission_requested","request":"r","tool":\#(tool),"options":[],"decided_by":\#(openRule)}"#,
-            #"{"type":"permission_resolved","request":"r","outcome":{"outcome":"selected","option":"allow","kind":"allow_once"},"by":{"by":"daemon"},"decided_by":\#(resolvedRule)}"#,
-            #"{"type":"notice","level":"info","text":"Allowed by workspace rules"}"#,
+            #"{"type":"permission_resolved","request":"r","outcome":{"outcome":"selected","option":"deny","kind":"reject_once"},"by":{"by":"daemon"},"decided_by":\#(resolvedRule)}"#,
+            #"{"type":"notice","level":"warning","text":"Denied by workspace rules"}"#,
         ])
         let timeline = SessionTimeline(sessionId: "S")
         timeline.apply(full.prefix(1))
@@ -709,7 +709,8 @@ private final class RecallTestDaemon: LocalDaemon {
             Issue.record("Expected permission row")
             return
         }
-        #expect(closed.decision?.displayText == "Allowed by workspace rule ‘cargo test’ in styrman · change in Settings › Notes & rules › Approval rules (a team owner)")
+        #expect(closed.isDenied)
+        #expect(closed.decision?.displayText == "Denied by workspace rule ‘cargo test’ in styrman · change in Settings › Notes & rules › Approval rules (a team owner)")
         #expect(closed.decision?.destination == .workspaceRules)
     }
 

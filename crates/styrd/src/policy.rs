@@ -239,6 +239,82 @@ pub(crate) fn workspace_rule_decision(
     }
 }
 
+/// The workspace rule that governs whether members may approve their own request.
+pub(crate) enum WorkspaceMemberGate<'a> {
+    Default,
+    Rule(
+        &'a styr_core::ipc::WorkspaceInfo,
+        &'a styr_core::team::WorkspaceApprovalRule,
+    ),
+    AllowList(&'a styr_core::ipc::WorkspaceInfo, &'a str),
+}
+
+impl<'a> WorkspaceMemberGate<'a> {
+    pub(crate) fn evaluate(
+        workspaces: &'a [styr_core::ipc::WorkspaceInfo],
+        tool: &styr_core::event::ToolInfo,
+    ) -> Self {
+        if matches!(tool.name.as_str(), "permission" | "terminal") {
+            return Self::Default;
+        }
+        let mut grant = None;
+        let mut restriction = None;
+        for workspace in workspaces {
+            let gate = if let Some(rule) = evaluate_workspace_rules(&workspace.rules, tool) {
+                Self::Rule(workspace, rule)
+            } else if let Some(prefix) = matching_permission_prefix(&workspace.allow, tool) {
+                Self::AllowList(workspace, prefix)
+            } else {
+                // This workspace requires an approver by default. A match in a
+                // different workspace cannot change that requirement.
+                return Self::Default;
+            };
+            if gate.allows_member() {
+                grant.get_or_insert(gate);
+            } else {
+                restriction.get_or_insert(gate);
+            }
+        }
+        restriction.or(grant).unwrap_or(Self::Default)
+    }
+
+    pub(crate) fn allows_member(&self) -> bool {
+        use styr_core::team::ApprovalLevel;
+        match self {
+            Self::Default => false,
+            Self::Rule(_, rule) => {
+                matches!(rule.level, ApprovalLevel::Member | ApprovalLevel::AutoAllow)
+            }
+            Self::AllowList(..) => true,
+        }
+    }
+
+    pub(crate) fn explanation(self) -> Option<styr_core::event::PermissionDecision> {
+        let required = if self.allows_member() {
+            "Members can approve their own sessions"
+        } else {
+            "Requires an approver or team owner"
+        };
+        match self {
+            Self::Default => None,
+            Self::Rule(workspace, rule) => Some(workspace_rule_decision(
+                workspace,
+                format!("{required} under workspace rule ‘{}’", rule.pattern_label()),
+            )),
+            Self::AllowList(workspace, prefix) => {
+                let mut explanation = workspace_rule_decision(
+                    workspace,
+                    format!("{required} under workspace allow list entry ‘{prefix}’"),
+                );
+                explanation.change_at =
+                    format!("styr workspace disallow {} <prefix-or-tool>", workspace.id);
+                explanation.destination = None;
+                Some(explanation)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum WorkspaceAction {
     Start,

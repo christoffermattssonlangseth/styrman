@@ -412,6 +412,33 @@ fn permission_decision_shapes() {
 }
 
 #[test]
+fn permission_decision_accepts_future_enum_values() {
+    let event: EventKind = serde_json::from_value(json!({
+        "type": "permission_resolved", "request": "r1",
+        "outcome": {"outcome": "selected", "option": "allow", "kind": "allow_once"},
+        "by": {"by": "daemon"},
+        "decided_by": {
+            "kind": "a_future_rule", "text": "Allowed", "scope": "a_future_scope",
+            "scope_name": "styrman", "change_at": "Settings", "changed_by": "a team owner",
+            "destination": "a_future_destination"
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        event,
+        EventKind::PermissionResolved {
+            decided_by: Some(PermissionDecision {
+                kind: PermissionDecisionKind::Unknown,
+                scope: PermissionDecisionScope::Unknown,
+                destination: Some(PermissionDecisionDestination::Unknown),
+                ..
+            }),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn permission_shapes() {
     roundtrip(
         &EventKind::PermissionRequested {

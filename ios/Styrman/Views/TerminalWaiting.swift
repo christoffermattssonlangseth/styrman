@@ -50,7 +50,7 @@ struct TerminalWaitingCard: View {
                     PermissionDecisionLine(decision: decision)
                 }
             } else if let decision = item.decision {
-                PermissionDecisionLine(decision: decision)
+                PermissionDecisionLine(decision: decision, warning: item.isDenied)
             } else if let text = item.resolutionText {
                 Text(text).font(.footnote).foregroundStyle(.secondary)
             }

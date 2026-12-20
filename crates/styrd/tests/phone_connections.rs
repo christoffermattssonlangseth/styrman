@@ -4351,12 +4351,26 @@ async fn permission_decision_workspace_rule_stays_in_its_workspace() {
             .unwrap()
             .contains("private historical rule")
     );
+    outside.send(json!({
+        "type": "subscribe", "session": session, "since_seq": 0, "tail": 128
+    })).await;
+    loop {
+        if let ServerMsg::HistoryWindow { events, complete, .. } = outside.recv().await
+            && complete
+        {
+            assert!(events.iter().any(|e| matches!(
+                e.kind, EventKind::PermissionResolved { decided_by: None, .. }
+            )));
+            assert!(!serde_json::to_string(&events).unwrap().contains("private historical rule"));
+            break;
+        }
+    }
     drop((member, outside));
     server.stop().await;
 }
 
 #[tokio::test]
-async fn permission_decision_open_rules_and_team_mode() {
+async fn permission_decision_open_explains_the_effective_workspace_gate() {
     use styr_core::team::ApprovalLevel;
     let home = tempfile::tempdir().unwrap();
     let db = Paths::in_dir(home.path()).db;
@@ -4377,13 +4391,23 @@ async fn permission_decision_open_rules_and_team_mode() {
     );
     let (script, session) =
         review_wrapped_session(&server, &db, home.path(), "open-explanation").await;
+    let nested = home.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    assert_eq!(
+        server.daemon.handle(Request::AddWorkspace {
+            path: nested.clone(), name: Some("nested".into()),
+        }).await,
+        Response::Ok
+    );
     let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;
-    for (command, source) in [
-        ("cargo fmt", PermissionDecisionKind::WorkspaceRule),
-        ("cargo build", PermissionDecisionKind::PolicyMode),
+    for (command, folder, matching_rule) in [
+        ("cargo fmt", home.path(), true),
+        ("cargo build", home.path(), false),
+        ("cargo fmt", nested.as_path(), false),
     ] {
         let daemon = server.daemon.clone();
-        let request = hook(script.permission("Bash", json!({"command": command})));
+        let mut request = hook(script.permission("Bash", json!({"command": command})));
+        request.payload["cwd"] = json!(folder);
         let pending = tokio::spawn(async move { daemon.handle_hook(request).await });
         loop {
             if let ServerMsg::Event { event } = phone.recv().await
@@ -4393,11 +4417,14 @@ async fn permission_decision_open_rules_and_team_mode() {
                     ..
                 } = event.kind
             {
-                let decision = decided_by.expect("open approval has a policy explanation");
-                assert_eq!(decision.kind, source);
-                assert!(decision.text.contains("Requires an approver or team owner"));
-                assert!(!decision.change_at.is_empty());
-                assert!(!decision.changed_by.is_empty());
+                if matching_rule {
+                    let decision = decided_by.expect("the workspace rule requires an approver");
+                    assert_eq!(decision.kind, PermissionDecisionKind::WorkspaceRule);
+                    assert!(decision.text.contains("Requires an approver or team owner"));
+                    assert_eq!(decision.scope_name, "review");
+                } else {
+                    assert!(decided_by.is_none(), "the default gate needs no explanation");
+                }
                 assert!(server.daemon.request_open(&session, &request));
                 server
                     .daemon
@@ -4496,6 +4523,74 @@ async fn permission_decision_night_guard_and_plan() {
             assert!(decision.change_at.contains(".styrman/nights/verify.yaml"));
         } else {
             assert!(decision.text.contains("the night guard"));
+        }
+    }
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_decision_night_menu_keeps_its_phone_resolver() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let name = "night-menu-explanation";
+    let (script, session) = share(&server, name, home.path()).await;
+    let mut start = hook(script.start());
+    start.launch_id = Some(name.into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+    let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;
+    let daemon = server.daemon.clone();
+
+    let attach = daemon.handle(Request::AttachTerminal {
+        launch_id: name.into(),
+        agent: Some(AgentKind::Claude),
+        cwd: None,
+        level: styr_core::ipc::WRAPPER_LEVEL_MENU_OUTCOME,
+    });
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    daemon.terminal_prompt(name, Some(TerminalPrompt {
+        title: "Run cargo fmt?".into(),
+        detail: "$ cargo fmt".into(),
+        options: vec!["Yes, proceed".into(), "No, exit".into()],
+        selected: 0,
+        keys: vec![],
+    }), Some(RequestId::generate())).unwrap();
+    let request = daemon.session_view(&native(name)).unwrap().open_requests[0].clone();
+    let decision = PermissionDecision {
+        kind: PermissionDecisionKind::NightPlan,
+        text: "Denied by the night plan".into(),
+        scope: PermissionDecisionScope::Repo,
+        scope_name: "example".into(),
+        workspace_id: None,
+        change_at: ".styrman/nights/verify.yaml".into(),
+        changed_by: "a maintainer of the night plan".into(),
+        destination: None,
+    };
+    {
+        let answer = daemon.resolve_screen_permission(
+            &session, &request, "opt-1", "night".into(), false, None, Some(decision.clone()),
+        );
+        tokio::pin!(answer);
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        let Response::AnswerTerminalMenu { attempt, .. } =
+            timeout(Duration::from_secs(2), &mut attach).await.unwrap()
+        else {
+            panic!("expected a dispatched menu answer");
+        };
+        daemon.finish_menu_answer(name, &attempt, styr_core::ipc::TerminalMenuOutcome::Sent).unwrap();
+        assert!(answer.await.unwrap().is_ok());
+    }
+
+    loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionResolved { request: resolved, by, decided_by, .. } = event.kind
+            && resolved == request
+        {
+            assert_eq!(by, Resolver::Phone("night".into()));
+            assert_eq!(decided_by, Some(decision));
+            break;
         }
     }
     drop(phone);

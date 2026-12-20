@@ -318,7 +318,8 @@ impl CatchUpRequest {
                 PermissionOutcome::SentUnconfirmed { .. } => "Sent (unconfirmed)".into(),
                 _ => "Answered".into(),
             };
-            let notice = if decided_by.is_none()
+            let source = decided_by.filter(|_| by == Resolver::Daemon);
+            let notice = if source.is_none()
                 && by == Resolver::Daemon
                 && store.catch_up_followed_by(entry, "notice")?
             {
@@ -331,13 +332,15 @@ impl CatchUpRequest {
                 request,
                 title,
                 decision,
-                by: if let Some(decision) = decided_by {
+                by: if let Some(decision) = source {
                     match decision.kind {
                         PermissionDecisionKind::WorkspaceRule => "Workspace policy",
                         PermissionDecisionKind::LearnedApproval => "Learned rule",
                         PermissionDecisionKind::NightGuard => "Night guard",
                         PermissionDecisionKind::NightPlan => "Night plan",
-                        PermissionDecisionKind::PolicyMode => "Styrman",
+                        PermissionDecisionKind::PolicyMode | PermissionDecisionKind::Unknown => {
+                            "Styrman"
+                        }
                     }
                     .into()
                 } else {
