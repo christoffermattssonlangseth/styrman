@@ -34,9 +34,36 @@ struct LeadRow: Equatable, Sendable {
 
     var hiddenRepoCount: Int { repos.count - collapsedRepos.count }
 
+    var summary: String {
+        let needingAttention = repos.count { $0.needYou > 0 }
+        let working = repos.count { $0.working > 0 }
+        var parts: [String] = []
+        if needingAttention > 0 {
+            parts.append(needingAttention == 1 ? "1 repo needs you" : "\(needingAttention) repos need you")
+        }
+        if working > 0 { parts.append("\(working) working") }
+        return parts.isEmpty ? "All quiet" : parts.joined(separator: " · ")
+    }
+
     var title: String {
         guard let name = session.name, !name.isEmpty else { return "Lead" }
         return name
+    }
+}
+
+enum LeadRepoDisclosure {
+    case folded, preview, all
+
+    static let initial: Self = .folded
+
+    var isExpanded: Bool { self != .folded }
+
+    func visibleRepos(in row: LeadRow) -> ArraySlice<LeadRepoLine> {
+        switch self {
+        case .folded: []
+        case .preview: row.collapsedRepos
+        case .all: row.repos[...]
+        }
     }
 }
 

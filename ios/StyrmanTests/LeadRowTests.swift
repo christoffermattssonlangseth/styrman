@@ -96,16 +96,34 @@ struct LeadRowTests {
         #expect(row.hiddenRepoCount == 1)
     }
 
-    @Test func collapsedRowShowsFiveActiveReposAndCountsTheRest() throws {
+    @Test func repoDisclosureStartsFoldedAndPreviewsFiveActiveRepos() throws {
         let sessions = [
             make("lead", role: "lead"),
             make("approval", cwd: "/w/request", status: "needs_approval"),
             make("idle", cwd: "/w/idle", status: "waiting"),
         ] + (1...6).map { make("worker-\($0)", cwd: "/w/worker-\($0)") }
         let row = try #require(LeadIndex.build(from: sessions).row)
-        #expect(row.collapsedRepos.map(\.title) == ["request", "worker-1", "worker-2", "worker-3", "worker-4"])
+        #expect(!LeadRepoDisclosure.initial.isExpanded)
+        #expect(LeadRepoDisclosure.initial.visibleRepos(in: row).isEmpty)
+        #expect(LeadRepoDisclosure.preview.visibleRepos(in: row).map(\.title) == [
+            "request", "worker-1", "worker-2", "worker-3", "worker-4",
+        ])
         #expect(row.hiddenRepoCount == 3)
-        #expect(row.repos.suffix(3).map(\.title) == ["worker-5", "worker-6", "idle"])
+        #expect(LeadRepoDisclosure.all.visibleRepos(in: row).suffix(3).map(\.title) == ["worker-5", "worker-6", "idle"])
+        #expect(row.summary == "1 repo needs you · 6 working")
+    }
+
+    @Test func summaryCountsReposWithOpenRequestsOrWorkingSessions() {
+        let lead = make("lead", role: "lead")
+        let idle = make("idle", status: "waiting")
+        let workers = [make("worker-1"), make("worker-2")]
+        let approval = make("approval", status: "needs_approval")
+        let menu = make("menu", cwd: "/w/beacon", status: "waiting", terminalMenuOpen: true)
+
+        #expect(LeadIndex.build(from: [lead, idle]).row?.summary == "All quiet")
+        #expect(LeadIndex.build(from: [lead] + workers).row?.summary == "1 working")
+        #expect(LeadIndex.build(from: [lead, approval]).row?.summary == "1 repo needs you")
+        #expect(LeadIndex.build(from: [lead, approval, menu] + workers).row?.summary == "2 repos need you · 1 working")
     }
 
     @Test func sameNamedFoldersStayApart() throws {

@@ -8,7 +8,7 @@ struct LeadRowView: View {
     let open: () -> Void
     let pick: (String?) -> Void
     let rename: () -> Void
-    @State private var reposExpanded = false
+    @State private var disclosure = LeadRepoDisclosure.initial
 
     private var statusText: String {
         switch row.session.status {
@@ -31,46 +31,82 @@ struct LeadRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Button(action: open) {
-                HStack(spacing: 8) {
-                    Image(systemName: "helm")
-                        .foregroundStyle(.secondary)
-                    Text(row.title).font(.headline)
-                    Spacer(minLength: 8)
-                    Circle().fill(statusColor).frame(width: 8, height: 8)
-                    Text(statusText).font(.subheadline).foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("lead-row")
-            .contextMenu {
-                Button(action: rename) { Label("Rename…", systemImage: "pencil") }
-            }
-            ForEach(reposExpanded ? row.repos[...] : row.collapsedRepos) { line in
-                Button { pick(selectedRepo == line.repo ? nil : line.repo) } label: {
-                    HStack {
-                        Text(line.title)
-                            .fontWeight(selectedRepo == line.repo ? .semibold : .regular)
-                        Spacer(minLength: 8)
-                        Text(line.detail)
-                            .foregroundStyle(line.needYou > 0 ? Color.orange : .secondary)
+            HStack(spacing: 8) {
+                Button(action: open) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "helm")
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(row.title).font(.headline)
+                                Spacer(minLength: 8)
+                                Circle().fill(statusColor).frame(width: 8, height: 8)
+                                Text(statusText).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Text(row.summary)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                    .font(.subheadline)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("lead-repo-\(line.repo)")
+                .accessibilityIdentifier("lead-row")
+                .contextMenu {
+                    Button(action: rename) { Label("Rename…", systemImage: "pencil") }
+                }
+                if !row.repos.isEmpty {
+                    Button {
+                        disclosure = disclosure.isExpanded ? .folded : .preview
+                    } label: {
+                        Image(systemName: disclosure.isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 32, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(disclosure.isExpanded ? "Hide repos" : "Show repos")
+                    .accessibilityIdentifier("lead-repos-disclosure")
+                }
             }
-            if row.hiddenRepoCount > 0 {
+            ForEach(disclosure.visibleRepos(in: row)) { line in
+                // Keep the filter button sized to the name. The sibling button fills
+                // the remaining width, including the gap before the repo status.
+                HStack(spacing: 0) {
+                    Button { pick(selectedRepo == line.repo ? nil : line.repo) } label: {
+                        Text(line.title)
+                            .underline()
+                            .fontWeight(selectedRepo == line.repo ? .semibold : .regular)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("lead-repo-\(line.repo)")
+
+                    Button(action: open) {
+                        HStack {
+                            Spacer(minLength: 8)
+                            Text(line.detail)
+                                .foregroundStyle(line.needYou > 0 ? Color.orange : .secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open \(row.title), \(line.title): \(line.detail)")
+                    .accessibilityIdentifier("lead-repo-open-\(line.repo)")
+                }
+                .font(.subheadline)
+            }
+            if disclosure.isExpanded, row.hiddenRepoCount > 0 {
                 let count = row.hiddenRepoCount
                 Button {
-                    reposExpanded.toggle()
+                    disclosure = disclosure == .all ? .preview : .all
                 } label: {
                     HStack {
-                        Text(reposExpanded ? "Show fewer repos" : "\(count) more \(count == 1 ? "repo" : "repos")")
+                        Text(disclosure == .all ? "Show fewer repos" : "\(count) more \(count == 1 ? "repo" : "repos")")
                         Spacer(minLength: 8)
-                        Image(systemName: reposExpanded ? "chevron.up" : "chevron.down")
+                        Image(systemName: disclosure == .all ? "chevron.up" : "chevron.down")
                     }
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -79,7 +115,7 @@ struct LeadRowView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("lead-repos-toggle")
             }
-            if let selectedRepo, let shown = row.repos.first(where: { $0.repo == selectedRepo }) {
+            if disclosure.isExpanded, let selectedRepo, let shown = row.repos.first(where: { $0.repo == selectedRepo }) {
                 Button("Showing \(shown.title) · show all") { pick(nil) }
                     .font(.caption)
                     .buttonStyle(.plain)
@@ -87,7 +123,14 @@ struct LeadRowView: View {
             }
         }
         .padding(12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12))
+        .background {
+            RoundedRectangle(cornerRadius: 12)
+                .fill(.quaternary.opacity(0.5))
+                // The card background catches padding and inter-row gaps without
+                // attaching a competing gesture to any of the buttons.
+                .onTapGesture(perform: open)
+                .accessibilityHidden(true)
+        }
     }
 }
 
