@@ -13,6 +13,7 @@
 //! fast-forwards the base branch in the user's checkout only when that's
 //! checked out and clean; otherwise the branch is kept. Nothing is ever pushed.
 
+use super::checks::Fingerprint;
 use super::worktrees::{
     GIT_TIMEOUT, branch_exists, branch_tip, commit_count, commit_left_over, create, delete_branch,
     fast_forward, git, on_branch, remove, remove_clean, repo_top,
@@ -84,6 +85,9 @@ pub(crate) type Launch = Arc<
         + Sync,
 >;
 
+#[cfg(any(test, feature = "testkit"))]
+type BeforeLaunch = Arc<dyn Fn(&Daemon, &Path, &Path) + Send + Sync>;
+
 /// Whether a session's agent is still there.
 type Alive = Arc<dyn Fn(&SessionId) -> bool + Send + Sync>;
 
@@ -104,6 +108,8 @@ pub struct Jobs {
     limit_push: OnceLock<Arc<dyn Fn(Notification) + Send + Sync>>,
     /// Tests: start agents with this instead of a terminal.
     launcher: OnceLock<Launch>,
+    #[cfg(any(test, feature = "testkit"))]
+    before_launch: OnceLock<BeforeLaunch>,
     /// Tests: an agent near its limit, without reading the usage sources.
     near_limit: OnceLock<Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>>,
     /// Tests: whether a session's agent is still there (else its terminal),
@@ -304,7 +310,35 @@ impl FileStatus {
                 .as_ref()
                 .is_some_and(|a| a.sha256 == self.sha256)
     }
+
+    fn jobs(&self) -> Result<Vec<JobDef>> {
+        self.text.as_deref().map_or_else(
+            || Ok(vec![]),
+            |text| config::parse(text).map_err(anyhow::Error::msg),
+        )
+    }
+
+    fn job_def(&self, repo: &Path, name: &str) -> Result<JobDef> {
+        find_job(self.jobs()?, repo, name)
+    }
 }
+
+fn find_job(jobs: Vec<JobDef>, repo: &Path, name: &str) -> Result<JobDef> {
+    jobs.into_iter()
+        .find(|j| j.name == name)
+        .with_context(|| format!("no job {name:?} in {}", repo.join(CONFIG_PATH).display()))
+}
+
+/// A definition and the digest of the exact text it came from.
+#[derive(Clone, Copy)]
+struct JobSnapshot<'a> {
+    def: &'a JobDef,
+    sha256: &'a str,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct JobConfigChanged(String);
 
 fn repo_name(repo: &str) -> String {
     Path::new(repo)
@@ -516,6 +550,15 @@ pub(crate) fn in_scope(scope: &Option<Vec<PathBuf>>, repo: &str) -> bool {
 }
 
 impl Daemon {
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    pub fn before_job_launch_for_test(
+        &self,
+        before: impl Fn(&Daemon, &Path, &Path) + Send + Sync + 'static,
+    ) {
+        assert!(self.jobs.before_launch.set(Arc::new(before)).is_ok());
+    }
+
     fn jobs_changed(&self) {
         let _ = self.bus.send(BusMsg::JobsChanged);
     }
@@ -817,10 +860,32 @@ impl Daemon {
     }
 
     pub(crate) fn job_def(repo: &Path, name: &str) -> Result<JobDef> {
-        let jobs = Self::read_jobs(repo).map_err(anyhow::Error::msg)?;
-        jobs.into_iter()
-            .find(|j| j.name == name)
-            .with_context(|| format!("no job {name:?} in {}", repo.join(CONFIG_PATH).display()))
+        find_job(
+            Self::read_jobs(repo).map_err(anyhow::Error::msg)?,
+            repo,
+            name,
+        )
+    }
+
+    /// Recheck a start at launch. A different accepted file still requires a
+    /// new start so routing and the job definition come from the same version.
+    fn job_launch_file(&self, repo: &Path, sha256: &str) -> Result<FileStatus> {
+        let status = self.file_status(repo).map_err(|error| {
+            JobConfigChanged(format!(
+                "Couldn't verify {CONFIG_PATH} before launch: {error:#}"
+            ))
+        })?;
+        if !status.is_accepted() {
+            return Err(JobConfigChanged(format!(
+                "{CONFIG_PATH} is new or changed and nobody has accepted it yet. Accept it (`styr jobs accept`) before starting another run."
+            )).into());
+        }
+        if status.sha256 != sha256 {
+            return Err(JobConfigChanged(format!(
+                "{CONFIG_PATH} changed since this run was requested. Start a new run to use the current configuration."
+            )).into());
+        }
+        Ok(status)
     }
 
     fn job_info(&self, repo: &str, def: &JobDef, now: i64, accepted: bool) -> Result<JobInfo> {
@@ -1178,12 +1243,13 @@ impl Daemon {
     fn maybe_queue_job(
         self: &Arc<Self>,
         repo: &Path,
-        def: &JobDef,
+        job: JobSnapshot<'_>,
         trigger: RunTrigger,
         files: &[String],
         actor: Option<&str>,
         routed: &(AgentKind, styr_core::size::SizeChoice),
     ) -> Result<Option<RunRow>> {
+        let def = job.def;
         if self.jobs.launcher.get().is_some() {
             return Ok(None);
         }
@@ -1202,7 +1268,7 @@ impl Daemon {
             trigger,
             files: files.to_vec(),
             actor: actor.map(str::to_owned),
-            config: self.file_status(repo)?.sha256,
+            config: job.sha256.to_owned(),
             routed: Some((picked, choice)),
         };
         let Some(start) = self.defer_start(
@@ -1287,15 +1353,7 @@ impl Daemon {
         permit: Permit,
     ) -> Result<SessionId> {
         let path = Path::new(repo);
-        let status = self.file_status(path)?;
-        ensure!(
-            status.sha256 == config,
-            "The job configuration changed while the run waited to start."
-        );
-        ensure!(
-            status.is_accepted(),
-            "{CONFIG_PATH} isn't accepted, so the queued run can't start; accept it (`styr jobs accept`) and run it again."
-        );
+        let status = self.job_launch_file(path, config)?;
         if let Some(actor) = actor {
             let person = self
                 .lock()
@@ -1305,7 +1363,7 @@ impl Daemon {
                 .find(|p| p.id == actor);
             self.may_act_on_jobs(person.as_ref(), repo)?;
         }
-        let def = Self::job_def(path, name)?;
+        let def = status.job_def(path, name)?;
         if trigger != RunTrigger::Manual {
             ensure!(
                 def.enabled && !self.lock().store.job_state(repo, name)?.paused,
@@ -1321,7 +1379,10 @@ impl Daemon {
         };
         let row = self.start_job_run_with(
             path,
-            &def,
+            JobSnapshot {
+                def: &def,
+                sha256: config,
+            },
             trigger,
             files,
             actor,
@@ -1363,14 +1424,18 @@ impl Daemon {
         if status.text.is_some() && !status.is_accepted() {
             self.accept_jobs_file(repo, None, None)?;
         }
-        self.start_job_run_with(repo, def, trigger, files, actor, None, None, now_ms())
+        let job = JobSnapshot {
+            def,
+            sha256: &status.sha256,
+        };
+        self.start_job_run_with(repo, job, trigger, files, actor, None, None, now_ms())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn start_job_run_with(
         self: &Arc<Self>,
         repo: &Path,
-        def: &JobDef,
+        job: JobSnapshot<'_>,
         trigger: RunTrigger,
         files: Vec<String>,
         actor: Option<&str>,
@@ -1382,6 +1447,7 @@ impl Daemon {
         admission: Option<(&str, Permit)>,
         now: i64,
     ) -> Result<RunRow> {
+        let def = job.def;
         let queued_id = admission.as_ref().map(|(id, _)| *id);
         let (picked, choice) = match route.and_then(|(_, _, r)| r).cloned() {
             Some(r) => r,
@@ -1438,7 +1504,6 @@ impl Daemon {
                     if let Some(permit) = ticket.try_start()? {
                         permit
                     } else {
-                        let config = self.file_status(repo)?.sha256;
                         row.run.outcome = JobOutcome::Queued;
                         row.run.reason = Some(WAITING_FOR_WORKLOAD.into());
                         self.save_run(&row)?;
@@ -1446,7 +1511,7 @@ impl Daemon {
                             ticket,
                             &row,
                             actor,
-                            config,
+                            job.sha256.to_owned(),
                             (picked, choice),
                             actual,
                             route.map_or("", |(_, why, _)| why),
@@ -1455,6 +1520,16 @@ impl Daemon {
                     }
                 }
             };
+            if let Err(error) = self.job_launch_file(repo, job.sha256) {
+                if queued_id.is_some() {
+                    return Err(error);
+                }
+                row.run.outcome = JobOutcome::Skipped;
+                row.run.reason = Some(error.to_string());
+                row.run.finished_ms = Some(now_ms());
+                self.save_run(&row)?;
+                return Ok(row);
+            }
             if trigger != RunTrigger::Manual
                 && let Some(why) = self.job_usage_block(actual)
             {
@@ -1472,11 +1547,19 @@ impl Daemon {
             }
             (row, permit)
         };
-        match self.prepare_and_launch(repo, def, &mut row, &files, actor, size) {
+        match self.prepare_and_launch(repo, job, &mut row, &files, actor, size) {
             Ok(()) => {
                 self.save_run(&row)?;
                 self.spawn_job_waiter(&row.run.id, false, permit);
                 Ok(row)
+            }
+            Err(error) if error.is::<JobConfigChanged>() => {
+                self.skip_prepared_job(repo, &mut row, &error)?;
+                if queued_id.is_some() {
+                    Err(error)
+                } else {
+                    Ok(row)
+                }
             }
             Err(e) => {
                 tracing::warn!(repo = %key, job = %def.name, "job run couldn't start: {e:#}");
@@ -1558,12 +1641,13 @@ impl Daemon {
     fn prepare_and_launch(
         self: &Arc<Self>,
         repo: &Path,
-        def: &JobDef,
+        job: JobSnapshot<'_>,
         row: &mut RunRow,
         files: &[String],
         actor: Option<&str>,
         size: Option<styr_core::size::SizeChoice>,
     ) -> Result<()> {
+        let def = job.def;
         let base = match &def.base {
             Some(b) => b.clone(),
             None => git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).context(
@@ -1606,7 +1690,13 @@ impl Daemon {
         };
         let owner = self.job_owner(actor)?;
         let actual = row.run.agent;
-        let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size.clone())?;
+        let launch = self.launcher();
+        #[cfg(any(test, feature = "testkit"))]
+        if let Some(before) = self.jobs.before_launch.get() {
+            before(self, repo, &tree);
+        }
+        self.job_launch_file(repo, job.sha256)?;
+        let session = launch(self, actual, &tree, text, owner.as_deref(), size.clone())?;
         if let Some(size) = size.as_ref().filter(|_| ladder) {
             self.record_ladder_step(&session, size, def.ladder_stuck_minutes, None)?;
             self.record_ladder_location(&session, &branch, Some(&tree))?;
@@ -1617,6 +1707,39 @@ impl Daemon {
         self.save_run(row)?;
         let _ = self.rename_shared(&session, &format!("job · {}", def.name));
         tracing::info!(repo = %repo.display(), job = %def.name, %branch, %session, "job run started");
+        Ok(())
+    }
+
+    fn skip_prepared_job(
+        &self,
+        repo: &Path,
+        row: &mut RunRow,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let cleanup = (|| {
+            if let Some(tree) = &row.worktree {
+                remove_clean(repo, Path::new(tree))?;
+                row.worktree = None;
+            }
+            if let Some(branch) = &row.run.branch {
+                ensure!(
+                    Some(branch_tip(repo, branch)?).as_ref() == row.run.base_commit.as_ref(),
+                    "the unused job branch moved"
+                );
+                delete_branch(repo, branch)?;
+                row.run.branch = None;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        let mut reason = error.to_string();
+        if let Err(cleanup) = cleanup {
+            reason.push_str(&format!(" Cleanup stopped: {cleanup:#}"));
+        }
+        row.run.outcome = JobOutcome::Skipped;
+        row.run.reason = Some(reason);
+        row.run.finished_ms = Some(now_ms());
+        self.lock().store.save_job_launch_skip(row)?;
+        self.jobs_changed();
         Ok(())
     }
 
@@ -2475,9 +2598,16 @@ impl Daemon {
             && let Some(t) = &tree
         {
             let plan = super::checks::plan_for(t);
-            if !plan.config_off && !plan.commands.is_empty() {
-                let fingerprint = super::checks::fingerprint(t)
-                    .context("couldn't read the worktree before checks")?;
+            if let Some(verdict) = plan.config_verdict() {
+                checks = Some(verdict);
+            } else if !plan.config_off && !plan.commands.is_empty() {
+                let fingerprint = match super::checks::fingerprint(t) {
+                    Some(Fingerprint::Complete(digest)) => digest,
+                    Some(Fingerprint::Incomplete) => {
+                        bail!("too many untracked files to verify the worktree before checks")
+                    }
+                    None => bail!("couldn't read the worktree before checks"),
+                };
                 let ticket = self.queue_checks(&repo, row.run.session.clone());
                 drop(review);
                 let _permit = ticket.blocking_wait()?;
@@ -2486,7 +2616,10 @@ impl Daemon {
                     self.job_run_row(&row.run.id)? == row
                         && branch_tip(&repo, &branch)? == tip
                         && on_branch(t, &branch)
-                        && super::checks::fingerprint(t).as_deref() == Some(fingerprint.as_str()),
+                        && super::checks::fingerprint(t)
+                            .and_then(Fingerprint::complete)
+                            .as_deref()
+                            == Some(fingerprint.as_str()),
                     "job branch or worktree moved while waiting for checks; recheck first"
                 );
                 checks = self.worktree_checks(t);
@@ -2606,14 +2739,19 @@ impl Daemon {
         actor: Option<&str>,
     ) -> Result<RunRow> {
         self.register_job_repo(repo)?;
+        let status = self.file_status(repo)?;
         ensure!(
-            self.file_status(repo)?.is_accepted(),
+            status.is_accepted(),
             "{CONFIG_PATH} is new or changed and nobody has accepted it yet; look at it (`styr jobs`) and accept it (`styr jobs accept`) first"
         );
-        let def = Self::job_def(repo, name)?;
+        let def = status.job_def(repo, name)?;
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
         let routed = self.job_route(&def)?;
         if let Some(row) =
-            self.maybe_queue_job(repo, &def, RunTrigger::Manual, &[], actor, &routed)?
+            self.maybe_queue_job(repo, job, RunTrigger::Manual, &[], actor, &routed)?
         {
             return Ok(row);
         }
@@ -2623,7 +2761,7 @@ impl Daemon {
         );
         self.start_job_run_with(
             repo,
-            &def,
+            job,
             RunTrigger::Manual,
             vec![],
             actor,
@@ -2698,14 +2836,21 @@ impl Daemon {
         };
         for repo in self.job_repos(now) {
             let key = repo.to_string_lossy().into_owned();
-            if !self.file_status(&repo).is_ok_and(|f| f.is_accepted()) {
+            let Ok(status) = self.file_status(&repo) else {
+                continue;
+            };
+            if !status.is_accepted() {
                 continue;
             }
-            let Ok(defs) = Self::read_jobs(&repo) else {
+            let Ok(defs) = status.jobs() else {
                 continue;
             };
             for def in defs {
-                if let Err(e) = self.tick_job(&repo, &key, &def, now, prev, zone) {
+                let job = JobSnapshot {
+                    def: &def,
+                    sha256: &status.sha256,
+                };
+                if let Err(e) = self.tick_job(&repo, &key, job, now, prev, zone) {
                     tracing::warn!(repo = %key, job = %def.name, "job: {e:#}");
                 }
             }
@@ -2716,11 +2861,12 @@ impl Daemon {
         self: &Arc<Self>,
         repo: &Path,
         key: &str,
-        def: &JobDef,
+        job: JobSnapshot<'_>,
         now: i64,
         prev: Option<i64>,
         zone: &dyn Zone,
     ) -> Result<()> {
+        let def = job.def;
         let id = (key.to_owned(), def.name.clone());
         // Not seen at the previous tick (just added, back after being removed,
         // its file broken or not accepted meanwhile): it starts from now, with
@@ -2761,7 +2907,7 @@ impl Daemon {
                     self.lock().store.save_job_state(&st)?;
                     match what {
                         Ok(trigger) => {
-                            self.fire(repo, key, def, trigger, vec![], now)?;
+                            self.fire(repo, key, job, trigger, vec![], now)?;
                         }
                         Err(slot) => {
                             let (_, minute) = zone.local(slot);
@@ -2815,7 +2961,7 @@ impl Daemon {
                 {
                     return Ok(());
                 }
-                if self.fire(repo, key, def, RunTrigger::Watch, files, now)? {
+                if self.fire(repo, key, job, RunTrigger::Watch, files, now)? {
                     locked(&self.jobs.held).remove(&id);
                     locked(&self.jobs.watch_limit_retry).remove(&id);
                     self.update_watch_seen(key, &def.name, Some(now), watch::Watch::consumed)?;
@@ -2831,11 +2977,12 @@ impl Daemon {
         self: &Arc<Self>,
         repo: &Path,
         key: &str,
-        def: &JobDef,
+        job: JobSnapshot<'_>,
         trigger: RunTrigger,
         files: Vec<String>,
         now: i64,
     ) -> Result<bool> {
+        let def = job.def;
         if self.job_start_pending(key, &def.name)? {
             return Ok(false);
         }
@@ -2858,7 +3005,7 @@ impl Daemon {
             Err(error) => return skip(&format!("routing: {error:#}")),
         };
         if self
-            .maybe_queue_job(repo, def, trigger, &files, None, &routed)?
+            .maybe_queue_job(repo, job, trigger, &files, None, &routed)?
             .is_some()
         {
             return Ok(false);
@@ -2872,7 +3019,7 @@ impl Daemon {
         }
         let row = self.start_job_run_with(
             repo,
-            def,
+            job,
             trigger,
             files,
             None,
@@ -3198,10 +3345,14 @@ mod tests {
             None,
         )
         .unwrap();
+        let status = d.file_status(&r).unwrap();
         let row = d
             .start_job_run_with(
                 &r,
-                &def,
+                JobSnapshot {
+                    def: &def,
+                    sha256: &status.sha256,
+                },
                 RunTrigger::Manual,
                 vec![],
                 None,
@@ -3478,10 +3629,16 @@ prompt = 'Read files'
             at_ms: now,
             agents: vec![claude],
         });
-        let def = Daemon::job_def(&r, "deps").unwrap();
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let status = d.file_status(&r).unwrap();
+        let def = status.job_def(&r, "deps").unwrap();
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
         let routed = d.job_route(&def).unwrap();
         let row = d
-            .maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None, &routed)
+            .maybe_queue_job(&r, job, RunTrigger::Manual, &[], None, &routed)
             .unwrap()
             .unwrap();
         assert_eq!(row.run.agent, AgentKind::Claude);
@@ -3489,7 +3646,7 @@ prompt = 'Read files'
         assert_eq!(d.usage_start(&id, None).unwrap().agent, AgentKind::Claude);
         assert_eq!(d.job_run_row(&id).unwrap().run.outcome, JobOutcome::Queued);
         assert_eq!(
-            d.maybe_queue_job(&r, &def, RunTrigger::Manual, &[], None, &routed)
+            d.maybe_queue_job(&r, job, RunTrigger::Manual, &[], None, &routed)
                 .unwrap()
                 .unwrap()
                 .run
@@ -3499,6 +3656,67 @@ prompt = 'Read files'
         d.decide_start(&id, None, StartChoice::Cancel, now + 1)
             .unwrap();
         assert_eq!(d.job_run_row(&id).unwrap().run.outcome, JobOutcome::Skipped);
+    }
+
+    #[tokio::test]
+    async fn job_usage_deferral_keeps_the_digest_from_routing() {
+        use styr_core::budget::{AgentBudget, Budget, BudgetOut};
+        use styr_core::usage::StartState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = repo(tmp.path());
+        write_jobs(&root, "");
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.accept_jobs_file(&root, None, None).unwrap();
+        let status = d.file_status(&root).unwrap();
+        let def = status.job_def(&root, "deps").unwrap();
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
+        let routed = d.job_route(&def).unwrap();
+        write_jobs(&root, "routing = true\n");
+        d.accept_jobs_file(&root, None, None).unwrap();
+
+        let now = now_ms();
+        let mut claude = AgentBudget::new("claude");
+        claude.out = Some(BudgetOut {
+            until_ms: Some(now - 1_000),
+            seen_at_ms: now - 2_000,
+            source: "fixture".into(),
+            message: "quota reached".into(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now - 2_000,
+            agents: vec![claude],
+        });
+        let row = d
+            .maybe_queue_job(&root, job, RunTrigger::Manual, &[], None, &routed)
+            .unwrap()
+            .unwrap();
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![],
+        });
+        d.jobs.use_launcher(Arc::new(|_, _, _, _, _, _| {
+            panic!("the stale job launched")
+        }));
+
+        let (stop, signal) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(super::super::usage_queue::run(d.clone(), signal));
+        let run = settle(&d, &row.run.id).await;
+        stop.send(true).unwrap();
+        worker.await.unwrap();
+        assert_eq!(run.outcome, JobOutcome::Skipped);
+        assert!(
+            run.reason
+                .unwrap()
+                .contains("changed since this run was requested")
+        );
+        assert_eq!(
+            d.usage_start(&run.id, None).unwrap().state,
+            StartState::Canceled
+        );
     }
 
     async fn settle(d: &Arc<Daemon>, id: &str) -> JobRun {
@@ -3681,10 +3899,15 @@ prompt = 'Read files'
             AgentKind::Claude,
             styr_core::size::SizeChoice::explicit(AgentKind::Claude, None, None),
         );
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let status = d.file_status(&r).unwrap();
         let run = d
             .start_job_run_with(
                 &r,
-                &def,
+                JobSnapshot {
+                    def: &def,
+                    sha256: &status.sha256,
+                },
                 RunTrigger::Manual,
                 vec![],
                 None,
@@ -3889,6 +4112,42 @@ prompt = 'Read files'
     }
 
     #[tokio::test]
+    async fn unreadable_checks_fail_job_finish_and_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = repo(tmp.path());
+        std::fs::write(root.join(styr_core::checks::CONFIG_PATH), [0xff]).unwrap();
+        std::fs::write(root.join("Makefile"), "test:\n\ttouch inferred-command\n").unwrap();
+        sh(&root, &["add", "-A"]);
+        sh(&root, &["commit", "-qm", "unreadable checks"]);
+        write_jobs(&root, "");
+        let d = daemon(
+            Arc::new(|tree| std::fs::write(tree.join("left.txt"), "work").unwrap()),
+            Some("done"),
+        );
+        d.accept_jobs_file(&root, None, None).unwrap();
+        let row = d.run_job_now(&root, "deps", None).unwrap();
+        let tree = PathBuf::from(row.worktree.unwrap());
+        let finished = settle(&d, &row.run.id).await;
+        assert_eq!(finished.outcome, JobOutcome::Failed);
+        assert_eq!(finished.commits, 1);
+        assert!(finished.needs_review);
+        let checks = finished.checks.unwrap();
+        assert_eq!(checks.state, ChecksState::Error);
+        assert!(
+            checks
+                .summary
+                .contains("couldn't read .styrman/checks.toml")
+        );
+        assert!(!tree.join("inferred-command").exists());
+
+        let (rechecked, message) = d.recheck_job_run(&row.run.id).unwrap();
+        assert_eq!(rechecked.run.outcome, JobOutcome::Failed);
+        assert_eq!(rechecked.run.checks, Some(checks));
+        assert!(message.contains("couldn't read .styrman/checks.toml"));
+        assert!(!tree.join("inferred-command").exists());
+    }
+
+    #[tokio::test]
     async fn the_budget_stops_a_run_and_a_bad_base_fails_it() {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
@@ -3953,7 +4212,13 @@ prompt = 'Read files'
             now_ms() - 1000,
         );
         d.save_run(&row).unwrap();
-        d.prepare_and_launch(&r, &def, &mut row, &[], None, None)
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let status = d.file_status(&r).unwrap();
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
+        d.prepare_and_launch(&r, job, &mut row, &[], None, None)
             .unwrap();
         d.save_run(&row).unwrap();
         d.resume_job_runs();
@@ -4376,10 +4641,12 @@ prompt = 'Read files'
                 g.store.save_job_run(&row).unwrap();
             }
         }
-        assert!(
-            !d.fire(&r, key, &def, RunTrigger::Wake, vec![], now)
-                .unwrap()
-        );
+        let status = d.file_status(&r).unwrap();
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
+        assert!(!d.fire(&r, key, job, RunTrigger::Wake, vec![], now).unwrap());
         let skip = d
             .lock()
             .store
@@ -4390,7 +4657,6 @@ prompt = 'Read files'
         assert_eq!(skip.trigger, RunTrigger::Wake);
         assert_eq!(skip.outcome, JobOutcome::Skipped);
         assert!(skip.reason.unwrap().contains("global: 150 runs in 24 h"));
-        let config = d.file_status(&r).unwrap().sha256;
         let error = d
             .launch_deferred_job(
                 "deferred",
@@ -4399,7 +4665,7 @@ prompt = 'Read files'
                 RunTrigger::Schedule,
                 vec![],
                 None,
-                &config,
+                &status.sha256,
                 AgentKind::Claude,
                 "fixture",
                 None,
@@ -4703,7 +4969,13 @@ prompt = 'Read files'
         let def = Daemon::job_def(&r, "deps").unwrap();
         let mut row = Daemon::new_run(&r.to_string_lossy(), &def, RunTrigger::Schedule, now_ms());
         d.save_run(&row).unwrap();
-        d.prepare_and_launch(&r, &def, &mut row, &[], None, None)
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let status = d.file_status(&r).unwrap();
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
+        d.prepare_and_launch(&r, job, &mut row, &[], None, None)
             .unwrap();
         // The session was saved on the run right after launch.
         assert!(d.job_run_row(&row.run.id).unwrap().run.session.is_some());
@@ -4768,6 +5040,109 @@ prompt = 'Read files'
         let runs = d.lock().store.job_runs(None, None).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].run.trigger, RunTrigger::Wake);
+    }
+
+    #[tokio::test]
+    async fn job_launch_skips_when_the_accepted_snapshot_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = repo(tmp.path());
+        write_jobs(&root, "");
+        let d = daemon(Arc::new(|_| panic!("the stale job launched")), Some("done"));
+        d.accept_jobs_file(&root, None, None).unwrap();
+        let status = d.file_status(&root).unwrap();
+
+        write_jobs(&root, "routing = true\n");
+        let def = status.job_def(&root, "deps").unwrap();
+        assert!(!def.routing, "parse the text from the accepted snapshot");
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
+        let row = d
+            .start_job_run_with(
+                &root,
+                job,
+                RunTrigger::Manual,
+                vec![],
+                None,
+                None,
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(row.run.outcome, JobOutcome::Skipped);
+        assert!(row.run.reason.unwrap().contains("nobody has accepted"));
+
+        // Even when the replacement is later accepted, a queued start must
+        // retain the digest of the definition it originally routed.
+        let permit = d.queue_job("blocker", "blocker").wait().await.unwrap();
+        let queued = d
+            .start_job_run_with(
+                &root,
+                job,
+                RunTrigger::Manual,
+                vec![],
+                None,
+                None,
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        assert_eq!(queued.run.outcome, JobOutcome::Queued);
+        d.accept_jobs_file(&root, None, None).unwrap();
+        drop(permit);
+        let run = settle(&d, &queued.run.id).await;
+        assert_eq!(run.outcome, JobOutcome::Skipped);
+        assert!(
+            run.reason
+                .unwrap()
+                .contains("changed since this run was requested")
+        );
+        assert!(run.session.is_none());
+    }
+
+    #[tokio::test]
+    async fn changed_job_config_at_launcher_boundary_skips_and_cleans_up() {
+        for accept_replacement in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = repo(tmp.path());
+            write_jobs(&root, "");
+            let d = daemon(Arc::new(|_| panic!("the stale job launched")), Some("done"));
+            d.accept_jobs_file(&root, None, None).unwrap();
+            let prepared = Arc::new(OnceLock::new());
+            let seen = prepared.clone();
+            d.before_job_launch_for_test(move |d, repo, tree| {
+                let id = tree.file_name().unwrap().to_str().unwrap();
+                let row = d.job_run_row(id).unwrap();
+                assert_eq!(row.run.outcome, JobOutcome::Running);
+                assert!(tree.is_dir());
+                assert!(branch_exists(repo, row.run.branch.as_deref().unwrap()));
+                seen.set(tree.to_owned()).unwrap();
+                write_jobs(repo, "routing = true\n");
+                if accept_replacement {
+                    d.accept_jobs_file(repo, None, None).unwrap();
+                }
+            });
+            let def = Daemon::job_def(&root, "deps").unwrap();
+            let row = d
+                .start_job_run(&root, &def, RunTrigger::Schedule, vec![], None)
+                .unwrap();
+            assert_eq!(row.run.outcome, JobOutcome::Skipped);
+            assert!(row.run.session.is_none());
+            assert!(row.run.branch.is_none() && row.worktree.is_none());
+            let expected = if accept_replacement {
+                "changed since this run was requested"
+            } else {
+                "nobody has accepted"
+            };
+            assert!(row.run.reason.as_deref().unwrap().contains(expected));
+            assert!(!prepared.get().unwrap().exists());
+            assert_eq!(sh(&root, &["branch", "--list", "styrman/*"]), "");
+            assert_eq!(
+                d.job_run_row(&row.run.id).unwrap().run.outcome,
+                JobOutcome::Skipped
+            );
+        }
     }
 
     #[tokio::test]

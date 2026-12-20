@@ -397,12 +397,12 @@ impl Daemon {
         repo: &Path,
     ) -> Option<styr_core::jobs::JobChecks> {
         // Only the explicit repository check machinery, not inferred commands.
-        if !repo.join(styr_core::checks::CONFIG_PATH).is_file() {
+        let plan = super::checks::plan_for(repo);
+        if plan.source != Some(styr_core::checks::PlanSource::Config) || plan.config_off {
             return None;
         }
-        let plan = super::checks::plan_for(repo);
-        if plan.config_off {
-            return None;
+        if let Some(verdict) = plan.config_verdict() {
+            return Some(verdict);
         }
         if plan.commands.is_empty() {
             return Some(styr_core::jobs::JobChecks {

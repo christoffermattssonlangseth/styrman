@@ -11,8 +11,8 @@
 //!   Runs of different repositories (worktrees too) wait for each other: one
 //!   run at a time on the whole Mac, with cargo held to [`CARGO_JOBS`] jobs.
 //! - How: in the repository's root, in the user's login shell (their PATH, as in
-//!   a terminal) under `nice`, in a process group of its own that is killed at
-//!   the time limit. Only the last [`MAX_LINES`] lines of output are kept.
+//!   a terminal) under `nice`, in a process group cleaned up when each command
+//!   finishes or hits the time limit. Only the last [`MAX_LINES`] lines are kept.
 //! - Result: a `checks` event in the session (running, then the result), a row
 //!   in the store with the output, the session summary's `checks`, and the
 //!   morning brief. Optionally (`styr checks send-back on`) a failure goes back
@@ -25,9 +25,11 @@ use crate::workload::Ticket;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use styr_core::checks::{
@@ -37,6 +39,7 @@ use styr_core::checks::{
 use styr_core::event::{EventKind, EventSource, now_ms};
 use styr_core::ids::{NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
+use styr_core::jobs::JobChecks;
 use styr_core::workload::WorkloadKind;
 
 /// Time limit for all of a run's commands together, unless the checks file says.
@@ -45,6 +48,12 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
 pub const MAX_LINES: usize = 200;
 /// A longer line is cut (minified bundles, base64 blobs).
 const MAX_LINE_CHARS: usize = 1000;
+const MAX_LINE_BYTES: usize = 4 * MAX_LINE_CHARS;
+const MAX_UNTRACKED_FILES: usize = 5000;
+const COMPLETE_AT_LIMIT_PREFIX: &str = "complete:";
+const OUTPUT_CHUNK: usize = 8192;
+const OUTPUT_POLL: Duration = Duration::from_millis(50);
+const STOP_GRACE: Duration = Duration::from_secs(2);
 /// Store meta key prefix: checks turned off for the repository after it.
 const OFF_PREFIX: &str = "checks.off:";
 /// Store meta key: send a failure back to the agent ("on"); off when absent.
@@ -132,8 +141,33 @@ pub struct Plan {
     pub timeout_secs: u64,
     /// The checks file says `enabled = false`.
     pub config_off: bool,
-    /// A problem with the checks file, or nothing to run.
+    /// Why an otherwise valid plan has nothing to run.
     pub note: Option<String>,
+    config_error: Option<String>,
+}
+
+impl Plan {
+    fn error(error: String) -> Self {
+        Self {
+            commands: vec![],
+            source: Some(PlanSource::Config),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            config_off: false,
+            note: None,
+            config_error: Some(error),
+        }
+    }
+
+    fn diagnostic(&self) -> Option<&str> {
+        self.config_error.as_deref().or(self.note.as_deref())
+    }
+
+    pub(super) fn config_verdict(&self) -> Option<JobChecks> {
+        self.config_error.as_ref().map(|message| JobChecks {
+            state: ChecksState::Error,
+            summary: message.clone(),
+        })
+    }
 }
 
 pub fn plan_for(root: &Path) -> Plan {
@@ -147,16 +181,17 @@ pub fn plan_for(root: &Path) -> Plan {
                 timeout_secs: cfg.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
                 source: Some(PlanSource::Config),
                 commands: cfg.checks,
+                config_error: None,
             },
-            Err(e) => Plan {
-                commands: vec![],
-                source: Some(PlanSource::Config),
-                timeout_secs: DEFAULT_TIMEOUT_SECS,
-                config_off: false,
-                note: Some(format!("{CONFIG_PATH}: {e}")),
-            },
+            Err(e) => Plan::error(format!("{CONFIG_PATH}: {e}")),
         },
-        Err(_) => {
+        // A dangling symlink returns NotFound when followed, even though
+        // the repository has an explicit checks config entry.
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
             let commands = infer(root);
             Plan {
                 note: commands.is_empty().then(|| {
@@ -168,8 +203,10 @@ pub fn plan_for(root: &Path) -> Plan {
                 commands,
                 timeout_secs: DEFAULT_TIMEOUT_SECS,
                 config_off: false,
+                config_error: None,
             }
         }
+        Err(e) => Plan::error(format!("couldn't read {CONFIG_PATH}: {e}")),
     }
 }
 
@@ -193,9 +230,17 @@ impl Tail {
     }
 
     pub fn push(&mut self, line: &str) {
+        self.push_line(line, false);
+    }
+
+    fn push_line(&mut self, line: &str, mut clipped: bool) {
         let mut line = strip_ansi(line.trim_end_matches(['\r', '\n']));
         if line.chars().count() > MAX_LINE_CHARS {
-            line = format!("{}…", line.chars().take(MAX_LINE_CHARS).collect::<String>());
+            line = line.chars().take(MAX_LINE_CHARS).collect();
+            clipped = true;
+        }
+        if clipped {
+            line.push('…');
         }
         if self.lines.len() == self.cap {
             self.lines.pop_front();
@@ -505,8 +550,8 @@ pub fn execute(
                 ));
                 ChecksState::TimedOut
             }
-            Step::Couldnt(e) => {
-                tail.push(&format!("[couldn't start: {e}]"));
+            Step::Error(e) => {
+                tail.push(&format!("[{e}]"));
                 ChecksState::Error
             }
         };
@@ -531,7 +576,7 @@ enum Step {
     Ok,
     Exit(Option<i32>),
     TimedOut,
-    Couldnt(String),
+    Error(String),
 }
 
 fn run_one(
@@ -548,7 +593,7 @@ fn run_one(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Its own process group: the time limit stops everything it started.
+        // The worker cleans up this group before returning.
         .process_group(0)
         .env("CI", "true")
         .env("NO_COLOR", "1")
@@ -563,92 +608,216 @@ fn run_one(
             cmd.env_remove(&k);
         }
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return Step::Couldnt(e.to_string()),
+    let mut process = match cmd.spawn() {
+        Ok(child) => CheckProcess {
+            child,
+            reaped: false,
+        },
+        Err(e) => return Step::Error(format!("couldn't start: {e}")),
     };
-    let pid = child.id() as i32;
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let read = |pipe: Option<Box<dyn Read + Send>>, tx: std::sync::mpsc::Sender<String>| {
-        std::thread::spawn(move || {
-            let Some(pipe) = pipe else { return };
-            for line in BufReader::new(pipe).split(b'\n') {
-                let Ok(line) = line else { break };
-                if tx
-                    .send(String::from_utf8_lossy(&line).into_owned())
-                    .is_err()
-                {
-                    break;
-                }
+    let result = (|| -> io::Result<Step> {
+        let mut pipes = [
+            OutputPipe::new(process.child.stdout.take().unwrap().into())?,
+            OutputPipe::new(process.child.stderr.take().unwrap().into())?,
+        ];
+        let timed_out = loop {
+            if process.exited()? {
+                break false;
             }
-        });
-    };
-    read(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        tx.clone(),
-    );
-    read(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        tx,
-    );
-    let mut feed = |line: String| {
-        tally.feed(&line);
-        tail.push(&line);
-    };
-    let mut timed_out = false;
-    let status = loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => feed(line),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(Duration::from_millis(50))
+            if Instant::now() >= deadline {
+                break true;
+            }
+            read_output(&mut pipes, deadline, tail, tally)?;
+        };
+        if timed_out {
+            process.signal_group(libc::SIGTERM);
+            let grace = Instant::now() + STOP_GRACE;
+            while Instant::now() < grace {
+                read_output(&mut pipes, grace, tail, tally)?;
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(_) => break None,
+        let status = process.finish()?;
+        // Pipes may still hold output from before the group was killed. A
+        // process outside the group holding a pipe cannot hold this worker.
+        let drain_until = Instant::now() + STOP_GRACE;
+        while pipes.iter().any(|pipe| pipe.open) && Instant::now() < drain_until {
+            read_output(&mut pipes, drain_until, tail, tally)?;
         }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            stop_group(pid);
-            break child.wait().ok();
+        for pipe in &mut pipes {
+            if !pipe.line.is_empty() {
+                pipe.emit(tail, tally);
+            }
         }
-    };
-    // What's left in the pipes; a stray grandchild holding them can't hold us up.
-    let until = Instant::now() + Duration::from_secs(2);
-    while let Some(left) = until.checked_duration_since(Instant::now()) {
-        match rx.recv_timeout(left) {
-            Ok(line) => feed(line),
-            Err(_) => break,
+        Ok(if timed_out {
+            Step::TimedOut
+        } else if status.success() {
+            Step::Ok
+        } else {
+            Step::Exit(status.code())
+        })
+    })();
+    result.unwrap_or_else(|error| Step::Error(format!("couldn't monitor the check: {error}")))
+}
+
+struct CheckProcess {
+    child: Child,
+    reaped: bool,
+}
+
+impl CheckProcess {
+    fn exited(&mut self) -> io::Result<bool> {
+        // Leave the leader unreaped until after signaling its group, so its
+        // PID cannot be reused between observing exit and cleaning up.
+        // SAFETY: waitid writes a siginfo_t and does not take ownership of it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.child.id() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            // SAFETY: for an exit event this field contains the child PID,
+            // and without an event the zero-initialized field stays zero.
+            return Ok(unsafe { info.si_pid() } != 0);
         }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        self.reaped = error.raw_os_error() == Some(libc::ECHILD);
+        Err(error)
     }
-    if timed_out {
-        return Step::TimedOut;
+
+    fn signal_group(&self, signal: libc::c_int) {
+        // SAFETY: plain signal send to the process group we created.
+        unsafe { libc::kill(-(self.child.id() as libc::pid_t), signal) };
     }
-    match status {
-        Some(s) if s.success() => Step::Ok,
-        Some(s) => Step::Exit(s.code()),
-        None => Step::Exit(None),
+
+    fn finish(&mut self) -> io::Result<ExitStatus> {
+        self.signal_group(libc::SIGKILL);
+        let status = self.child.wait();
+        self.reaped = true;
+        status
     }
 }
 
-/// SIGTERM to the whole group, then SIGKILL to whatever is left.
-fn stop_group(pgid: i32) {
-    // SAFETY: plain signal sends to a process group we created.
-    unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
+impl Drop for CheckProcess {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.finish();
+        }
     }
-    std::thread::sleep(Duration::from_secs(2));
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
+}
+
+struct OutputPipe {
+    file: File,
+    line: Vec<u8>,
+    clipped: bool,
+    open: bool,
+}
+
+impl OutputPipe {
+    fn new(fd: OwnedFd) -> io::Result<Self> {
+        // SAFETY: the owned descriptor stays open for this call and supports
+        // fcntl. This read end belongs only to the check worker.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            file: File::from(fd),
+            line: Vec::with_capacity(MAX_LINE_BYTES),
+            clipped: false,
+            open: true,
+        })
     }
+
+    fn read_chunk(&mut self, tail: &mut Tail, tally: &mut Tally) -> io::Result<()> {
+        let mut chunk = [0; OUTPUT_CHUNK];
+        let bytes = match self.file.read(&mut chunk) {
+            Ok(0) => {
+                self.open = false;
+                if !self.line.is_empty() {
+                    self.emit(tail, tally);
+                }
+                return Ok(());
+            }
+            Ok(n) => &chunk[..n],
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+            let ending = part.last() == Some(&b'\n');
+            let part = if ending {
+                &part[..part.len() - 1]
+            } else {
+                part
+            };
+            let kept = part.len().min(MAX_LINE_BYTES - self.line.len());
+            self.line.extend_from_slice(&part[..kept]);
+            self.clipped |= kept < part.len();
+            if ending {
+                self.emit(tail, tally);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, tail: &mut Tail, tally: &mut Tally) {
+        let line = String::from_utf8_lossy(&self.line);
+        if !self.clipped {
+            tally.feed(&line);
+        }
+        tail.push_line(&line, self.clipped);
+        self.line.clear();
+        self.clipped = false;
+    }
+}
+
+fn read_output(
+    pipes: &mut [OutputPipe; 2],
+    until: Instant,
+    tail: &mut Tail,
+    tally: &mut Tally,
+) -> io::Result<()> {
+    let mut fds = pipes.each_ref().map(|pipe| libc::pollfd {
+        fd: if pipe.open { pipe.file.as_raw_fd() } else { -1 },
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let timeout = until
+        .saturating_duration_since(Instant::now())
+        .min(OUTPUT_POLL);
+    // SAFETY: poll only borrows the initialized array of live descriptors.
+    let ready = unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            fds.len() as libc::nfds_t,
+            timeout.as_millis() as libc::c_int,
+        )
+    };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // One chunk per pipe, so a busy pipe cannot starve the other or the deadline.
+    for (pipe, fd) in pipes.iter_mut().zip(fds) {
+        if fd.revents != 0 {
+            pipe.read_chunk(tail, tally)?;
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------ change tracking
@@ -660,13 +829,28 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     (!out.trim().is_empty()).then(|| std::fs::canonicalize(&p).unwrap_or(p))
 }
 
-/// A hash of the working tree's state: HEAD, the diff against it, and the
-/// untracked files (name, size, modification time). Read-only (no index writes).
-pub fn fingerprint(root: &Path) -> Option<String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Fingerprint {
+    Complete(String),
+    Incomplete,
+}
+
+impl Fingerprint {
+    pub(crate) fn complete(self) -> Option<String> {
+        match self {
+            Self::Complete(digest) => Some(digest),
+            Self::Incomplete => None,
+        }
+    }
+}
+
+/// A hash of HEAD, its diff, and untracked file paths, sizes and times.
+/// Read-only, with an explicit incomplete result when the untracked limit is exceeded.
+pub(crate) fn fingerprint(root: &Path) -> Option<Fingerprint> {
     fingerprint_for(root, false)
 }
 
-fn fingerprint_for(root: &Path, require_readable: bool) -> Option<String> {
+fn fingerprint_for(root: &Path, require_readable: bool) -> Option<Fingerprint> {
     let git = |args: &[&str]| crate::changes::git_for(root, args, GIT_TIMEOUT);
     let head = git(&["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
     let base = if head.trim().is_empty() {
@@ -703,12 +887,17 @@ fn fingerprint_for(root: &Path, require_readable: bool) -> Option<String> {
         read(&["diff", "--no-color", "--no-ext-diff", "--binary", base])?
     };
     let untracked = read(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let names = untracked.split('\0').filter(|name| !name.is_empty());
+    let count = names.clone().take(MAX_UNTRACKED_FILES + 1).count();
+    if count > MAX_UNTRACKED_FILES {
+        return Some(Fingerprint::Incomplete);
+    }
     let mut h = Sha256::new();
     h.update(head.trim().as_bytes());
     h.update([0]);
     h.update(diff.as_bytes());
     h.update([0]);
-    for name in untracked.split('\0').filter(|n| !n.is_empty()).take(5000) {
+    for name in names {
         h.update(name.as_bytes());
         match std::fs::symlink_metadata(root.join(name)) {
             Ok(m) => {
@@ -724,7 +913,15 @@ fn fingerprint_for(root: &Path, require_readable: bool) -> Option<String> {
         }
         h.update([0]);
     }
-    Some(hex::encode(h.finalize()))
+    let digest = hex::encode(h.finalize());
+    // Older daemons stored the same digest for a full list of 5,000 names and
+    // a longer list truncated to 5,000. Mark new complete baselines at the limit.
+    let digest = if count == MAX_UNTRACKED_FILES {
+        format!("{COMPLETE_AT_LIMIT_PREFIX}{digest}")
+    } else {
+        digest
+    };
+    Some(Fingerprint::Complete(digest))
 }
 
 fn checkout_fingerprint(root: &Path) -> Option<String> {
@@ -732,7 +929,7 @@ fn checkout_fingerprint(root: &Path) -> Option<String> {
     if repo_root(root)? != root.canonicalize().ok()? {
         return None;
     }
-    fingerprint_for(root, true)
+    fingerprint_for(root, true)?.complete()
 }
 
 fn checkout_freshness(root: &Path, baseline: Option<&str>) -> ChecksFreshness {
@@ -741,6 +938,9 @@ fn checkout_freshness(root: &Path, baseline: Option<&str>) -> ChecksFreshness {
     };
     match checkout_fingerprint(root) {
         Some(current) if current == baseline => ChecksFreshness::Matches,
+        Some(current) if current.strip_prefix(COMPLETE_AT_LIMIT_PREFIX) == Some(baseline) => {
+            ChecksFreshness::Unknown
+        }
         Some(_) => ChecksFreshness::Changed,
         None => ChecksFreshness::Unknown,
     }
@@ -1001,15 +1201,19 @@ impl Daemon {
                 tracing::debug!(root = %root.display(), "no checks: {why}");
                 return;
             }
-            if let Some((before_root, before)) = start.before
+            let plan = plan_for(&root);
+            if plan.config_off || (plan.commands.is_empty() && plan.config_error.is_none()) {
+                if let Some(note) = plan.note {
+                    tracing::debug!(root = %root.display(), "no checks: {note}");
+                }
+                return;
+            }
+            if plan.config_error.is_none()
+                && let Some((before_root, before)) = start.before
                 && before_root == root
-                && fingerprint(&root).is_some_and(|after| after == before)
+                && matches!(fingerprint(&root), Some(Fingerprint::Complete(after)) if after == before)
             {
                 return; // the turn changed nothing
-            }
-            let plan = plan_for(&root);
-            if plan.config_off || plan.commands.is_empty() {
-                return;
             }
             if let Some(ticket) = me.admit_checks(&root, &job) {
                 me.checks_loop(&root, job, ticket, None);
@@ -1146,15 +1350,15 @@ impl Daemon {
         tree: &Path,
         repo: &Path,
     ) -> Result<Option<styr_core::jobs::JobChecks>> {
-        let config = repo.join(CONFIG_PATH);
-        if !config.is_file() || plan_for(repo).config_off {
+        let plan = plan_for(repo);
+        if plan.source != Some(PlanSource::Config) || plan.config_off {
             return Ok(None);
         }
         let ticket = self.queue_checks(repo, Some(session.clone()));
         let id = ticket.id().to_owned();
         let _permit = ticket.blocking_wait()?;
         let plan = plan_for(repo);
-        if !config.is_file() || plan.config_off {
+        if plan.source != Some(PlanSource::Config) || plan.config_off {
             return Ok(None);
         }
         let rec = self
@@ -1205,7 +1409,7 @@ impl Daemon {
         let mut baseline = None;
         let out = if plan.commands.is_empty() {
             let mut tail = Tail::new(MAX_LINES);
-            tail.push(plan.note.as_deref().unwrap_or("nothing to run"));
+            tail.push(plan.diagnostic().unwrap_or("nothing to run"));
             Outcome {
                 state: ChecksState::Error,
                 tail,
@@ -1239,13 +1443,15 @@ impl Daemon {
         b.passed = passed;
         b.failed = failed;
         b.duration_ms = Some(out.duration.as_millis() as u64);
-        b.summary = summarize(
-            out.state,
-            passed,
-            failed,
-            out.failing.as_ref(),
-            plan.timeout_secs,
-        );
+        b.summary = plan.config_error.clone().unwrap_or_else(|| {
+            summarize(
+                out.state,
+                passed,
+                failed,
+                out.failing.as_ref(),
+                plan.timeout_secs,
+            )
+        });
         run.output = out.tail.text();
         run.truncated = out.tail.truncated();
         self.checks_publish(&run, job, baseline.as_deref());
@@ -1414,7 +1620,7 @@ impl Daemon {
                 }
                 let plan = plan_for(r);
                 anyhow::ensure!(
-                    !plan.commands.is_empty(),
+                    !plan.commands.is_empty() || plan.config_error.is_some(),
                     "{}",
                     plan.note.unwrap_or_else(|| "nothing to run here".into())
                 );
@@ -1476,7 +1682,7 @@ impl Daemon {
         let note = match (&allowed, plan.config_off) {
             (Err(why), _) => Some(format!("off: {why}")),
             (_, true) => Some(format!("off: {CONFIG_PATH} says enabled = false")),
-            _ => plan.note.clone(),
+            _ => plan.diagnostic().map(str::to_owned),
         };
         let last = self.lock().store.latest_checks_of_root(root)?;
         let running = self.checks.state().repos.running(root);
@@ -1685,10 +1891,56 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         let dir = files(&[("Cargo.toml", ""), (CONFIG_PATH, "oops")]);
         let plan = plan_for(dir.path());
         assert!(plan.commands.is_empty());
-        assert!(plan.note.unwrap().contains("line 1"));
+        assert!(plan.diagnostic().unwrap().contains("line 1"));
         let plan = plan_for(files(&[("Cargo.toml", "")]).path());
         assert_eq!(plan.source, Some(PlanSource::Inferred));
         assert!(plan_for(files(&[]).path()).note.is_some());
+    }
+
+    #[test]
+    fn dangling_checks_file_never_infers_commands_even_after_queueing() {
+        use styr_core::workload::WorkloadAction;
+        let dir = files(&[("Makefile", "test:\n\ttouch inferred-command\n")]);
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        assert_eq!(plan_for(root).source, Some(PlanSource::Inferred));
+
+        let path = root.join(CONFIG_PATH);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let target = root.join("check-target");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let plan = plan_for(root);
+        assert!(plan.commands.is_empty());
+        assert_eq!(plan.config_verdict().unwrap().state, ChecksState::Error);
+
+        std::fs::write(&target, "[[check]]\nrun = 'touch explicit-command'\n").unwrap();
+        assert_eq!(plan_for(root).commands.len(), 1);
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(sh());
+        d.workload
+            .apply(WorkloadAction::Pause { paused: true })
+            .unwrap();
+        let ticket = d.queue_checks(root, None);
+        std::fs::remove_file(target).unwrap();
+        d.workload
+            .apply(WorkloadAction::Pause { paused: false })
+            .unwrap();
+
+        let job = Job {
+            session: None,
+            native: None,
+            turn_seq: None,
+            respect_settings: true,
+        };
+        let run = d.run_queued_checks(root, &job, ticket).unwrap();
+        assert_eq!(run.brief.state, ChecksState::Error);
+        assert!(
+            run.brief
+                .summary
+                .contains("couldn't read .styrman/checks.toml")
+        );
+        assert!(!root.join("inferred-command").exists());
+        assert!(!root.join("explicit-command").exists());
     }
 
     #[test]
@@ -1809,7 +2061,13 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
     #[test]
     fn workload_queued_checks_revalidate_configuration_and_permissions() {
         use styr_core::workload::WorkloadAction;
-        for change in ["off", "team mode", "disabled config", "new command"] {
+        for change in [
+            "off",
+            "team mode",
+            "disabled config",
+            "unreadable config",
+            "new command",
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().canonicalize().unwrap();
             git(&root, &["init", "-q"]);
@@ -1850,6 +2108,11 @@ run = 'touch disabled-command'
 ",
                 )
                 .unwrap(),
+                "unreadable config" => {
+                    std::fs::write(root.join(CONFIG_PATH), [0xff]).unwrap();
+                    std::fs::write(root.join("Makefile"), "test:\n\ttouch inferred-command\n")
+                        .unwrap();
+                }
                 _ => std::fs::write(
                     root.join(CONFIG_PATH),
                     "[[check]]
@@ -1864,11 +2127,30 @@ run = 'touch new-command'
             let result = d.run_queued_checks(&root, &job, ticket);
             assert!(!root.join("old-command").exists());
             assert!(!root.join("disabled-command").exists());
+            assert!(!root.join("inferred-command").exists());
             if change == "new command" {
                 assert_eq!(result.unwrap().brief.state, ChecksState::Passed);
                 assert!(root.join("new-command").exists());
+            } else if change == "unreadable config" {
+                let run = result.unwrap();
+                assert_eq!(run.brief.state, ChecksState::Error);
+                assert!(run.output.contains("couldn't read .styrman/checks.toml"));
             } else {
                 assert!(result.is_err(), "{change}");
+            }
+            if matches!(change, "off" | "team mode") {
+                let report = d.checks_command(&root, ChecksAction::Run, None).unwrap();
+                assert_eq!(report.last.unwrap().brief.state, ChecksState::Passed);
+                assert!(root.join("old-command").exists());
+            } else if change == "disabled config" {
+                let error = d
+                    .checks_command(&root, ChecksAction::Run, None)
+                    .unwrap_err();
+                assert!(error.to_string().contains("Checks are disabled"));
+                assert!(!root.join("disabled-command").exists());
+            } else if change == "unreadable config" {
+                let report = d.checks_command(&root, ChecksAction::Run, None).unwrap();
+                assert_eq!(report.last.unwrap().brief.state, ChecksState::Error);
             }
         }
     }
@@ -1980,6 +2262,65 @@ run = 'touch new-command'
     }
 
     #[test]
+    fn execute_bounds_long_lines_and_drains_both_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = execute(
+            dir.path(),
+            &[cmd(
+                "noisy",
+                "head -c 1001 /dev/zero | tr '\\000' y; printf '\\n'; head -c 4194304 /dev/zero | tr '\\000' x; printf '\\nstdout end\\n'; printf 'stderr end' >&2",
+            )],
+            Duration::from_secs(10),
+            &sh(),
+        );
+        assert_eq!(out.state, ChecksState::Passed);
+        assert!(!out.tail.truncated());
+        let text = out.tail.text();
+        for ch in ['x', 'y'] {
+            let expected = format!("{}…", ch.to_string().repeat(MAX_LINE_CHARS));
+            assert!(text.lines().any(|line| line == expected));
+        }
+        assert!(text.lines().any(|line| line == "stdout end"));
+        assert!(text.lines().any(|line| line == "stderr end"));
+        assert!(text.len() < 2300);
+
+        let script = format!(
+            "i=0; while [ \"$i\" -lt {} ]; do echo line-$i; i=$((i + 1)); done",
+            MAX_LINES + 1
+        );
+        let out = execute(
+            dir.path(),
+            &[cmd("many", &script)],
+            Duration::from_secs(10),
+            &sh(),
+        );
+        assert_eq!(out.state, ChecksState::Passed);
+        assert!(out.tail.truncated());
+        let text = out.tail.text();
+        assert_eq!(text.lines().count(), MAX_LINES);
+        assert_eq!(text.lines().next(), Some("line-1"));
+    }
+
+    #[test]
+    fn execute_cleans_up_background_processes_after_success_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        for (exit, state) in [(0, ChecksState::Passed), (7, ChecksState::Failed)] {
+            let script = format!("(sleep 1; touch leaked-{exit}) & echo started; exit {exit}");
+            let out = execute(
+                dir.path(),
+                &[cmd("watcher", &script)],
+                Duration::from_secs(10),
+                &sh(),
+            );
+            assert_eq!(out.state, state);
+            assert!(out.tail.text().lines().any(|line| line == "started"));
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!dir.path().join("leaked-0").exists());
+        assert!(!dir.path().join("leaked-7").exists());
+    }
+
+    #[test]
     fn runs_in_different_repositories_take_turns_and_cap_cargo_jobs() {
         let shared = tempfile::tempdir().unwrap();
         let lock = shared.path().join("busy");
@@ -2074,6 +2415,24 @@ run = 'touch new-command'
 
     async fn turn_hook(d: &Arc<Daemon>, root: &Path, event: &str) {
         turn_hook_for(d, root, event, "checked", "fix it", None).await;
+    }
+
+    #[tokio::test]
+    async fn turn_end_reports_an_unreadable_checks_file() {
+        let dir = turn_baseline_repo();
+        let root = dir.path();
+        std::fs::write(root.join(CONFIG_PATH), [0xff]).unwrap();
+        std::fs::write(root.join("Makefile"), "test:\n\ttouch inferred-command\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "unreadable checks"]);
+        let (d, id) = turn_baseline_daemon();
+        turn_hook(&d, root, "UserPromptSubmit").await;
+        turn_hook(&d, root, "Stop").await;
+        let briefs = wait_for_checks(&d, &id, |briefs| briefs.len() >= 2);
+        let brief = briefs.last().unwrap();
+        assert_eq!(brief.state, ChecksState::Error);
+        assert!(brief.summary.contains("couldn't read .styrman/checks.toml"));
+        assert!(!root.join("inferred-command").exists());
     }
 
     async fn turn_hook_for(
@@ -2709,5 +3068,66 @@ run = "cat tracked; if [ ! -f ../released ]; then touch ../started; while [ ! -f
         let canonical = std::fs::canonicalize(root).unwrap();
         assert_eq!(repo_root(&root.join("target")).unwrap(), canonical);
         assert!(repo_root(Path::new("/")).is_none());
+    }
+
+    #[tokio::test]
+    async fn incomplete_fingerprint_shows_unknown_and_does_not_skip_automatic_checks() {
+        use styr_testkit::ClaudeScript;
+
+        let dir = turn_baseline_repo();
+        let root = dir.path();
+        let (d, id) = turn_baseline_daemon();
+        std::fs::write(root.join(CONFIG_PATH), "[[check]]\nrun = 'echo checked'\n").unwrap();
+        git(root, &["add", CONFIG_PATH]);
+        git(root, &["commit", "-qm", "checks command"]);
+
+        for index in 0..MAX_UNTRACKED_FILES {
+            std::fs::write(root.join(format!("untracked-{index:04}")), "").unwrap();
+        }
+        let baseline = checkout_fingerprint(root).expect("exactly at the fingerprint limit");
+        let legacy_baseline = baseline.strip_prefix(COMPLETE_AT_LIMIT_PREFIX).unwrap();
+        assert_eq!(
+            checkout_freshness(root, Some(legacy_baseline)),
+            ChecksFreshness::Unknown
+        );
+        assert_eq!(
+            checkout_freshness(root, Some(&baseline)),
+            ChecksFreshness::Matches
+        );
+        let outside_limit = root.join("zz-last");
+        std::fs::write(&outside_limit, "").unwrap();
+        assert_eq!(fingerprint(root), Some(Fingerprint::Incomplete));
+        assert_eq!(
+            checkout_freshness(root, Some(&baseline)),
+            ChecksFreshness::Unknown
+        );
+
+        let mut script = ClaudeScript::new("checked", root.to_string_lossy());
+        let (event, payload) = script.prompt("change the last file");
+        let reply = d
+            .handle_hook(styr_core::adapter::RawHook {
+                agent: styr_core::ids::AgentKind::Claude,
+                event,
+                payload,
+                launch_id: None,
+                agent_pid: None,
+                agent_version: None,
+                launched_by_styr: false,
+                hook_timeout_secs: None,
+            })
+            .await;
+        assert!(reply.exit.is_none() && reply.stdout.is_none(), "{reply:?}");
+        std::fs::write(outside_limit, "changed").unwrap();
+        turn_hook(&d, root, "Stop").await;
+        let briefs = wait_for_checks(&d, &id, |briefs| briefs.len() >= 2);
+        assert_eq!(
+            briefs.last().map(|brief| brief.state),
+            Some(ChecksState::Passed)
+        );
+        let run = d
+            .checks_output(&id, &briefs.last().unwrap().run)
+            .await
+            .unwrap();
+        assert_eq!(run.freshness, Some(ChecksFreshness::Unknown));
     }
 }

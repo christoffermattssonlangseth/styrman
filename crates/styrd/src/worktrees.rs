@@ -239,6 +239,10 @@ impl Daemon {
         shell: &super::checks::Shell,
     ) -> Option<(JobChecks, String)> {
         let plan = super::checks::plan_for(config_from);
+        if let Some(verdict) = plan.config_verdict() {
+            let output = verdict.summary.clone();
+            return Some((verdict, output));
+        }
         if plan.config_off || plan.commands.is_empty() {
             return None;
         }

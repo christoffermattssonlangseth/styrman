@@ -3208,15 +3208,19 @@ impl Connection {
                         // Who may act, checked before the path is looked at.
                         let top = d.job_repo_for(p.as_ref(), &repo, true)?;
                         let row = d.run_job_now(&top, &job, p.as_ref().map(|p| p.id.as_str()))?;
-                        audit_as(
-                            &d,
-                            &device,
-                            p.as_ref(),
+                        let entry = if row.run.outcome == styr_core::jobs::JobOutcome::Skipped {
+                            let reason = row.run.reason.as_deref().unwrap_or("no reason recorded");
+                            AuditEntry::new(
+                                AuditKind::Workload,
+                                format!("skipped job {job} in {}: {reason}", row.run.repo_name),
+                            )
+                        } else {
                             AuditEntry::new(
                                 AuditKind::StartSession,
                                 format!("ran job {job} in {}", row.run.repo_name),
-                            ),
-                        );
+                            )
+                        };
+                        audit_as(&d, &device, p.as_ref(), entry);
                         d.jobs_message(None, p.as_ref())
                     })())]
                 });

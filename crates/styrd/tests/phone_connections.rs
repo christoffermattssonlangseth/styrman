@@ -4024,6 +4024,94 @@ async fn a_slow_phone_on_a_busy_session_keeps_its_connection() {
 }
 
 #[tokio::test]
+async fn phone_run_now_audits_a_skipped_job_with_its_history_reason() {
+    use styr_core::{
+        audit::AuditKind,
+        jobs::{CONFIG_PATH, JobOutcome, JobsRequest, JobsResponse},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(&dir.path().join("db"));
+    let root = workload_repo(dir.path(), "job", "true");
+    let repo = root.to_string_lossy().into_owned();
+    std::fs::write(
+        root.join(CONFIG_PATH),
+        "[[job]]\nname = 'Index'\nagent = 'claude'\nschedule = 'daily 03:00'\nprompt = 'Index files'\n",
+    ).unwrap();
+    let d = &server.daemon;
+    d.use_workload_test_runner(|_, _, _| panic!("the stale job launched"));
+    d.before_job_launch_for_test(|_, repo, _| {
+        std::fs::write(
+            repo.join(CONFIG_PATH),
+            "[[job]]\nname = 'Index'\nagent = 'claude'\nschedule = 'daily 03:00'\nprompt = 'Changed'\n",
+        ).unwrap();
+    });
+    assert!(matches!(
+        d.handle_as_test_owner(Request::Jobs {
+            jobs: JobsRequest::Accept {
+                repo: repo.clone(),
+                sha256: None
+            },
+        })
+        .await,
+        Response::Jobs {
+            jobs: JobsResponse::Accepted { .. }
+        }
+    ));
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone
+        .send(json!({"type": "run_job_now", "repo": repo, "job": "Index"}))
+        .await;
+    let (run, audit) = timeout(Duration::from_secs(10), async {
+        let run = loop {
+            match phone.recv().await {
+                ServerMsg::Jobs { runs, .. } => {
+                    if let Some(run) = runs.into_iter().find(|r| r.outcome == JobOutcome::Skipped) {
+                        break run;
+                    }
+                }
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        };
+        loop {
+            let Response::Audit { entries } = d
+                .handle_as_test_owner(Request::Audit {
+                    since_ms: 0,
+                    limit: 50,
+                    person: None,
+                })
+                .await
+            else {
+                panic!("expected audit log");
+            };
+            if let Some(entry) = entries.into_iter().find(|e| e.detail.contains("job Index")) {
+                break (run, entry);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("skipped run history and audit");
+    assert!(run.session.is_none());
+    assert_eq!(audit.kind, AuditKind::Workload);
+    assert_eq!(audit.device_id.as_deref(), Some(DEVICE));
+    assert_eq!(
+        audit.detail,
+        format!(
+            "skipped job Index in {}: {}",
+            run.repo_name,
+            run.reason.unwrap()
+        )
+    );
+    assert!(audit.session.is_none());
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn workload_orders_two_checks_and_a_job_and_accepts_owner_controls() {
     use styr_core::{
         checks::{ChecksAction, ChecksState},
