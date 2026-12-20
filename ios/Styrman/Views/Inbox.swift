@@ -206,6 +206,13 @@ struct InboxView: View {
     @State private var selectedBranch: SessionBranch?
     @State private var selectedBranchConnection: DaemonConnection?
     @State private var selectedJobConnection: DaemonConnection?
+    // Saved views (this device only) and the order the cards are shown in.
+    @State private var savedViews: [SavedInboxView] = []
+    @State private var selectedViewId: String?
+    @State private var editingView: SavedInboxView?
+    @State private var stableOrder = InboxStableOrder()
+    /// After answering a card in a view: the card that follows it, once the answered one leaves.
+    @State private var pendingNext: (answered: String, next: String)?
 
     private func pendingAdminEntries(anyTeamMode: Bool) -> [(request: AdminRequest, connection: DaemonConnection)] {
         machines.all
@@ -251,7 +258,19 @@ struct InboxView: View {
             machines: machines, cleared: cleared, hiddenDeckIds: hiddenDeckIds, claimFilter: claimFilter
         )
         let anyTeamMode = projection.anyTeamMode
-        let items = projection.items
+        let activeView = savedViews.first { $0.id == selectedViewId }
+        let viewItems = activeView?.apply(projection.items, permissions: projection.openPermissions) { session in
+            machines.connection(for: session.id).host
+        } ?? projection.items
+        let currentIds = viewItems.map(\.id)
+        let scope = "\(activeView?.id ?? "")|\(claimFilter.rawValue)"
+        // Cards stay where they are while you look; new ones wait behind the "N new" chip.
+        let layout = stableOrder.layout(current: currentIds, scope: scope)
+        let viewItemsById = Dictionary(viewItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let items = layout.ids.compactMap { viewItemsById[$0] }
+        let mergeNew = {
+            withAnimation(Theme.Motion.snappy) { stableOrder.merge(current: currentIds, scope: scope) }
+        }
         let catchUpInbox = machines.catchUpInbox
         let branchInbox = machines.branchInbox
         let jobInbox = machines.jobInbox
@@ -269,17 +288,22 @@ struct InboxView: View {
         let noTaskEntries = openTaskEntries.isEmpty && closedTaskEntries.isEmpty
 
         Group {
-            if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if let activeView {
+                savedViewList(activeView, items: items, newCount: layout.newCount,
+                              projection: projection, anyTeamMode: anyTeamMode, mergeNew: mergeNew)
+            } else if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
                 // The walk-mode switch stays here: walking with nothing left is still on.
                 VStack(spacing: Theme.Spacing.md) {
                     InboxWalkRow().padding(.horizontal, Theme.Spacing.lg).padding(.top, Theme.Spacing.md)
+                    viewMenu.padding(.horizontal, Theme.Spacing.lg)
                     emptyState
                 }
             } else {
                 ScrollView {
                     LazyVStack(spacing: Theme.Spacing.md) {
                         InboxWalkRow()
+                        viewMenu
                         ForEach(catchUpInbox, id: \.key) { entry in
                             CatchUpCard(summary: entry.summary, connection: entry.connection,
                                         machine: machines.several ? entry.connection.host : nil) { id in
@@ -519,30 +543,7 @@ struct InboxView: View {
                             digestSection(digestEntries)
                         }
                         ForEach(items) { session in
-                            let connection = machines.connection(for: session.id)
-                            let machineName = machines.several && !connection.host.isEmpty ? connection.host : nil
-                            InboxCard(
-                                session: session,
-                                permission: projection.openPermissions[session.id],
-                                machine: machineName,
-                                open: { open(session.id) },
-                                openWaitingSession: open,
-                                markDone: {
-                                    withAnimation(Theme.Motion.snappy) {
-                                        cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs,
-                                                         saveTo: machines.isDemo ? nil : .standard)
-                                    }
-                                },
-                                openClaim: {
-                                    activeClaimTarget = ClaimTarget(
-                                        kind: .session,
-                                        itemId: session.id,
-                                        title: InboxLabel.primary(session),
-                                        connection: connection
-                                    )
-                                }
-                            )
-                            .environment(connection)
+                            sessionCard(session, projection: projection)
                         }
                     }
                     .padding(.horizontal, Theme.Spacing.lg)
@@ -550,10 +551,42 @@ struct InboxView: View {
                     .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity)
                 }
+                .refreshable {
+                    mergeNew()
+                    await machines.refreshDecks()
+                }
+                .overlay(alignment: .top) {
+                    if layout.newCount > 0 { InboxNewChip(count: layout.newCount, merge: mergeNew) }
+                }
             }
         }
         .background(Theme.canvas)
         .navigationTitle("Inbox")
+        .onAppear {
+            // Coming back to the Inbox shows what arrived meanwhile.
+            stableOrder.merge(current: currentIds, scope: scope)
+            if !machines.isDemo { savedViews = SavedInboxViews.load() }
+        }
+        .onChange(of: scope) { _, new in stableOrder.merge(current: currentIds, scope: new) }
+        .onChange(of: currentIds) { _, ids in
+            var next = stableOrder
+            next.reconcile(current: ids, scope: scope)
+            if next != stableOrder { stableOrder = next }
+        }
+        .waitingSheet(item: $editingView) { view in
+            SavedInboxViewEditor(
+                initial: view,
+                repoOptions: machines.all.flatMap(\.sessions).filter(\.shared).map { InboxLabel.primary($0) },
+                machineOptions: machines.all.map(\.host).filter { !$0.isEmpty },
+                save: { saved in
+                    updateViews(SavedInboxViews.upserting(saved, in: savedViews))
+                    selectedViewId = saved.id
+                    editingView = nil
+                },
+                cancel: { editingView = nil }
+            )
+            .macSheet(width: 460, height: 560)
+        }
         .waitingSheet(item: $selectedBranch) { branch in
             if let connection = selectedBranchConnection {
                 NavigationStack {
@@ -623,6 +656,123 @@ struct InboxView: View {
             TaskHandoffSheet(task: active.task)
                 .environment(active.connection)
                 .macSheet(width: 460, height: 520)
+        }
+    }
+
+    private func updateViews(_ views: [SavedInboxView]) {
+        savedViews = views
+        if !machines.isDemo { SavedInboxViews.save(views) }
+    }
+
+    /// The menu at the top: All, or one of the views saved on this device.
+    private var viewMenu: some View {
+        InboxViewMenu(
+            views: savedViews,
+            selectedId: selectedViewId,
+            select: { selectedViewId = $0 },
+            create: { editingView = SavedInboxView(name: "") },
+            edit: { editingView = $0 },
+            delete: { view in
+                if selectedViewId == view.id { selectedViewId = nil }
+                updateViews(SavedInboxViews.removing(id: view.id, from: savedViews))
+            }
+        )
+    }
+
+    /// One session's card. `next` (inside a saved view) scrolls on to the following card;
+    /// `answered` remembers it, so that when the answered card leaves the list we move on.
+    private func sessionCard(_ session: SessionSummary, projection: InboxProjection,
+                             next: (() -> Void)? = nil, answered: (() -> Void)? = nil) -> some View {
+        let connection = machines.connection(for: session.id)
+        let machineName = machines.several && !connection.host.isEmpty ? connection.host : nil
+        return InboxCard(
+            session: session,
+            permission: projection.openPermissions[session.id],
+            machine: machineName,
+            open: { open(session.id) },
+            openWaitingSession: open,
+            markDone: {
+                withAnimation(Theme.Motion.snappy) {
+                    cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs,
+                                     saveTo: machines.isDemo ? nil : .standard)
+                }
+            },
+            openClaim: {
+                activeClaimTarget = ClaimTarget(
+                    kind: .session,
+                    itemId: session.id,
+                    title: InboxLabel.primary(session),
+                    connection: connection
+                )
+            },
+            next: next,
+            answered: answered
+        )
+        .environment(connection)
+    }
+
+    private func savedViewCard(_ session: SessionSummary, following: String?,
+                               projection: InboxProjection, proxy: ScrollViewProxy) -> some View {
+        var next: (() -> Void)?
+        var answered: (() -> Void)?
+        if let following {
+            next = { withAnimation(Theme.Motion.snappy) { proxy.scrollTo(following, anchor: .top) } }
+            answered = { pendingNext = (answered: session.id, next: following) }
+        }
+        return sessionCard(session, projection: projection, next: next, answered: answered)
+    }
+
+    /// A saved view: its session cards only (no decks, tasks or jobs), with Next after answering.
+    private func savedViewList(_ view: SavedInboxView, items: [SessionSummary], newCount: Int,
+                               projection: InboxProjection, anyTeamMode: Bool,
+                               mergeNew: @escaping () -> Void) -> some View {
+        let ids = items.map(\.id)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: Theme.Spacing.md) {
+                    InboxWalkRow()
+                    viewMenu
+                    if anyTeamMode {
+                        Picker("Filter", selection: $claimFilter) {
+                            ForEach(InboxClaimFilter.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    if items.isEmpty {
+                        ContentUnavailableView(
+                            "Nothing in “\(view.name)”",
+                            systemImage: "tray",
+                            description: Text("Choose All to see everything that needs you.")
+                        )
+                        .padding(.top, 48)
+                    }
+                    ForEach(items) { session in
+                        savedViewCard(session, following: InboxNext.after(session.id, in: ids),
+                                      projection: projection, proxy: proxy)
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.vertical, Theme.Spacing.md)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .refreshable {
+                mergeNew()
+                await machines.refreshDecks()
+            }
+            .overlay(alignment: .top) {
+                if newCount > 0 { InboxNewChip(count: newCount, merge: mergeNew) }
+            }
+            .onChange(of: ids) { _, now in
+                // The answered card left: move on to the one that followed it.
+                guard let pending = pendingNext, !now.contains(pending.answered) else { return }
+                pendingNext = nil
+                if now.contains(pending.next) {
+                    withAnimation(Theme.Motion.snappy) { proxy.scrollTo(pending.next, anchor: .top) }
+                }
+            }
         }
     }
 
@@ -716,6 +866,10 @@ private struct InboxCard: View {
     let openWaitingSession: (String) -> Void
     let markDone: () -> Void
     let openClaim: () -> Void
+    /// Inside a saved view: scroll on to the next card.
+    var next: (() -> Void)? = nil
+    /// Called when a reply or next step was sent from this card.
+    var answered: (() -> Void)? = nil
 
     @State private var reply = ""
     @State private var expanded = false
@@ -808,6 +962,9 @@ private struct InboxCard: View {
                      codeTitle: InboxLabel.primary(session))
         .onChange(of: session.updatedMs) { _, _ in
             if sent { sent = false }
+        }
+        .onChange(of: sent) { _, now in
+            if now { answered?() }
         }
     }
 
@@ -925,6 +1082,13 @@ private struct InboxCard: View {
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(Theme.live)
                         .transition(.opacity)
+                    if let next {
+                        Button("Next", systemImage: "arrow.down", action: next)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Theme.accent)
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("inbox-next")
+                    }
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
