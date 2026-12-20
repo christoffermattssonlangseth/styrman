@@ -664,6 +664,36 @@ struct PromptReview: Decodable, Sendable {
     }
 }
 
+struct ChangesReviewInfo: Decodable, Sendable {
+    let snapshot: String?
+    let since: ChangesSinceReview?
+    let checksStale: Bool?
+    let error: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case snapshot, since, checksStale = "checks_stale", error
+    }
+}
+
+struct ChangesSinceReview: Decodable, Sendable {
+    let atMs: Int64
+    let commit: String?
+    let files: [FileDiff]
+    let truncated: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case atMs = "at_ms", commit, diff, truncated
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        atMs = try c.decode(Int64.self, forKey: .atMs)
+        commit = try c.decodeIfPresent(String.self, forKey: .commit)
+        files = GitChanges.files(try c.decode(String.self, forKey: .diff))
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
 enum ServerMsg: Decodable, Sendable {
     case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false, workloadSupported: Bool = false)
     case sessions([SessionSummary])
@@ -706,7 +736,7 @@ enum ServerMsg: Decodable, Sendable {
     /// It exited or was closed (`code`: its exit status, if any).
     case shellClosed(shell: String, code: Int?)
     /// The session folder's uncommitted changes (a unified diff).
-    case changes(session: String, branch: String?, diff: String, truncated: Bool, ahead: Int?)
+    case changes(session: String, branch: String?, diff: String, truncated: Bool, ahead: Int?, review: ChangesReviewInfo?)
     /// What a session's agent can be switched to.
     case models(session: String, models: [ModelChoice])
     /// A commit from the phone went through ("abc1234 Subject"), maybe pushed.
@@ -767,6 +797,7 @@ enum ServerMsg: Decodable, Sendable {
         case state, recallable
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
+        case review
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
         case starts, start
@@ -875,7 +906,8 @@ enum ServerMsg: Decodable, Sendable {
                                         branch: try c.decodeIfPresent(String.self, forKey: .branch),
                                         diff: try c.decode(String.self, forKey: .diff),
                                         truncated: (try? c.decode(Bool.self, forKey: .truncated)) ?? false,
-                                        ahead: try? c.decodeIfPresent(Int.self, forKey: .ahead))
+                                        ahead: try? c.decodeIfPresent(Int.self, forKey: .ahead),
+                                        review: try? c.decodeIfPresent(ChangesReviewInfo.self, forKey: .review))
         case "models": self = .models(session: try c.decode(String.self, forKey: .session),
                                       models: (try? c.decode([ModelChoice].self, forKey: .models)) ?? [])
         case "committed": self = .committed(session: try c.decode(String.self, forKey: .session),
@@ -1007,8 +1039,8 @@ enum ClientMsg: Encodable, Sendable {
     /// "esc", "tab", "space", "y", "n", "1"…"9".
     case pressKeys(session: String, keys: [String])
     case watchScreen(session: String)
-    case getChanges(session: String)
-    case commit(session: String, message: String, push: Bool)
+    case getChanges(session: String, review: Bool = false, markReviewed: String? = nil)
+    case commit(session: String, message: String, push: Bool, review: Bool = false)
     case getModels(session: String)
     case setModel(session: String, model: String?, effort: String?)
     case setNotifications(on: Bool, finished: Bool, reminderMinutes: Int? = nil)
@@ -1108,7 +1140,7 @@ enum ClientMsg: Encodable, Sendable {
     case closeShell(shell: String)
     case getCheckpoints(session: String)
     case previewRevert(session: String, seq: UInt64)
-    case revertTurn(session: String, seq: UInt64)
+    case revertTurn(session: String, seq: UInt64, review: Bool = false)
 
     private enum K: String, CodingKey {
         case batch, retry, promptIDs = "prompt_ids"
@@ -1122,6 +1154,7 @@ enum ClientMsg: Encodable, Sendable {
         case tzOffsetMinutes = "tz_offset_minutes"
         case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
+        case review, markReviewed = "mark_reviewed"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1175,17 +1208,21 @@ enum ClientMsg: Encodable, Sendable {
             try cmd.encode("resolve_permission", forKey: .type)
             try cmd.encode(request, forKey: .request)
             try cmd.encode(option, forKey: .option)
-        case .getChanges(let s):
+        case .getChanges(let s, let review, let markReviewed):
             try c.encode("get_changes", forKey: .type); try c.encode(s, forKey: .session)
+            if review { try c.encode(true, forKey: .review) }
+            try c.encodeIfPresent(markReviewed, forKey: .markReviewed)
         case .getCheckpoints(let s):
             try c.encode("get_checkpoints", forKey: .type); try c.encode(s, forKey: .session)
         case .previewRevert(let s, let seq):
             try c.encode("preview_revert", forKey: .type); try c.encode(s, forKey: .session); try c.encode(seq, forKey: .seq)
-        case .revertTurn(let s, let seq):
+        case .revertTurn(let s, let seq, let review):
             try c.encode("revert_turn", forKey: .type); try c.encode(s, forKey: .session); try c.encode(seq, forKey: .seq)
-        case .commit(let s, let message, let push):
+            if review { try c.encode(true, forKey: .review) }
+        case .commit(let s, let message, let push, let review):
             try c.encode("commit", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(message, forKey: .message); try c.encode(push, forKey: .push)
+            if review { try c.encode(true, forKey: .review) }
         case .watchScreen(let s):
             try c.encode("watch_screen", forKey: .type); try c.encode(s, forKey: .session)
         case .reopenSession(let s):

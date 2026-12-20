@@ -528,6 +528,8 @@ On a rule for a repo's main checkout, turn on **Also in this repo's worktrees** 
 
 A session's **Changes** (from its menu) lists the folder's uncommitted changes, file by file. Open a file and review it as you would a pull request:
 
+In the phone app, choose **Mark reviewed** from the Changes toolbar after reviewing a version. Styrman bookmarks the commit and working tree for this device and session, including sessions in their own worktrees. **Since your last review** then opens on by default and shows the files and hunks that changed since that bookmark, including edits that have since been committed. Turn it off to see the usual uncommitted changes. The review date and short commit ID appear beside the toggle. **Checks ran on an older version** appears when the latest completed Done, checked run for this checkout covered a different version.
+
 From **Changes**, ask a local agent or a peer under **In other repos** to review
 the diff. The session menu's **Review the changes** action and
 `styr review <branch|session>` run Styrman's

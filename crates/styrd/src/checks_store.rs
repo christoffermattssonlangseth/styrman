@@ -199,6 +199,19 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn latest_finished_checks_baseline(&self, root: &Path) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT baseline FROM checks_runs WHERE root = ?1 AND state != 'running'
+             ORDER BY started_ms DESC, rowid DESC LIMIT 1",
+                [root.to_string_lossy()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Capture IDs before accepting requests; load check output only during
     /// background recovery.
     pub(crate) fn running_check_ids(&self) -> Result<Vec<String>> {

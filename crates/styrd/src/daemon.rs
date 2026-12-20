@@ -113,6 +113,8 @@ pub(crate) mod team;
 #[path = "resume.rs"]
 pub(crate) mod resume;
 
+#[path = "change_reviews.rs"]
+mod change_reviews;
 #[path = "checkouts.rs"]
 pub(crate) mod checkouts;
 #[path = "checks.rs"]

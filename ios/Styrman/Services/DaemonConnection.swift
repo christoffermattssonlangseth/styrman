@@ -259,7 +259,7 @@ final class DaemonConnection {
     /// The new-session picker's current folder listing.
     private(set) var folders: FolderListing?
     /// Uncommitted changes asked for, per session.
-    private(set) var changes: [String: (branch: String?, files: [FileDiff], truncated: Bool, ahead: Int?)] = [:]
+    private(set) var changes: [String: (branch: String?, files: [FileDiff], truncated: Bool, ahead: Int?, review: ChangesReviewInfo?)] = [:]
     /// Sessions with a commit or push on its way.
     private(set) var committing: Set<String> = []
     /// What the last commit or push from the phone did, per session ("Committed abc1234 Fix · pushed").
@@ -1262,8 +1262,8 @@ final class DaemonConnection {
             self.budget = budget
         case .folders(let listing):
             folders = listing
-        case .changes(let sid, let branch, let diff, let truncated, let ahead):
-            changes[sid] = (branch, GitChanges.files(diff), truncated, ahead)
+        case .changes(let sid, let branch, let diff, let truncated, let ahead, let review):
+            changes[sid] = (branch, GitChanges.files(diff), truncated, ahead, review)
         case .models(let sid, let list):
             models[sid] = list
         case .committed(let sid, let commit, let pushed):
@@ -1290,7 +1290,7 @@ final class DaemonConnection {
             sessionBranches.removeAll { $0.session == session }
             if result.branch.review == nil {
                 sessionBranches.append(result.branch)
-                if self.session(session) != nil { getChanges(session) }
+                if self.session(session) != nil { getChanges(session, review: changes[session]?.review != nil) }
             } else {
                 changes.removeValue(forKey: session)
             }
@@ -2384,13 +2384,13 @@ final class DaemonConnection {
     }
 
     /// Ask for the session folder's uncommitted changes (they arrive in `changes`).
-    func getChanges(_ session: String) {
+    func getChanges(_ session: String, review: Bool = false, markReviewed: String? = nil) {
         #if DEBUG
         if isFixture { return }
         #endif
         guard state == .connected else { return }
         changes[session] = nil
-        send(.getChanges(session: session))
+        send(.getChanges(session: session, review: review, markReviewed: markReviewed))
     }
 
     func getCheckpoints(_ session: String) {
@@ -2410,22 +2410,22 @@ final class DaemonConnection {
         send(.previewRevert(session: session, seq: seq))
     }
 
-    func revertTurn(_ session: String, seq: UInt64) {
+    func revertTurn(_ session: String, seq: UInt64, review: Bool = false) {
         guard state == .connected, checkpointsSupported else {
             lastError = "Not connected to your Mac."
             return
         }
         reverting.insert(session)
-        send(.revertTurn(session: session, seq: seq))
+        send(.revertTurn(session: session, seq: seq, review: review))
     }
 
     /// Commit everything in the session's folder (skipped if `message` is empty), then
     /// push if asked. Fresh changes follow.
-    func commit(_ session: String, message: String, push: Bool) {
+    func commit(_ session: String, message: String, push: Bool, review: Bool = false) {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         committing.insert(session)
         commitResult[session] = nil
-        send(.commit(session: session, message: message, push: push))
+        send(.commit(session: session, message: message, push: push, review: review))
     }
 
     /// Ask for a session's terminal screen for the next 20 s (call again to keep it).
@@ -3242,7 +3242,7 @@ final class DaemonConnection {
         replaceSessions(sessions, immediately: false)
         self.briefs = briefs
         self.digest = digest
-        self.changes = changes
+        self.changes = changes.mapValues { ($0.branch, $0.files, $0.truncated, $0.ahead, nil) }
         self.checkpoints = checkpoints
         self.revertPreview = revertPreview
         self.usage = usage

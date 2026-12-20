@@ -205,6 +205,14 @@ enum GitChanges {
     }
 }
 
+struct ChangesReviewFilter {
+    var preference: Bool?
+
+    func isActive(hasBookmark: Bool) -> Bool {
+        hasBookmark && (preference ?? true)
+    }
+}
+
 /// "+3 −1" in green and red.
 struct DiffCounts: View {
     let diffs: [FileDiff]

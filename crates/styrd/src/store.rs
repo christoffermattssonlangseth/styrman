@@ -12,6 +12,7 @@ use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
 pub(crate) mod catch_up;
+pub(crate) mod review_store;
 
 pub(crate) struct TurnBaselineRecord {
     pub session: SessionId,
@@ -651,6 +652,7 @@ impl Store {
         learn_store::init(&conn)?;
         project_store::init(&conn)?;
         checks_store::init(&conn)?;
+        conn.execute_batch(review_store::SCHEMA)?;
         // Shared notes (what rules became), see notes_store.rs: created if missing,
         // and each scope's rule copied into one note once.
         conn.execute_batch(notes_store::SCHEMA)?;

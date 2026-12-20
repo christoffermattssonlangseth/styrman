@@ -38,6 +38,17 @@ import Testing
         #expect(files[1].isNew && files[1].lines.map(\.new) == [1, 2])
     }
 
+    @Test func sinceReviewDefaultsOnWhenABookmarkExists() {
+        var filter = ChangesReviewFilter()
+        #expect(!filter.isActive(hasBookmark: false))
+        #expect(filter.isActive(hasBookmark: true))
+        filter.preference = false
+        #expect(!filter.isActive(hasBookmark: true))
+        filter.preference = true
+        #expect(filter.isActive(hasBookmark: true))
+        #expect(!filter.isActive(hasBookmark: false))
+    }
+
     @Test func commentsBecomeOneMessage() {
         let lines = GitChanges.files(diff)[0].lines.map { ReviewLine($0) }
         var review = ReviewDraft()

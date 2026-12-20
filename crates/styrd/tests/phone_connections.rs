@@ -1167,6 +1167,236 @@ async fn share(server: &Server, name: &str, cwd: &Path) -> (ClaudeScript, Sessio
     (script, id)
 }
 
+fn review_git(cwd: &Path, args: &[&str]) -> String {
+    let result = std::process::Command::new("git")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+async fn review_changes(
+    phone: &mut Phone,
+    session: &SessionId,
+    review: bool,
+    mark: Option<&str>,
+) -> (String, Option<styr_core::phone::ChangesReview>) {
+    let mut msg = json!({"type": "get_changes", "session": session});
+    if review {
+        msg["review"] = json!(true);
+    }
+    if let Some(mark) = mark {
+        msg["mark_reviewed"] = json!(mark);
+    }
+    phone.send(msg).await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::Changes {
+                session: sid,
+                diff,
+                review,
+                ..
+            } if &sid == session => {
+                return (diff, review);
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let server = Server::open(&db);
+    Store::open(&db)
+        .unwrap()
+        .insert_device(
+            "second-phone",
+            "Second phone",
+            &auth::hash_secret(SECRET),
+            now_ms(),
+        )
+        .unwrap();
+    let main = dir.path().join("main");
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&main).unwrap();
+    review_git(&main, &["init", "-q", "-b", "main"]);
+    let original: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(main.join("app.txt"), &original).unwrap();
+    review_git(&main, &["add", "app.txt"]);
+    review_git(&main, &["commit", "-qm", "Initial"]);
+    review_git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "phone-review",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    let head = review_git(&worktree, &["rev-parse", "HEAD"]);
+    let index = review_git(
+        &worktree,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    let (_, session) = share(&server, "changes-review", &worktree).await;
+    let reviewed = original.replace("line 2\n", "reviewed edit\n");
+    std::fs::write(worktree.join("app.txt"), &reviewed).unwrap();
+    review_git(&worktree, &["add", "app.txt"]);
+    std::fs::write(worktree.join("notes.txt"), "reviewed note\n").unwrap();
+    let index_before = std::fs::read(&index).unwrap();
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let (legacy, old) = review_changes(&mut phone, &session, false, None).await;
+    assert!(old.is_none());
+    let (full, first) = review_changes(&mut phone, &session, true, None).await;
+    assert_eq!(full, legacy);
+    let first = first.unwrap();
+    assert!(first.since.is_none());
+    let (_, saved) = review_changes(&mut phone, &session, true, first.snapshot.as_deref()).await;
+    let saved = saved.unwrap().since.unwrap();
+    assert_eq!(saved.commit.as_deref(), Some(head.as_str()));
+    assert_eq!(saved.diff, "");
+    assert_eq!(std::fs::read(index).unwrap(), index_before);
+
+    std::fs::write(
+        worktree.join("app.txt"),
+        reviewed.replace("line 26\n", "committed later\n"),
+    )
+    .unwrap();
+    review_git(&worktree, &["add", "app.txt"]);
+    review_git(&worktree, &["commit", "-qm", "Later edit"]);
+    std::fs::write(worktree.join("notes.txt"), "revised note\n").unwrap();
+    let (_, rejected) = review_changes(&mut phone, &session, true, first.snapshot.as_deref()).await;
+    let rejected = rejected.unwrap();
+    assert!(rejected.error.unwrap().contains("folder changed"));
+    assert_eq!(rejected.since.unwrap().at_ms, saved.at_ms);
+    drop(phone);
+    server.stop().await;
+
+    let server = Server::open(&db);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let (full, after) = review_changes(&mut phone, &session, true, None).await;
+    assert!(!full.contains("app.txt"), "{full}");
+    let after = after.unwrap();
+    let since = after.since.unwrap();
+    assert_eq!(since.at_ms, saved.at_ms);
+    assert_eq!(since.commit.as_deref(), Some(head.as_str()));
+    assert!(
+        since.diff.contains("-line 26\n+committed later\n"),
+        "{}",
+        since.diff
+    );
+    assert!(
+        since.diff.contains("-reviewed note\n+revised note\n"),
+        "{}",
+        since.diff
+    );
+    assert!(!since.diff.contains("reviewed edit"), "{}", since.diff);
+    assert!(review_git(&main, &["status", "--short"]).is_empty());
+
+    let (_, other_session) = share(&server, "changes-review-other", &worktree).await;
+    let (_, other) = review_changes(&mut phone, &other_session, true, None).await;
+    assert!(other.unwrap().since.is_none());
+    let mut second = server.connect_device("second-phone", false, false).await;
+    second.hello().await;
+    let (_, other) = review_changes(&mut second, &session, true, None).await;
+    assert!(other.unwrap().since.is_none());
+    let (_, updated) = review_changes(&mut phone, &session, true, after.snapshot.as_deref()).await;
+    assert_eq!(updated.unwrap().since.unwrap().diff, "");
+    assert_eq!(
+        review_git(
+            &worktree,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/styrman/reviews"
+            ]
+        )
+        .lines()
+        .count(),
+        1
+    );
+    drop(phone);
+    drop(second);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn changes_review_flags_checks_until_the_current_tree_is_checked() {
+    use styr_core::checks::{ChecksAction, ChecksFreshness, ChecksState};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(&dir.path().join("db"));
+    server
+        .daemon
+        .use_workload_test_runner(|_, _, _| panic!("no agent needed for checks"));
+    let repo = workload_repo(dir.path(), "review-checks", "true");
+    let (_, session) = share(&server, "review-checks", &repo).await;
+    let run_checks = || {
+        server.daemon.handle_as_test_owner(Request::Checks {
+            folder: repo.clone(),
+            action: ChecksAction::Run,
+            launch_id: None,
+        })
+    };
+    let assert_fresh = |response| {
+        let Response::Checks { report } = response else {
+            panic!("expected checks report");
+        };
+        let run = report.last.unwrap();
+        assert_eq!(run.brief.state, ChecksState::Passed);
+        assert_eq!(run.freshness, Some(ChecksFreshness::Matches));
+    };
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let (_, before) = review_changes(&mut phone, &session, true, None).await;
+    assert!(!before.as_ref().unwrap().checks_stale);
+    let (_, saved) = review_changes(
+        &mut phone,
+        &session,
+        true,
+        before.unwrap().snapshot.as_deref(),
+    )
+    .await;
+    assert!(saved.unwrap().since.is_some());
+    assert_fresh(run_checks().await);
+    let (_, fresh) = review_changes(&mut phone, &session, true, None).await;
+    assert!(!fresh.unwrap().checks_stale);
+
+    std::fs::write(repo.join("new.txt"), "edited after checks\n").unwrap();
+    let (_, stale) = review_changes(&mut phone, &session, true, None).await;
+    let stale = stale.unwrap();
+    assert!(stale.checks_stale);
+    assert!(stale.since.unwrap().diff.contains("+edited after checks"));
+    assert_fresh(run_checks().await);
+    let (_, fresh) = review_changes(&mut phone, &session, true, None).await;
+    assert!(!fresh.unwrap().checks_stale);
+    drop(phone);
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_goal_edits_queue_in_revision_order_and_retries_are_idempotent() {
     async fn save(phone: &mut Phone, lead: &SessionId, member: &SessionId, text: &str) {

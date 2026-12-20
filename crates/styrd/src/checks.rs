@@ -932,7 +932,7 @@ fn checkout_fingerprint(root: &Path) -> Option<String> {
     fingerprint_for(root, true)?.complete()
 }
 
-fn checkout_freshness(root: &Path, baseline: Option<&str>) -> ChecksFreshness {
+pub(crate) fn checkout_freshness(root: &Path, baseline: Option<&str>) -> ChecksFreshness {
     let Some(baseline) = baseline else {
         return ChecksFreshness::Unknown;
     };
