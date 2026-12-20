@@ -155,9 +155,11 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var longSession: LongSessionState? = nil
     var autoFresh = false
     var freshStateFolder: String? = nil
+    /// "lead" for the master lead session (`styr lead`); nil for every other session.
+    var role: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, agent, cwd, title, model, shared, status
+        case id, agent, cwd, title, model, shared, status, role
         case waitingOn = "waiting_on"
         case checkoutActivity = "checkout_activity"
         case editOverlap = "edit_overlap"
@@ -228,6 +230,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         longSession = try? c.decodeIfPresent(LongSessionState.self, forKey: .longSession)
         autoFresh = (try? c.decodeIfPresent(Bool.self, forKey: .autoFresh)) ?? false
         freshStateFolder = try? c.decodeIfPresent(String.self, forKey: .freshStateFolder)
+        role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? nil
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
         tokenUsage = (try? c.decodeIfPresent(TokenUsage.self, forKey: .tokenUsage)) ?? nil
         ladder = try? c.decodeIfPresent(LadderHistory.self, forKey: .ladder)

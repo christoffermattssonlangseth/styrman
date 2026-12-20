@@ -115,12 +115,19 @@ struct SessionListView: View {
         return machines.all.lazy.flatMap { MachineProject.on($0) }.first { $0.id == selectedProjectKey }
     }
     private var projectFilter: ProjectFilter { ProjectFilter(projectID: selectedProject?.project.id) }
-    private var all: [SessionSummary] { projectFilter.sessions(in: machines.sessions) }
-    private var orderedSessions: [SessionSummary] { projectFilter.sessions(in: order.ordered(machines.sessions)) }
+    /// The repo picked on the Lead row (nil: all).
+    @State private var leadRepo: String?
+    private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
+        // Only while the Lead row (the way to clear it) is shown.
+        guard leadRepo != nil, machines.sessions.contains(where: { $0.role == "lead" && $0.status != .done }) else { return sessions }
+        return LeadRow.filter(sessions, repo: leadRepo)
+    }
+    private var all: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.sessions)) }
+    private var orderedSessions: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: order.ordered(machines.sessions))) }
     /// Everything not done, in one list: where something happened last on top
     /// (each row shows whether it works or waits for you).
-    private var active: [SessionSummary] { projectFilter.sessions(in: machines.activeSessions) }
-    private var done: [SessionSummary] { projectFilter.sessions(in: machines.grouped.done) }
+    private var active: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.activeSessions)) }
+    private var done: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.grouped.done)) }
     /// Now, for what counts as quiet: moves on with each change to the list, so a
     /// session settles into Quiet the next time anything updates.
     private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
@@ -508,6 +515,13 @@ struct SessionListView: View {
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
             projectChips
+            // Pinned lead session with a line per repo; nothing at all without one.
+            if let leadRow = LeadRow.build(from: machines.sessions) {
+                LeadRowView(row: leadRow, selectedRepo: leadRepo, open: { show(leadRow.session.id) }) { repo in
+                    withAnimation { leadRepo = repo }
+                }
+                .plainRow(top: 4, bottom: 4)
+            }
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
                 ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
                     RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }

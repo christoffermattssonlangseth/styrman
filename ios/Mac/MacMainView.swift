@@ -231,6 +231,13 @@ struct MacMainView: View {
 
     // MARK: - Sidebar
 
+    /// The repo picked on the Lead row (nil: all); applies only while that row is shown.
+    @State private var leadRepo: String?
+    private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
+        guard leadRepo != nil, machines.sessions.contains(where: { $0.role == "lead" && $0.status != .done }) else { return sessions }
+        return LeadRow.filter(sessions, repo: leadRepo)
+    }
+
     var sidebar: some View {
         @Bindable var state = appState
         let selected = selectedProject
@@ -252,10 +259,18 @@ struct MacMainView: View {
                     .tag(MacSelection.nights)
             }
 
+            if let leadRow = LeadRow.build(from: machines.sessions) {
+                Section {
+                    LeadRowView(row: leadRow, selectedRepo: leadRepo, open: {
+                        appState.selection = .session(leadRow.session.id)
+                    }) { repo in leadRepo = repo }
+                }
+            }
+
             projectSection(selected: selected, filter: filter)
 
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
-                let activeSessions = filter.sessions(in: conn.sessions).filter { $0.status != .done }
+                let activeSessions = inLeadRepo(filter.sessions(in: conn.sessions)).filter { $0.status != .done }
                 let leads = activeSessions.filter { $0.helperOf == nil }
                 Section {
                     ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
@@ -301,7 +316,7 @@ struct MacMainView: View {
                 }
             }
 
-            let doneSessions = filter.sessions(in: machines.sessions).filter { $0.status == .done && $0.helperOf == nil }
+            let doneSessions = inLeadRepo(filter.sessions(in: machines.sessions)).filter { $0.status == .done && $0.helperOf == nil }
             if !doneSessions.isEmpty {
                 Section(isExpanded: $showDone) {
                     ForEach(doneSessions) { s in

@@ -512,6 +512,13 @@ update per repo, and starts helpers only when you ask. Its notes live at
 `lead/notes.md` in the Styrman data directory so it can pick up after a restart.
 A fresh Lead receives its predecessor’s handoff privately.
 
+In the app (iPhone, Mac Catalyst and the native Mac), a live Lead is pinned at the top
+of the session list as a **Lead** row with its status. Under it is one line per repo:
+the repo name, how many sessions are working and how many need you. Tap a repo line to
+show only that repo in the list (tap it again, or "show all", to clear); tap the Lead
+row to open its conversation. With no live Lead there is no row. The counts come from
+the session list the app already has.
+
 ### Messages between agents
 
 Agent sessions can reach each other with `styr ask` or `styr send`. A pair can exchange up to eight messages total, counting both directions. Further messages are refused until someone replies in either session from the terminal, phone, or Mac app. Each sender can send ten messages and start three helpers per ten minutes. The daily limits are 60 messages per sending session and 200 across all agent sessions in a rolling 24 hours. Daily capacity returns as messages age out. The first refusal for an exchange or daily limit adds a warning to the sessions involved and sends a push to the owner.
