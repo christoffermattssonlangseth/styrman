@@ -6,6 +6,15 @@ import AppKit
 import UIKit
 #endif
 
+struct EditOverlapBadge: View {
+    var body: some View {
+        Image(systemName: "square.on.square")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(Theme.attention)
+            .accessibilityLabel("Overlapping edits")
+    }
+}
+
 enum AppTheme: String, CaseIterable, Identifiable {
     case standard
     case code

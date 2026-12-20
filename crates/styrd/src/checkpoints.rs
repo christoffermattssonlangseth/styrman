@@ -432,40 +432,58 @@ impl TurnDiffStat {
     }
 }
 
-pub(crate) fn turn_diff_stat(dir: &Path, session: &SessionId, seq: u64) -> Option<TurnDiffStat> {
-    let root = git_root(dir)?;
-    let reference = format!("{}^{{tree}}", checkpoint_ref(session.as_str(), seq));
-    let before = git_cmd(&root, &["rev-parse", "--verify", &reference], None, &[]).ok()?;
-    let before = before.trim();
-    let index = TempIndex::new();
-    let index = Some(index.path.as_path());
-    // Compare the checkpoint with the working files. The temporary index marks
-    // new files as intent-to-add so diff sees them without staging their contents.
-    let base = if git_cmd(&root, &["rev-parse", "--verify", "-q", "HEAD"], None, &[]).is_ok() {
-        "HEAD"
-    } else {
-        "--empty"
-    };
-    git_cmd(&root, &["read-tree", base], index, &[]).ok()?;
-    git_cmd(&root, &["add", "--intent-to-add", "--", "."], index, &[]).ok()?;
-    let output = git_bytes(
-        &root,
-        &[
-            "diff",
-            "--numstat",
-            "-z",
-            "--find-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            before,
-            "--",
-        ],
-        index,
-        &[],
-        MAX_DIFF_BYTES,
-    )
-    .ok()?;
-    TurnDiffStat::from_numstat(&String::from_utf8_lossy(&output))
+pub(crate) struct TurnDiff {
+    pub(crate) root: PathBuf,
+    pub(crate) head: Option<String>,
+    before: String,
+    index: TempIndex,
+}
+
+impl TurnDiff {
+    pub(crate) fn read(dir: &Path, session: &SessionId, seq: u64) -> Option<Self> {
+        let root = git_root(dir)?;
+        let reference = format!("{}^{{tree}}", checkpoint_ref(session.as_str(), seq));
+        let before = git_cmd(&root, &["rev-parse", "--verify", &reference], None, &[]).ok()?;
+        let head = git_cmd(&root, &["rev-parse", "--verify", "-q", "HEAD"], None, &[])
+            .ok()
+            .map(|head| head.trim().to_owned());
+        // Mark new files intent-to-add in the temporary index so both diffs
+        // see them without staging their contents.
+        let index = TempIndex::new();
+        let path = Some(index.path.as_path());
+        git_cmd(&root, &["read-tree", head.as_deref().unwrap_or("--empty")], path, &[]).ok()?;
+        git_cmd(&root, &["add", "--intent-to-add", "--", "."], path, &[]).ok()?;
+        Some(Self {
+            root,
+            head,
+            before: before.trim().to_owned(),
+            index,
+        })
+    }
+
+    pub(crate) fn diff(&self, options: &[&str], revisions: &[&str]) -> Result<Vec<u8>> {
+        diff_bytes(&self.root, options, revisions, Some(&self.index.path))
+    }
+
+    pub(crate) fn stat(&self) -> Option<TurnDiffStat> {
+        let output = self
+            .diff(&["--numstat", "-z", "--find-renames"], &[&self.before])
+            .ok()?;
+        TurnDiffStat::from_numstat(&String::from_utf8_lossy(&output))
+    }
+}
+
+pub(crate) fn diff_bytes(
+    root: &Path,
+    options: &[&str],
+    revisions: &[&str],
+    index: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+    args.extend_from_slice(options);
+    args.extend_from_slice(revisions);
+    args.push("--");
+    git_bytes(root, &args, index, &[], MAX_DIFF_BYTES)
 }
 
 /// Publish an already captured tree, or return the existing ref's sequence

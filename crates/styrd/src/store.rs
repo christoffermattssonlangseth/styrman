@@ -6,7 +6,7 @@ use crate::prompts::QueuedPrompt;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
-use styr_core::event::{Event, EventKind, EventSource, TimestampMs};
+use styr_core::event::{Event, EventKind, EventSource, Level, TimestampMs};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
@@ -1680,6 +1680,37 @@ impl Store {
         self.committed_catch_up
             .fetch_max(cursor, std::sync::atomic::Ordering::Release);
         Ok([request, resolution])
+    }
+
+    pub(crate) fn append_notices(
+        &mut self,
+        notices: Vec<(SessionId, Vec<String>)>,
+        at_ms: TimestampMs,
+    ) -> Result<Vec<(SessionId, Vec<Event>)>> {
+        if notices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let mut published = Vec::with_capacity(notices.len());
+        for (session, texts) in notices {
+            let mut events = Vec::with_capacity(texts.len());
+            for text in texts {
+                let kind = EventKind::Notice {
+                    level: Level::Info,
+                    text,
+                };
+                events.push(Self::append_with_effects(
+                    &tx,
+                    &session,
+                    EventSource::Daemon,
+                    kind,
+                    at_ms,
+                )?);
+            }
+            published.push((session, events));
+        }
+        tx.commit()?;
+        Ok(published)
     }
 
     fn append_with_effects(

@@ -385,6 +385,7 @@ struct MacMainView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityLabel("Own branch")
                     }
+                    if s.editOverlap { EditOverlapBadge() }
                     Spacer(minLength: 4)
                     TimelineView(.periodic(from: s.updated, by: 60)) { ctx in
                         Text(MacHelpers.relativeAge(s.updated, now: ctx.date))

@@ -103,6 +103,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     let status: SessionStatus
     var waitingOn: [String] = []
     var checkoutActivity: CheckoutActivity? = nil
+    var editOverlap = false
     let createdMs: Int64
     let updatedMs: Int64
     let lastSeq: UInt64
@@ -158,6 +159,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case id, agent, cwd, title, model, shared, status
         case waitingOn = "waiting_on"
         case checkoutActivity = "checkout_activity"
+        case editOverlap = "edit_overlap"
         case nativeId = "native_id", createdMs = "created_ms", updatedMs = "updated_ms", lastSeq = "last_seq"
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
         case canTypeNow = "can_type_now", terminalMenuOpen = "terminal_menu_open"
@@ -193,6 +195,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         status = try c.decode(SessionStatus.self, forKey: .status)
         waitingOn = try c.decodeIfPresent([String].self, forKey: .waitingOn) ?? []
         checkoutActivity = try? c.decodeIfPresent(CheckoutActivity.self, forKey: .checkoutActivity)
+        editOverlap = try c.decodeIfPresent(Bool.self, forKey: .editOverlap) ?? false
         createdMs = try c.decode(Int64.self, forKey: .createdMs)
         updatedMs = try c.decode(Int64.self, forKey: .updatedMs)
         lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)

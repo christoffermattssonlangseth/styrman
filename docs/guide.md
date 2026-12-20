@@ -295,6 +295,8 @@ An idle or ended session with commits appears in the Inbox until you review the 
 
 On iPhone and Mac Catalyst, **New session** warns if another visible session is already working in the selected checkout. Choose **Start anyway** or **Start in its own branch**. An idle session shows the same warning by the composer. **Send** still takes one tap, and **Start in its own branch** opens a new session with the composer text. The composer hides the warning offline. Run `styr status --checkout` to group sessions by Git worktree and see where two or more are working. Add `--all` to include unshared sessions in the local report.
 
+After a shared session finishes an editing turn, Styrman compares its branch and working files with their Git merge base on the default branch. It checks those edits against the latest edits from other live sessions in the same repository. When sessions in different worktrees change overlapping lines, both conversations get a notice naming the other agent, branch, file, and lines. The session list and Inbox show an **Overlapping edits** badge while any overlap is active. The notice repeats for a pair and file only when the overlapping lines change or the overlap returns. Styrman sends no push for these notices. A later turn that removes the overlap, ending or unsharing a session, or the branch becoming reachable from the default branch in local Git history clears the badge. Past notices stay in the conversation.
+
 Open **Changes** to check, apply or discard the branch. Checking stops the agent, commits
 leftover changes on its branch, and runs the project's configured checks. Use **Check branch**
 or `styr branch recheck` to see the verdict before applying. Apply also checks any work that

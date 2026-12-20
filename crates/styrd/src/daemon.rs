@@ -124,6 +124,8 @@ pub(crate) mod checks;
 pub(crate) mod deck;
 #[path = "deck_share.rs"]
 pub(crate) mod deck_share;
+#[path = "edit_overlaps.rs"]
+mod edit_overlaps;
 #[path = "forms.rs"]
 pub(crate) mod forms;
 #[path = "jobs.rs"]
@@ -159,6 +161,7 @@ mod worktrees;
 
 pub struct Daemon {
     inner: Mutex<Inner>,
+    weak_self: std::sync::Weak<Self>,
     resume_drafts: Mutex<HashMap<String, resume::Draft>>,
     bus: broadcast::Sender<BusMsg>,
     session_changes: session_updates::SessionChanges,
@@ -234,6 +237,7 @@ struct Inner {
     // A foreground ask and its follow-up can briefly hold the same edge.
     waits: HashMap<(SessionId, SessionId), usize>,
     waiting_on: HashMap<SessionId, Vec<SessionId>>,
+    edit_overlaps: edit_overlaps::State,
     ingest_publications: HashMap<SessionId, VecDeque<IngestPublication>>,
     /// Ended sessions have no visible activity or pending requests. Replay
     /// their full tracker only if a hook/event changes them again.
@@ -439,6 +443,7 @@ impl Daemon {
             shared_sessions: HashMap::new(),
             waits: HashMap::new(),
             waiting_on: HashMap::new(),
+            edit_overlaps: Default::default(),
             ingest_publications: HashMap::new(),
             deferred_ended: HashSet::new(),
             reopening: HashSet::new(),
@@ -539,8 +544,9 @@ impl Daemon {
             inner.store.database_path(),
             inner.store.catch_up_cursor(),
         );
-        let daemon = Arc::new(Self {
+        let daemon = Arc::new_cyclic(|weak_self| Self {
             inner: Mutex::new(inner),
+            weak_self: weak_self.clone(),
             checkout_roots: Default::default(),
             resume_drafts: Mutex::new(HashMap::new()),
             session_changes: session_updates::SessionChanges::new(bus.clone()),
@@ -1454,13 +1460,18 @@ impl Daemon {
 
     fn compute_finished_turn_changes(
         &self,
-        session: &SessionId,
+        record: &SessionRecord,
         seq: u64,
         checkpoint: u64,
-        cwd: std::path::PathBuf,
+        report_stats: bool,
     ) {
+        let Some(cwd) = record.cwd.clone() else {
+            return;
+        };
+        let session = record.id.clone();
+        let agent = record.native.agent;
         let stat = Arc::new(OnceLock::new());
-        {
+        if report_stats {
             let mut turns = self
                 .finished_turns
                 .lock()
@@ -1474,14 +1485,23 @@ impl Daemon {
                 stat: stat.clone(),
             });
         }
-        let session = session.clone();
+        let daemon = self.weak_self.clone();
         let _ = std::thread::Builder::new()
             .name("styrd-turn-diff".into())
             .spawn(move || {
-                if let Some(changes) =
-                    crate::checkpoints::turn_diff_stat(&cwd, &session, checkpoint)
+                let Some(turn) = crate::checkpoints::TurnDiff::read(&cwd, &session, checkpoint)
+                else {
+                    return;
+                };
+                let Some(changes) = turn.stat() else {
+                    return;
+                };
+                let _ = stat.set(changes);
+                if changes.files > 0
+                    && let Ok(snapshot) = edit_overlaps::Snapshot::read(&turn, agent)
+                    && let Some(daemon) = daemon.upgrade()
                 {
-                    let _ = stat.set(changes);
+                    daemon.record_edit_overlaps(&session, seq, checkpoint, snapshot);
                 }
             });
     }
@@ -1704,6 +1724,7 @@ impl Daemon {
         let mut budget_events = Vec::new();
         let mut usage_started = false;
         let mut usage_ended = false;
+        let mut reset_overlaps = false;
         let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
@@ -2043,6 +2064,7 @@ impl Daemon {
                         EventKind::SessionStarted { .. }
                         | EventKind::SessionEnded { .. }
                         | EventKind::SharingChanged { shared: false } => {
+                            reset_overlaps = true;
                             self.checks_take_turn(&rec.id);
                             baseline = None;
                             checks_seq = None;
@@ -2111,21 +2133,26 @@ impl Daemon {
         {
             tracing::warn!(%error, session = %turn.session, seq = turn.seq, "could not record unavailable turn baseline");
         }
-        let finished_turn = rec.cwd.as_ref().and_then(|cwd| {
-            let end = published
+        let finished_turn = rec.cwd.as_ref().and_then(|_| {
+            published
                 .iter()
                 .rev()
-                .find(|ev| {
-                    matches!(ev.kind, EventKind::TurnEnded { reason, .. }
-                    if reason != styr_core::event::TurnEndReason::Interrupted)
-                })?
-                .seq;
-            let checkpoint = inner
-                .store
-                .finish_checkpoint_seq(&rec.id, end)
-                .ok()
-                .flatten()?;
-            Some((end, checkpoint, cwd.clone()))
+                .find_map(|ev| match ev.kind {
+                    EventKind::TurnEnded { reason, .. } => Some((ev.seq, reason)),
+                    _ => None,
+                })
+                .and_then(|(end, reason)| {
+                    let checkpoint = inner
+                        .store
+                        .finish_checkpoint_seq(&rec.id, end)
+                        .ok()
+                        .flatten()?;
+                    Some((
+                        end,
+                        checkpoint,
+                        reason != styr_core::event::TurnEndReason::Interrupted,
+                    ))
+                })
         });
         let publication = if published.is_empty() && matches!(change, IngestChange::Hidden) {
             None
@@ -2145,9 +2172,12 @@ impl Daemon {
         if wait_visibility_changed {
             self.refresh_waiting_on(&mut g);
         }
+        if session_gone || !shared || reset_overlaps {
+            self.clear_edit_overlaps(&mut g, &rec.id);
+        }
         drop(g);
-        if let Some((end, checkpoint, cwd)) = finished_turn {
-            self.compute_finished_turn_changes(&rec.id, end, checkpoint, cwd);
+        if let Some((end, checkpoint, report_stats)) = finished_turn {
+            self.compute_finished_turn_changes(&rec, end, checkpoint, report_stats);
         }
         if session_gone {
             self.clear_long_session(&rec.id);
@@ -2306,6 +2336,7 @@ impl Daemon {
             status,
             waiting_on: inner.waiting_on(&rec.id, status),
             checkout_activity: None,
+            edit_overlap: inner.edit_overlaps.active(&rec.id),
             created_ms: rec.created_ms,
             updated_ms: rec.updated_ms,
             last_seq: rec.last_seq,
@@ -2863,6 +2894,7 @@ impl Daemon {
             g.shared_sessions.remove(id);
             g.ingest_publications.remove(id);
             self.refresh_waiting_on(&mut g);
+            self.clear_edit_overlaps(&mut g, id);
             if existed {
                 self.session_changes.remove(id, true);
             }
@@ -2922,6 +2954,7 @@ impl Daemon {
         if let Err(e) = self.refresh_agent_replaced() {
             tracing::warn!("checking for updated agents: {e:#}");
         }
+        self.reap_merged_edits();
         Ok(n)
     }
 

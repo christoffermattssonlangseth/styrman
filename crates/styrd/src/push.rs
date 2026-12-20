@@ -1860,7 +1860,7 @@ mod tests {
     fn finish_summary_handles_a_non_git_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let s = SessionId::from("S");
-        assert!(crate::checkpoints::turn_diff_stat(dir.path(), &s, 1).is_none());
+        assert!(crate::checkpoints::TurnDiff::read(dir.path(), &s, 1).is_none());
     }
 
     #[test]

@@ -302,6 +302,196 @@ fn append(daemon: &Daemon, name: &str, count: usize) -> u64 {
     *seqs.last().unwrap()
 }
 
+#[tokio::test]
+async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
+    fn edit(cwd: &Path, path: &str, lines: &[usize], label: &str) {
+        let contents: String = (1..=12)
+            .map(|line| {
+                if lines.contains(&line) {
+                    format!("{label} {line}\n")
+                } else {
+                    format!("line {line}\n")
+                }
+            })
+            .collect();
+        std::fs::write(cwd.join(path), contents).unwrap();
+    }
+
+    fn repo(parent: &Path, name: &str) -> std::path::PathBuf {
+        let repo = parent.join(name);
+        std::fs::create_dir(&repo).unwrap();
+        review_git(&repo, &["init", "-qb", "main"]);
+        edit(&repo, "shared file.txt", &[], "");
+        edit(&repo, "other.txt", &[], "");
+        review_git(&repo, &["add", "."]);
+        review_git(&repo, &["commit", "-qm", "base"]);
+        repo
+    }
+
+    fn prepend_line(cwd: &Path) {
+        let path = cwd.join("shared file.txt");
+        let body = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("added header\n{body}")).unwrap();
+    }
+
+    async fn badges(phone: &mut Phone, state: bool, a: &SessionId, b: &SessionId) {
+        let mut pending = std::collections::HashSet::from([a.clone(), b.clone()]);
+        while !pending.is_empty() {
+            if let ServerMsg::SessionUpdated { session } = phone.recv().await
+                && session.edit_overlap == state
+            {
+                pending.remove(&session.id);
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let root = repo(home.path(), "repo");
+    let a_path = home.path().join("first");
+    let b_path = home.path().join("second");
+    for (path, branch) in [(&a_path, "first"), (&b_path, "second")] {
+        review_git(
+            &root,
+            &["worktree", "add", "-qb", branch, path.to_str().unwrap()],
+        );
+    }
+    let unrelated = repo(home.path(), "unrelated");
+    let (mut a_hook, a) = share(&server, "edit-a", &a_path).await;
+    let (mut b_hook, b) = share(&server, "edit-b", &b_path).await;
+    let (mut c_hook, c) = share(&server, "edit-c", &unrelated).await;
+    let daemon = &server.daemon;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    for id in [&a, &b] {
+        phone
+            .subscribe(id, daemon.summary(id).unwrap().unwrap().last_seq)
+            .await;
+        phone.backfill(id).await;
+    }
+    let notices = |id: &SessionId| {
+        daemon
+            .events(id, 0, 100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Notice {
+                    level: Level::Info,
+                    text,
+                } if text.contains("is also changing") => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Both branches edit the same file. Only "other.txt" overlaps on the first pass.
+    daemon
+        .handle_hook(hook(a_hook.prompt("Edit two files")))
+        .await;
+    edit(&a_path, "shared file.txt", &[4, 5], "first");
+    edit(&a_path, "other.txt", &[8], "first");
+    daemon.handle_hook(hook(a_hook.stop("Edited first"))).await;
+
+    daemon
+        .handle_hook(hook(c_hook.prompt("Edit a separate repository")))
+        .await;
+    edit(&unrelated, "shared file.txt", &[4, 5], "unrelated");
+    edit(&unrelated, "other.txt", &[8], "unrelated");
+    daemon
+        .handle_hook(hook(c_hook.stop("Edited separately")))
+        .await;
+
+    daemon
+        .handle_hook(hook(b_hook.prompt("Edit different lines")))
+        .await;
+    edit(&b_path, "shared file.txt", &[6, 7], "second");
+    edit(&b_path, "other.txt", &[8], "second");
+    daemon.handle_hook(hook(b_hook.stop("Edited second"))).await;
+    badges(&mut phone, true, &a, &b).await;
+    assert_eq!(
+        notices(&a),
+        ["Claude in branch second is also changing other.txt line 8"]
+    );
+    assert_eq!(
+        notices(&b),
+        ["Claude in branch first is also changing other.txt line 8"]
+    );
+    assert!(notices(&c).is_empty());
+
+    // Adding a second overlap sends a notice for that file only.
+    daemon
+        .handle_hook(hook(b_hook.prompt("Edit line five too")))
+        .await;
+    edit(&b_path, "shared file.txt", &[5, 6, 7], "second");
+    daemon
+        .handle_hook(hook(b_hook.stop("Edited line five")))
+        .await;
+    let mut seen = std::collections::HashSet::new();
+    while seen.len() < 2 {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::Notice {
+                level: Level::Info,
+                text,
+            } = event.kind
+            && text.contains("shared file.txt line 5")
+        {
+            seen.insert(event.session);
+        }
+    }
+    assert_eq!(
+        seen,
+        std::collections::HashSet::from([a.clone(), b.clone()])
+    );
+    assert_eq!(notices(&a).len(), 2);
+    assert_eq!(notices(&b).len(), 2);
+    assert!(notices(&c).is_empty());
+
+    daemon
+        .handle_hook(hook(b_hook.prompt("Remove both overlaps")))
+        .await;
+    edit(&b_path, "shared file.txt", &[6, 7], "second");
+    edit(&b_path, "other.txt", &[], "");
+    daemon
+        .handle_hook(hook(b_hook.stop("Removed overlapping edits")))
+        .await;
+    badges(&mut phone, false, &a, &b).await;
+    assert_eq!(notices(&a).len(), 2);
+    assert_eq!(notices(&b).len(), 2);
+
+    // A committed branch still overlaps until its tip is reachable from main.
+    daemon
+        .handle_hook(hook(b_hook.prompt("Commit the new overlap")))
+        .await;
+    edit(&b_path, "other.txt", &[8], "second");
+    prepend_line(&b_path);
+    review_git(&b_path, &["commit", "-qam", "edit second"]);
+    daemon
+        .handle_hook(hook(b_hook.stop("Committed edits")))
+        .await;
+    badges(&mut phone, true, &a, &b).await;
+    review_git(&root, &["merge", "--ff-only", "second"]);
+    daemon.reap_dead_sessions().unwrap();
+    badges(&mut phone, false, &a, &b).await;
+    assert_eq!(notices(&a).len(), 3);
+    assert_eq!(notices(&b).len(), 3);
+    assert!(notices(&c).is_empty());
+
+    // A new edit on a still-live branch can overlap again after the merge.
+    daemon
+        .handle_hook(hook(b_hook.prompt("Edit the shared file again")))
+        .await;
+    edit(&b_path, "shared file.txt", &[4, 5, 6, 7], "second");
+    prepend_line(&b_path);
+    daemon
+        .handle_hook(hook(b_hook.stop("Edited after merging")))
+        .await;
+    badges(&mut phone, true, &a, &b).await;
+    daemon.handle_hook(hook(b_hook.end())).await;
+    badges(&mut phone, false, &a, &b).await;
+    drop(phone);
+    server.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn inbox_waiting_on_follows_peer_asks_and_late_replies() {
     let home = tempfile::tempdir().unwrap();

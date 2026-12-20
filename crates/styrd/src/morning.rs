@@ -668,6 +668,7 @@ mod tests {
             status: SessionStatus::Waiting,
             waiting_on: Vec::new(),
             checkout_activity: None,
+            edit_overlap: false,
             created_ms: 100,
             updated_ms: 100,
             last_seq: 0,
