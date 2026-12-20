@@ -355,6 +355,14 @@ pub enum Request {
     UsageConfig {
         set: Option<(String, u32)>,
     },
+    GoalBudgetConfig {
+        edit: Option<GoalBudgetEdit>,
+    },
+    AdoptGoal {
+        launch_id: String,
+        size: crate::size::TaskSize,
+        limit_cents: Option<i64>,
+    },
     /// Continue a session's work with another agent in its folder (`styr handoff`);
     /// `to: None` picks the agent with the most room.
     Handoff {
@@ -678,6 +686,8 @@ pub enum Request {
     StartSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         area: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pack: bool,
         agent: AgentKind,
@@ -1036,6 +1046,13 @@ pub enum Response {
     UsageConfig {
         settings: crate::budget::UsageSettings,
     },
+    GoalBudgetConfig {
+        defaults: GoalBudgetDefaults,
+    },
+    GoalAdopted {
+        revision: u32,
+        budget: crate::phone::GoalBudget,
+    },
     HandedOff {
         session: SessionId,
         agent: AgentKind,
@@ -1218,6 +1235,47 @@ pub struct PersonInfo {
     pub email: Option<String>,
     #[serde(default)]
     pub devices: Vec<String>,
+}
+
+/// Initial budget for goals adopted in Lead goal mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalBudgetDefaults {
+    pub small_cents: i64,
+    pub medium_cents: i64,
+    pub large_cents: i64,
+    pub reserve_percent: u8,
+}
+
+impl Default for GoalBudgetDefaults {
+    fn default() -> Self {
+        Self {
+            small_cents: 200,
+            medium_cents: 800,
+            large_cents: 2000,
+            reserve_percent: 25,
+        }
+    }
+}
+
+impl GoalBudgetDefaults {
+    pub fn limit(self, size: crate::size::TaskSize) -> i64 {
+        match size {
+            crate::size::TaskSize::Small => self.small_cents,
+            crate::size::TaskSize::Medium => self.medium_cents,
+            crate::size::TaskSize::Large => self.large_cents,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalBudgetEdit {
+    Limit {
+        size: crate::size::TaskSize,
+        cents: i64,
+    },
+    Reserve(u8),
+    Reset,
 }
 
 /// One cell of the size table to change (`styr config size <agent> <size> <model> [effort]`).

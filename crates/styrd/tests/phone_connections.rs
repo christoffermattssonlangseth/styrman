@@ -2256,7 +2256,13 @@ async fn goal_budget_on_the_phone_defaults_persists_and_can_be_cleared() {
     phone
         .send(json!({"type":"set_brief", "session":lead, "text":"Ship it"}))
         .await;
-    assert_eq!(budget(&mut phone, &lead).await.limit_cents, None);
+    assert_eq!(
+        budget(&mut phone, &lead).await,
+        GoalBudget {
+            limit_cents: None,
+            reserve_percent: 20
+        }
+    );
     phone
         .send(json!({"type":"set_goal_budget", "session":lead, "limit_cents":500}))
         .await;

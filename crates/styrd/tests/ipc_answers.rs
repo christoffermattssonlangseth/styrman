@@ -16,6 +16,7 @@ const WRAPPER: u32 = 4_400_003;
 const AGENT: u32 = 4_400_004;
 const AGENT_CHILD: u32 = 4_400_005;
 const UNKNOWN_ANCESTRY: u32 = 4_400_006;
+const LOGIN: u32 = 4_400_007;
 const LAUNCH: &str = "test-launch";
 
 fn open() -> (tempfile::TempDir, Arc<Daemon>, NativeSessionRef) {
@@ -33,7 +34,8 @@ fn open() -> (tempfile::TempDir, Arc<Daemon>, NativeSessionRef) {
     let daemon = Daemon::open(store, styrd::default_adapters()).unwrap();
     daemon.set_test_processes(&[
         (OWNER_CLI, OWNER_SHELL, "styr", false),
-        (OWNER_SHELL, 1, "zsh", false),
+        (OWNER_SHELL, LOGIN, "zsh", false),
+        (LOGIN, 1, "login", false),
         (WRAPPER, OWNER_SHELL, "styr", true),
         (AGENT, WRAPPER, "claude", false),
         (AGENT_CHILD, AGENT, "styr", false),

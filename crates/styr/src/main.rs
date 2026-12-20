@@ -196,7 +196,7 @@ enum Cmd {
     /// `styr config review large-lines 800` changes the large-diff review threshold;
     /// `styr config tasks agents-to-people on|off` (allow agents to route tasks to
     /// people or teams); `styr config long-session` (context windows, turn-cost
-    /// thresholds and cache lifetimes).
+    /// thresholds and cache lifetimes); `styr config goal-budget` (defaults for new Lead goals).
     Config {
         key: String,
         value: Option<String>,
@@ -361,6 +361,17 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
+    /// Adopt the latest owner goal in this Lead session.
+    #[command(name = "goal")]
+    Goal {
+        #[arg(value_parser = ["adopt"])]
+        action: String,
+        #[arg(long, default_value = "medium")]
+        size: styr_core::size::TaskSize,
+        /// The owner's explicit goal limit in USD.
+        #[arg(long, value_parser = dollar_cents)]
+        limit: Option<i64>,
+    },
     /// Show recent audit entries.
     Audit {
         /// Relative age (e.g. 24h or 7d) or an absolute Unix timestamp in milliseconds.
@@ -438,6 +449,9 @@ enum Cmd {
         wait_ok: bool,
         #[arg(long)]
         worktree: bool,
+        /// Use the agent's read-only review mode.
+        #[arg(long, conflicts_with_all = ["worktree", "ladder"])]
+        read_only: bool,
         /// Start an isolated task with at most one stronger retry.
         #[arg(long, conflicts_with_all = ["area", "pack"])]
         ladder: bool,
@@ -1926,6 +1940,28 @@ fn main() -> Result<()> {
         }
         Cmd::Repos { since, json } => repos::run(&since, json)?,
         Cmd::Lead { dir, agent, name, new } => lead::run(dir, parse_agent(&agent)?, name, new)?,
+        Cmd::Goal {
+            action: _,
+            size,
+            limit,
+        } => {
+            let launch_id = launch_id().context("run this inside a shared Lead session")?;
+            let Response::GoalAdopted { revision, budget } = call(Request::AdoptGoal {
+                launch_id,
+                size,
+                limit_cents: limit,
+            })?
+            else {
+                bail!("unexpected response");
+            };
+            let limit = budget
+                .limit_cents
+                .map_or_else(|| "unlimited".into(), display_dollars);
+            println!(
+                "Goal Brief revision {revision} · {limit} · {}% reserve",
+                budget.reserve_percent
+            );
+        }
         Cmd::Pack { repo, area } => {
             context_text(Request::ContextPack {
                 cwd: std::fs::canonicalize(repo)?,
@@ -1940,6 +1976,7 @@ fn main() -> Result<()> {
             dir,
             prompt,
             worktree,
+            read_only,
             ladder,
             stuck_minutes,
             base,
@@ -1992,6 +2029,7 @@ fn main() -> Result<()> {
             } else {
                 Request::StartSession {
                     area,
+                    read_only,
                     pack,
                     agent,
                     auto_agent,
@@ -3205,9 +3243,78 @@ fn print_auto_helpers_status() -> Result<()> {
     Ok(())
 }
 
+fn dollar_cents(value: &str) -> std::result::Result<i64, String> {
+    let invalid = || "enter a positive USD amount with up to two decimal places".to_owned();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if !whole.bytes().all(|c| c.is_ascii_digit())
+        || !fraction.bytes().all(|c| c.is_ascii_digit())
+        || fraction.len() > 2
+    {
+        return Err(invalid());
+    }
+    let dollars: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| invalid())?
+    };
+    let cents = match fraction.len() {
+        0 => 0,
+        1 => fraction.parse::<i64>().map_err(|_| invalid())? * 10,
+        _ => fraction.parse().map_err(|_| invalid())?,
+    };
+    dollars
+        .checked_mul(100)
+        .and_then(|d| d.checked_add(cents))
+        .filter(|&amount| amount > 0)
+        .ok_or_else(invalid)
+}
+
+fn display_dollars(cents: i64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+fn goal_budget_edit(
+    value: Option<&str>,
+    rest: &[String],
+) -> Result<Option<styr_core::ipc::GoalBudgetEdit>> {
+    use styr_core::ipc::GoalBudgetEdit;
+    let edit = match (value, rest) {
+        (None, []) => None,
+        (Some("reset"), []) => Some(GoalBudgetEdit::Reset),
+        (Some("reserve"), [pct]) => {
+            let pct = pct
+                .parse::<u8>()
+                .ok()
+                .filter(|&x| x <= 100)
+                .context("enter a reserve between 0 and 100 percent")?;
+            Some(GoalBudgetEdit::Reserve(pct))
+        }
+        (Some(size @ ("small" | "medium" | "large")), [dollars]) => Some(GoalBudgetEdit::Limit {
+            size: size.parse().map_err(anyhow::Error::msg)?,
+            cents: dollar_cents(dollars).map_err(anyhow::Error::msg)?,
+        }),
+        _ => bail!(
+            "usage: styr config goal-budget [small|medium|large <dollars>|reserve <pct>|reset]"
+        ),
+    };
+    Ok(edit)
+}
+
 /// `styr config <key> [value]`.
 fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Result<()> {
     match key {
+        "goal-budget" => {
+            let edit = goal_budget_edit(value, rest)?;
+            let Response::GoalBudgetConfig { defaults } = call(Request::GoalBudgetConfig { edit })?
+            else {
+                bail!("unexpected response");
+            };
+            for size in styr_core::size::TaskSize::ALL {
+                println!("{size} {}", display_dollars(defaults.limit(size)));
+            }
+            println!("reserve {}%", defaults.reserve_percent);
+            Ok(())
+        }
         "auto-helpers" => {
             let enabled = match (value, rest) {
                 (None, []) => None,
@@ -3436,7 +3543,7 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown setting '{other}' (known: agent-watch, auto-helpers, brief-time, my-name, share-url, sizes, size, routing, usage)"
+            "unknown setting '{other}' (known: agent-watch, auto-helpers, brief-time, goal-budget, my-name, share-url, sizes, size, routing, usage)"
         ),
     }
 }
@@ -3534,6 +3641,54 @@ mod tests {
         );
         // Older daemons omit the additive fields.
         assert_eq!(auto_pick_line(true, None, None), None);
+    }
+
+    #[test]
+    fn goal_budget_config_arguments() {
+        use styr_core::ipc::GoalBudgetEdit;
+        use styr_core::size::TaskSize;
+
+        for (extra, expected) in [
+            (vec![], None),
+            (
+                vec!["small", "2"],
+                Some(GoalBudgetEdit::Limit {
+                    size: TaskSize::Small,
+                    cents: 200,
+                }),
+            ),
+            (
+                vec!["medium", "12.50"],
+                Some(GoalBudgetEdit::Limit {
+                    size: TaskSize::Medium,
+                    cents: 1250,
+                }),
+            ),
+            (
+                vec!["large", "6.5"],
+                Some(GoalBudgetEdit::Limit {
+                    size: TaskSize::Large,
+                    cents: 650,
+                }),
+            ),
+            (vec!["reserve", "30"], Some(GoalBudgetEdit::Reserve(30))),
+            (vec!["reset"], Some(GoalBudgetEdit::Reset)),
+        ] {
+            let cli =
+                Cli::try_parse_from(["styr", "config", "goal-budget"].into_iter().chain(extra))
+                    .unwrap();
+            let Cmd::Config {
+                key, value, rest, ..
+            } = cli.cmd
+            else {
+                panic!("expected config");
+            };
+            assert_eq!(key, "goal-budget");
+            assert_eq!(goal_budget_edit(value.as_deref(), &rest).unwrap(), expected);
+        }
+        assert!(goal_budget_edit(Some("reserve"), &["101".into()]).is_err());
+        assert!(goal_budget_edit(Some("small"), &["0.001".into()]).is_err());
+        assert!(goal_budget_edit(Some("reset"), &["extra".into()]).is_err());
     }
 
     #[test]

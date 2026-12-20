@@ -427,7 +427,7 @@ On the phone:
 
 - **Sessions** are listed with the one that last answered or asked you something on top (a session with its helpers, as one card), finished ones under *Done*. Each row shows the repo and your first prompt. Swipe left to stop sharing a session or remove a finished one.
 - **Goal brief** shows which revision each agent was sent, which one it picked up, and whether that turn ended with a reply. An agent on an older revision shows how many revisions behind it is and a short line diff when the earlier text is available. **Resend to lagging** queues the latest revision for members with a confirmed older revision. Your own prompts go first, and resends wait for working agents to finish. The brief reports who was skipped and how many resends are queued or already awaiting pickup.
-- **Goal spend** adds up the recorded tokens and estimated API cost of the lead and everyone in its Goal Brief, including finished helpers and helpers started by other helpers. The lead also shows the breakdown under **Cost so far**. Spend and budget carry over when the lead starts fresh. Use **Edit budget** on a saved goal to set a USD limit and a review reserve, which starts at 20%. Clearing the limit keeps your reserve percentage for next time.
+- **Goal spend** adds up the recorded tokens and estimated API cost of the lead and everyone in its Goal Brief, including finished helpers and helpers started by other helpers. The lead also shows the breakdown under **Cost so far**. Spend and budget carry over when the lead starts fresh. Use **Edit budget** on a saved goal to set a USD limit and a review reserve, which starts at 20% on ordinary goals and 25% on Lead goals. Clearing the limit keeps the saved reserve percentage.
 - **Review reserve:** When recorded spend passes the limit less the reserve, or some recorded tokens have no price, a new helper waits in the queue for the owner to choose **Start anyway** or **Deny**. The card expires after 90 seconds. Other starts and running helpers continue. Helper launches from the CLI, peer asks, and review or context-pack runs associated with a goal use its reserve. The Pipeline assigns tasks to existing workers. Starting a new session directly from the phone is an owner action and skips the reserve check.
 - **The timeline** shows your prompts, Claude's replies, the plan, and every tool call. Tap a tool call to see its full output.
 - **Local web previews:** on iPhone, iPad and Mac Catalyst, tap a localhost HTTP link in a reply to view a development server running on the paired Mac. Preview is available to the owner on ports 1024 and above. Tap the camera button to share a screenshot of the visible page. Use relative URLs for page assets and API requests, since direct browser network requests are blocked within the preview.
@@ -522,6 +522,12 @@ the repo name, how many sessions are working and how many need you. Tap a repo l
 show only that repo in the list (tap it again, or "show all", to clear); tap the Lead
 row to open its conversation. With no live Lead there is no row. The counts come from
 the session list the app already has.
+
+### Give the Lead a goal
+
+In your Lead session, send `Take this goal: …` with the outcome you want and the repo if needed. The Lead saves a Goal Brief, posts its plan, starts scoped helpers, gets a read-only review from the other agent family, and runs the repo’s checks. Peer messages cannot authorize a goal. The Lead asks before using the reserve or taking on more authority. Push, merge, install, and settings changes still need your approval.
+
+Goal Briefs adopted in Lead goal mode default to $2 for small, $8 for medium, and $20 for large, with 25% held for review. The Lead chooses a size and defaults to medium. Include the limit as a dollar amount, for example `$12.50`, in your goal message to override it. Use `styr config goal-budget` to view the defaults, `styr config goal-budget medium 12.50` to change a size limit, `styr config goal-budget reserve 30` to change the reserve, or `styr config goal-budget reset` to restore the defaults. Changes apply to newly adopted Lead goals. Helpers the Lead or its crew start through Styrman, and their ladder retries, cap at medium. Starts you make directly from the phone or your own terminal can still use large.
 
 ### Messages between agents
 

@@ -6221,13 +6221,14 @@ impl Daemon {
                 prompt,
                 base,
                 cmux_workspace,
-                launch_id,
+                launch_id: _,
                 size,
                 model,
                 effort,
                 wait_ok,
                 terminal,
             } => {
+                let launch_id = self.cli_start_launch(peer_pid)?;
                 self.start_cli_request(
                     agent,
                     cwd,
@@ -6251,24 +6252,32 @@ impl Daemon {
                     None,
                     None,
                     None,
+                    false,
                 )
                 .await
             }
             Request::StartSession {
                 area,
+                read_only,
                 pack,
                 agent,
                 auto_agent,
                 cwd,
                 prompt,
                 cmux_workspace,
-                launch_id,
+                launch_id: _,
                 size,
                 model,
                 effort,
                 wait_ok,
                 terminal,
             } => {
+                let launch_id = self.cli_start_launch(peer_pid)?;
+                anyhow::ensure!(
+                    !read_only
+                        || (!auto_agent && matches!(agent, AgentKind::Claude | AgentKind::Codex)),
+                    "choose claude or codex for a read-only start"
+                );
                 let (background, pack_notice) = if pack {
                     let source = launch_id
                         .as_deref()
@@ -6307,6 +6316,7 @@ impl Daemon {
                     background,
                     pack_notice,
                     None,
+                    read_only,
                 )
                 .await
             }
@@ -6956,6 +6966,27 @@ impl Daemon {
                 .map(|()| Response::UsageConfig {
                     settings: self.usage_settings(),
                 }),
+            Request::GoalBudgetConfig { edit } => {
+                anyhow::ensure!(
+                    edit.is_none() || self.caller_is_owner(peer_pid),
+                    "only the machine owner may change goal budget defaults"
+                );
+                self.configure_goal_budget(edit)
+                    .map(|defaults| Response::GoalBudgetConfig { defaults })
+            }
+            Request::AdoptGoal {
+                launch_id,
+                size,
+                limit_cents,
+            } => {
+                let caller = self.local_caller(peer_pid, Some(&launch_id));
+                let lead = caller
+                    .launch()?
+                    .and_then(|launch| self.session_of_launch(launch))
+                    .context("run this inside a shared Lead session")?;
+                self.adopt_goal(&lead.id, size, limit_cents)
+                    .map(|(revision, budget)| Response::GoalAdopted { revision, budget })
+            }
             Request::Budget => Ok(Response::Budget {
                 budget: self.budget(),
             }),

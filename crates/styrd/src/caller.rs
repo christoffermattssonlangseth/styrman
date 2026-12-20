@@ -23,6 +23,7 @@ pub(super) struct Process {
     pub name: String,
     /// Set from the process's arguments for Node and for actual styr wrappers.
     pub agent_command: bool,
+    pub trusted_login: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -59,6 +60,7 @@ impl Peers {
                 parent: p.parent,
                 name: p.name.clone(),
                 agent_command: p.agent_command,
+                trusted_login: p.trusted_login,
             });
         }
         process(pid)
@@ -159,6 +161,7 @@ impl Peers {
         let mut agent = false;
         let mut launch = None;
         let mut unbound_wrapper = false;
+        let mut login = false;
         for depth in 0..MAX_ANCESTRY_DEPTH {
             let Some(process) = self.lookup(pid) else {
                 return Origin::Agent(None);
@@ -189,11 +192,14 @@ impl Peers {
                     Origin::Human
                 };
             }
+            login |= process.trusted_login;
             if process.parent == 1 {
-                return if agent {
-                    Origin::Agent(launch)
-                } else {
+                // A detached process can be adopted by init. Reaching PID 1
+                // alone says nothing about who started it.
+                return if !agent && login {
                     Origin::Human
+                } else {
+                    Origin::Agent(launch)
                 };
             }
             if process.parent == 0 || process.parent == pid {
@@ -203,6 +209,10 @@ impl Peers {
         }
         Origin::Agent(None)
     }
+}
+
+fn login_name(name: &str) -> bool {
+    matches!(name, "login" | "sshd" | "sshd-session")
 }
 
 fn agent_name(name: &str) -> bool {
@@ -252,6 +262,14 @@ fn process(pid: u32) -> Option<Process> {
     } else {
         false
     };
+    let trusted_login = login_name(&name)
+        && std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| {
+                let uid = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+                Some(uid.split_ascii_whitespace().nth(1)? == "0")
+            })
+            .unwrap_or(false);
     Some(Process {
         id: Identity {
             pid,
@@ -260,6 +278,7 @@ fn process(pid: u32) -> Option<Process> {
         parent,
         name,
         agent_command,
+        trusted_login,
     })
 }
 
@@ -309,6 +328,7 @@ fn process(pid: u32) -> Option<Process> {
             started: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         },
         parent: info.pbi_ppid,
+        trusted_login: info.pbi_uid == 0 && login_name(&name),
         name,
         agent_command,
     })
@@ -349,6 +369,7 @@ fn short_process(pid: u32) -> Option<Process> {
             started: (0, 0),
         },
         parent: info.pbsi_ppid,
+        trusted_login: info.pbsi_uid == 0 && login_name(&name),
         name,
         agent_command,
     })
@@ -583,6 +604,17 @@ impl Daemon {
         Ok(self.callers.origin_from(pid, &self.agent_pids()?, &roots))
     }
 
+    pub(super) fn cli_start_launch(&self, peer_pid: Option<u32>) -> Result<Option<String>> {
+        // Only a verified owner may start without a bound helper session.
+        match self.local_origin(peer_pid)? {
+            Origin::Human => Ok(None),
+            Origin::Agent(Some(binding)) => Ok(Some(binding.launch)),
+            Origin::Agent(None) => bail!(
+                "start from your own login terminal, a Styrman shell, or a shared Styrman agent session"
+            ),
+        }
+    }
+
     pub(crate) fn local_caller<'a>(
         &self,
         pid: Option<u32>,
@@ -634,6 +666,7 @@ impl Daemon {
                                     parent,
                                     name: name.into(),
                                     agent_command,
+                                    trusted_login: login_name(name),
                                 },
                             )
                         })
@@ -674,6 +707,7 @@ mod tests {
     const OTHER_WRAPPER: u32 = 4_200_004;
     const UNBOUND_AGENT: u32 = 4_200_005;
     const HUMAN_SHELL: u32 = 4_200_006;
+    const LOGIN: u32 = 4_200_007;
 
     fn daemon() -> (tempfile::TempDir, Arc<Daemon>) {
         let root = tempfile::tempdir().unwrap();
@@ -681,7 +715,8 @@ mod tests {
         daemon.reload_push(Some(root.path())).unwrap();
         let table = [
             (OWNER, HUMAN_SHELL, "styr", false),
-            (HUMAN_SHELL, 1, "zsh", false),
+            (HUMAN_SHELL, LOGIN, "zsh", false),
+            (LOGIN, 1, "login", false),
             (WRAPPER, 1, "styr", true),
             (AGENT, WRAPPER, "styr", false),
             (OTHER_WRAPPER, 1, "styr", true),

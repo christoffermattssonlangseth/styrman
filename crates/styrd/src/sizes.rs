@@ -253,6 +253,70 @@ pub(crate) fn substitute_choice(
     choice
 }
 
+/// Compare with the configured flags. Claude has ordered model families.
+/// Other providers have no stable ordering for arbitrary named models, so only
+/// the configured Small and Medium models are accepted as within the ceiling.
+pub(super) fn exceeds_goal_helper_cap(
+    table: &SizeTable,
+    agent: AgentKind,
+    choice: &SizeChoice,
+) -> bool {
+    let medium = table.entry(agent, TaskSize::Medium);
+    let small = table.entry(agent, TaskSize::Small);
+    let family_rank = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        let name = name.split('[').next().unwrap_or(&name);
+        ["haiku", "sonnet", "opus"].iter().position(|family| {
+            name == *family
+                || (name.starts_with("claude-") && name.split('-').any(|p| p == *family))
+        })
+    };
+    let allowed_model = choice.model == medium.model
+        || (choice.model.is_some()
+            && choice.model == small.model
+            && small.model != table.entry(agent, TaskSize::Large).model)
+        || (agent == AgentKind::Claude
+            && matches!(
+                (choice.model.as_deref().and_then(family_rank), medium.model.as_deref().and_then(family_rank)),
+                (Some(model), Some(ceiling)) if model <= ceiling
+            ));
+    let effort_rank = |effort: &str| {
+        ["minimal", "low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .position(|level| effort.eq_ignore_ascii_case(level))
+    };
+    let allowed_effort = choice.effort.is_none()
+        || choice.effort == medium.effort
+        || match (choice.effort.as_deref(), medium.effort.as_deref()) {
+            (Some(effort), Some(ceiling)) => {
+                matches!((effort_rank(effort), effort_rank(ceiling)), (Some(e), Some(c)) if e <= c)
+            }
+            _ => false,
+        };
+    choice.size == Some(TaskSize::Large) || !allowed_model || !allowed_effort
+}
+
+pub(super) const GOAL_HELPER_CAP_NOTICE: &str = "Goal helper capped at medium.";
+
+pub(super) fn cap_goal_helper(table: &SizeTable, agent: AgentKind, choice: &mut SizeChoice) {
+    if !exceeds_goal_helper_cap(table, agent, choice) {
+        return;
+    }
+    let entry = table.entry(agent, TaskSize::Medium);
+    choice.size = Some(TaskSize::Medium);
+    choice.why = format!("medium task → {}", entry.describe());
+    choice.routing_kind = Some(WorkKind::HandsOnCode);
+    choice.routing_reason = Some(format!(
+        "medium → {} {}",
+        styr_core::size::short_agent(agent),
+        entry.describe()
+    ));
+    choice.model = entry.model;
+    choice.effort = entry.effort;
+    choice.model_explicit = false;
+    choice.substitution = Some(GOAL_HELPER_CAP_NOTICE.into());
+}
+
 /// Default starts have neither flags nor a size record.
 pub(crate) fn launch_choice(choice: SizeChoice) -> Option<SizeChoice> {
     (choice.size.is_some()
@@ -861,6 +925,35 @@ mod tests {
 
     fn req(size: &str) -> SizeRequest {
         SizeRequest::sized(Some(size.parse().unwrap()))
+    }
+
+    #[test]
+    fn goal_helper_cap_checks_model_and_effort_independently() {
+        let table = SizeTable::default();
+        for (agent, model, effort, capped) in [
+            (
+                AgentKind::Claude,
+                Some("claude-opus-4-6"),
+                Some("medium"),
+                true,
+            ),
+            (AgentKind::Claude, Some("sonnet"), Some("high"), true),
+            (AgentKind::Claude, Some("haiku"), Some("low"), false),
+            (AgentKind::Codex, Some("gpt-6.2-sol"), Some("medium"), true),
+            (AgentKind::Codex, None, Some("xhigh"), true),
+            (AgentKind::Codex, None, Some("low"), false),
+            (AgentKind::Codex, None, None, false),
+            (AgentKind::Claude, Some("sonnet"), None, false),
+        ] {
+            let mut choice = SizeChoice::explicit(agent, model, effort);
+            cap_goal_helper(&table, agent, &mut choice);
+            assert_eq!(choice.substitution.is_some(), capped, "{choice:?}");
+            if capped {
+                assert_eq!(choice.size, Some(TaskSize::Medium));
+                let medium = table.entry(agent, TaskSize::Medium);
+                assert_eq!((choice.model, choice.effort), (medium.model, medium.effort));
+            }
+        }
     }
 
     #[test]

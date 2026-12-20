@@ -833,6 +833,7 @@ impl Daemon {
         background: Option<String>,
         pack_notice: Option<String>,
         lead: Option<(bool, DeviceId, Option<String>)>,
+        read_only: bool,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -847,8 +848,12 @@ impl Daemon {
             };
             let parent = launch
                 .as_deref()
-                .and_then(|l| d.session_of_launch(l))
-                .map(|s| s.id);
+                .map(|launch| {
+                    d.session_of_launch(launch)
+                        .map(|session| session.id)
+                        .context("share this agent session before starting a helper")
+                })
+                .transpose()?;
             let device = match &lead {
                 Some((_, device, _)) => device.clone(),
                 None => parent.as_ref().map_or_else(
@@ -879,7 +884,7 @@ impl Daemon {
                 background,
                 pack_notice,
                 detached: false,
-                read_only: false,
+                read_only,
                 role: lead.as_ref().map(|_| styr_core::ipc::SessionRole::Lead),
                 lead_name: lead.and_then(|(_, _, name)| name),
             };

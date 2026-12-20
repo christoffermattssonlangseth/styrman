@@ -710,6 +710,13 @@ impl Store {
             tx.commit()?;
         }
 
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS goal_sizes (
+                session TEXT PRIMARY KEY NOT NULL REFERENCES briefs(session) ON DELETE CASCADE,
+                size TEXT NOT NULL CHECK (size IN ('small', 'medium', 'large'))
+            );",
+        )?;
+
         let mut store = Self {
             committed_catch_up: catch_up::shared_cursor(&conn)?,
             conn,
@@ -757,8 +764,9 @@ impl Store {
 
     pub fn briefs(&self) -> Result<Vec<styr_core::phone::Brief>> {
         let mut stmt = self.conn.prepare(
-            "SELECT b.session, b.text, b.rev, b.updated_ms, g.limit_cents, g.reserve_percent
-             FROM briefs b LEFT JOIN goal_budgets g ON g.session = b.session ORDER BY b.session",
+            "SELECT b.session, b.text, b.rev, b.updated_ms, g.limit_cents, g.reserve_percent, s.size
+             FROM briefs b LEFT JOIN goal_budgets g ON g.session = b.session
+             LEFT JOIN goal_sizes s ON s.session = b.session ORDER BY b.session",
         )?;
         let mut briefs: Vec<styr_core::phone::Brief> = stmt
             .query_map([], |row| {
@@ -767,6 +775,9 @@ impl Store {
                     text: row.get(1)?,
                     rev: row.get(2)?,
                     updated_ms: row.get(3)?,
+                    size: row
+                        .get::<_, Option<String>>(6)?
+                        .and_then(|size| size.parse().ok()),
                     sent: Default::default(),
                     adoption: Some(styr_core::phone::BriefAdoption {
                         resend_supported: true,
@@ -900,6 +911,16 @@ impl Store {
     /// Stores `text` as the next revision of `session`'s brief; returns that revision
     /// (the same one if the text didn't change).
     pub fn set_brief(&mut self, session: &SessionId, text: &str, now: i64) -> Result<u32> {
+        self.set_brief_with_budget(session, text, now, None)
+    }
+
+    pub(super) fn set_brief_with_budget(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        now: i64,
+        initial: Option<(styr_core::size::TaskSize, GoalBudget)>,
+    ) -> Result<u32> {
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "the goal is empty");
         anyhow::ensure!(
@@ -929,6 +950,20 @@ impl Store {
             "INSERT INTO brief_revisions(session, rev, text) VALUES (?1, ?2, ?3)",
             params![session.as_str(), rev, text],
         )?;
+        if rev == 1
+            && let Some((size, budget)) = initial
+        {
+            tx.execute(
+                "INSERT INTO goal_sizes (session, size) VALUES (?1, ?2)
+                 ON CONFLICT(session) DO NOTHING",
+                params![session.as_str(), size.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO goal_budgets (session, limit_cents, reserve_percent) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session) DO NOTHING",
+                params![session.as_str(), budget.limit_cents, budget.reserve_percent],
+            )?;
+        }
         tx.commit()?;
         Ok(rev)
     }
@@ -1737,6 +1772,11 @@ impl Store {
             tx.execute(
                 "DELETE FROM goal_budgets WHERE session = ?1",
                 [old.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO goal_sizes SELECT ?1, size FROM goal_sizes WHERE session = ?2
+                 ON CONFLICT(session) DO UPDATE SET size = excluded.size",
+                ids,
             )?;
         }
         let starter = night_store::NIGHT_STARTER_KEY;
