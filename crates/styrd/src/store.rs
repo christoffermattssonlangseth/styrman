@@ -185,6 +185,7 @@ pub struct SessionRecord {
     pub transcript_path: Option<PathBuf>,
     pub model: Option<String>,
     pub title: Option<String>,
+    pub role: Option<styr_core::ipc::SessionRole>,
     pub shared: bool,
     pub worker: bool,
     pub created_ms: TimestampMs,
@@ -296,6 +297,12 @@ impl Store {
             .exists([])?;
         if !has_launch {
             conn.execute_batch("ALTER TABLE sessions ADD COLUMN launch_id TEXT;")?;
+        }
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'role'")?
+            .exists([])?
+        {
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN role TEXT;")?;
         }
         // Live Activity tokens (update + push-to-start).
         let has_live: bool = conn
@@ -1090,6 +1097,10 @@ impl Store {
                 .map(PathBuf::from),
             model: r.get("model")?,
             title: r.get("title")?,
+            role: match r.get::<_, Option<String>>("role")?.as_deref() {
+                Some("lead") => Some(styr_core::ipc::SessionRole::Lead),
+                _ => None,
+            },
             shared: r.get::<_, i64>("shared")? != 0,
             worker: r.get::<_, i64>("worker")? != 0,
             created_ms: r.get("created_ms")?,
@@ -1492,6 +1503,30 @@ impl Store {
             params![id.as_str(), title],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn mark_lead(&mut self, id: &SessionId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE sessions SET role = 'lead' WHERE id = ?1",
+            [id.as_str()],
+        )?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, 'Lead')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [format!("name.{id}")],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn lead_sessions(&self) -> Result<Vec<SessionId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM sessions WHERE role = 'lead'
+             ORDER BY created_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok(SessionId::new(r.get::<_, String>(0)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn clear_launch(&mut self, id: &SessionId) -> Result<()> {
@@ -1918,6 +1953,38 @@ impl Store {
             )
             .optional()?;
         Ok(ended)
+    }
+
+    pub(crate) fn session_ended_at(&self, session: &SessionId) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CASE kind WHEN 'session_ended' THEN at_ms END FROM events
+                 WHERE session_id = ?1 AND kind IN ('session_started', 'session_ended')
+                 ORDER BY seq DESC LIMIT 1",
+                [session.as_str()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub(crate) fn last_repo_reply(&self, session: &SessionId) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CASE
+                    WHEN kind = 'turn_ended' THEN json_extract(body, '$.last_message')
+                    WHEN json_extract(body, '$.mode') = 'final' THEN json_extract(body, '$.text')
+                 END AS reply
+                 FROM events WHERE session_id = ?1
+                   AND kind IN ('assistant_message', 'turn_ended') AND json_valid(body)
+                   AND trim(reply, char(9, 10, 13, 32)) != ''
+                 ORDER BY seq DESC LIMIT 1",
+                [session.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// All event kinds of a session, oldest first (for rebuilding status on start).

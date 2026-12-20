@@ -1,0 +1,372 @@
+//! The Mac-local repo digest and the terminal session that reads it.
+
+use super::{Daemon, caller::Origin, policy::Mode, sizes::SizeRequest};
+use anyhow::{Context, Result, ensure};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use styr_core::SessionStatus;
+use styr_core::checks::ChecksState;
+use styr_core::event::EventKind;
+use styr_core::ids::{AgentKind, SessionId};
+use styr_core::ipc::{RepoApprovals, RepoDigest, RepoSession, Response, SessionRole};
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_EXCERPT_CHARS: usize = 300;
+const MAX_DIGEST_BYTES: usize = 1024 * 1024;
+const PLAYBOOK: &str = include_str!("../../../docs/lead.md");
+
+impl Daemon {
+    pub(super) async fn start_lead_request(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: PathBuf,
+        peer_pid: Option<u32>,
+        workspace: Option<String>,
+        force: bool,
+    ) -> Result<Response> {
+        ensure!(
+            self.lock().store.team_mode()? == Mode::Personal,
+            "styr lead is personal-mode only for now"
+        );
+        ensure!(
+            self.caller_is_owner(peer_pid),
+            "only the machine owner may start a Lead; run styr lead from your own terminal"
+        );
+        ensure!(
+            matches!(
+                agent,
+                AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity
+            ),
+            "Lead supports claude, codex or agy"
+        );
+        self.start_cli_request(
+            agent,
+            cwd,
+            None,
+            None,
+            workspace,
+            false,
+            None,
+            None,
+            SizeRequest::default(),
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some(force),
+        )
+        .await
+    }
+
+    pub(super) fn require_lead_owner(&self, id: &SessionId, peer_pid: Option<u32>) -> Result<()> {
+        if self
+            .lock()
+            .store
+            .session(id)?
+            .is_some_and(|s| s.role == Some(SessionRole::Lead))
+        {
+            ensure!(
+                self.caller_is_owner(peer_pid),
+                "only the machine owner may replace a Lead"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn use_lead_test_terminal(&self, opener: crate::launcher::TerminalOpener) {
+        assert!(self.lead_test_terminal.set(opener).is_ok());
+    }
+
+    pub(super) fn lead_start_folder(&self, cwd: &Path) -> Result<PathBuf> {
+        #[cfg(feature = "testkit")]
+        if self.lead_test_terminal.get().is_some() {
+            return Ok(cwd.canonicalize()?);
+        }
+        crate::launcher::inside_home(cwd)
+    }
+
+    pub(crate) fn lead_prompt(&self, continuation: Option<&str>) -> Result<String> {
+        let notes = self
+            .data_dir()
+            .context("no Styrman data folder")?
+            .join("lead/notes.md");
+        let playbook = format!(
+            "{}\n\nFor this Styrman instance, your notes file is `{}`.",
+            PLAYBOOK.trim_end(),
+            notes.display()
+        );
+        Ok(match continuation {
+            Some(text) => super::notes::with_background(&playbook, Some(text)),
+            None => playbook,
+        })
+    }
+
+    pub(super) fn authorize_repo_digest(&self, peer_pid: Option<u32>) -> Result<()> {
+        let allowed = match self.local_origin(peer_pid)? {
+            Origin::Human => true,
+            Origin::Agent(Some(binding)) => {
+                let sessions = self.terminals.sessions_of(&binding.launch);
+                let lead_pid = {
+                    let g = self.lock();
+                    let mut live = sessions.iter().filter(|id| {
+                        g.trackers
+                            .get(*id)
+                            .is_some_and(|t| t.status() != SessionStatus::Done)
+                    });
+                    match (live.next(), live.next()) {
+                        (Some(id), None) => g
+                            .store
+                            .session(id)?
+                            .filter(|s| {
+                                s.shared
+                                    && s.role == Some(SessionRole::Lead)
+                                    && s.launch_id.as_deref() == Some(binding.launch.as_str())
+                            })
+                            .and_then(|s| s.agent_pid),
+                        _ => None,
+                    }
+                };
+                if let Some(pid) = lead_pid {
+                    self.callers
+                        .is_session_process(peer_pid, &binding, pid, &self.agent_pids()?)
+                } else {
+                    false
+                }
+            }
+            Origin::Agent(None) => false,
+        };
+        ensure!(
+            allowed,
+            "only the machine owner and a live owner-started Lead may read the repo digest"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn mark_lead(&self, id: &SessionId) -> Result<()> {
+        self.lock().store.mark_lead(id)
+    }
+
+    pub(crate) fn live_lead(&self) -> Result<Option<SessionId>> {
+        let g = self.lock();
+        Ok(g.store.lead_sessions()?.into_iter().find(|id| {
+            g.shared_sessions.contains_key(id)
+                && g.trackers
+                    .get(id)
+                    .is_some_and(|tracker| tracker.status() != SessionStatus::Done)
+        }))
+    }
+
+    pub(super) fn repo_digest(&self, since_ms: i64) -> Result<Response> {
+        let (summaries, _) = self.summary_list(false, false, false)?;
+        let mut sessions = Vec::new();
+        {
+            let g = self.lock();
+            let records = g.store.sessions()?;
+            let folders: HashMap<_, _> = records
+                .into_iter()
+                .filter(|r| r.shared)
+                .map(|r| (r.id, r.current_cwd.or(r.cwd)))
+                .collect();
+            for s in summaries {
+                let Some(cwd) = folders.get(&s.id) else {
+                    continue;
+                };
+                if s.status == SessionStatus::Done
+                    && g.store
+                        .session_ended_at(&s.id)?
+                        .is_none_or(|at| at < since_ms)
+                {
+                    continue;
+                }
+                let pending = Self::open_request_refs(&g, &s.id)?;
+                let newest_title = if let Some(newest) = pending.last() {
+                    g.store
+                        .events_between(&s.id, newest.seq, newest.seq)?
+                        .into_iter()
+                        .find_map(|event| match event.kind {
+                            EventKind::PermissionRequested { tool, .. } => first_line(&tool.title),
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                let last_reply = g
+                    .store
+                    .last_repo_reply(&s.id)?
+                    .as_deref()
+                    .and_then(first_line);
+                let checks = match s.checks {
+                    Some(brief) if brief.state == ChecksState::Running => {
+                        g.store.latest_finished_checks_of_session(&s.id)?
+                    }
+                    completed => completed,
+                };
+                sessions.push(RepoSession {
+                    id: s.id,
+                    agent: s.agent,
+                    name: s.name.or(s.title),
+                    role: s.role,
+                    status: s.status,
+                    updated_ms: s.updated_ms,
+                    cwd: cwd.clone(),
+                    worktree: None,
+                    branch: None,
+                    helper_of: s.helper_of,
+                    approvals: RepoApprovals {
+                        count: pending.len(),
+                        newest_title,
+                    },
+                    last_reply,
+                    checks,
+                });
+            }
+        }
+
+        let mut groups = HashMap::<_, RepoDigest>::new();
+        let mut folders = HashMap::new();
+        let mut common_roots = HashMap::new();
+        for mut session in sessions {
+            let mut root = None;
+            let mut git = false;
+            if let Some(cwd) = &session.cwd {
+                let (folder, checkout) = folders.entry(cwd.clone()).or_insert_with(|| {
+                    let folder = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+                    let checkout = checkout(&folder, &mut common_roots);
+                    (folder, checkout)
+                });
+                root = Some(folder.clone());
+                if let Some(checkout) = checkout {
+                    git = true;
+                    root = Some(checkout.root.clone());
+                    session.worktree = Some(checkout.worktree.clone());
+                    session.branch = checkout.branch.clone();
+                } else if !folder.is_dir()
+                    && let Some(saved) = self.session_branch_record(&session.id)?
+                {
+                    git = true;
+                    let repo = PathBuf::from(saved.info.repo);
+                    root = Some(repo.canonicalize().unwrap_or(repo));
+                    session.worktree = Some(saved.tree);
+                    session.branch = Some(saved.info.branch);
+                }
+            }
+            let group = groups
+                .entry((root.clone(), git))
+                .or_insert_with(|| RepoDigest {
+                    root,
+                    git,
+                    needs_you: false,
+                    updated_ms: session.updated_ms,
+                    sessions: Vec::new(),
+                });
+            group.needs_you |= session.status == SessionStatus::NeedsApproval;
+            group.updated_ms = group.updated_ms.max(session.updated_ms);
+            group.sessions.push(session);
+        }
+        let mut repos: Vec<_> = groups.into_values().collect();
+        for repo in &mut repos {
+            repo.sessions
+                .sort_by_key(|s| (Reverse(s.updated_ms), s.id.clone()));
+        }
+        repos.sort_by(|a, b| {
+            (Reverse(a.needs_you), Reverse(a.updated_ms), &a.root, a.git).cmp(&(
+                Reverse(b.needs_you),
+                Reverse(b.updated_ms),
+                &b.root,
+                b.git,
+            ))
+        });
+        let truncated = cap_digest(&mut repos)?;
+        Ok(Response::Repos { repos, truncated })
+    }
+}
+
+struct Checkout {
+    root: PathBuf,
+    worktree: PathBuf,
+    branch: Option<String>,
+}
+
+fn checkout(cwd: &Path, common_roots: &mut HashMap<PathBuf, PathBuf>) -> Option<Checkout> {
+    let git = |args: &[&str]| crate::changes::git_for(cwd, args, GIT_TIMEOUT).ok();
+    let paths = git(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        "--show-toplevel",
+    ])?;
+    let (common, worktree) = paths.trim_end_matches('\n').split_once('\n')?;
+    let common = PathBuf::from(common);
+    let common = common.canonicalize().unwrap_or(common);
+    let worktree = PathBuf::from(worktree);
+    let worktree = worktree.canonicalize().unwrap_or(worktree);
+    let root = if let Some(root) = common_roots.get(&common) {
+        root.clone()
+    } else {
+        // Git lists its main checkout first, including when queried from an
+        // external linked worktree or from a worktree stored under .git.
+        let listing = git(&["worktree", "list", "--porcelain", "-z"])?;
+        let main = listing.split('\0').next()?.strip_prefix("worktree ")?;
+        let main = PathBuf::from(main);
+        let root = main.canonicalize().unwrap_or(main);
+        common_roots.insert(common, root.clone());
+        root
+    };
+    let branch = git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map(|branch| branch.trim_end_matches('\n').to_owned());
+    Some(Checkout {
+        root,
+        worktree,
+        branch,
+    })
+}
+
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(MAX_EXCERPT_CHARS).collect())
+}
+
+// Budget for the response envelope, then count each group's metadata and each
+// row as JSON, including separators. Keep the highest-priority prefix.
+fn cap_digest(repos: &mut Vec<RepoDigest>) -> Result<bool> {
+    let mut remaining = MAX_DIGEST_BYTES - 128;
+    let mut truncated = false;
+    let mut kept = 0;
+    for repo in repos.iter_mut() {
+        let mut sessions = std::mem::take(&mut repo.sessions);
+        let overhead = serde_json::to_vec(repo)?.len() + 1;
+        if overhead > remaining {
+            truncated = true;
+            break;
+        }
+        remaining -= overhead;
+        let mut rows = 0;
+        for session in &sessions {
+            let bytes = serde_json::to_vec(session)?.len() + 1;
+            if bytes > remaining {
+                truncated = true;
+                break;
+            }
+            remaining -= bytes;
+            rows += 1;
+        }
+        if rows > 0 {
+            sessions.truncate(rows);
+            repo.sessions = sessions;
+            kept += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    repos.truncate(kept);
+    Ok(truncated)
+}

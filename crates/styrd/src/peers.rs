@@ -302,6 +302,7 @@ impl Daemon {
                     pack_notice: None,
                     detached: false,
                     read_only: false,
+                    role: None,
                 };
                 let daemon = self.clone();
                 let sender = from.clone();
@@ -394,7 +395,7 @@ impl Daemon {
         let pending = wait
             .and(from.as_ref())
             .map(|f| PendingAsk::new(self, &f.id, &target.id));
-        let follow_up = {
+        let (message, follow_up) = {
             // Sending a replacement and retiring the older follow-up must be
             // ordered together against delivery of that older reply.
             let mut late = self
@@ -402,9 +403,12 @@ impl Daemon {
                 .late_replies
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            self.deliver_peer_prompt(from.as_ref(), &target, &key, &message, device)?;
-            from.as_ref()
-                .and_then(|f| self.replace_follow_up_locked(&mut late, f, &target, wait.is_some()))
+            let (_, sent) =
+                self.deliver_peer_prompt(from.as_ref(), &target, &key, &message, device)?;
+            let follow_up = from
+                .as_ref()
+                .and_then(|f| self.replace_follow_up_locked(&mut late, f, &target, wait.is_some()));
+            (sent, follow_up)
         };
         if let Some(f) = &from {
             self.note(f, format!("Asked {}: {}", who(&target), text));
@@ -450,6 +454,7 @@ impl Daemon {
         let device = DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", from.id));
         anyhow::ensure!(!text.trim().is_empty(), "empty prompt");
         self.deliver_peer_prompt(Some(&from), &target, from.id.as_str(), text, device)
+            .map(|(delivery, _)| delivery)
     }
 
     fn deliver_peer_prompt(
@@ -459,16 +464,30 @@ impl Daemon {
         key: &str,
         text: &str,
         device: DeviceId,
-    ) -> Result<crate::prompts::Delivery> {
+    ) -> Result<(crate::prompts::Delivery, String)> {
         let admission = self.admit_peer_message(from, Some(target), "")?;
         self.count_send(key, false)?;
+        let message = if let Some(sender) = from
+            && target.role == Some(styr_core::ipc::SessionRole::Lead)
+        {
+            let prefix = format!("From peer {} ({}):", sender.id, agent_label(sender.agent));
+            if prefix.chars().count() + 2 + text.chars().count() > crate::prompts::MAX_PROMPT_CHARS
+            {
+                let path = self.save_upload(&target.id, "peer-message.md", text.as_bytes())?;
+                format!("{prefix}\n\nRead the peer's message in {}.", path.display())
+            } else {
+                format!("{prefix}\n\n{}", text.trim())
+            }
+        } else {
+            text.to_owned()
+        };
         let result = self
-            .send_prompt(&target.id, text, device, None)
+            .send_prompt(&target.id, &message, device, None)
             .with_context(|| format!("couldn't reach {}", who(target)))?;
         if let Some(admission) = admission {
             admission.commit();
         }
-        Ok(result)
+        Ok((result, message))
     }
 
     fn admit_peer_message(
@@ -770,9 +789,19 @@ impl Daemon {
         area: Option<String>,
         background: Option<String>,
         pack_notice: Option<String>,
+        lead_force: Option<bool>,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _lead_start = if let Some(force) = lead_force {
+                let guard = d.lead_start.lock().unwrap_or_else(|p| p.into_inner());
+                if !force && let Some(session) = d.live_lead()? {
+                    return Ok(styr_core::ipc::Response::LeadAlreadyLive { session });
+                }
+                Some(guard)
+            } else {
+                None
+            };
             let parent = launch
                 .as_deref()
                 .and_then(|l| d.session_of_launch(l))
@@ -800,11 +829,12 @@ impl Daemon {
                 goal: false,
                 compare: None,
                 area,
-                include_handoffs: true,
+                include_handoffs: lead_force.is_none(),
                 background,
                 pack_notice,
                 detached: false,
                 read_only: false,
+                role: lead_force.map(|_| styr_core::ipc::SessionRole::Lead),
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
                 Ok(session) => d.session_start_response(session),

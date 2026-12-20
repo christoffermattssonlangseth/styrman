@@ -47,6 +47,8 @@ pub(crate) struct SessionLaunch {
     pub detached: bool,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<styr_core::ipc::SessionRole>,
 }
 
 impl SessionLaunch {
@@ -57,6 +59,11 @@ impl SessionLaunch {
     }
 
     fn task_prompt(&self) -> Option<&str> {
+        // The Lead playbook is standing context. Its wording should not size
+        // the start or trigger budget-based substitution of the chosen agent.
+        if self.role == Some(styr_core::ipc::SessionRole::Lead) {
+            return None;
+        }
         self.size_prompt.as_deref().or(self.prompt.as_deref())
     }
 }
@@ -427,7 +434,11 @@ impl Daemon {
         wait_ok: bool,
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
-        let cwd = crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        let cwd = if launch.role == Some(styr_core::ipc::SessionRole::Lead) {
+            self.lead_start_folder(Path::new(&launch.cwd))?
+        } else {
+            crate::launcher::inside_home(Path::new(&launch.cwd))?
+        };
         if launch.ladder_minutes.is_some() && launch.ladder_commit.is_none() {
             let spec = super::ladder::Standalone::resolve(
                 &cwd,
@@ -501,18 +512,35 @@ impl Daemon {
             launch,
             approved,
             |agent, launch, prompt, size, include_handoffs| {
-                ensure!(
-                    crate::launcher::launchable_agents().contains(&agent),
-                    "{agent} isn't set up on the machine (run `styr setup`)"
-                );
-                let open = if launch.detached {
-                    crate::launcher::open_detached
+                let is_lead = launch.role == Some(styr_core::ipc::SessionRole::Lead);
+                let test_opener: Option<crate::launcher::TerminalOpener> = None;
+                #[cfg(feature = "testkit")]
+                let test_opener = test_opener.or_else(|| {
+                    is_lead
+                        .then(|| self.lead_test_terminal.get().copied())
+                        .flatten()
+                });
+                let open = if let Some(open) = test_opener {
+                    open
                 } else {
-                    crate::launcher::open_terminal
+                    ensure!(
+                        crate::launcher::launchable_agents().contains(&agent),
+                        "{agent} isn't set up on the machine (run `styr setup`)"
+                    );
+                    if launch.detached {
+                        crate::launcher::open_detached
+                    } else {
+                        crate::launcher::open_terminal
+                    }
                 };
-                self.launch_at_with_id(
+                let cwd = if is_lead {
+                    self.lead_start_folder(Path::new(&launch.cwd))?
+                } else {
+                    crate::launcher::inside_home(Path::new(&launch.cwd))?
+                };
+                self.launch_at_with_role(
                     agent,
-                    crate::launcher::inside_home(Path::new(&launch.cwd))?,
+                    cwd,
                     prompt,
                     launch.device.clone(),
                     launch.workspace.as_deref(),
@@ -522,6 +550,7 @@ impl Daemon {
                     None,
                     launch.area.as_deref(),
                     include_handoffs,
+                    launch.role,
                     |title, cwd, command, id, workspace| {
                         let command = if launch.read_only {
                             crate::launcher::read_only_command(agent, command)?
@@ -638,7 +667,8 @@ impl Daemon {
                 size,
                 include_handoffs,
             )?
-        } else if include_handoffs || launch.detached || launch.area.is_some() {
+        } else if include_handoffs || launch.detached || launch.area.is_some() || launch.role.is_some()
+        {
             let prompt = if include_handoffs {
                 match launch.background.as_deref() {
                     Some(context) => Some(super::notes::with_background(
@@ -1195,6 +1225,7 @@ mod tests {
                 pack_notice: None,
                 detached: false,
                 read_only: false,
+                role: None,
             }),
             false,
             wait_ok,

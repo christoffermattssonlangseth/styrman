@@ -17,6 +17,8 @@ use styr_core::size::SizeChoice;
 
 /// The phone's first message waits at most this long for the agent to start.
 pub(crate) const START_GRACE: Duration = Duration::from_secs(90);
+pub(crate) type TerminalOpener = fn(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>;
+
 const MAX_ENTRIES: usize = 400;
 const MAX_RECENT: usize = 12;
 const MAX_FILES: usize = 200;
@@ -359,6 +361,37 @@ impl Daemon {
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
+        self.launch_at_with_role(
+            agent, cwd, prompt, device, workspace, started_by, launch, size, form, area,
+            include_handoffs, None, open,
+        )
+    }
+
+    pub(crate) fn launch_at_with_role<F>(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: PathBuf,
+        prompt: Option<String>,
+        device: DeviceId,
+        workspace: Option<&str>,
+        started_by: Option<&str>,
+        launch: String,
+        size: Option<SizeChoice>,
+        form: Option<styr_core::forms::FormSubmission>,
+        area: Option<&str>,
+        include_handoffs: bool,
+        role: Option<styr_core::ipc::SessionRole>,
+        open: F,
+    ) -> Result<SessionId>
+    where
+        F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
+    {
+        let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
+        let prompt = if is_lead {
+            Some(self.lead_prompt(prompt.as_deref())?)
+        } else {
+            prompt
+        };
         if let Some(area) = area {
             crate::daemon::context_packs::scope(&cwd, Some(area))?;
         }
@@ -386,6 +419,10 @@ impl Daemon {
             let _ = self.forget_session(&session);
             return Err(e);
         }
+        if is_lead && let Err(error) = self.mark_lead(&session) {
+            let _ = self.forget_session(&session);
+            return Err(error.context("saving Lead before launch"));
+        }
         if let Some(run) = &form {
             let saved = self.save_form_submission(&session, run);
             if let Err(error) = saved {
@@ -396,6 +433,9 @@ impl Daemon {
         if let Err(error) = self.set_sharing(&native, true) {
             if form.is_some() {
                 self.remove_form_submission(&session)?;
+            }
+            if is_lead {
+                let _ = self.forget_session(&session);
             }
             return Err(error);
         }
@@ -429,7 +469,11 @@ impl Daemon {
         } else {
             prompt
         };
-        let prompt = checks_prompt(&cwd, prompt);
+        let prompt = if is_lead {
+            prompt
+        } else {
+            checks_prompt(&cwd, prompt)
+        };
         if let Some(text) = prompt
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
@@ -458,7 +502,11 @@ impl Daemon {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "~".into());
-        let title = format!("{} · {folder}", agent_label(agent));
+        let title = if is_lead {
+            "Lead".into()
+        } else {
+            format!("{} · {folder}", agent_label(agent))
+        };
         // Only fixed text, a hex id and checked model names go into the command;
         // the folder is passed separately (or quoted).
         let command = agent_command(agent, name, &launch, size.as_ref());

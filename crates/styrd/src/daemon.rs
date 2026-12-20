@@ -132,6 +132,8 @@ pub(crate) mod long_sessions;
 pub(crate) mod night;
 #[path = "results.rs"]
 pub(crate) mod results;
+#[path = "repos.rs"]
+mod repos;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
 #[path = "session_updates.rs"]
@@ -209,6 +211,9 @@ pub struct Daemon {
     long_sessions: long_sessions::LongSessions,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
+    pub(crate) lead_start: Mutex<()>,
+    #[cfg(feature = "testkit")]
+    lead_test_terminal: std::sync::OnceLock<crate::launcher::TerminalOpener>,
     tasks: task::Tasks,
     deck_folders: deck::DeckFolders,
     deck_shares: std::sync::OnceLock<deck_share::ShareStore>,
@@ -523,6 +528,9 @@ impl Daemon {
             long_sessions: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
+            lead_start: Mutex::new(()),
+            #[cfg(feature = "testkit")]
+            lead_test_terminal: Default::default(),
             tasks: Default::default(),
             deck_folders: Default::default(),
             deck_shares: Default::default(),
@@ -1921,6 +1929,7 @@ impl Daemon {
             helper_of: None,
             asked_by: None,
             name: None,
+            role: rec.role,
             effort: None,
             outdated: false,
             behind: false,
@@ -5041,16 +5050,20 @@ impl Daemon {
             } => self
                 .set_auto_fresh(&session, enabled, state_folder)
                 .map(|_| Response::Ok),
-            Request::FreshSession { session } => self
-                .fresh_session(&session)
-                .await
-                .map(|replacement| Response::FreshStarted { replacement }),
+            Request::FreshSession { session } => {
+                self.require_lead_owner(&session, peer_pid)?;
+                self.fresh_session(&session)
+                    .await
+                    .map(|replacement| Response::FreshStarted { replacement })
+            }
             Request::ConfirmFresh {
                 session,
                 replacement,
-            } => self
-                .confirm_fresh(&session, &replacement)
-                .map(|_| Response::Ok),
+            } => {
+                self.require_lead_owner(&session, peer_pid)?;
+                self.confirm_fresh(&session, &replacement)
+                    .map(|_| Response::Ok)
+            }
             Request::LongSessionConfig { set } => self
                 .long_session_config(set)
                 .map(|text| Response::LongSessionConfig { text }),
@@ -5225,6 +5238,21 @@ impl Daemon {
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result)
                     .map(|checkouts| Response::CheckoutSessions { checkouts })
+            }
+            Request::ListRepos { since_ms } => {
+                self.authorize_repo_digest(peer_pid)?;
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || daemon.repo_digest(since_ms)).await?
+            }
+            Request::StartLead {
+                agent,
+                cwd,
+                prompt: _,
+                cmux_workspace,
+                force,
+            } => {
+                self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force)
+                    .await
             }
             Request::Ingest {
                 session,
@@ -5418,6 +5446,7 @@ impl Daemon {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
             }
@@ -5467,6 +5496,7 @@ impl Daemon {
                     area,
                     background,
                     pack_notice,
+                    None,
                 )
                 .await
             }

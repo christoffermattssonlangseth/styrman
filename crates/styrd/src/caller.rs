@@ -101,6 +101,44 @@ impl Peers {
             == Some(&binding.id)
     }
 
+    /// A helper can inherit its parent's wrapper. For privileged session reads,
+    /// the first agent in the caller's ancestry must be the one in that session.
+    pub(super) fn is_session_process(
+        &self,
+        pid: Option<u32>,
+        binding: &Binding,
+        agent_pid: u32,
+        known_agent_pids: &[u32],
+    ) -> bool {
+        let Some(mut pid) = pid else {
+            return false;
+        };
+        let mut matched = false;
+        for _ in 0..MAX_ANCESTRY_DEPTH {
+            let Some(process) = self.lookup(pid) else {
+                return false;
+            };
+            if process.id == binding.id {
+                return matched;
+            }
+            if !matched {
+                if pid == agent_pid {
+                    matched = true;
+                } else if agent_name(&process.name)
+                    || process.agent_command
+                    || known_agent_pids.contains(&pid)
+                {
+                    return false;
+                }
+            }
+            if process.parent <= 1 || process.parent == pid {
+                return false;
+            }
+            pid = process.parent;
+        }
+        false
+    }
+
     pub(super) fn origin(&self, pid: Option<u32>, known_agent_pids: &[u32]) -> Origin {
         self.origin_from(pid, known_agent_pids, &[])
     }
@@ -517,7 +555,7 @@ impl Daemon {
         Ok(pids)
     }
 
-    fn local_origin(&self, pid: Option<u32>) -> Result<Origin> {
+    pub(super) fn local_origin(&self, pid: Option<u32>) -> Result<Origin> {
         #[cfg(any(test, feature = "testkit"))]
         if self
             .callers

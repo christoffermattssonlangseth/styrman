@@ -147,6 +147,24 @@ impl Store {
             .map(|r| r.brief))
     }
 
+    pub(crate) fn latest_finished_checks_of_session(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<ChecksBrief>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, session_id, root, state, summary, passed, failed, started_ms,
+                    duration_ms, inferred, '[]', '', 0
+                 FROM checks_runs WHERE session_id = ?1 AND state != 'running'
+                 ORDER BY started_ms DESC, rowid DESC LIMIT 1",
+                [session.as_str()],
+                run_row,
+            )
+            .optional()?
+            .map(|run| run.brief))
+    }
+
     /// One indexed lookup per session in a single statement. Do not load the
     /// potentially large output/commands just to render a badge.
     pub(crate) fn latest_checks_of_sessions(

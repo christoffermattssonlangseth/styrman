@@ -123,6 +123,7 @@ pub(super) fn pack_launch(
         pack_notice: None,
         detached: true,
         read_only: false,
+        role: None,
     }
 }
 

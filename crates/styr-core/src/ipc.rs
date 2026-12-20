@@ -200,6 +200,17 @@ pub enum Request {
         #[serde(default)]
         include_unshared: bool,
     },
+    ListRepos {
+        since_ms: TimestampMs,
+    },
+    StartLead {
+        agent: AgentKind,
+        cwd: PathBuf,
+        /// Legacy field. The daemon constructs the Lead playbook.
+        prompt: String,
+        cmux_workspace: Option<String>,
+        force: bool,
+    },
     /// Append already-normalized events (protocol adapters, tests, the fake agent).
     Ingest {
         session: SessionUpdate,
@@ -900,6 +911,14 @@ pub enum Response {
     CheckoutSessions {
         checkouts: Vec<CheckoutGroup>,
     },
+    Repos {
+        repos: Vec<RepoDigest>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+    },
+    LeadAlreadyLive {
+        session: SessionId,
+    },
     Ingested {
         session: SessionId,
         seqs: Vec<u64>,
@@ -1310,6 +1329,8 @@ pub struct SessionSummary {
     /// The name the user gave it (`Command::Rename`), shown in place of its title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SessionRole>,
     /// The reasoning effort chosen from the phone, if any (else the agent's default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -1351,6 +1372,45 @@ pub struct SessionSummary {
     pub auto_fresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_state_folder: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRole {
+    Lead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoDigest {
+    pub root: Option<PathBuf>,
+    pub git: bool,
+    pub needs_you: bool,
+    pub updated_ms: TimestampMs,
+    pub sessions: Vec<RepoSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSession {
+    pub id: SessionId,
+    pub agent: AgentKind,
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SessionRole>,
+    pub status: SessionStatus,
+    pub updated_ms: TimestampMs,
+    pub cwd: Option<PathBuf>,
+    pub worktree: Option<PathBuf>,
+    pub branch: Option<String>,
+    pub helper_of: Option<SessionId>,
+    pub approvals: RepoApprovals,
+    pub last_reply: Option<String>,
+    pub checks: Option<crate::checks::ChecksBrief>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoApprovals {
+    pub count: usize,
+    pub newest_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
