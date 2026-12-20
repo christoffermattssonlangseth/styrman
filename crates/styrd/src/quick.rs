@@ -7,6 +7,7 @@
 //! need the device's bearer token, like the WebSocket.
 
 use crate::daemon::Daemon;
+use crate::permissions::{COMMIT_RECEIPT_TIMEOUT, CommitReceipt};
 use serde::{Deserialize, Serialize};
 use styr_core::event::{EventKind, PermissionOption, ToolKind};
 use styr_core::ids::{DeviceId, RequestId, SessionId};
@@ -292,23 +293,41 @@ impl Daemon {
         {
             return r.map_err(|e| format!("{e:#}"));
         }
-        let receipt = self.broker
+        let mut receipt = self.broker
             .resolve_with_receipt(session, request, option, device, audit)
             .map_err(|e| match e {
                 crate::permissions::ResolveError::NotPending =>
                     "that request is no longer waiting for an answer from Styrman. Check the agent's terminal.".into(),
                 other => other.to_string(),
             })?;
-        use crate::permissions::CommitReceipt;
-        match receipt.await {
-            Ok(CommitReceipt::Committed) => {}
-            Ok(CommitReceipt::WriteFailed) => {
+        match tokio::time::timeout(COMMIT_RECEIPT_TIMEOUT, &mut receipt).await {
+            Ok(Ok(CommitReceipt::Committed)) => {}
+            Ok(Ok(CommitReceipt::WriteFailed)) => {
                 return Err(
                     "Styrman couldn't save that answer. Check the agent's terminal.".into(),
                 );
             }
-            Ok(CommitReceipt::Closed) | Err(_) => {
+            Ok(Ok(CommitReceipt::Closed) | Err(_)) => {
                 return Err("that request was already answered or closed".into());
+            }
+            Err(_) => {
+                // The broker already accepted the answer. Count it if the hook
+                // commits later, without holding the caller's response open.
+                let daemon = std::sync::Arc::downgrade(self);
+                let session = session.clone();
+                let request = request.clone();
+                let option = option.to_owned();
+                tokio::spawn(async move {
+                    if matches!(receipt.await, Ok(CommitReceipt::Committed))
+                        && let Some(daemon) = daemon.upgrade()
+                    {
+                        daemon.note_permission_answer(&session, &request, &option);
+                    }
+                });
+                return Ok(PermissionAnswer {
+                    confirmed: false,
+                    suggestion: None,
+                });
             }
         }
         Ok(PermissionAnswer {

@@ -1,7 +1,7 @@
 //! Slack Socket Mode receives events over an outbound, authenticated websocket.
 
 use super::{Config, Daemon, api, api_base, escape, post};
-use crate::permissions::{CommitReceipt, ResolveError};
+use crate::permissions::{COMMIT_RECEIPT_TIMEOUT, CommitReceipt, ResolveError};
 use crate::policy::{Mode, Person};
 use crate::push::Notification;
 use anyhow::{Context, Result, ensure};
@@ -257,8 +257,8 @@ impl Feedback {
                 root,
                 user,
                 decision,
-            } => match receipt.await {
-                Ok(CommitReceipt::Committed) => {
+            } => match timeout(COMMIT_RECEIPT_TIMEOUT, receipt).await {
+                Ok(Ok(CommitReceipt::Committed)) => {
                     let verb = match decision {
                         Decision::Allow => "Allowed",
                         Decision::Deny => "Denied",
@@ -275,7 +275,7 @@ impl Feedback {
                     )
                     .await?;
                 }
-                Ok(CommitReceipt::WriteFailed) => {
+                Ok(Ok(CommitReceipt::WriteFailed)) => {
                     post(
                         client,
                         config,
@@ -285,8 +285,18 @@ impl Feedback {
                     )
                     .await?;
                 }
-                Ok(CommitReceipt::Closed) | Err(_) => {
+                Ok(Ok(CommitReceipt::Closed) | Err(_)) => {
                     post(client, config, "Already answered.", Some(&root), None).await?;
+                }
+                Err(_) => {
+                    post(
+                        client,
+                        config,
+                        "Answer sent. Check the agent's terminal for confirmation.",
+                        Some(&root),
+                        None,
+                    )
+                    .await?;
                 }
             },
         }
