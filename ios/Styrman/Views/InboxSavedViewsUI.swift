@@ -1,51 +1,7 @@
-// The small pieces of saved Inbox views: the menu at the top, the "N new" chip and the
-// editor sheet. The state lives in InboxView.
+// The small pieces of saved Inbox views: the "N new" chip and the editor sheet. The
+// state lives in InboxView and SavedViewList.
 
 import SwiftUI
-
-/// "All" or a saved view, with a menu to switch, save, edit and delete.
-struct InboxViewMenu: View {
-    let views: [SavedInboxView]
-    let selectedId: String?
-    let select: (String?) -> Void
-    let create: () -> Void
-    let edit: (SavedInboxView) -> Void
-    let delete: (SavedInboxView) -> Void
-
-    private var active: SavedInboxView? { views.first { $0.id == selectedId } }
-
-    var body: some View {
-        HStack {
-            Menu {
-                Button { select(nil) } label: {
-                    if active == nil { Label("All", systemImage: "checkmark") } else { Text("All") }
-                }
-                ForEach(views) { view in
-                    Button { select(view.id) } label: {
-                        if view.id == active?.id { Label(view.name, systemImage: "checkmark") } else { Text(view.name) }
-                    }
-                }
-                Divider()
-                Button("Save a view…", systemImage: "plus", action: create)
-                if let active {
-                    Button("Edit “\(active.name)”…", systemImage: "pencil") { edit(active) }
-                    Button("Delete “\(active.name)”", systemImage: "trash", role: .destructive) { delete(active) }
-                }
-            } label: {
-                Label(active?.name ?? "All", systemImage: "line.3.horizontal.decrease.circle")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityIdentifier("inbox-views-menu")
-            .accessibilityLabel("Inbox view: \(active?.name ?? "All")")
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 4)
-    }
-}
 
 /// A quiet "3 new" capsule: cards that arrived while you were looking wait behind it.
 struct InboxNewChip: View {
@@ -72,8 +28,8 @@ struct InboxNewChip: View {
 /// Name and filters for a saved view. Nothing picked in a group means any.
 struct SavedInboxViewEditor: View {
     let initial: SavedInboxView
-    let repoOptions: [String]
-    let machineOptions: [String]
+    let repoOptions: [InboxViewOption]
+    let machineOptions: [InboxViewOption]
     let save: (SavedInboxView) -> Void
     let cancel: () -> Void
 
@@ -82,11 +38,16 @@ struct SavedInboxViewEditor: View {
     @State private var repos: Set<String>
     @State private var machines: Set<String>
 
-    init(initial: SavedInboxView, repoOptions: [String], machineOptions: [String],
+    init(initial: SavedInboxView, repoOptions: [InboxViewOption], machineOptions: [InboxViewOption],
          save: @escaping (SavedInboxView) -> Void, cancel: @escaping () -> Void) {
         self.initial = initial
-        self.repoOptions = Array(Set(repoOptions).union(initial.repos)).sorted()
-        self.machineOptions = Array(Set(machineOptions).union(initial.machines)).sorted()
+        // What the view already names stays listed, even when nothing is waiting there now.
+        let knownRepos = Set(repoOptions.map(\.id))
+        let knownMachines = Set(machineOptions.map(\.id))
+        self.repoOptions = (repoOptions + initial.repos.filter { !knownRepos.contains($0) }
+            .map { InboxViewOption(id: $0, title: $0) }).sorted { $0.title < $1.title }
+        self.machineOptions = (machineOptions + initial.machines.filter { !knownMachines.contains($0) }
+            .map { InboxViewOption(id: $0, title: "Unpaired Mac") }).sorted { $0.title < $1.title }
         self.save = save
         self.cancel = cancel
         _name = State(initialValue: initial.name)
@@ -95,16 +56,24 @@ struct SavedInboxViewEditor: View {
         _machines = State(initialValue: initial.machines)
     }
 
+    private var machineNames: [String: String] {
+        Dictionary(machineOptions.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private var suggested: String {
+        SavedInboxViews.suggestedName(repos: repos, kinds: kinds, machines: machines, machineNames: machineNames)
+    }
+
     private var finalName: String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? SavedInboxViews.suggestedName(repos: repos, kinds: kinds, machines: machines) : trimmed
+        return trimmed.isEmpty ? suggested : trimmed
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Name") {
-                    TextField(SavedInboxViews.suggestedName(repos: repos, kinds: kinds, machines: machines), text: $name)
+                    TextField(suggested, text: $name)
                 }
                 Section("Cards") {
                     ForEach(InboxCardKind.allCases) { kind in
@@ -113,15 +82,15 @@ struct SavedInboxViewEditor: View {
                 }
                 if !repoOptions.isEmpty {
                     Section("Repos") {
-                        ForEach(repoOptions, id: \.self) { repo in
-                            toggleRow(repo, isOn: repos.contains(repo)) { repos.formSymmetricDifference([repo]) }
+                        ForEach(repoOptions) { repo in
+                            toggleRow(repo.title, isOn: repos.contains(repo.id)) { repos.formSymmetricDifference([repo.id]) }
                         }
                     }
                 }
                 if !machineOptions.isEmpty {
                     Section("Machines") {
-                        ForEach(machineOptions, id: \.self) { machine in
-                            toggleRow(machine, isOn: machines.contains(machine)) { machines.formSymmetricDifference([machine]) }
+                        ForEach(machineOptions) { machine in
+                            toggleRow(machine.title, isOn: machines.contains(machine.id)) { machines.formSymmetricDifference([machine.id]) }
                         }
                     }
                 }

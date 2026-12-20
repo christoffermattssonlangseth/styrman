@@ -34,6 +34,43 @@ enum InboxCardKind: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// What a saved view names a repo and a Mac by: the repo (an own-branch worktree counts
+/// for its repo, a pinned project for itself) and the Mac's device ID, never a display
+/// label. Self-contained: the native Mac target compiles this file without Inbox.swift.
+enum InboxViewKeys {
+    /// The session's repo: an own-branch worktree counts for its repo, not its checkout folder.
+    static func repo(_ session: SessionSummary) -> String {
+        last(session.ownBranchRepo) ?? last(session.cwd) ?? ""
+    }
+
+    /// A view's repo choice matches the session's repo or the project it is pinned to.
+    static func keys(_ session: SessionSummary) -> Set<String> {
+        var keys: Set<String> = [repo(session)]
+        if let project = session.project?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty {
+            keys.insert(project)
+        }
+        keys.remove("")
+        return keys
+    }
+
+    private static func last(_ path: String?) -> String? {
+        guard let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let name = raw.split(separator: "/").last.map(String.init) ?? raw
+        return name.isEmpty ? nil : name
+    }
+}
+
+extension DaemonConnection {
+    /// Stable across renames and across two Macs that share a host name.
+    var inboxMachineId: String { credentials?.deviceId ?? host }
+}
+
+/// One choice in the editor: a stored `id` and the text shown for it.
+struct InboxViewOption: Hashable, Identifiable, Sendable {
+    let id: String
+    let title: String
+}
+
 /// A saved filter. An empty set means "any", so a view with nothing chosen shows everything.
 struct SavedInboxView: Codable, Equatable, Identifiable, Sendable {
     var id: String
@@ -53,10 +90,15 @@ struct SavedInboxView: Codable, Equatable, Identifiable, Sendable {
 
     var isEmptyFilter: Bool { repos.isEmpty && kinds.isEmpty && machines.isEmpty }
 
-    /// `machine` is the Mac's name (empty when unknown: it then only matches views that
-    /// don't filter by machine).
+    /// Changes whenever the filter does, so the Inbox can show what an edit now matches.
+    var fingerprint: String {
+        [id, kinds.map(\.rawValue).sorted().joined(separator: ","),
+         repos.sorted().joined(separator: ","), machines.sorted().joined(separator: ",")].joined(separator: "|")
+    }
+
+    /// `machine` is the Mac's device ID.
     func matches(_ session: SessionSummary, kind: InboxCardKind, machine: String) -> Bool {
-        if !repos.isEmpty && !repos.contains(InboxLabel.primary(session)) { return false }
+        if !repos.isEmpty && repos.isDisjoint(with: InboxViewKeys.keys(session)) { return false }
         if !kinds.isEmpty && !kinds.contains(kind) { return false }
         if !machines.isEmpty && !machines.contains(machine) { return false }
         return true
@@ -104,9 +146,10 @@ enum SavedInboxViews {
     }
 
     /// A readable name for a view saved without one, e.g. "styrman: Approvals + Failed checks".
-    static func suggestedName(repos: Set<String>, kinds: Set<InboxCardKind>, machines: Set<String>) -> String {
+    static func suggestedName(repos: Set<String>, kinds: Set<InboxCardKind>, machines: Set<String>,
+                              machineNames: [String: String] = [:]) -> String {
         let kindText = InboxCardKind.allCases.filter(kinds.contains).map(\.title).joined(separator: " + ")
-        let scope = (repos.sorted() + machines.sorted()).joined(separator: ", ")
+        let scope = (repos.sorted() + machines.map { machineNames[$0] ?? $0 }.sorted()).joined(separator: ", ")
         switch (scope.isEmpty, kindText.isEmpty) {
         case (true, true): return "New view"
         case (false, true): return scope
@@ -117,10 +160,14 @@ enum SavedInboxViews {
 }
 
 /// The card after `id` in the order the Inbox shows, to open once you've answered it.
+/// With `live`, cards that have since left are skipped.
 enum InboxNext {
-    static func after(_ id: String, in shown: [String]) -> String? {
-        guard let i = shown.firstIndex(of: id), shown.index(after: i) < shown.endIndex else { return nil }
-        return shown[shown.index(after: i)]
+    static func after(_ id: String, in shown: [String], live: [String]? = nil) -> String? {
+        guard let i = shown.firstIndex(of: id) else { return nil }
+        let rest = shown[shown.index(after: i)...]
+        guard let live else { return rest.first }
+        let now = Set(live)
+        return rest.first { now.contains($0) }
     }
 }
 

@@ -7,12 +7,13 @@ import Testing
         _ id: String,
         cwd: String = "/work/styrman",
         status: String = "waiting",
-        checksState: String? = nil
+        checksState: String? = nil,
+        extra: String = ""
     ) throws -> SessionSummary {
         let checks = checksState.map {
             #","checks":{"run":"r","state":"\#($0)","summary":"x","started_ms":1}"#
         } ?? ""
-        let json = #"{"id":"\#(id)","agent":"claude","native_id":"n-\#(id)","cwd":"\#(cwd)","title":"\#(id)","shared":true,"status":"\#(status)","created_ms":500,"updated_ms":1000,"last_seq":1\#(checks)}"#
+        let json = #"{"id":"\#(id)","agent":"claude","native_id":"n-\#(id)","cwd":"\#(cwd)","title":"\#(id)","shared":true,"status":"\#(status)","created_ms":500,"updated_ms":1000,"last_seq":1\#(checks)\#(extra)}"#
         return try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
     }
 
@@ -81,6 +82,35 @@ import Testing
                 == ["styrman-done"])
     }
 
+    @Test func reposAreMatchedByTheSessionsRepoOrPinnedProjectNotByDisplayLabel() throws {
+        // An own-branch worktree counts for its repo, not its checkout folder.
+        let worktree = try session("w", cwd: "/tmp/checkouts/abc123", extra: #","own_branch_repo":"/work/styrman""#)
+        #expect(InboxViewKeys.repo(worktree) == "styrman")
+        #expect(SavedInboxView(name: "x", repos: ["styrman"]).matches(worktree, kind: .finished, machine: "m"))
+        #expect(!SavedInboxView(name: "x", repos: ["abc123"]).matches(worktree, kind: .finished, machine: "m"))
+
+        let pinned = try session("p", cwd: "/work/other", extra: #","project":"Atlas""#)
+        #expect(SavedInboxView(name: "x", repos: ["Atlas"]).matches(pinned, kind: .finished, machine: "m"))
+        #expect(SavedInboxView(name: "x", repos: ["other"]).matches(pinned, kind: .finished, machine: "m"))
+    }
+
+    @Test func twoMacsWithTheSameNameStayApartByDeviceId() throws {
+        let s = try session("a")
+        let first = SavedInboxView(name: "x", machines: ["device-1"])
+        #expect(first.matches(s, kind: .finished, machine: "device-1"))
+        #expect(!first.matches(s, kind: .finished, machine: "device-2"))
+    }
+
+    @Test func editingAViewChangesItsFingerprintAndKeepsItsId() {
+        let a = SavedInboxView(id: "a", name: "A", kinds: [.approval])
+        var b = a
+        b.kinds.insert(.question)
+        #expect(a.fingerprint != b.fingerprint)
+        var renamed = a
+        renamed.name = "Other"
+        #expect(a.fingerprint == renamed.fingerprint)
+    }
+
     // MARK: Save and load
 
     @Test func nothingIsSavedByDefault() {
@@ -135,6 +165,15 @@ import Testing
         #expect(InboxNext.after("gone", in: shown) == nil)
     }
 
+    @Test func nextSkipsCardsThatHaveLeftTheLiveList() {
+        let shown = ["a", "b", "c", "d"]
+        // "b" was resolved in the terminal while "a" was being answered.
+        #expect(InboxNext.after("a", in: shown, live: ["c", "d"]) == "c")
+        #expect(InboxNext.after("a", in: shown, live: ["d"]) == "d")
+        #expect(InboxNext.after("a", in: shown, live: []) == nil)
+        #expect(InboxNext.after("d", in: shown, live: ["a"]) == nil)
+    }
+
     // MARK: Stable order
 
     @Test func beforeTheFirstMergeEverythingShows() {
@@ -186,6 +225,15 @@ import Testing
         #expect(layout.newCount == 0)
         order.reconcile(current: ["z", "b"], scope: "view-1")
         #expect(order.shown == ["z", "b"])
+    }
+
+    @Test func editingAViewShowsWhatItNowMatchesAtOnce() {
+        var order = InboxStableOrder()
+        order.merge(current: ["a"], scope: "v|approval|Mine")
+        // The view now includes questions: its scope changed, so "q" is not held back.
+        let layout = order.layout(current: ["q", "a"], scope: "v|approval,question|Mine")
+        #expect(layout.ids == ["q", "a"])
+        #expect(layout.newCount == 0)
     }
 
     @Test func anEmptyScreenShowsNewCardsAtOnce() {
