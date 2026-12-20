@@ -114,13 +114,16 @@ struct SessionListView: View {
         guard !selectedProjectKey.isEmpty else { return nil }
         return machines.all.lazy.flatMap { MachineProject.on($0) }.first { $0.id == selectedProjectKey }
     }
-    private var projectFilter: ProjectFilter { ProjectFilter(projectID: selectedProject?.project.id) }
     /// The repo picked on the Lead row (nil: all).
     @State private var leadRepo: String?
+    /// The picked repo, only while the Lead row (the way to clear it) is shown.
+    private var activeLeadRepo: String? { machines.leadIndex.row == nil ? nil : leadRepo }
+    /// A picked repo replaces the project filter (picking a project clears the repo).
+    private var projectFilter: ProjectFilter {
+        ProjectFilter(projectID: activeLeadRepo == nil ? selectedProject?.project.id : nil)
+    }
     private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
-        // Only while the Lead row (the way to clear it) is shown.
-        guard leadRepo != nil, machines.sessions.contains(where: { $0.role == "lead" && $0.status != .done }) else { return sessions }
-        return LeadRow.filter(sessions, repo: leadRepo)
+        machines.leadIndex.filter(sessions, repo: activeLeadRepo)
     }
     private var all: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.sessions)) }
     private var orderedSessions: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: order.ordered(machines.sessions))) }
@@ -516,7 +519,7 @@ struct SessionListView: View {
                 .plainRow(top: 2, bottom: 4)
             projectChips
             // Pinned lead session with a line per repo; nothing at all without one.
-            if let leadRow = LeadRow.build(from: machines.sessions) {
+            if let leadRow = machines.leadIndex.row {
                 LeadRowView(row: leadRow, selectedRepo: leadRepo, open: { show(leadRow.session.id) }) { repo in
                     withAnimation { leadRepo = repo }
                 }
@@ -595,6 +598,12 @@ struct SessionListView: View {
         .onAppear {
             folded = machines.isDemo ? [] : SessionSection.migrateFolded(folded)
         }
+        // The picked repo goes when the Lead ends or the repo has no line any more, and
+        // when a project is picked.
+        .onChange(of: machines.leadIndex) { _, index in
+            if let repo = leadRepo, index.row?.repos.contains(where: { $0.repo == repo }) != true { leadRepo = nil }
+        }
+        .onChange(of: selectedProjectKey) { _, _ in leadRepo = nil }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(HomeBackground())
@@ -858,7 +867,7 @@ struct SessionListView: View {
     private var projectChips: some View {
         let groups = machines.all.map { MachineProject.on($0) }.filter { !$0.isEmpty }
         if !groups.isEmpty {
-            let selected = selectedProject
+            let selected = activeLeadRepo == nil ? selectedProject : nil
             ScrollView(.horizontal) {
                 HStack(alignment: .bottom, spacing: 12) {
                     projectChip("All", selected: selected == nil) { selectedProjectKey = "" }
@@ -894,7 +903,7 @@ struct SessionListView: View {
                     .font(.footnote)
                     .plainRow()
             }
-            if selected != nil, all.isEmpty {
+            if selected != nil, activeLeadRepo == nil, all.isEmpty {
                 Text("No shared sessions in this project")
                     .font(.footnote)
                     .foregroundStyle(.secondary)

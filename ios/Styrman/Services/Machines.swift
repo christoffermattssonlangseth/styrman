@@ -284,6 +284,9 @@ final class Machines {
     }
 
     private(set) var activeSessions: [SessionSummary] = []
+    /// The pinned Lead row and the repo filter's lookup: worked out here, once per change
+    /// to the session list, so list bodies only read it (`.none` without a live lead).
+    private(set) var leadIndex = LeadIndex.none
     private(set) var activePreloadIDs: [String] = []
 
     /// Bumped when a session joins, leaves or changes section: the list animates
@@ -366,7 +369,13 @@ final class Machines {
             case .done: g.done.append(s)
             }
         }
-        if merged != sessions { sessions = merged }
+        if merged != sessions {
+            sessions = merged
+            let index = LeadIndex.hasLead(in: merged)
+                ? LeadIndex.build(from: merged, extraRoots: all.flatMap { $0.projects.map(\.root) })
+                : LeadIndex.none
+            if index != leadIndex { leadIndex = index }
+        }
         if active != activeSessions { activeSessions = active }
         if updateLayout {
             let ids = { (g: Grouped) in [g.working.map(\.id), g.needsYou.map(\.id), g.done.map(\.id)] }

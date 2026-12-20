@@ -6,8 +6,10 @@
 import Foundation
 
 struct LeadRepoLine: Equatable, Identifiable, Sendable {
-    /// The repo's name (`InboxViewKeys.repo`): also what the list filters by.
+    /// The repo's identity (a full folder path): what the list filters by.
     let repo: String
+    /// What the line says: the folder's name, with its parent folder when two repos share a name.
+    let title: String
     let working: Int
     let needYou: Int
 
@@ -25,39 +27,102 @@ struct LeadRepoLine: Equatable, Identifiable, Sendable {
 struct LeadRow: Equatable, Sendable {
     let session: SessionSummary
     let repos: [LeadRepoLine]
+}
 
-    /// The row for the newest live lead session, or nil when there is none (no row, no
-    /// placeholder). A lead that is done does not count. Repo lines count the other
-    /// sessions that are not done (helpers too: one asking needs you);
-    /// repos needing you come first, then the busiest, then by name.
-    static func build(from sessions: [SessionSummary]) -> LeadRow? {
+/// The Lead row and what the repo filter needs, worked out once per change of the
+/// session list (in `Machines`), not on every list rebuild.
+struct LeadIndex: Equatable, Sendable {
+    /// Nil when there is no live lead: then nothing else here is filled in.
+    let row: LeadRow?
+    private let repoOf: [String: String]
+    private let parentOf: [String: String]
+
+    static let none = LeadIndex(row: nil, repoOf: [:], parentOf: [:])
+
+    /// A live (not done) lead session is the cheap test; the newest one wins.
+    static func hasLead(in sessions: [SessionSummary]) -> Bool {
+        sessions.contains { $0.role == "lead" && $0.status != .done }
+    }
+
+    /// The repo a session belongs to: its own-branch repo or folder, widened to the
+    /// outermost known repo root that contains it (a subfolder counts under its repo; two
+    /// folders with the same name stay apart). `roots` adds known roots, such as pinned projects.
+    static func repoKey(_ session: SessionSummary, roots: [String]) -> String {
+        let path = normalized(session.ownBranchRepo ?? session.cwd)
+        guard !path.isEmpty else { return "" }
+        var found: String?
+        for root in roots where path == root || path.hasPrefix(root + "/") {
+            if found == nil || root.count < found!.count { found = root }
+        }
+        return found ?? path
+    }
+
+    private static func normalized(_ path: String?) -> String {
+        var p = (path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        while p.count > 1, p.hasSuffix("/") { p.removeLast() }
+        return p
+    }
+
+    static func build(from sessions: [SessionSummary], extraRoots: [String] = []) -> LeadIndex {
         guard let lead = sessions
             .filter({ $0.role == "lead" && $0.status != .done })
             .max(by: { $0.updatedMs < $1.updatedMs })
-        else { return nil }
+        else { return .none }
+        // Known roots: every own-branch repo, plus the caller's (pinned projects). The
+        // outermost root wins, so a nested one folds into its parent repo.
+        let roots = Array(Set(sessions.compactMap { $0.ownBranchRepo }.map(normalized) + extraRoots.map(normalized)))
+            .filter { !$0.isEmpty && $0 != "/" }
+        var repoOf: [String: String] = [:]
+        var parentOf: [String: String] = [:]
         var counts: [String: (working: Int, needYou: Int)] = [:]
-        for s in sessions where s.role != "lead" && s.status != .done {
-            let repo = InboxViewKeys.repo(s)
-            guard !repo.isEmpty else { continue }
-            var c = counts[repo] ?? (0, 0)
+        for s in sessions {
+            let key = repoKey(s, roots: roots)
+            repoOf[s.id] = key
+            if let parent = s.helperOf { parentOf[s.id] = parent }
+            guard s.role != "lead", s.status != .done, !key.isEmpty else { continue }
+            var c = counts[key] ?? (0, 0)
             if s.status == .working { c.working += 1 }
             if s.status.needsUser { c.needYou += 1 }
-            counts[repo] = c
+            counts[key] = c
         }
+        let names = counts.keys.reduce(into: [String: Int]()) { $0[lastName($1), default: 0] += 1 }
         let lines = counts
-            .map { LeadRepoLine(repo: $0.key, working: $0.value.working, needYou: $0.value.needYou) }
+            .map { key, c in
+                LeadRepoLine(repo: key, title: names[lastName(key)] ?? 0 > 1 ? twoNames(key) : lastName(key),
+                             working: c.working, needYou: c.needYou)
+            }
             .sorted {
                 if ($0.needYou > 0) != ($1.needYou > 0) { return $0.needYou > 0 }
                 if $0.working != $1.working { return $0.working > $1.working }
-                return $0.repo.localizedCaseInsensitiveCompare($1.repo) == .orderedAscending
+                if $0.title != $1.title { return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+                return $0.repo < $1.repo
             }
-        return LeadRow(session: lead, repos: lines)
+        return LeadIndex(row: LeadRow(session: lead, repos: lines), repoOf: repoOf, parentOf: parentOf)
     }
 
-    /// The sessions in `repo` (all of them when nil). The lead row itself stays
-    /// whichever repo is chosen.
-    static func filter(_ sessions: [SessionSummary], repo: String?) -> [SessionSummary] {
-        guard let repo else { return sessions }
-        return sessions.filter { InboxViewKeys.repo($0) == repo }
+    private static func lastName(_ path: String) -> String {
+        path.split(separator: "/").last.map(String.init) ?? path
+    }
+
+    private static func twoNames(_ path: String) -> String {
+        let parts = path.split(separator: "/")
+        return parts.suffix(2).joined(separator: "/")
+    }
+
+    /// The sessions in `repo` (all of them when nil), and a session that has a helper in
+    /// it: the list draws helpers under their session, so the parent stays.
+    func filter(_ sessions: [SessionSummary], repo: String?) -> [SessionSummary] {
+        guard let repo, row != nil else { return sessions }
+        var keep = Set(repoOf.filter { $0.value == repo }.keys)
+        for id in Array(keep) {
+            var parent = parentOf[id]
+            var hops = 0
+            while let p = parent, hops < 16 {
+                keep.insert(p)
+                parent = parentOf[p]
+                hops += 1
+            }
+        }
+        return sessions.filter { keep.contains($0.id) }
     }
 }

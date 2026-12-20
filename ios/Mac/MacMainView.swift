@@ -233,14 +233,15 @@ struct MacMainView: View {
 
     /// The repo picked on the Lead row (nil: all); applies only while that row is shown.
     @State private var leadRepo: String?
+    private var activeLeadRepo: String? { machines.leadIndex.row == nil ? nil : leadRepo }
     private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
-        guard leadRepo != nil, machines.sessions.contains(where: { $0.role == "lead" && $0.status != .done }) else { return sessions }
-        return LeadRow.filter(sessions, repo: leadRepo)
+        machines.leadIndex.filter(sessions, repo: activeLeadRepo)
     }
 
     var sidebar: some View {
         @Bindable var state = appState
-        let selected = selectedProject
+        // A picked repo replaces the project filter.
+        let selected = activeLeadRepo == nil ? selectedProject : nil
         let filter = ProjectFilter(projectID: selected?.project.id)
         return List(selection: $state.selection) {
             Section("Places") {
@@ -259,7 +260,7 @@ struct MacMainView: View {
                     .tag(MacSelection.nights)
             }
 
-            if let leadRow = LeadRow.build(from: machines.sessions) {
+            if let leadRow = machines.leadIndex.row {
                 Section {
                     LeadRowView(row: leadRow, selectedRepo: leadRepo, open: {
                         appState.selection = .session(leadRow.session.id)
@@ -329,6 +330,11 @@ struct MacMainView: View {
             }
         }
         .listStyle(.sidebar)
+        // The picked repo goes when the Lead ends, the repo has no line any more, or a project is picked.
+        .onChange(of: machines.leadIndex) { _, index in
+            if let repo = leadRepo, index.row?.repos.contains(where: { $0.repo == repo }) != true { leadRepo = nil }
+        }
+        .onChange(of: selectedProjectKey) { _, _ in leadRepo = nil }
     }
 
     @ViewBuilder

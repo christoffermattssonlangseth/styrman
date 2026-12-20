@@ -19,10 +19,12 @@ struct LeadRowTests {
     }
 
     @Test func noLeadMeansNoRow() {
-        #expect(LeadRow.build(from: []) == nil)
-        #expect(LeadRow.build(from: [make("a"), make("b", status: "waiting")]) == nil)
+        #expect(LeadIndex.build(from: []).row == nil)
+        #expect(LeadIndex.build(from: [make("a"), make("b", status: "waiting")]).row == nil)
         // A finished lead is not pinned.
-        #expect(LeadRow.build(from: [make("l", status: "done", role: "lead"), make("a")]) == nil)
+        #expect(LeadIndex.build(from: [make("l", status: "done", role: "lead"), make("a")]).row == nil)
+        #expect(!LeadIndex.hasLead(in: [make("a")]))
+        #expect(LeadIndex.none.row == nil)
     }
 
     @Test func roleDecodesAndIsOptional() {
@@ -30,7 +32,7 @@ struct LeadRowTests {
         #expect(make("a").role == nil)
     }
 
-    @Test func countsPerRepo() throws {
+    @Test func countsPerRepoByFullPath() throws {
         let sessions = [
             make("l", cwd: "/home/me", role: "lead"),
             make("a", cwd: "/w/harbor", status: "working"),
@@ -39,33 +41,56 @@ struct LeadRowTests {
             make("d", cwd: "/w/beacon", status: "working"),
             make("e", cwd: "/w/beacon", status: "working"),
             make("f", cwd: "/w/beacon", status: "done"),
-            // A worktree counts for its repo.
+            // A worktree counts for its repo; a subfolder counts under it too.
             make("g", cwd: "/w/wt/harbor-fix", status: "working", ownRepo: "/w/harbor"),
+            make("h", cwd: "/w/harbor/ios", status: "working"),
         ]
-        let row = try #require(LeadRow.build(from: sessions))
+        let row = try #require(LeadIndex.build(from: sessions).row)
         #expect(row.session.id == "l")
-        // Harbor needs you, so it comes first.
         #expect(row.repos == [
-            LeadRepoLine(repo: "harbor", working: 2, needYou: 2),
-            LeadRepoLine(repo: "beacon", working: 2, needYou: 0),
+            LeadRepoLine(repo: "/w/harbor", title: "harbor", working: 3, needYou: 2),
+            LeadRepoLine(repo: "/w/beacon", title: "beacon", working: 2, needYou: 0),
         ])
-        #expect(row.repos[0].detail == "2 working · 2 need you")
-        #expect(LeadRepoLine(repo: "x", working: 0, needYou: 1).detail == "1 needs you")
-        #expect(LeadRepoLine(repo: "x", working: 0, needYou: 0).detail == "quiet")
+        #expect(row.repos[0].detail == "3 working · 2 need you")
+        #expect(LeadRepoLine(repo: "/x", title: "x", working: 0, needYou: 1).detail == "1 needs you")
+        #expect(LeadRepoLine(repo: "/x", title: "x", working: 0, needYou: 0).detail == "quiet")
+    }
+
+    @Test func sameNamedFoldersStayApart() throws {
+        let row = try #require(LeadIndex.build(from: [
+            make("l", role: "lead"), make("a", cwd: "/work/harbor"), make("b", cwd: "/clients/harbor"),
+        ]).row)
+        #expect(Set(row.repos.map(\.repo)) == ["/work/harbor", "/clients/harbor"])
+        #expect(Set(row.repos.map(\.title)) == ["work/harbor", "clients/harbor"])
+    }
+
+    @Test func projectRootsWidenSubfolders() throws {
+        let row = try #require(LeadIndex.build(
+            from: [make("l", role: "lead"), make("a", cwd: "/w/harbor/ios"), make("b", cwd: "/w/harbor")],
+            extraRoots: ["/w/harbor/"]
+        ).row)
+        #expect(row.repos.map(\.repo) == ["/w/harbor"])
+        #expect(row.repos[0].working == 2)
     }
 
     @Test func newestLiveLeadWins() throws {
-        let row = try #require(LeadRow.build(from: [
+        let row = try #require(LeadIndex.build(from: [
             make("old", role: "lead", updated: 1_000), make("new", role: "lead", updated: 5_000),
-        ]))
+        ]).row)
         #expect(row.session.id == "new")
     }
 
-    @Test func filterKeepsOneRepo() {
-        let sessions = [make("a", cwd: "/w/harbor"), make("b", cwd: "/w/beacon"),
-                        make("c", cwd: "/w/wt/x", ownRepo: "/w/harbor")]
-        #expect(LeadRow.filter(sessions, repo: nil).count == 3)
-        #expect(LeadRow.filter(sessions, repo: "harbor").map(\.id) == ["a", "c"])
-        #expect(LeadRow.filter(sessions, repo: "none").isEmpty)
+    @Test func filterKeepsOneRepoAndParentsOfItsHelpers() {
+        let sessions = [make("l", cwd: "/h", role: "lead"), make("a", cwd: "/w/harbor"),
+                        make("b", cwd: "/w/beacon"), make("c", cwd: "/w/wt/x", ownRepo: "/w/harbor"),
+                        make("p", cwd: "/w/harbor"), make("h", cwd: "/w/beacon", status: "needs_approval", helperOf: "p")]
+        let index = LeadIndex.build(from: sessions)
+        #expect(index.filter(sessions, repo: nil).count == 6)
+        #expect(index.filter(sessions, repo: "/w/harbor").map(\.id) == ["a", "c", "p"])
+        // Beacon's helper needs you: its parent (in harbor) stays so the helper shows.
+        #expect(index.filter(sessions, repo: "/w/beacon").map(\.id) == ["b", "p", "h"])
+        #expect(index.filter(sessions, repo: "/none").isEmpty)
+        // Without a lead nothing is filtered.
+        #expect(LeadIndex.none.filter(sessions, repo: "/w/harbor").count == 6)
     }
 }

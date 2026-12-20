@@ -45,7 +45,7 @@ struct LeadRowView: View {
             ForEach(row.repos) { line in
                 Button { pick(selectedRepo == line.repo ? nil : line.repo) } label: {
                     HStack {
-                        Text(line.repo)
+                        Text(line.title)
                             .fontWeight(selectedRepo == line.repo ? .semibold : .regular)
                         Spacer(minLength: 8)
                         Text(line.detail)
@@ -57,8 +57,8 @@ struct LeadRowView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("lead-repo-\(line.repo)")
             }
-            if let selectedRepo {
-                Button("Showing \(selectedRepo) · show all") { pick(nil) }
+            if let selectedRepo, let shown = row.repos.first(where: { $0.repo == selectedRepo }) {
+                Button("Showing \(shown.title) · show all") { pick(nil) }
                     .font(.caption)
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
