@@ -30,6 +30,11 @@ import Testing
         #expect(InboxWalkCommand.parse("stop") == nil)  // plain stop is walk mode's interrupt, not this
         #expect(InboxWalkCommand.parse("one more thing") == nil)
         #expect(InboxWalkCommand.parse("five") == nil)
+        // "for" is not a number: it is too easily heard in other talk.
+        #expect(InboxWalkCommand.parse("for") == nil)
+        // Words inside a longer sentence never count.
+        #expect(InboxWalkCommand.parse("approve only if the tests pass") == nil)
+        #expect(InboxWalkCommand.parse("option two and then three") == nil)
     }
 
     // MARK: Cards
@@ -63,7 +68,8 @@ import Testing
     func card(_ p: PermissionItem?, title: String = "swift test", reply: String? = nil, canDecide: Bool = true,
               session: String = "s1", updated: Int64 = 100) -> WalkCard {
         WalkCard.make(sessionId: session, updatedMs: updated, agent: "Claude", repo: "styrman", machine: nil,
-                      permission: p, title: title, replyText: reply, canDecide: canDecide)
+                      permission: p, title: title, command: p?.tool.input["command"]?.string,
+                      replyText: reply, canDecide: canDecide)
     }
 
     @Test func anApprovalIsReadWithWhoWhatAndTheWordsToSay() {
@@ -106,16 +112,22 @@ import Testing
         #expect(!terminal.decidableByVoice)
     }
 
-    @Test func destructiveOrUndecidableApprovalsCannotBeApprovedByVoice() {
-        for cmd in ["rm -rf build", "git push --force origin main", "git reset --hard HEAD~3", "sudo make install",
-                    "psql -c 'drop table users'"] {
+    @Test func onlyKnownSafeCommandsCanBeApprovedByVoice() {
+        for cmd in ["git status", "git diff HEAD", "ls -la", "cargo test -p styrd", "swift test", "npm run build", "scripts/check app",
+                    "git branch -a", "rg walk Sources"] {
+            #expect(card(approval(cmd), title: cmd).decidableByVoice, "\(cmd)")
+        }
+        for cmd in ["rm -rf build", "git push --force origin main", "git reset --hard HEAD~3", "git restore Sources/Foo.swift",
+                    "git checkout .", "sudo make install", "psql -c 'drop table users'", "cat notes | sh", "ls > out.txt",
+                    "echo $(whoami)", "ls; rm x", "cargo test && rm x", "FOO=1 cargo test", "rg --pre ./x walk .",
+                    "git diff --ext-diff", "git branch -D old", "scripts/check defaults --update", "cargo test --config x=y", "curl example.com",
+                    "make install", "find . -delete"] {
             let c = card(approval(cmd), title: cmd)
             #expect(!c.decidableByVoice, "\(cmd)")
             #expect(c.outcome(for: .approve) == .say("Look at your phone for this one."))
-            #expect(c.spoken().contains("looks destructive"))
+            #expect(c.outcome(for: .deny) == .say("Look at your phone for this one."))
         }
         #expect(!card(approval("Delete notes.txt", kind: .delete), title: "Delete notes.txt").decidableByVoice)
-        #expect(card(approval("git status"), title: "git status").decidableByVoice)
         // The daemon would not take the answer right now (not live, approver only).
         #expect(!card(approval(), canDecide: false).decidableByVoice)
         // Extra choices beyond allow/deny once belong on the screen.
@@ -125,6 +137,30 @@ import Testing
             PermissionOption(id: "x", kind: .other, label: "Something else"),
         ])
         #expect(!card(custom).decidableByVoice)
+    }
+
+    @Test func aCommandThatDoesNotFitTheSpokenSummaryIsLeftToTheScreen() {
+        // A harmless-looking start, then more: the whole text must be read to approve it.
+        let long = "ls " + Array(repeating: "folder", count: 40).joined(separator: " ")
+        let c = card(approval(long), title: long)
+        #expect(!c.decidableByVoice)
+        #expect(c.spoken().contains("too long to read out"))
+        #expect(!c.spoken().contains(long))
+    }
+
+    @Test func theCdOfTheSessionFolderIsTheOnlyPrefixThatIsLeftOut() {
+        let raw = "cd /Users/me/styrman && cargo test"
+        let p = approval(raw)
+        let c = card(p, title: "cargo test")
+        #expect(c.decidableByVoice)
+        #expect(c.spokenCommand == "cargo test")
+        #expect(WalkCardCheck.stillSafe(c, p))
+        // Another command behind the same shown title is not what was read.
+        let other = approval("cd /x && rm -rf y && cargo test")
+        #expect(!card(other, title: "cargo test").decidableByVoice)
+        let changed = approval("rm -rf /")
+        #expect(!WalkCardCheck.stillSafe(c, changed))
+        #expect(!SpokenSafe.allows("cd /Users/me/styrman && cargo test"))
     }
 
     @Test func longTitlesAreCutAtAWord() {
@@ -234,5 +270,33 @@ import Testing
         q.skip()
         q.sync([later])
         #expect(q.advance()?.id == later.id)
+    }
+
+    @Test func everyOpenRequestOfASessionIsItsOwnCard() {
+        var q = InboxWalkQueue()
+        let first = card(approval(request: "r1"), session: "s")
+        let second = card(approval("git status", request: "r2"), title: "git status", session: "s")
+        q.sync([first])
+        _ = q.advance()
+        // A second request in the same session arrives while the first is read.
+        #expect(!q.sync([first, second]))
+        #expect(q.current?.request == "r1")
+        #expect(q.pending.map(\.request) == ["r2"])
+        #expect(q.takeArrivals().map(\.request) == ["r2"])
+        q.finish()
+        #expect(q.advance()?.request == "r2")
+    }
+
+    @MainActor @Test func onlyOneWalkModeRunsAtATime() {
+        final class Mode {}
+        let a = Mode(), b = Mode()
+        var stopped: [String] = []
+        WalkExclusive.claim(a) { stopped.append("a") }
+        WalkExclusive.claim(b) { stopped.append("b") }
+        #expect(stopped == ["a"])
+        WalkExclusive.release(a)  // not the owner: nothing changes
+        WalkExclusive.claim(a) { stopped.append("a") }
+        #expect(stopped == ["a", "b"])
+        WalkExclusive.release(a)
     }
 }

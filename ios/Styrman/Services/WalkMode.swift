@@ -344,6 +344,8 @@ final class WalkMode {
 
     func turnOn(agent: AgentKind, connection: DaemonConnection, machines: Machines, session: String) {
         guard !isOn else { return }
+        // One walk mode at a time: this turns the Inbox's off.
+        WalkExclusive.claim(self) { [weak self] in self?.turnOff() }
         isOn = true
         self.agent = agent
         self.connection = connection
@@ -367,6 +369,7 @@ final class WalkMode {
 
     func turnOff() {
         guard isOn else { return }
+        WalkExclusive.release(self)
         run(loop.stop())
         isOn = false
         ticker?.cancel()

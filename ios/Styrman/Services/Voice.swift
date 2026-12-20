@@ -13,9 +13,40 @@ import Speech
 final class Dictation {
     enum State: Equatable { case idle, starting, listening, denied, unavailable }
 
-    private(set) var state: State = .idle
+    private(set) var state: State = .idle {
+        didSet { Self.track(self) }
+    }
     /// Live transcript of the current dictation.
     private(set) var transcript = ""
+    /// The recognizer's final answer, once it has given one without an error. Only
+    /// this counts as having heard a whole phrase (not the partial text, not what
+    /// was heard before an error).
+    private(set) var finalTranscript: String?
+    /// The last dictation ended with an error.
+    private(set) var failed = false
+
+    /// Dictations listening right now, app-wide: one microphone, one owner.
+    private static var active: Set<ObjectIdentifier> = []
+    private static func track(_ d: Dictation) {
+        if d.isListening { active.insert(ObjectIdentifier(d)) } else { active.remove(ObjectIdentifier(d)) }
+    }
+    /// Another dictation (the message box's mic) has the microphone.
+    static func othersListening(besides d: Dictation) -> Bool {
+        !active.subtracting([ObjectIdentifier(d)]).isEmpty
+    }
+
+    /// Say you are done talking and let the recognizer give its final answer.
+    func endUtterance() {
+        guard state == .listening else { return }
+        request?.endAudio()
+    }
+
+    /// Forget what was heard (a phrase that was handled).
+    func discardHeard() {
+        transcript = ""
+        finalTranscript = nil
+        failed = false
+    }
 
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -35,6 +66,8 @@ final class Dictation {
         guard !isListening else { return }
         state = .starting
         transcript = ""
+        finalTranscript = nil
+        failed = false
         generation += 1
         let current = generation
         let authorized = await Self.authorized()
@@ -79,11 +112,13 @@ final class Dictation {
 
             task = recognizer.recognitionTask(
                 with: request,
-                resultHandler: Self.results { [weak self] text, ended in
+                resultHandler: Self.detailedResults { [weak self] text, isFinal, failed in
                     Task { @MainActor in
                         guard let self, self.generation == current else { return }
                         if let text { self.transcript = text }
-                        if ended { self.finish() }
+                        if failed { self.failed = true }
+                        else if isFinal { self.finalTranscript = text ?? self.transcript }
+                        if isFinal || failed { self.finish() }
                     }
                 })
             state = .listening
@@ -128,6 +163,15 @@ final class Dictation {
         }
     }
 
+    /// Like `results`, but says whether it was the final answer and whether it failed.
+    nonisolated static func detailedResults(
+        _ handle: @escaping @Sendable (_ text: String?, _ isFinal: Bool, _ failed: Bool) -> Void
+    ) -> @Sendable (SFSpeechRecognitionResult?, (any Error)?) -> Void {
+        { result, error in
+            handle(result?.bestTranscription.formattedString, result?.isFinal ?? false, error != nil)
+        }
+    }
+
     /// How the speech permission is asked for (tests replace it to answer from another thread).
     typealias AuthRequester = @Sendable (@escaping @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void) -> Void
 
@@ -163,6 +207,12 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     /// The id of the message being read, if any.
     private(set) var speakingId: String?
     private(set) var finishedVerbatimId: String?
+    /// The reading that was read to its end (not cut off by another reading, a stop
+    /// or dictation).
+    private(set) var finishedId: String?
+    private var cutOff = false
+    /// Utterances of the current reading (a late "cancelled" for an old one is not this one's).
+    private var live: Set<ObjectIdentifier> = []
     private var verbatimUtterance: ObjectIdentifier?
 
     /// Read new replies aloud while a session is open.
@@ -194,18 +244,28 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     /// Utterances of the current reply still to finish.
     private var remaining = 0
 
-    func speak(_ text: String, id: String, agent: AgentKind, verbatimOnPhone: Bool = false, headphonesOnly: Bool = false) {
+    /// `quiet`: for text that must stay on the phone and obey the silent switch (Inbox
+    /// walk mode): never the Mac's voices, and an ambient session, which the silent
+    /// switch mutes like the app's other sounds.
+    func speak(_ text: String, id: String, agent: AgentKind, verbatimOnPhone: Bool = false, headphonesOnly: Bool = false,
+               quiet: Bool = false) {
         let parts = verbatimOnPhone ? [text] : SpeechText.paragraphs(SpeechText.clean(text))
         guard !parts.isEmpty else { return }
         stop()
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        cutOff = false
+        finishedId = nil
+        if quiet {
+            try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default, options: [])
+        } else {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        }
         try? AVAudioSession.sharedInstance().setActive(true)
         if headphonesOnly, !Headphones.connected {
             releaseAudioSoon()
             return
         }
         speakingId = id
-        if !verbatimOnPhone, usesMac, let connection, connection.state == .connected, MacVoice.readsLanguage(of: text) {
+        if !verbatimOnPhone, !quiet, usesMac, let connection, connection.state == .connected, MacVoice.readsLanguage(of: text) {
             speakOnMac(MacVoice.chunks(parts), id: id, agent: agent, connection: connection)
         } else {
             speakOnPhone(parts, agent: agent, verbatim: verbatimOnPhone)
@@ -248,6 +308,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
             u.pitchMultiplier = 1.0
             u.postUtteranceDelay = i == parts.count - 1 ? 0 : 0.3
             if verbatim { verbatimUtterance = ObjectIdentifier(u) }
+            live.insert(ObjectIdentifier(u))
             synth.speak(u)
         }
     }
@@ -259,6 +320,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         remaining = 0
+        live = []
         verbatimUtterance = nil
         finishedVerbatimId = nil
         chunkPlayer.stop()
@@ -278,6 +340,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func phoneSpeechEnded(_ id: ObjectIdentifier, completed: Bool) {
+        if !completed, live.contains(id) { cutOff = true }
         if let verbatimUtterance {
             guard id == verbatimUtterance else { return }
             if completed { finishedVerbatimId = speakingId }
@@ -289,6 +352,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     private func done() {
         remaining = max(0, remaining - 1)
         guard remaining == 0 else { return }
+        if !cutOff, let speakingId { finishedId = speakingId }
         speakingId = nil
         releaseAudioSoon()
     }

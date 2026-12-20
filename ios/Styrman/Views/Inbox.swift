@@ -271,7 +271,11 @@ struct InboxView: View {
         Group {
             if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
-                emptyState
+                // The walk-mode switch stays here: walking with nothing left is still on.
+                VStack(spacing: Theme.Spacing.md) {
+                    InboxWalkRow().padding(.horizontal, Theme.Spacing.lg).padding(.top, Theme.Spacing.md)
+                    emptyState
+                }
             } else {
                 ScrollView {
                     LazyVStack(spacing: Theme.Spacing.md) {
@@ -588,6 +592,7 @@ struct InboxView: View {
             if !machines.isDemo { cleared = InboxCleared.load() }
             claimFilter = initialClaimFilter
         }
+        .onChange(of: claimFilter, initial: true) { _, filter in InboxWalk.shared.claimFilter = filter }
         .task {
             for c in machines.all where c.state == .connected && c.teamModeSupported {
                 await c.refreshTeamState()

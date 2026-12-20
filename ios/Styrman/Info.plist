@@ -66,6 +66,8 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the pairing QR code shown by `styr pair` on your Mac.</string>
+	<key>NSFocusStatusUsageDescription</key>
+	<string>Walk mode in the Inbox stays quiet while a Focus is on.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Styrman connects to the styrd daemon on your Mac.</string>
 	<key>NSMicrophoneUsageDescription</key>
