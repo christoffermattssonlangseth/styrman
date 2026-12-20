@@ -2055,7 +2055,7 @@ async fn concurrent_goal_edits_queue_in_revision_order_and_retries_are_idempoten
         assert_eq!(id.as_deref(), Some(format!("goal-brief:{parts}").as_str()));
     }
 
-    // Simulate enqueue succeeding before its delivery marker was committed.
+    // Older daemons could enqueue before committing the sent marker.
     db.execute("DELETE FROM brief_sent WHERE session = ?1", [lead.as_str()])
         .unwrap();
     let latest: String = db
@@ -2112,6 +2112,191 @@ async fn concurrent_goal_edits_queue_in_revision_order_and_retries_are_idempoten
 
     drop(first);
     drop(second);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() {
+    use styr_core::phone::Brief;
+    use styrd::terminals::TerminalAction;
+
+    async fn brief_matching(phone: &mut Phone, ready: impl Fn(&Brief) -> bool) -> Brief {
+        loop {
+            match phone.recv().await {
+                ServerMsg::Briefs { briefs } => {
+                    if let Some(brief) = briefs.into_iter().find(&ready) {
+                        return brief;
+                    }
+                }
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
+    async fn pick_up(server: &Server, script: &mut ClaudeScript, rev: u32) {
+        let mut wait = hook(script.stop(""));
+        wait.event = "StopWait".into();
+        let exit = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
+            .await
+            .unwrap()
+            .exit
+            .unwrap();
+        assert!(exit.stderr.contains(&format!("revision {rev}")));
+        server
+            .daemon
+            .handle_hook(hook(
+                script.prompt(&ClaudeScript::rewake_prompt(&exit.stderr)),
+            ))
+            .await;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (mut lead_script, lead) = share(&server, "adoption-lead", home.path()).await;
+    let (mut helper_script, helper) = share(&server, "adoption-helper", home.path()).await;
+    let (mut lagging_script, lagging) = share(&server, "adoption-lagging", home.path()).await;
+    let mut store = Store::open(&paths.db).unwrap();
+    for member in [&helper, &lagging] {
+        store
+            .set_meta(&format!("helper_of.{member}"), lead.as_str())
+            .unwrap();
+    }
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let original = "Keep the logs\nShip to one machine";
+    let updated = "Keep the logs\nShip to both machines";
+    phone
+        .send(json!({
+            "type":"set_brief", "session":lead, "text":original, "send_to":[lead, helper, lagging]
+        }))
+        .await;
+    let first = brief_matching(&mut phone, |b| b.rev == 1 && b.sent.len() == 3).await;
+    assert!(first.adoption.unwrap().picked_up.is_empty());
+    for script in [&mut lead_script, &mut helper_script, &mut lagging_script] {
+        pick_up(&server, script, 1).await;
+        server
+            .daemon
+            .handle_hook(hook(script.stop("I saw revision one")))
+            .await;
+    }
+    let first = brief_matching(&mut phone, |b| {
+        b.adoption.as_ref().unwrap().answered.len() == 3
+    })
+    .await;
+    assert_eq!(
+        first.adoption.as_ref().unwrap().picked_up,
+        first.adoption.as_ref().unwrap().answered
+    );
+
+    let wrapped = |mut hook: RawHook| {
+        hook.launch_id = Some("adoption-wrapper".into());
+        hook.launched_by_styr = true;
+        hook
+    };
+    server
+        .daemon
+        .handle_hook(wrapped(hook(lagging_script.start())))
+        .await;
+    server
+        .daemon
+        .handle_hook(wrapped(hook(
+            lagging_script.prompt("Still working on the old goal"),
+        )))
+        .await;
+    let daemon = server.daemon.clone();
+    let terminal = daemon.attach_terminal("adoption-wrapper", false);
+    tokio::pin!(terminal);
+    assert!(futures_util::poll!(&mut terminal).is_pending());
+
+    phone.send(json!({
+        "type":"set_brief", "session":lead, "revision":1, "text":updated, "send_to":[lead, helper]
+    })).await;
+    let second = brief_matching(&mut phone, |b| {
+        b.rev == 2 && b.sent.get(&helper) == Some(&2)
+    })
+    .await;
+    assert_eq!(second.sent.get(&lagging), Some(&1));
+    assert_eq!(
+        second
+            .adoption
+            .unwrap()
+            .previous_text
+            .get("1")
+            .map(String::as_str),
+        Some(original)
+    );
+    pick_up(&server, &mut lead_script, 2).await;
+    pick_up(&server, &mut helper_script, 2).await;
+    server
+        .daemon
+        .handle_hook(hook(lead_script.stop("I saw revision two")))
+        .await;
+    let second = brief_matching(&mut phone, |b| {
+        b.adoption.as_ref().unwrap().answered.get(&lead) == Some(&2)
+    })
+    .await;
+    let adoption = second.adoption.unwrap();
+    assert_eq!(adoption.picked_up.get(&helper), Some(&2));
+    assert_eq!(adoption.answered.get(&helper), Some(&1));
+    assert_eq!(adoption.picked_up.get(&lagging), Some(&1));
+    assert_eq!(adoption.answered.get(&lagging), Some(&1));
+
+    phone
+        .send(json!({"type":"resend_brief", "session":lead}))
+        .await;
+    let queued = brief_matching(&mut phone, |b| b.sent.get(&lagging) == Some(&2)).await;
+    assert_eq!(queued.adoption.unwrap().picked_up.get(&lagging), Some(&1));
+    assert!(
+        futures_util::poll!(&mut terminal).is_pending(),
+        "working helper must receive no terminal input"
+    );
+    let db = rusqlite::Connection::open(&paths.db).unwrap();
+    let waiting: Vec<String> = db
+        .prepare("SELECT session FROM queued_prompts WHERE batch IS NULL")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(waiting, [lagging.as_str()]);
+
+    server
+        .daemon
+        .handle_hook(wrapped(hook(
+            lagging_script.stop("Finished the earlier turn"),
+        )))
+        .await;
+    let Some(TerminalAction::Type(text)) = timeout(Duration::from_secs(2), &mut terminal)
+        .await
+        .unwrap()
+    else {
+        panic!("resend should reach the idle helper");
+    };
+    assert!(text.contains(updated));
+    server
+        .daemon
+        .handle_hook(wrapped(hook(lagging_script.prompt(&text))))
+        .await;
+    let picked_up = brief_matching(&mut phone, |b| {
+        b.adoption.as_ref().unwrap().picked_up.get(&lagging) == Some(&2)
+    })
+    .await;
+    assert_eq!(picked_up.adoption.unwrap().answered.get(&lagging), Some(&1));
+    server
+        .daemon
+        .handle_hook(wrapped(hook(lagging_script.stop("I saw the resent goal"))))
+        .await;
+    let answered = brief_matching(&mut phone, |b| {
+        b.adoption.as_ref().unwrap().answered.get(&lagging) == Some(&2)
+    })
+    .await;
+    assert_eq!(
+        Store::open(&paths.db).unwrap().briefs().unwrap(),
+        [answered]
+    );
+    drop(phone);
     server.stop().await;
 }
 

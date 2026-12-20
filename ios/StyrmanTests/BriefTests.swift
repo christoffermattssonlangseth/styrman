@@ -97,6 +97,52 @@ import Testing
         #expect(current.note == nil)
     }
 
+    @Test func adoptionRowsUseRevisionReceiptsAndReplies() throws {
+        let payload = """
+        {"session":"lead","text":"New goal","rev":4,"updated_ms":1000,
+         "sent":{"lead":4,"helper":4,"old":2},
+         "adoption":{"picked_up":{"lead":4,"helper":2},"answered":{"lead":4,"helper":2},
+                     "previous_text":{"2":"Old goal"}}}
+        """
+        let brief = try JSONDecoder().decode(Brief.self, from: Data(payload.utf8))
+        let lead = try session("lead")
+        let leadRow = BriefModel.revState(brief: brief, member: lead, hasAnswer: false)
+        #expect(leadRow.badgeText == "rev 4 · picked up · answered")
+        #expect(!leadRow.isStale)
+
+        let helper = try session("helper")
+        let helperRow = BriefModel.revState(brief: brief, member: helper, hasAnswer: true)
+        #expect(helperRow.badgeText == "rev 2 · behind by 2")
+        #expect(helperRow.note == "rev 4 sent · awaiting pickup")
+        #expect(helperRow.isStale)
+        #expect(helperRow.previousRevision == 2)
+        #expect(brief.adoption?.previousText["2"] == "Old goal")
+
+        let old = try session("old")
+        let oldRow = BriefModel.revState(brief: brief, member: old, hasAnswer: true)
+        #expect(oldRow.badgeText == "rev 2 · behind by 2")
+        #expect(oldRow.note == "rev 2 sent · awaiting pickup")
+
+        let justPickedUp = BriefRevState.tracked(sent: 4, pickedUp: 4, answered: 2, current: 4)
+        #expect(justPickedUp.badgeText == "rev 4 · picked up")
+    }
+
+    @Test func goalDiffShowsOnlyChangedLinesAndCapsThePreview() throws {
+        #expect(BriefDiff.preview(from: "Same\nOld\nEnd", to: "Same\nNew\nEnd") == "- Old\n+ New")
+        #expect(BriefDiff.preview(from: "Same", to: "Same") == nil)
+
+        let added = (1...30).map { "Added \($0)" }.joined(separator: "\n")
+        let diff = try #require(BriefDiff.preview(from: "Same", to: "Same\n" + added))
+        let lines = diff.split(separator: "\n")
+        #expect(lines.count == BriefDiff.maxLines)
+        #expect(lines.first == "+ Added 1")
+        #expect(lines.last == "…")
+
+        let longLine = try #require(BriefDiff.preview(from: "Same", to: "Same\n" + String(repeating: "a", count: 300)))
+        #expect(longLine.count == BriefDiff.maxLineLength)
+        #expect(longLine.hasSuffix("…"))
+    }
+
     @Test func titleUsesLeadRepoNameWithFallback() throws {
         let lead = try session("lead", cwd: "/Users/dev/work/styrman")
         #expect(BriefModel.title(lead: lead) == "styrman")

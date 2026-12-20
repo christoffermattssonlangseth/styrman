@@ -11,6 +11,7 @@ use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
+mod brief_adoption;
 pub(crate) mod catch_up;
 pub(crate) mod review_store;
 
@@ -674,6 +675,7 @@ impl Store {
         jobs_store::upgrade(&conn)?;
         // Explore nights' attempts and unattended answers: new tables, created if missing.
         conn.execute_batch(night_explore_store::SCHEMA)?;
+        brief_adoption::init(&conn)?;
 
         let mut store = Self {
             committed_catch_up: catch_up::shared_cursor(&conn)?,
@@ -732,24 +734,44 @@ impl Store {
                     rev: row.get(2)?,
                     updated_ms: row.get(3)?,
                     sent: Default::default(),
+                    adoption: Some(Default::default()),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT session, member, rev FROM brief_sent")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT s.session, s.member, s.rev, p.picked_up, p.answered, r.rev, r.text
+                 FROM brief_sent s JOIN briefs b ON b.session = s.session
+                 LEFT JOIN brief_adoption p ON p.session = s.session AND p.member = s.member
+                 LEFT JOIN brief_revisions r ON r.session = s.session
+                     AND r.rev = COALESCE(NULLIF(p.picked_up, 0), s.rev) AND r.rev < b.rev",
+        )?;
         let sent = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, u32>(2)?,
+                    row.get::<_, Option<u32>>(3)?.filter(|rev| *rev > 0),
+                    row.get::<_, Option<u32>>(4)?.filter(|rev| *rev > 0),
+                    row.get::<_, Option<u32>>(5)?
+                        .zip(row.get::<_, Option<String>>(6)?),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (session, member, rev) in sent {
+        for (session, member, rev, picked_up, answered, previous) in sent {
             if let Some(b) = briefs.iter_mut().find(|b| b.session.as_str() == session) {
-                b.sent.insert(SessionId::new(member), rev);
+                let member = SessionId::new(member);
+                b.sent.insert(member.clone(), rev);
+                let adoption = b.adoption.as_mut().expect("adoption data");
+                if let Some(rev) = picked_up {
+                    adoption.picked_up.insert(member.clone(), rev);
+                }
+                if let Some(rev) = answered {
+                    adoption.answered.insert(member, rev);
+                }
+                if let Some((rev, text)) = previous {
+                    adoption.previous_text.insert(rev.to_string(), text);
+                }
             }
         }
         Ok(briefs)
@@ -770,12 +792,24 @@ impl Store {
         {
             return Ok(*rev);
         }
+        let tx = self.conn.transaction()?;
+        if let Some((old, rev)) = &current {
+            tx.execute(
+                "INSERT OR IGNORE INTO brief_revisions(session, rev, text) VALUES (?1, ?2, ?3)",
+                params![session.as_str(), rev, old],
+            )?;
+        }
         let rev = current.map_or(1, |(_, rev)| rev + 1);
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO briefs(session, text, rev, updated_ms) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(session) DO UPDATE SET text=excluded.text, rev=excluded.rev, updated_ms=excluded.updated_ms",
             params![session.as_str(), text, rev, now],
         )?;
+        tx.execute(
+            "INSERT INTO brief_revisions(session, rev, text) VALUES (?1, ?2, ?3)",
+            params![session.as_str(), rev, text],
+        )?;
+        tx.commit()?;
         Ok(rev)
     }
 
@@ -813,9 +847,18 @@ impl Store {
         member: &SessionId,
         rev: u32,
     ) -> Result<()> {
-        self.conn.execute(
+        Self::write_brief_sent(&self.conn, session, member, rev)
+    }
+
+    fn write_brief_sent(
+        conn: &Connection,
+        session: &SessionId,
+        member: &SessionId,
+        rev: u32,
+    ) -> Result<()> {
+        conn.execute(
             "INSERT INTO brief_sent(session, member, rev) VALUES (?1, ?2, ?3)
-             ON CONFLICT(session, member) DO UPDATE SET rev=MAX(brief_sent.rev, excluded.rev)",
+             ON CONFLICT(session, member) DO UPDATE SET rev=excluded.rev WHERE brief_sent.rev < excluded.rev",
             params![session.as_str(), member.as_str(), rev],
         )?;
         Ok(())
@@ -1640,6 +1683,16 @@ impl Store {
         self.append_with_audit(session, source, kind, at_ms, None, None)
     }
 
+    pub(crate) fn append_ingested(
+        &mut self,
+        session: &SessionId,
+        source: EventSource,
+        kind: EventKind,
+        at_ms: TimestampMs,
+    ) -> Result<(Event, bool)> {
+        self.append_record(session, source, kind, at_ms, None, None)
+    }
+
     pub(crate) fn append_with_audit(
         &mut self,
         session: &SessionId,
@@ -1649,8 +1702,22 @@ impl Store {
         audit: Option<&AuditEntry>,
         menu_key: Option<&str>,
     ) -> Result<Event> {
+        self.append_record(session, source, kind, at_ms, audit, menu_key)
+            .map(|(event, _)| event)
+    }
+
+    fn append_record(
+        &mut self,
+        session: &SessionId,
+        source: EventSource,
+        kind: EventKind,
+        at_ms: TimestampMs,
+        audit: Option<&AuditEntry>,
+        menu_key: Option<&str>,
+    ) -> Result<(Event, bool)> {
         let tx = self.conn.transaction()?;
         let event = Self::append_with_effects(&tx, session, source, kind, at_ms)?;
+        let brief_changed = brief_adoption::observe(&tx, &event)?;
         if let Some(audit) = audit {
             Self::write_audit(&tx, audit)?;
         }
@@ -1670,7 +1737,7 @@ impl Store {
             self.committed_catch_up
                 .fetch_max(cursor, std::sync::atomic::Ordering::Release);
         }
-        Ok(event)
+        Ok((event, brief_changed))
     }
 
     pub(crate) fn append_automatic_permission(
@@ -2393,6 +2460,7 @@ impl Store {
         if let Some((lead, member, revision)) = crate::daemon::brief_delivery_id(&id)
             && &member == session
         {
+            Self::write_brief_sent(&tx, &lead, &member, revision)?;
             // Different routes can drain independently. A later goal keeps its
             // place in its own FIFO and supersedes older undelivered goals on other routes.
             let mut candidates = tx.prepare(

@@ -1273,6 +1273,7 @@ enum ClientMsg: Encodable, Sendable {
     case getBriefs
     /// Sets the goal of the work `session` leads (a new revision) and sends it to `sendTo`.
     case setBrief(session: String, text: String, sendTo: [String], revision: Int? = nil)
+    case resendBrief(session: String)
     case getDigest(sinceMs: Int64)
     /// The morning brief; without `sinceMs`, since this phone last marked it seen.
     case getMorningBrief(sinceMs: Int64? = nil)
@@ -1666,6 +1667,9 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(session, forKey: .session)
             try c.encode(text, forKey: .text)
             try c.encode(sendTo, forKey: .sendTo)
+        case .resendBrief(let session):
+            try c.encode("resend_brief", forKey: .type)
+            try c.encode(session, forKey: .session)
         case .getDigest(let sinceMs):
             try c.encode("get_digest", forKey: .type)
             try c.encode(sinceMs, forKey: .sinceMs)
@@ -1738,12 +1742,34 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
     let updatedMs: Int64
     /// Session id → the revision last sent to it.
     let sent: [String: Int]
+    let adoption: BriefAdoption?
+
+    init(session: String, text: String, rev: Int, updatedMs: Int64, sent: [String: Int], adoption: BriefAdoption? = nil) {
+        self.session = session
+        self.text = text
+        self.rev = rev
+        self.updatedMs = updatedMs
+        self.sent = sent
+        self.adoption = adoption
+    }
 
     var id: String { session }
 
     enum CodingKeys: String, CodingKey {
-        case session, text, rev, sent
+        case session, text, rev, sent, adoption
         case updatedMs = "updated_ms"
+    }
+}
+
+struct BriefAdoption: Codable, Hashable, Sendable {
+    let pickedUp: [String: Int]
+    let answered: [String: Int]
+    let previousText: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+        case pickedUp = "picked_up"
+        case answered
+        case previousText = "previous_text"
     }
 }
 

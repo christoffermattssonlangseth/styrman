@@ -198,6 +198,16 @@ pub struct Brief {
     /// Session → the revision last sent to it.
     #[serde(default)]
     pub sent: std::collections::BTreeMap<SessionId, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption: Option<BriefAdoption>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefAdoption {
+    pub picked_up: std::collections::BTreeMap<SessionId, u32>,
+    pub answered: std::collections::BTreeMap<SessionId, u32>,
+    /// Old goal texts still needed for a member's diff.
+    pub previous_text: std::collections::BTreeMap<String, String>,
 }
 
 /// What one shared session did while the user was away (`ServerMsg::Digest`).
@@ -459,6 +469,10 @@ pub enum ClientMsg {
         text: String,
         #[serde(default)]
         send_to: Vec<SessionId>,
+    },
+    /// Queue the current goal for its lagging members.
+    ResendBrief {
+        session: SessionId,
     },
     /// What shared sessions did since `since_ms` (answered with `Digest`).
     GetDigest {

@@ -71,7 +71,10 @@ pub mod audit;
 mod auto_helpers;
 #[path = "briefs.rs"]
 mod briefs;
-pub(crate) use briefs::{DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, delivery_id as brief_delivery_id};
+pub(crate) use briefs::{
+    DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
+    delivery_id as brief_delivery_id, message_text as brief_message_text,
+};
 #[path = "caller.rs"]
 pub(crate) mod caller;
 pub(crate) mod catch_up;
@@ -1718,6 +1721,7 @@ impl Daemon {
         let mut discarded = Vec::new();
         let mut budget_events = Vec::new();
         let mut usage_started = false;
+        let mut brief_changed = false;
         let mut usage_ended = false;
         let mut reset_overlaps = false;
         let mut started_model = None;
@@ -1941,7 +1945,10 @@ impl Daemon {
                     shared = s;
                     Some(event)
                 } else if shared || always_persisted(&kind) {
-                    Some(inner.store.append(&rec.id, source, kind, now)?)
+                    let (event, changed) =
+                        inner.store.append_ingested(&rec.id, source, kind, now)?;
+                    brief_changed |= changed;
+                    Some(event)
                 } else {
                     local = Some(kind);
                     None
@@ -2153,6 +2160,9 @@ impl Daemon {
                 });
             Some(ready)
         };
+        if brief_changed {
+            let _ = self.bus.send(BusMsg::BriefsChanged);
+        }
         if wait_visibility_changed {
             self.refresh_waiting_on(&mut g);
         }
@@ -3194,6 +3204,11 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
+        let idle = idle
+            && g.trackers.get(session).is_none_or(|tracker| {
+                self.terminals.delivery_status(session, tracker)
+                    == styr_core::SessionStatus::Waiting
+            });
         self.terminals
             .try_deliver_locked(session, idle, Some(&mut g.store), |prompt| {
                 self.publish_prompt_handoff(session, prompt);
@@ -3233,10 +3248,19 @@ impl Daemon {
     }
 
     fn offer_hook_prompt(&self, session: &SessionId, prompt: crate::prompts::QueuedPrompt) -> bool {
-        let result = self
-            .lock()
-            .store
-            .mark_prompt_dispatch(session, "hook", &prompt);
+        let result = {
+            let mut g = self.lock();
+            if prompt.members().iter().any(|part| part.is_brief_resend())
+                && g.trackers
+                    .get(session)
+                    .is_some_and(|t| t.status() != styr_core::SessionStatus::Waiting)
+            {
+                drop(g);
+                self.prompts.requeue_front(session, prompt);
+                return false;
+            }
+            g.store.mark_prompt_dispatch(session, "hook", &prompt)
+        };
         match result {
             Ok(batch) => {
                 self.publish_prompt_handoff(session, &prompt);
@@ -3486,6 +3510,11 @@ impl Daemon {
         device: styr_core::ids::DeviceId,
         id: Option<String>,
     ) -> Result<crate::prompts::Delivery> {
+        anyhow::ensure!(
+            !id.as_deref()
+                .is_some_and(|id| id.starts_with(BRIEF_DELIVERY_PREFIX)),
+            "reserved prompt id"
+        );
         self.send_prompt_from(session, text, device, id, false)
     }
 
@@ -3496,6 +3525,11 @@ impl Daemon {
         device: styr_core::ids::DeviceId,
         id: Option<String>,
     ) -> Result<crate::prompts::Delivery> {
+        anyhow::ensure!(
+            !id.as_deref()
+                .is_some_and(|id| id.starts_with(BRIEF_DELIVERY_PREFIX)),
+            "reserved prompt id"
+        );
         self.send_prompt_from(session, text, device, id, true)
     }
 

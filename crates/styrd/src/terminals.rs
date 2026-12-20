@@ -725,7 +725,9 @@ impl Terminals {
             && g.queue
                 .get(session)
                 .and_then(|q| q.front())
-                .is_some_and(|p| p.device.as_str() == crate::daemon::pipeline::DEVICE)
+                .is_some_and(|p| {
+                    p.is_brief_resend() || p.device.as_str() == crate::daemon::pipeline::DEVICE
+                })
         {
             return false;
         }

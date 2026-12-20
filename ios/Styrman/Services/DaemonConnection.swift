@@ -1553,6 +1553,11 @@ final class DaemonConnection {
         return true
     }
 
+    func resendBrief(session: String) {
+        guard state == .connected, briefs[session]?.adoption != nil else { return }
+        send(.resendBrief(session: session))
+    }
+
     /// Ask for the morning brief (since this phone last marked it seen).
     func requestMorningBrief() {
         guard state == .connected, morningBriefSupported else { return }

@@ -70,6 +70,12 @@ pub struct QueuedPrompt {
 }
 
 impl QueuedPrompt {
+    pub(crate) fn is_brief_resend(&self) -> bool {
+        self.id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(crate::daemon::BRIEF_RESEND_PREFIX))
+    }
+
     pub fn new(text: &str, device: DeviceId, id: Option<String>) -> Self {
         Self {
             text: text.to_owned(),

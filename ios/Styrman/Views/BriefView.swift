@@ -11,6 +11,7 @@ enum BriefRevState: Equatable, Sendable {
     case behind(sent: Int, current: Int)
     case workingOnLatest(rev: Int, hasAnswer: Bool)
     case current(rev: Int)
+    case tracked(sent: Int?, pickedUp: Int?, answered: Int?, current: Int)
 
     var badgeText: String? {
         switch self {
@@ -19,6 +20,17 @@ enum BriefRevState: Equatable, Sendable {
         case .behind(let sent, _): "rev \(sent)"
         case .workingOnLatest(let rev, _): "rev \(rev)"
         case .current(let rev): "rev \(rev)"
+        case .tracked(let sent, let pickedUp, let answered, let current):
+            if let pickedUp {
+                if pickedUp < current { "rev \(pickedUp) · behind by \(current - pickedUp)" }
+                else if answered == pickedUp { "rev \(pickedUp) · picked up · answered" }
+                else { "rev \(pickedUp) · picked up" }
+            } else if let sent {
+                if sent < current { "rev \(sent) · behind by \(current - sent)" }
+                else { "rev \(sent) · sent" }
+            } else {
+                "not sent"
+            }
         }
     }
 
@@ -27,6 +39,8 @@ enum BriefRevState: Equatable, Sendable {
         switch self {
         case .notSent, .behind: true
         case .none, .workingOnLatest, .current: false
+        case .tracked(let sent, let pickedUp, _, let current):
+            (pickedUp ?? sent ?? 0) < current
         }
     }
 
@@ -40,7 +54,21 @@ enum BriefRevState: Equatable, Sendable {
             "working from rev \(sent) — rev \(current) not sent yet"
         case .workingOnLatest(let rev, let hasAnswer):
             hasAnswer ? "rev \(rev) sent; answer below may predate it" : nil
+        case .tracked(let sent, let pickedUp, let answered, let current):
+            if pickedUp == current {
+                answered == current ? nil : "Awaiting a reply after rev \(current)"
+            } else if let sent, sent > (pickedUp ?? 0) {
+                "rev \(sent) sent · awaiting pickup"
+            } else {
+                "rev \(current) not sent yet"
+            }
         }
+    }
+
+    var previousRevision: Int? {
+        guard case .tracked(let sent, let pickedUp, _, let current) = self,
+              let revision = pickedUp ?? sent, revision < current else { return nil }
+        return revision
     }
 }
 
@@ -85,6 +113,14 @@ enum BriefModel {
     /// Revision status for one member relative to `brief`.
     static func revState(brief: Brief?, member: SessionSummary, hasAnswer: Bool) -> BriefRevState {
         guard let brief else { return .none }
+        if let adoption = brief.adoption {
+            return .tracked(
+                sent: brief.sent[member.id],
+                pickedUp: adoption.pickedUp[member.id],
+                answered: adoption.answered[member.id],
+                current: brief.rev
+            )
+        }
         guard let sentRev = brief.sent[member.id] else {
             return .notSent(current: brief.rev)
         }
@@ -107,6 +143,64 @@ enum BriefModel {
     /// agents and enough width (Mac, iPad, landscape).
     static func usesColumns(memberCount: Int, availableWidth: CGFloat) -> Bool {
         memberCount >= 2 && availableWidth >= sideBySideMinWidth
+    }
+}
+
+enum BriefDiff {
+    static let maxLines = 12
+    static let maxLineLength = 120
+    private static let comparisonLimit = 160
+
+    static func preview(from old: String, to new: String) -> String? {
+        var before = old.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)[...]
+        var after = new.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)[...]
+        while let first = before.first, first == after.first {
+            before.removeFirst()
+            after.removeFirst()
+        }
+        while let last = before.last, last == after.last {
+            before.removeLast()
+            after.removeLast()
+        }
+        let truncatedInput = before.count > comparisonLimit || after.count > comparisonLimit
+        let oldLines = Array(before.prefix(comparisonLimit))
+        let newLines = Array(after.prefix(comparisonLimit))
+        let changes = newLines.difference(from: oldLines)
+        var removals = Set<Int>()
+        var insertions = Set<Int>()
+        for change in changes {
+            switch change {
+            case .remove(let offset, _, _): removals.insert(offset)
+            case .insert(let offset, _, _): insertions.insert(offset)
+            }
+        }
+
+        var preview: [String] = []
+        var oldIndex = 0
+        var newIndex = 0
+        while (oldIndex < oldLines.count || newIndex < newLines.count), preview.count < maxLines {
+            if removals.contains(oldIndex) {
+                preview.append(line("- ", oldLines[oldIndex]))
+                oldIndex += 1
+            } else if insertions.contains(newIndex) {
+                preview.append(line("+ ", newLines[newIndex]))
+                newIndex += 1
+            } else {
+                oldIndex += 1
+                newIndex += 1
+            }
+        }
+        if truncatedInput || removals.contains(where: { $0 >= oldIndex })
+            || insertions.contains(where: { $0 >= newIndex }) {
+            if preview.count == maxLines { preview.removeLast() }
+            preview.append("…")
+        }
+        return preview.isEmpty ? nil : preview.joined(separator: "\n")
+    }
+
+    private static func line(_ prefix: String, _ text: Substring) -> String {
+        let limit = maxLineLength - prefix.count
+        return prefix + (text.count > limit ? String(text.prefix(limit - 1)) + "…" : String(text))
     }
 }
 
@@ -282,6 +376,14 @@ struct BriefView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.textSecondary)
             Spacer()
+            if let brief, let adoption = brief.adoption,
+               members.contains(where: {
+                   $0.acceptsPrompts && $0.status != .done && (adoption.pickedUp[$0.id] ?? 0) < brief.rev
+               }) {
+                Button("Resend to lagging") { connection.resendBrief(session: session) }
+                    .font(.caption.weight(.semibold))
+                    .disabled(connection.state != .connected)
+            }
             if let brief, !candidates.isEmpty {
                 // Joining = being sent the goal: the brief remembers who has it.
                 Menu {
@@ -594,6 +696,11 @@ private struct BriefMemberRow: View {
                 staleBanner(note: note, isStale: state.isStale)
             }
 
+            if let brief, let previous = state.previousRevision {
+                BriefChangesView(previous: brief.adoption?.previousText[String(previous)], current: brief.text)
+                    .equatable()
+            }
+
             answerBody(latestAnswer, showingReplyStatus: replyStatus != nil)
 
             if member.acceptsPrompts {
@@ -646,7 +753,7 @@ private struct BriefMemberRow: View {
                                 state.isStale ? Theme.attention.opacity(0.14) : Theme.bubble,
                                 in: Capsule()
                             )
-                            .lineLimit(1)
+                            .lineLimit(2)
                     }
                 }
             }
@@ -776,6 +883,27 @@ private struct BriefMemberRow: View {
                 .disabled(!canSend)
                 .accessibilityLabel("Send reply")
             }
+        }
+    }
+}
+
+private struct BriefChangesView: View, Equatable {
+    let previous: String?
+    let current: String
+
+    var body: some View {
+        if let previous {
+            if let diff = BriefDiff.preview(from: previous, to: current) {
+                Text(diff)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        } else {
+            Text("Earlier revision text unavailable")
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
         }
     }
 }

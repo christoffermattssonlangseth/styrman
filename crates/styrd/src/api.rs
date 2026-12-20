@@ -3044,8 +3044,11 @@ impl Connection {
                 .await;
             }
         }
-        if matches!(msg, ClientMsg::SetBrief { .. }) {
-            self.save_brief(msg, device);
+        if matches!(
+            msg,
+            ClientMsg::SetBrief { .. } | ClientMsg::ResendBrief { .. }
+        ) {
+            self.change_brief(msg, device);
             return Ok(());
         }
         let (need, session, cwd) = need(&msg);
@@ -3110,7 +3113,7 @@ impl Connection {
         self.handle_client(tx, msg, person.as_ref(), mode).await
     }
 
-    fn save_brief(&mut self, msg: ClientMsg, device: String) {
+    fn change_brief(&mut self, msg: ClientMsg, device: String) {
         let daemon = self.daemon.clone();
         let jobs = self.jobs.clone();
         let previous = self.last_brief_save.take();
@@ -3121,30 +3124,35 @@ impl Connection {
                 let _ = previous.await;
             }
             let reply = tokio::task::spawn_blocking(move || {
-                let entry = audit_entry(&msg);
-                let ClientMsg::SetBrief { session, text, send_to, revision } = msg else {
-                    unreachable!("only goal saves use this worker");
+                let (need, Some(session), _) = need(&msg) else {
+                    unreachable!("goal changes have a lead session");
                 };
-                let checks = std::iter::once((Need::Prompt, Some(&session)))
-                    .chain(send_to.iter().map(|member| (Need::Prompt, Some(member))));
-                let (person, _) = match daemon.check_phone_targets(&device, checks, "") {
-                    Ok(identity) => identity,
-                    Err((need, session, denied)) => {
-                        audit_denial(&daemon, &device, need, session, &denied);
-                        return vec![denial_message(&denied)];
+                let authorize = |targets: &[SessionId]| {
+                    let checks = std::iter::once((need, Some(session)))
+                        .chain(targets.iter().map(|member| (Need::Prompt, Some(member))));
+                    let (person, _) = daemon.check_phone_targets(&device, checks, "")
+                        .map_err(|(need, target, denied)| {
+                            audit_denial(&daemon, &device, need, target, &denied);
+                            anyhow::anyhow!("Not allowed: {denied}.")
+                        })?;
+                    if let Some(entry) = audit_entry(&msg) {
+                        audit_as(&daemon, &device, person.as_ref(), entry);
                     }
+                    Ok(())
                 };
-                if let Some(entry) = entry {
-                    audit_as(&daemon, &device, person.as_ref(), entry);
-                }
-                let result = daemon.set_brief(&session, &text, &send_to, device.into(), revision)
-                    .and_then(|failed| match failed.first() {
-                        None => Ok(()),
-                        Some((member, error)) => Err(anyhow::anyhow!(
-                            "The goal is saved, but it couldn't be sent to {} of the agents ({member}: {error})",
-                            failed.len()
-                        )),
-                    });
+                let result = match &msg {
+                    ClientMsg::SetBrief { text, send_to, revision, .. } => authorize(send_to)
+                        .and_then(|()| daemon.set_brief(session, text, send_to, device.as_str().into(), *revision))
+                        .and_then(|failed| match failed.first() {
+                            None => Ok(()),
+                            Some((member, error)) => Err(anyhow::anyhow!(
+                                "The goal is saved, but it couldn't be sent to {} of the agents ({member}: {error})",
+                                failed.len()
+                            )),
+                        }),
+                    ClientMsg::ResendBrief { .. } => daemon.resend_brief(session, device.as_str().into(), authorize),
+                    _ => unreachable!("only goal changes use this worker"),
+                };
                 match result {
                     Ok(()) => Vec::new(),
                     Err(error) => vec![or_error(Err(error))],
@@ -3589,7 +3597,9 @@ impl Connection {
             ClientMsg::MarkBriefSeen => {
                 action_reply(tx, self.daemon.mark_brief_seen(Some(self.device.as_str()))).await
             }
-            ClientMsg::SetBrief { .. } => unreachable!("goal saves run on a worker"),
+            ClientMsg::SetBrief { .. } | ClientMsg::ResendBrief { .. } => {
+                unreachable!("goal changes run on a worker")
+            }
             ClientMsg::ListTasks => self.task_reply(tx, Ok(())).await,
             ClientMsg::AddTask { folder, text } => {
                 let result = self
@@ -4777,6 +4787,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
         ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
         ClientMsg::SetBrief { session, .. }
+        | ClientMsg::ResendBrief { session }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::SetNotifyReplies { session, .. }
         | ClientMsg::ReopenSession { session }
@@ -4959,6 +4970,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::SetBrief { session, text, .. } => {
             (AuditKind::Prompt, format!("goal: {text}"), Some(session))
         }
+        ClientMsg::ResendBrief { session } => (
+            AuditKind::Prompt,
+            "resent goal to lagging agents".into(),
+            Some(session),
+        ),
         ClientMsg::Commit {
             session,
             message,
