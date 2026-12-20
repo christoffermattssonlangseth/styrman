@@ -243,6 +243,13 @@ impl Daemon {
                     continue;
                 }
                 let pending = Self::open_request_refs(&g, &s.id)?;
+                let needs_you = s.status != SessionStatus::Done
+                    && (!pending.is_empty()
+                        || s.terminal_menu_open
+                        || g.trackers
+                            .get(&s.id)
+                            .and_then(|tracker| tracker.terminal_request())
+                            .is_some());
                 let newest_title = if let Some(newest) = pending.last() {
                     g.store
                         .events_between(&s.id, newest.seq, newest.seq)?
@@ -265,7 +272,7 @@ impl Daemon {
                     }
                     completed => completed,
                 };
-                sessions.push(RepoSession {
+                let session = RepoSession {
                     id: s.id,
                     agent: s.agent,
                     name: if s.role == Some(SessionRole::Lead) {
@@ -286,14 +293,15 @@ impl Daemon {
                     },
                     last_reply,
                     checks,
-                });
+                };
+                sessions.push((session, needs_you));
             }
         }
 
         let mut groups = HashMap::<_, RepoDigest>::new();
         let mut folders = HashMap::new();
         let mut common_roots = HashMap::new();
-        for mut session in sessions {
+        for (mut session, needs_you) in sessions {
             let mut root = None;
             let mut git = false;
             if let Some(cwd) = &session.cwd {
@@ -316,7 +324,15 @@ impl Daemon {
                     root = Some(repo.canonicalize().unwrap_or(repo));
                     session.worktree = Some(saved.tree);
                     session.branch = Some(saved.info.branch);
+                } else if let Some(repo) = containing_repo(cwd).or_else(|| containing_repo(folder))
+                {
+                    // The linked checkout may already have been deleted.
+                    git = true;
+                    root = Some(repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf()));
                 }
+            }
+            if let Some(repo) = root.as_deref().and_then(containing_repo) {
+                root = Some(repo.to_path_buf());
             }
             let group = groups
                 .entry((root.clone(), git))
@@ -327,7 +343,7 @@ impl Daemon {
                     updated_ms: session.updated_ms,
                     sessions: Vec::new(),
                 });
-            group.needs_you |= session.status == SessionStatus::NeedsApproval;
+            group.needs_you |= needs_you;
             group.updated_ms = group.updated_ms.max(session.updated_ms);
             group.sessions.push(session);
         }
@@ -381,6 +397,14 @@ struct Checkout {
     root: PathBuf,
     worktree: PathBuf,
     branch: Option<String>,
+}
+
+fn containing_repo(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .skip(1)
+        .filter(|ancestor| ancestor.file_name().is_some_and(|name| name == ".git"))
+        .last()
+        .and_then(Path::parent)
 }
 
 fn checkout(cwd: &Path, common_roots: &mut HashMap<PathBuf, PathBuf>) -> Option<Checkout> {

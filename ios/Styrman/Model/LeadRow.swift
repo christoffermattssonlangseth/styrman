@@ -15,18 +15,24 @@ struct LeadRepoLine: Equatable, Identifiable, Sendable {
 
     var id: String { repo }
 
-    /// "2 working · 1 needs you", or "quiet" when neither.
+    /// "2 working · 1 needs you", or "idle" when neither.
     var detail: String {
         var parts: [String] = []
         if working > 0 { parts.append("\(working) working") }
         if needYou > 0 { parts.append("\(needYou) need\(needYou == 1 ? "s" : "") you") }
-        return parts.isEmpty ? "quiet" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "idle" : parts.joined(separator: " · ")
     }
 }
 
 struct LeadRow: Equatable, Sendable {
     let session: SessionSummary
     let repos: [LeadRepoLine]
+
+    var collapsedRepos: ArraySlice<LeadRepoLine> {
+        repos.prefix(5).prefix { $0.needYou > 0 || $0.working > 0 }
+    }
+
+    var hiddenRepoCount: Int { repos.count - collapsedRepos.count }
 
     var title: String {
         guard let name = session.name, !name.isEmpty else { return "Lead" }
@@ -53,7 +59,8 @@ struct LeadIndex: Equatable, Sendable {
     /// outermost known repo root that contains it (a subfolder counts under its repo; two
     /// folders with the same name stay apart). `roots` adds known roots, such as pinned projects.
     static func repoKey(_ session: SessionSummary, roots: [String]) -> String {
-        let path = normalized(session.ownBranchRepo ?? session.cwd)
+        let ownRepo = normalizedRepo(session.ownBranchRepo)
+        let path = ownRepo.isEmpty ? normalizedRepo(session.cwd) : ownRepo
         guard !path.isEmpty else { return "" }
         var found: String?
         for root in roots where path == root || path.hasPrefix(root + "/") {
@@ -62,8 +69,11 @@ struct LeadIndex: Equatable, Sendable {
         return found ?? path
     }
 
-    private static func normalized(_ path: String?) -> String {
+    private static func normalizedRepo(_ path: String?) -> String {
         var p = (path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let git = p.range(of: "/.git/") {
+            p = git.lowerBound == p.startIndex ? "/" : String(p[..<git.lowerBound])
+        }
         while p.count > 1, p.hasSuffix("/") { p.removeLast() }
         return p
     }
@@ -75,7 +85,7 @@ struct LeadIndex: Equatable, Sendable {
         else { return .none }
         // Known roots: every own-branch repo, plus the caller's (pinned projects). The
         // outermost root wins, so a nested one folds into its parent repo.
-        let roots = Array(Set(sessions.compactMap { $0.ownBranchRepo }.map(normalized) + extraRoots.map(normalized)))
+        let roots = Array(Set(sessions.compactMap { $0.ownBranchRepo }.map(normalizedRepo) + extraRoots.map(normalizedRepo)))
             .filter { !$0.isEmpty && $0 != "/" }
         var repoOf: [String: String] = [:]
         var parentOf: [String: String] = [:]
@@ -86,8 +96,11 @@ struct LeadIndex: Equatable, Sendable {
             if let parent = s.helperOf { parentOf[s.id] = parent }
             guard s.role != "lead", s.status != .done, !key.isEmpty else { continue }
             var c = counts[key] ?? (0, 0)
-            if s.status == .working { c.working += 1 }
-            if s.status.needsUser { c.needYou += 1 }
+            if s.status == .needsApproval || s.terminalMenuOpen {
+                c.needYou += 1
+            } else if s.status == .working {
+                c.working += 1
+            }
             counts[key] = c
         }
         let names = counts.keys.reduce(into: [String: Int]()) { $0[lastName($1), default: 0] += 1 }

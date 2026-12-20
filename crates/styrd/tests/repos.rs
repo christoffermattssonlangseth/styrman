@@ -159,6 +159,15 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
         now - 500,
         vec![ended()],
     );
+    let removed_worktree = seed(
+        &mut store,
+        AgentKind::Claude,
+        "Removed worktree",
+        &main.join(".git/tasks/removed/src"),
+        true,
+        since_ms - 2,
+        vec![],
+    );
     let old = seed(
         &mut store,
         AgentKind::Claude,
@@ -306,6 +315,7 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
     assert_eq!(rows[1]["status"], "done");
     assert_eq!(rows[2]["id"], parent.as_str());
     assert_eq!(rows[2]["branch"], "main");
+    assert_eq!(rows[3]["id"], removed_worktree.as_str());
     assert!(git.sessions.iter().all(|s| s.id != old && s.id != private));
 
     let response = ipc(
