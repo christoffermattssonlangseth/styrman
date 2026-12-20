@@ -84,6 +84,8 @@ pub struct ModelChoice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
     pub scope: String,
     pub text: String,
     pub updated_ms: i64,
@@ -93,6 +95,8 @@ pub struct Rule {
 /// scope is given at its start. Agents propose notes; the user adds them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
     pub id: i64,
     /// Empty: everywhere. Otherwise an absolute folder (a repo's root).
     pub scope: String,
@@ -323,6 +327,8 @@ pub enum ClientMsg {
     },
     GetRules,
     SetRule {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
         scope: String,
         text: String,
     },
@@ -351,6 +357,8 @@ pub enum ClientMsg {
         pinned: bool,
     },
     EditNote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
         id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
@@ -358,15 +366,21 @@ pub enum ClientMsg {
         pinned: Option<bool>,
     },
     DeleteNote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
         id: i64,
     },
     /// Add an agent's proposal, as it is or with `text` instead.
     AcceptNote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
         id: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
     DismissNote {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
         id: i64,
     },
     /// Suggest a note (team members, who can't add one): an owner or approver decides.
@@ -437,6 +451,8 @@ pub enum ClientMsg {
     GetBriefs,
     /// A new revision of the goal of the work `session` leads, sent to `send_to`.
     SetBrief {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u32>,
         session: SessionId,
         text: String,
         #[serde(default)]

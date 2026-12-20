@@ -683,6 +683,9 @@ impl Terminals {
         {
             return false;
         }
+        if let (Some(store), Some(queue)) = (store.as_deref(), g.queue.get_mut(session)) {
+            queue.retain(|prompt| store.goal_still_waiting(session, prompt));
+        }
         if !pipeline_idle
             && g.queue
                 .get(session)

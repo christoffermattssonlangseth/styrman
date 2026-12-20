@@ -52,13 +52,14 @@ END;
 const MIGRATED: &str = "notes_from_rules";
 
 const COLS: &str =
-    "id, scope, text, by_label, agent, session, created_ms, updated_ms, pinned, state";
+    "id, scope, text, by_label, agent, session, created_ms, updated_ms, pinned, state, revision";
 
 fn note_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     let agent: Option<String> = r.get(4)?;
     let session: Option<String> = r.get(5)?;
     let state: String = r.get(9)?;
     Ok(Note {
+        revision: Some(r.get(10)?),
         id: r.get(0)?,
         scope: r.get(1)?,
         text: r.get(2)?,
@@ -89,6 +90,26 @@ impl Author<'static> {
 }
 
 impl Store {
+    pub(crate) fn migrate_note_revisions(&self) -> Result<()> {
+        if !self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name = 'revision'")?
+            .exists([])?
+        {
+            self.conn.execute_batch(
+                "ALTER TABLE notes ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        // A downgraded daemon still updates notes with the old column list.
+        self.conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS note_row_revision AFTER UPDATE ON notes
+             WHEN NEW.revision = OLD.revision BEGIN
+                 UPDATE notes SET revision = OLD.revision + 1 WHERE id = NEW.id;
+             END;",
+        )?;
+        Ok(())
+    }
+
     /// Copy each scope's rule text into one note, once. Nothing is lost: the text
     /// is kept whole, and the `rules` table stays (an older styrd still reads it).
     pub(crate) fn migrate_rules_to_notes(&mut self) -> Result<()> {
@@ -173,38 +194,50 @@ impl Store {
         text: Option<&str>,
         pinned: Option<bool>,
         now: i64,
+        revision: Option<i64>,
     ) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE notes SET text = coalesce(?2, text), pinned = coalesce(?3, pinned),
-                 updated_ms = ?4
-             WHERE id = ?1 AND state != 'dismissed'",
-            params![id, text, pinned, now],
+                 updated_ms = ?4, revision = revision + 1
+             WHERE id = ?1 AND state != 'dismissed' AND (?5 IS NULL OR revision = ?5)",
+            params![id, text, pinned, now, revision],
         )? != 0)
     }
 
     /// Make a proposal a note (with `text` instead, if given); false when there's
     /// no such proposal.
-    pub(crate) fn accept_note(&mut self, id: i64, text: Option<&str>, now: i64) -> Result<bool> {
+    pub(crate) fn accept_note(
+        &mut self,
+        id: i64,
+        text: Option<&str>,
+        now: i64,
+        revision: Option<i64>,
+    ) -> Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE notes SET state = 'active', text = coalesce(?2, text), updated_ms = ?3
-             WHERE id = ?1 AND state = 'proposed'",
-            params![id, text, now],
+            "UPDATE notes SET state = 'active', text = coalesce(?2, text), updated_ms = ?3, revision = revision + 1
+             WHERE id = ?1 AND state = 'proposed' AND (?4 IS NULL OR revision = ?4)",
+            params![id, text, now, revision],
         )? != 0)
     }
 
     /// Dismiss a proposal: kept (hidden) for the proposal limit, then dropped.
-    pub(crate) fn dismiss_note(&mut self, id: i64, now: i64) -> Result<bool> {
+    pub(crate) fn dismiss_note(
+        &mut self,
+        id: i64,
+        now: i64,
+        revision: Option<i64>,
+    ) -> Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE notes SET state = 'dismissed', updated_ms = ?2
-             WHERE id = ?1 AND state = 'proposed'",
-            params![id, now],
+            "UPDATE notes SET state = 'dismissed', updated_ms = ?2, revision = revision + 1
+             WHERE id = ?1 AND state = 'proposed' AND (?3 IS NULL OR revision = ?3)",
+            params![id, now, revision],
         )? != 0)
     }
 
-    pub(crate) fn delete_note(&mut self, id: i64) -> Result<bool> {
+    pub(crate) fn delete_note(&mut self, id: i64, revision: Option<i64>) -> Result<bool> {
         Ok(self.conn.execute(
-            "DELETE FROM notes WHERE id = ?1 AND state != 'dismissed'",
-            [id],
+            "DELETE FROM notes WHERE id = ?1 AND state != 'dismissed' AND (?2 IS NULL OR revision = ?2)",
+            params![id, revision],
         )? != 0)
     }
 
@@ -245,21 +278,26 @@ impl Store {
         text: &str,
         now: i64,
         expected: Option<i64>,
+        from_phone: bool,
     ) -> Result<(i64, bool)> {
         let tx = self.conn.transaction()?;
         let current = scope_version(&tx, scope)?;
-        ensure!(
-            expected.is_none_or(|version| version == current),
-            "These notes changed since you opened Rules. Reload Rules before saving."
-        );
         let projection = crate::daemon::notes::rules_projection(active_notes(&tx, Some(scope))?);
         let current_text = projection.first().map_or("", |rule| rule.text.as_str());
         if current_text == text.trim() {
             return Ok((current, false));
         }
         ensure!(
+            expected.is_none_or(|version| version == current),
+            "These notes changed since you opened Rules. Reload Rules before saving."
+        );
+        ensure!(
+            !from_phone || expected.is_some() || projection.is_empty(),
+            "Reload Rules in an updated app, or use Notes to edit individual notes. This editor cannot verify which notes it would replace."
+        );
+        ensure!(
             text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS
-                && (expected.is_none()
+                && (!from_phone
                     || current_text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS),
             "Rule text is too long. Use Notes to edit individual notes in this scope."
         );
@@ -359,12 +397,16 @@ mod tests {
             .add_note("/r", "two", false, &claude, true, 200)
             .unwrap();
         assert_eq!(store.proposals_since(&s, 0).unwrap(), 2);
-        assert!(store.dismiss_note(a, 300).unwrap());
-        assert!(!store.dismiss_note(a, 300).unwrap());
+        assert!(store.dismiss_note(a, 300, None).unwrap());
+        assert!(!store.dismiss_note(a, 300, None).unwrap());
         // Dismissed ones still count toward the limit, but aren't listed.
         assert_eq!(store.proposals_since(&s, 0).unwrap(), 2);
         assert_eq!(store.notes().unwrap().len(), 1);
-        assert!(store.accept_note(b, Some("two, edited"), 400).unwrap());
+        assert!(
+            store
+                .accept_note(b, Some("two, edited"), 400, None)
+                .unwrap()
+        );
         let note = store.note(b).unwrap().unwrap();
         assert!(!note.proposed);
         assert_eq!(note.text, "two, edited");

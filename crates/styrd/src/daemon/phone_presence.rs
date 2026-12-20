@@ -1,8 +1,9 @@
 use crate::store::Store;
-use crate::store::catch_up::{Gap, PresenceStamp};
+use crate::store::catch_up::{Gap, PendingGap, PresenceStamp};
 use rusqlite::ErrorCode;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use styr_core::event::{TimestampMs, now_ms};
@@ -20,7 +21,6 @@ struct LivePhone {
 #[derive(Default)]
 struct Live {
     phones: HashMap<String, LivePhone>,
-    cursor: Option<Store>,
 }
 
 enum Update {
@@ -35,48 +35,31 @@ enum Update {
 
 enum Action {
     Presence(Update),
-    Pending(oneshot::Sender<Option<Gap>>),
+    Pending(oneshot::Sender<Vec<PendingGap>>),
     Finish {
-        gap: Gap,
+        through: i64,
         // A second socket may read the pending gap as soon as this lease drops.
         _lease: OwnedMutexGuard<()>,
     },
 }
 
-/// Order transitions and capture the committed event cursor with a no-wait WAL
-/// read. Presence writes run on their own worker, even when SQLite is busy.
+/// Capture the published event cursor when ordering each socket transition.
+/// SQLite runs on the presence worker.
 pub(crate) struct PhonePresence {
     live: Mutex<Live>,
+    cursor: Arc<AtomicI64>,
     jobs: Option<mpsc::Sender<(String, Action)>>,
 }
 
-impl Live {
-    fn stamp(&self, at_ms: TimestampMs) -> PresenceStamp {
-        let cursor = self
-            .cursor
-            .as_ref()
-            .and_then(|store| match store.presence_cursor() {
-                Ok(cursor) => Some(cursor),
-                Err(error) => {
-                    tracing::warn!(%error, "could not capture phone presence cursor");
-                    None
-                }
-            });
-        PresenceStamp { at_ms, cursor }
-    }
-}
-
 impl PhonePresence {
-    pub(super) fn new(db: Option<PathBuf>) -> Self {
-        let cursor = db
-            .as_deref()
-            .and_then(|db| match Store::open_presence_cursor(db) {
-                Ok(store) => Some(store),
-                Err(error) => {
-                    tracing::warn!(%error, "could not open phone presence cursor");
-                    None
-                }
-            });
+    fn stamp(&self, at_ms: TimestampMs) -> PresenceStamp {
+        PresenceStamp {
+            at_ms,
+            cursor: Some(self.cursor.load(Ordering::Acquire)),
+        }
+    }
+
+    pub(super) fn new(db: Option<PathBuf>, cursor: Arc<AtomicI64>) -> Self {
         let jobs = db.and_then(|db| {
             let (send, receive) = mpsc::channel();
             match std::thread::Builder::new()
@@ -91,10 +74,8 @@ impl PhonePresence {
             }
         });
         Self {
-            live: Mutex::new(Live {
-                phones: HashMap::new(),
-                cursor,
-            }),
+            live: Mutex::default(),
+            cursor,
             jobs,
         }
     }
@@ -116,7 +97,7 @@ impl PhonePresence {
         min_gap: Duration,
     ) -> oneshot::Receiver<Option<Gap>> {
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-        let stamp = live.stamp(at);
+        let stamp = self.stamp(at);
         let phone = live.phones.entry(device.to_owned()).or_default();
         let first = phone.sockets == 0;
         phone.sockets += 1;
@@ -146,7 +127,7 @@ impl PhonePresence {
             phone.sockets -= 1;
             if phone.sockets == 0 {
                 phone.disconnected = Some(instant);
-                self.enqueue(device, Action::Presence(Update::Seen(live.stamp(at))));
+                self.enqueue(device, Action::Presence(Update::Seen(self.stamp(at))));
             }
         }
     }
@@ -158,7 +139,7 @@ impl PhonePresence {
             .get(device)
             .is_some_and(|phone| phone.sockets > 0)
         {
-            self.enqueue(device, Action::Presence(Update::Seen(live.stamp(now_ms()))));
+            self.enqueue(device, Action::Presence(Update::Seen(self.stamp(now_ms()))));
         }
     }
 
@@ -190,14 +171,20 @@ impl PhonePresence {
             .flatten())
     }
 
-    pub(super) async fn pending_gap(&self, device: &str) -> Option<Gap> {
+    pub(super) async fn pending_gaps(&self, device: &str) -> Vec<PendingGap> {
         let (reply, receive) = oneshot::channel();
         self.enqueue(device, Action::Pending(reply));
-        receive.await.ok().flatten()
+        receive.await.unwrap_or_default()
     }
 
-    pub(super) fn finish(&self, device: &str, gap: Gap, lease: OwnedMutexGuard<()>) {
-        self.enqueue(device, Action::Finish { gap, _lease: lease });
+    pub(super) fn finish(&self, device: &str, through: i64, lease: OwnedMutexGuard<()>) {
+        self.enqueue(
+            device,
+            Action::Finish {
+                through,
+                _lease: lease,
+            },
+        );
     }
 
     fn enqueue(&self, device: &str, action: Action) {
@@ -215,21 +202,49 @@ fn run(db: PathBuf, jobs: mpsc::Receiver<(String, Action)>) {
             return;
         }
     };
-    // A later presence request can retry a failed clear without resending the card.
     let mut delivered = HashMap::new();
-    let mut deferred = HashMap::new();
-    for (device, action) in jobs {
+    let mut deferred: HashMap<String, VecDeque<Update>> = HashMap::new();
+    let retry_delay = Duration::from_millis(500);
+    let mut retry_at = Instant::now() + retry_delay;
+    loop {
+        if !deferred.is_empty() && Instant::now() >= retry_at {
+            deferred.retain(|device, queue| {
+                flush_presence(&mut store, &mut delivered, device, queue);
+                !queue.is_empty()
+            });
+            retry_at = Instant::now() + retry_delay;
+        }
+        let next = if deferred.is_empty() {
+            jobs.recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            jobs.recv_timeout(retry_at.saturating_duration_since(Instant::now()))
+        };
+        let (device, action) = match next {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
         match action {
             Action::Presence(update) => {
-                update_presence(&mut store, &mut deferred, &mut delivered, &device, update);
+                let queue = deferred.entry(device.clone()).or_default();
+                if matches!(update, Update::Seen(_))
+                    && matches!(queue.back(), Some(Update::Seen(_)))
+                {
+                    queue.pop_back();
+                }
+                queue.push_back(update);
+                flush_presence(&mut store, &mut delivered, &device, queue);
+                if queue.is_empty() {
+                    deferred.remove(&device);
+                }
             }
             Action::Pending(reply) => {
-                retry_clear(&store, &mut delivered, &device);
-                reply_gap(&store, &delivered, &device, reply);
+                let _ = reply.send(read_gaps(&store, &mut delivered, &device));
             }
-            Action::Finish { gap, _lease } => {
-                if let Err(error) = retry_busy(|| store.finish_device_gap(&device, gap)) {
-                    delivered.insert(device.clone(), gap);
+            Action::Finish { through, _lease } => {
+                if let Err(error) = retry_busy(|| store.finish_device_gaps(&device, through)) {
+                    delivered.insert(device.clone(), through);
                     tracing::warn!(%device, %error, "could not clear delivered phone gap");
                 }
             }
@@ -237,24 +252,14 @@ fn run(db: PathBuf, jobs: mpsc::Receiver<(String, Action)>) {
     }
 }
 
-fn update_presence(
+fn flush_presence(
     store: &mut Store,
-    deferred: &mut HashMap<String, VecDeque<Update>>,
-    delivered: &mut HashMap<String, Gap>,
+    delivered: &mut HashMap<String, i64>,
     device: &str,
-    update: Update,
+    queue: &mut VecDeque<Update>,
 ) {
-    let queue = deferred.entry(device.to_owned()).or_default();
-    if matches!(update, Update::Seen(_)) && matches!(queue.back(), Some(Update::Seen(_))) {
-        queue.pop_back();
-    }
-    queue.push_back(update);
-    // Keep a failed connection ahead of later updates. Advancing last seen before
-    // this write succeeds could erase the boundary needed to create its gap.
+    // A failed transition stays ahead of observations that could obscure its gap.
     while let Some(update) = queue.front() {
-        if matches!(update, Update::Connect { .. }) {
-            retry_clear(store, delivered, device);
-        }
         let result = retry_busy(|| match update {
             Update::Connect {
                 stamp,
@@ -266,15 +271,19 @@ fn update_presence(
         });
         if let Err(error) = result {
             tracing::warn!(%device, %error, "could not update phone presence");
-            if is_busy(&error) {
-                return;
+            if matches!(store.device(device), Ok(None)) {
+                queue.clear();
             }
+            return;
         }
         if let Some(Update::Connect { reply, .. }) = queue.pop_front() {
-            reply_gap(store, delivered, device, reply);
+            let _ = reply.send(
+                read_gaps(store, delivered, device)
+                    .first()
+                    .map(|pending| pending.gap),
+            );
         }
     }
-    deferred.remove(device);
 }
 
 fn is_busy(error: &anyhow::Error) -> bool {
@@ -294,25 +303,18 @@ fn retry_busy<T>(mut write: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result
     }
 }
 
-fn retry_clear(store: &Store, delivered: &mut HashMap<String, Gap>, device: &str) {
-    if let Some(&gap) = delivered.get(device)
-        && retry_busy(|| store.finish_device_gap(device, gap)).is_ok()
-    {
+fn read_gaps(store: &Store, delivered: &mut HashMap<String, i64>, device: &str) -> Vec<PendingGap> {
+    let mut after = delivered.get(device).copied().unwrap_or_default();
+    if after != 0 && retry_busy(|| store.finish_device_gaps(device, after)).is_ok() {
         delivered.remove(device);
+        after = 0;
     }
-}
-
-fn reply_gap(
-    store: &Store,
-    delivered: &HashMap<String, Gap>,
-    device: &str,
-    reply: oneshot::Sender<Option<Gap>>,
-) {
-    match store.pending_device_gap(device) {
-        Ok(gap) => {
-            let _ = reply.send(gap.filter(|gap| delivered.get(device) != Some(gap)));
+    match store.pending_device_gaps(device, after) {
+        Ok(gaps) => gaps,
+        Err(error) => {
+            tracing::warn!(%device, %error, "could not read pending phone gaps");
+            Vec::new()
         }
-        Err(error) => tracing::warn!(%device, %error, "could not read pending phone gap"),
     }
 }
 
@@ -351,8 +353,9 @@ mod tests {
         assert_eq!(gap.start.at_ms, 91_200);
         assert_eq!(gap.end.at_ms, 1_500);
         let gate = presence.delivery_gate("phone").unwrap().lock_owned().await;
-        presence.finish("phone", gap, gate);
-        assert_eq!(presence.pending_gap("phone").await, None);
+        let through = presence.pending_gaps("phone").await.last().unwrap().id;
+        presence.finish("phone", through, gate);
+        assert!(presence.pending_gaps("phone").await.is_empty());
         disconnect(1_600, 2_600);
         let gap = connect(4_000, 5_000).await.unwrap().unwrap();
         assert_eq!(gap.start.at_ms, 1_600);
@@ -381,15 +384,16 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        let through = presence.pending_gaps("phone").await.last().unwrap().id;
         let writer = rusqlite::Connection::open(&db).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let gate = presence.delivery_gate("phone").unwrap().lock_owned().await;
-        presence.finish("phone", gap, gate);
-        assert_eq!(presence.pending_gap("phone").await, None);
+        presence.finish("phone", through, gate);
+        assert!(presence.pending_gaps("phone").await.is_empty());
         let reader = Store::open_reader(&db).unwrap();
-        assert_eq!(reader.pending_device_gap("phone").unwrap(), Some(gap));
+        assert_eq!(reader.pending_device_gaps("phone", 0).unwrap()[0].gap, gap);
         writer.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(presence.pending_gap("phone").await, None);
-        assert_eq!(reader.pending_device_gap("phone").unwrap(), None);
+        assert!(presence.pending_gaps("phone").await.is_empty());
+        assert!(reader.pending_device_gaps("phone", 0).unwrap().is_empty());
     }
 }

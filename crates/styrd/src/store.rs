@@ -212,6 +212,7 @@ pub(crate) struct SummaryRow {
 pub struct Store {
     conn: Connection,
     summary_token_totals: usage_store::SummaryTokenTotals,
+    committed_catch_up: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 fn enum_str<T: serde::Serialize>(v: &T) -> String {
@@ -657,9 +658,11 @@ impl Store {
         conn.execute_batch(night_explore_store::SCHEMA)?;
 
         let mut store = Self {
+            committed_catch_up: catch_up::shared_cursor(&conn)?,
             conn,
             summary_token_totals: Default::default(),
         };
+        store.migrate_note_revisions()?;
         store.migrate_rules_to_notes()?;
         Ok(store)
     }
@@ -1608,7 +1611,19 @@ impl Store {
         if let Some(key) = menu_key {
             tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
         }
+        let cursor = if matches!(
+            event.kind,
+            EventKind::PermissionRequested { .. } | EventKind::PermissionResolved { .. }
+        ) {
+            Some(catch_up::database_cursor(&tx)?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some(cursor) = cursor {
+            self.committed_catch_up
+                .fetch_max(cursor, std::sync::atomic::Ordering::Release);
+        }
         Ok(event)
     }
 
@@ -2162,6 +2177,31 @@ impl Store {
             params![session.as_str(), queue, prompt.text, prompt.device.as_str(), id, anonymous, prompt.app],
         ).context(crate::prompts::SAVE_ERROR)?;
         ensure!(inserted == 1, "unknown session");
+        if let Some((lead, member, revision)) = crate::daemon::briefs::delivery_id(&id)
+            && &member == session
+        {
+            // Different routes can drain independently. A later goal keeps its
+            // place in its own FIFO and supersedes older undelivered goals on other routes.
+            let mut candidates = tx.prepare(
+                "SELECT prompt_id FROM queued_prompts WHERE session = ?1 AND queue != ?2
+                 AND batch IS NULL AND NOT app AND prompt_id GLOB 'goal-brief:*'",
+            )?;
+            let ids = candidates
+                .query_map(params![session.as_str(), queue], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for candidate in ids {
+                if crate::daemon::briefs::delivery_id(&candidate)
+                    .is_some_and(|(l, m, rev)| l == lead && m == member && rev < revision)
+                {
+                    tx.execute(
+                        "DELETE FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
+                        params![session.as_str(), candidate],
+                    )?;
+                }
+            }
+        }
         if prompt.app {
             tx.execute(
                 "INSERT INTO app_prompts (session, id, device, queued_at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -2354,6 +2394,13 @@ impl Store {
         }
         tx.commit()?;
         Ok(Some(batch))
+    }
+
+    pub(crate) fn goal_still_waiting(&self, session: &SessionId, prompt: &QueuedPrompt) -> bool {
+        prompt.key.as_deref().is_none_or(|key| {
+            !key.starts_with(crate::daemon::briefs::DELIVERY_PREFIX)
+                || self.waiting_key(session, key).unwrap_or(true)
+        })
     }
 
     pub(crate) fn waiting_key(&self, session: &SessionId, key: &str) -> Result<bool> {

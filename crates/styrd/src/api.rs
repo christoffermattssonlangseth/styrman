@@ -33,7 +33,7 @@ use styr_core::phone::{
     ServerMsg, SessionEnrichment,
 };
 use styr_core::workload::{Workload, WorkloadAction};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const PAGE: u32 = 500;
 /// The most history one message carries: the phone's WebSocket drops a message
@@ -1830,7 +1830,8 @@ struct Connection {
     catch_up_gap: Duration,
     session_enrichment: bool,
     prompt_receipts: bool,
-    legacy_rule_versions: Option<HashMap<String, i64>>,
+    last_rules: Option<Vec<styr_core::phone::Rule>>,
+    last_brief_save: Option<oneshot::Receiver<()>>,
     workload_subscribed: bool,
     last_workload: Option<Workload>,
     next_workload: tokio::time::Instant,
@@ -1993,7 +1994,8 @@ impl Connection {
             catch_up_gap,
             session_enrichment,
             prompt_receipts,
-            legacy_rule_versions: None,
+            last_rules: None,
+            last_brief_save: None,
             workload_subscribed: false,
             last_workload: None,
             next_workload: tokio::time::Instant::now(),
@@ -2893,12 +2895,22 @@ impl Connection {
         Ok(())
     }
 
-    async fn send_notes_refresh(&self, tx: &mut Tx) -> anyhow::Result<()> {
+    async fn note_reply(&self, tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
+        if result.is_err() {
+            // Restore the server's note after a rejected optimistic edit.
+            send(tx, &self.daemon.notes_message()?).await?;
+        }
+        action_reply(tx, result).await
+    }
+
+    async fn send_notes_refresh(&mut self, tx: &mut Tx) -> anyhow::Result<()> {
         send(tx, &self.daemon.notes_message()?).await?;
-        if self.legacy_rule_versions.is_some() {
-            // An unsolicited refresh may arrive while the editor holds an older draft.
-            let (_, rules) = self.daemon.rules_snapshot()?;
-            send(tx, &ServerMsg::Rules { rules }).await?;
+        if let Some(last) = &mut self.last_rules {
+            let rules = self.daemon.rules_snapshot()?;
+            if *last != rules {
+                *last = rules.clone();
+                send(tx, &ServerMsg::Rules { rules }).await?;
+            }
         }
         Ok(())
     }
@@ -2951,12 +2963,12 @@ impl Connection {
                 .await;
             }
         }
-        let (need, session, cwd) = need(&msg);
-        let mut checks = vec![(need, session)];
-        if let ClientMsg::SetBrief { send_to, .. } = &msg {
-            // A goal brief is sent to every member as a message.
-            checks.extend(send_to.iter().map(|s| (Need::Prompt, Some(s))));
+        if matches!(msg, ClientMsg::SetBrief { .. }) {
+            self.save_brief(msg, device);
+            return Ok(());
         }
+        let (need, session, cwd) = need(&msg);
+        let checks = [(need, session)];
         let (person, mode) = match self.daemon.check_phone_targets(&device, checks, cwd) {
             Ok(identity) => identity,
             Err((need, session, denied)) => {
@@ -3007,6 +3019,51 @@ impl Connection {
         self.handle_client(tx, msg, person.as_ref(), mode).await
     }
 
+    fn save_brief(&mut self, msg: ClientMsg, device: String) {
+        let daemon = self.daemon.clone();
+        let jobs = self.jobs.clone();
+        let previous = self.last_brief_save.take();
+        let (done, next) = oneshot::channel();
+        self.last_brief_save = Some(next);
+        tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let reply = tokio::task::spawn_blocking(move || {
+                let entry = audit_entry(&msg);
+                let ClientMsg::SetBrief { session, text, send_to, revision } = msg else {
+                    unreachable!("only goal saves use this worker");
+                };
+                let checks = std::iter::once((Need::Prompt, Some(&session)))
+                    .chain(send_to.iter().map(|member| (Need::Prompt, Some(member))));
+                let (person, _) = match daemon.check_phone_targets(&device, checks, "") {
+                    Ok(identity) => identity,
+                    Err((need, session, denied)) => {
+                        audit_denial(&daemon, &device, need, session, &denied);
+                        return vec![denial_message(&denied)];
+                    }
+                };
+                if let Some(entry) = entry {
+                    audit_as(&daemon, &device, person.as_ref(), entry);
+                }
+                let result = daemon.set_brief(&session, &text, &send_to, device.into(), revision)
+                    .and_then(|failed| match failed.first() {
+                        None => Ok(()),
+                        Some((member, error)) => Err(anyhow::anyhow!(
+                            "The goal is saved, but it couldn't be sent to {} of the agents ({member}: {error})",
+                            failed.len()
+                        )),
+                    });
+                match result {
+                    Ok(()) => Vec::new(),
+                    Err(error) => vec![or_error(Err(error))],
+                }
+            }).await.unwrap_or_else(|error| vec![or_error(Err(error.into()))]);
+            let _ = jobs.send(reply);
+            let _ = done.send(());
+        });
+    }
+
     async fn handle_client(
         &mut self,
         tx: &mut Tx,
@@ -3036,8 +3093,8 @@ impl Connection {
             | ClientMsg::WorkloadCancel { .. }
             | ClientMsg::WorkloadPause { .. } => unreachable!("handled as a workload action"),
             ClientMsg::GetRules => {
-                let reply = self.daemon.rules_snapshot().map(|(versions, rules)| {
-                    self.legacy_rule_versions = Some(versions);
+                let reply = self.daemon.rules_snapshot().map(|rules| {
+                    self.last_rules = Some(rules.clone());
                     ServerMsg::Rules { rules }
                 });
                 self.orchestration_reply(tx, reply).await
@@ -3106,18 +3163,21 @@ impl Connection {
                     .map(|table| ServerMsg::Sizes { table });
                 self.orchestration_reply(tx, reply).await
             }
-            ClientMsg::SetRule { scope, text } => {
-                let reply = (|| {
-                    let versions = self
-                        .legacy_rule_versions
-                        .as_mut()
-                        .context("Reload Rules on this connection before saving.")?;
-                    let (scope, version) =
-                        self.daemon.replace_rule(&scope, &text, Some(versions))?;
-                    versions.insert(scope, version);
-                    let (_, rules) = self.daemon.rules_snapshot()?;
-                    Ok(ServerMsg::Rules { rules })
-                })();
+            ClientMsg::SetRule {
+                scope,
+                text,
+                revision,
+            } => {
+                let reply = self
+                    .daemon
+                    .replace_rule(&scope, &text, revision, true)
+                    .and_then(|_| self.daemon.rules_snapshot())
+                    .map(|rules| {
+                        if self.last_rules.is_some() {
+                            self.last_rules = Some(rules.clone());
+                        }
+                        ServerMsg::Rules { rules }
+                    });
                 self.orchestration_reply(tx, reply).await
             }
             // Changes reach every phone (this one too) as `Notes`.
@@ -3133,15 +3193,27 @@ impl Connection {
                 let added = self.daemon.add_note(&scope, &text, pinned, actor);
                 action_reply(tx, added.map(drop)).await
             }
-            ClientMsg::EditNote { id, text, pinned } => {
-                let edited = self.daemon.edit_note(id, text.as_deref(), pinned);
-                action_reply(tx, edited).await
+            ClientMsg::EditNote {
+                id,
+                text,
+                pinned,
+                revision,
+            } => {
+                let result = self.daemon.edit_note(id, text.as_deref(), pinned, revision);
+                self.note_reply(tx, result).await
             }
-            ClientMsg::DeleteNote { id } => action_reply(tx, self.daemon.delete_note(id)).await,
-            ClientMsg::AcceptNote { id, text } => {
-                action_reply(tx, self.daemon.accept_note(id, text.as_deref())).await
+            ClientMsg::DeleteNote { id, revision } => {
+                self.note_reply(tx, self.daemon.delete_note(id, revision))
+                    .await
             }
-            ClientMsg::DismissNote { id } => action_reply(tx, self.daemon.dismiss_note(id)).await,
+            ClientMsg::AcceptNote { id, text, revision } => {
+                self.note_reply(tx, self.daemon.accept_note(id, text.as_deref(), revision))
+                    .await
+            }
+            ClientMsg::DismissNote { id, revision } => {
+                self.note_reply(tx, self.daemon.dismiss_note(id, revision))
+                    .await
+            }
             ClientMsg::ProposeNote { scope, text } => {
                 action_reply(tx, self.daemon.propose_note_as(&scope, &text, actor)).await
             }
@@ -3414,23 +3486,7 @@ impl Connection {
             ClientMsg::MarkBriefSeen => {
                 action_reply(tx, self.daemon.mark_brief_seen(Some(self.device.as_str()))).await
             }
-            ClientMsg::SetBrief {
-                session,
-                text,
-                send_to,
-            } => {
-                let result = self
-                    .daemon
-                    .set_brief(&session, &text, &send_to, self.device.as_str().into())
-                    .and_then(|failed| match failed.first() {
-                        None => Ok(()),
-                        Some((s, e)) => Err(anyhow::anyhow!(
-                            "The goal is saved, but it couldn't be sent to {} of the agents ({s}: {e})",
-                            failed.len()
-                        )),
-                    });
-                action_reply(tx, result).await
-            }
+            ClientMsg::SetBrief { .. } => unreachable!("goal saves run on a worker"),
             ClientMsg::ListTasks => self.task_reply(tx, Ok(())).await,
             ClientMsg::AddTask { folder, text } => {
                 let result = self
@@ -3909,7 +3965,14 @@ impl Connection {
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::SendPrompt { text, id },
-            } => match if self.prompt_receipts {
+            } => match if id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(crate::daemon::briefs::DELIVERY_PREFIX))
+            {
+                Err(anyhow::anyhow!(
+                    "This prompt ID is reserved for goal deliveries."
+                ))
+            } else if self.prompt_receipts {
                 self.daemon.send_app_prompt(
                     &session,
                     &text,

@@ -1,7 +1,10 @@
 use super::Store;
 use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 use styr_core::event::{EventKind, TimestampMs};
 use styr_core::ids::SessionId;
@@ -25,6 +28,38 @@ impl Gap {
         // Keep the wire interval ordered even if the wall clock moved backward.
         self.start.at_ms.min(self.end.at_ms)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingGap {
+    pub id: i64,
+    pub gap: Gap,
+}
+
+pub(super) fn database_cursor(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = 'catch_up_events'")?
+        .query_row([], |row| row.get(0))
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub(super) fn shared_cursor(conn: &Connection) -> Result<Arc<AtomicI64>> {
+    static CURSORS: LazyLock<Mutex<HashMap<PathBuf, Weak<AtomicI64>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let initial = database_cursor(conn)?;
+    let Some(path) = conn.path().filter(|path| !path.is_empty()) else {
+        return Ok(Arc::new(AtomicI64::new(initial)));
+    };
+    let mut cursors = CURSORS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(cursor) = cursors.get(Path::new(path)).and_then(Weak::upgrade) {
+        cursor.fetch_max(initial, Ordering::Release);
+        return Ok(cursor);
+    }
+    cursors.retain(|_, cursor| cursor.strong_count() > 0);
+    let cursor = Arc::new(AtomicI64::new(initial));
+    cursors.insert(path.into(), Arc::downgrade(&cursor));
+    Ok(cursor)
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<()> {
@@ -60,11 +95,33 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
             ))?;
         }
     }
-    conn.execute(
-        "UPDATE device_connections SET pending_until_ms = MAX(pending_since_ms, last_connected_ms)
-         WHERE pending_since_ms IS NOT NULL AND pending_until_ms IS NULL",
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS phone_presence_gaps (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+             since_ms INTEGER NOT NULL,
+             until_ms INTEGER NOT NULL,
+             start_cursor INTEGER,
+             end_cursor INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS phone_presence_gaps_device ON phone_presence_gaps(device_id, id);",
+    )?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO phone_presence_gaps(device_id, since_ms, until_ms, start_cursor, end_cursor)
+         SELECT device_id, pending_since_ms,
+             COALESCE(pending_until_ms, MAX(pending_since_ms, last_connected_ms)),
+             pending_start_cursor, pending_end_cursor
+         FROM device_connections WHERE pending_since_ms IS NOT NULL",
         [],
     )?;
+    tx.execute(
+        "UPDATE device_connections SET pending_since_ms = NULL, pending_until_ms = NULL,
+             pending_start_cursor = NULL, pending_end_cursor = NULL
+         WHERE pending_since_ms IS NOT NULL",
+        [],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -94,22 +151,12 @@ impl Store {
         Ok(Self {
             conn,
             summary_token_totals: Default::default(),
+            committed_catch_up: Default::default(),
         })
     }
 
-    pub(crate) fn open_presence_cursor(path: &Path) -> Result<Self> {
-        let store = Self::open_reader(path)?;
-        store.conn.busy_timeout(Duration::ZERO)?;
-        Ok(store)
-    }
-
-    pub(crate) fn presence_cursor(&self) -> Result<i64> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = 'catch_up_events'")?
-            .query_row([], |row| row.get(0))
-            .optional()?
-            .unwrap_or_default())
+    pub(crate) fn catch_up_cursor(&self) -> Arc<AtomicI64> {
+        self.committed_catch_up.clone()
     }
 
     pub(crate) fn open_presence_writer(path: &Path) -> Result<Self> {
@@ -120,6 +167,7 @@ impl Store {
         Ok(Self {
             conn,
             summary_token_totals: Default::default(),
+            committed_catch_up: Default::default(),
         })
     }
 
@@ -134,29 +182,20 @@ impl Store {
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO device_connections (device_id, last_connected_ms, last_cursor)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(device_id) DO UPDATE SET
-               pending_since_ms = CASE WHEN pending_since_ms IS NULL AND
-                  COALESCE(?5, last_connected_ms <= ?4)
-                  THEN last_connected_ms ELSE pending_since_ms END,
-               pending_until_ms = CASE WHEN pending_since_ms IS NULL AND
-                  COALESCE(?5, last_connected_ms <= ?4)
-                  THEN ?2 ELSE pending_until_ms END,
-               pending_start_cursor = CASE WHEN pending_since_ms IS NULL AND
-                  COALESCE(?5, last_connected_ms <= ?4)
-                  THEN last_cursor ELSE pending_start_cursor END,
-               pending_end_cursor = CASE WHEN pending_since_ms IS NULL AND
-                  COALESCE(?5, last_connected_ms <= ?4)
-                  THEN ?3 ELSE pending_end_cursor END,
-               last_connected_ms = ?2, last_cursor = ?3",
+            "INSERT INTO phone_presence_gaps(device_id, since_ms, until_ms, start_cursor, end_cursor)
+             SELECT device_id, last_connected_ms, ?2, last_cursor, ?3
+             FROM device_connections WHERE device_id = ?1
+                 AND COALESCE(?5, last_connected_ms <= ?4)",
             params![
-                id,
-                stamp.at_ms,
-                stamp.cursor,
-                min_gap_ms.map(|min| stamp.at_ms.saturating_sub(min)),
-                elapsed_qualifies
+                id, stamp.at_ms, stamp.cursor,
+                min_gap_ms.map(|min| stamp.at_ms.saturating_sub(min)), elapsed_qualifies,
             ],
+        )?;
+        tx.execute(
+            "INSERT INTO device_connections (device_id, last_connected_ms, last_cursor)
+             VALUES (?1, ?2, ?3) ON CONFLICT(device_id) DO UPDATE SET
+                 last_connected_ms = excluded.last_connected_ms, last_cursor = excluded.last_cursor",
+            params![id, stamp.at_ms, stamp.cursor],
         )?;
         tx.execute(
             "UPDATE devices SET last_seen_ms = ?2 WHERE id = ?1",
@@ -166,31 +205,33 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn pending_device_gap(&self, id: &str) -> Result<Option<Gap>> {
-        Ok(self.conn.query_row(
-            "SELECT pending_since_ms, pending_until_ms, pending_start_cursor, pending_end_cursor
-             FROM device_connections WHERE device_id = ?1 AND pending_since_ms IS NOT NULL",
-            [id],
-            |r| Ok(Gap {
-                start: PresenceStamp { at_ms: r.get(0)?, cursor: r.get(2)? },
-                end: PresenceStamp { at_ms: r.get(1)?, cursor: r.get(3)? },
-            }),
-        ).optional()?)
+    pub(crate) fn pending_device_gaps(&self, id: &str, after: i64) -> Result<Vec<PendingGap>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, since_ms, until_ms, start_cursor, end_cursor
+             FROM phone_presence_gaps WHERE device_id = ?1 AND id > ?2 ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![id, after], |r| {
+            Ok(PendingGap {
+                id: r.get(0)?,
+                gap: Gap {
+                    start: PresenceStamp {
+                        at_ms: r.get(1)?,
+                        cursor: r.get(3)?,
+                    },
+                    end: PresenceStamp {
+                        at_ms: r.get(2)?,
+                        cursor: r.get(4)?,
+                    },
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn finish_device_gap(&self, id: &str, gap: Gap) -> Result<()> {
+    pub(crate) fn finish_device_gaps(&self, id: &str, through: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE device_connections SET pending_since_ms = NULL, pending_until_ms = NULL,
-                pending_start_cursor = NULL, pending_end_cursor = NULL
-             WHERE device_id = ?1 AND pending_since_ms = ?2 AND pending_until_ms = ?3
-               AND pending_start_cursor IS ?4 AND pending_end_cursor IS ?5",
-            params![
-                id,
-                gap.start.at_ms,
-                gap.end.at_ms,
-                gap.start.cursor,
-                gap.end.cursor
-            ],
+            "DELETE FROM phone_presence_gaps WHERE device_id = ?1 AND id <= ?2",
+            params![id, through],
         )?;
         Ok(())
     }
@@ -369,7 +410,8 @@ mod tests {
     fn catch_up_migrates_an_existing_pending_gap_without_moving_its_end() {
         let home = tempfile::tempdir().unwrap();
         let db = home.path().join("store.sqlite");
-        let store = Store::open(&db).unwrap();
+        let mut store = Store::open(&db).unwrap();
+        store.insert_device("phone", "Phone", &[0], 1).unwrap();
         store.conn.execute_batch(
             "DROP TABLE device_connections;
              CREATE TABLE device_connections (
@@ -389,7 +431,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let gap = store.pending_device_gap("phone").unwrap().unwrap();
+        let gap = store.pending_device_gaps("phone", 0).unwrap()[0].gap;
         assert_eq!(
             gap.start,
             PresenceStamp {
@@ -433,18 +475,16 @@ mod tests {
             start: stamp(1_010, 5),
             end: stamp(1_130, 9),
         };
-        assert_eq!(store.pending_device_gap("phone").unwrap(), Some(gap));
-        store
-            .finish_device_gap(
-                "phone",
-                Gap {
-                    end: stamp(1_450, 15),
-                    ..gap
-                },
-            )
-            .unwrap();
-        assert_eq!(store.pending_device_gap("phone").unwrap(), Some(gap));
-        store.finish_device_gap("phone", gap).unwrap();
-        assert_eq!(store.pending_device_gap("phone").unwrap(), None);
+        let pending = store.pending_device_gaps("phone", 0).unwrap();
+        assert_eq!(pending[0].gap, gap);
+        let later = Gap {
+            start: stamp(1_300, 11),
+            end: stamp(1_450, 15),
+        };
+        assert_eq!(pending[1].gap, later);
+        store.finish_device_gaps("phone", pending[0].id).unwrap();
+        assert_eq!(store.pending_device_gaps("phone", 0).unwrap(), pending[1..]);
+        store.finish_device_gaps("phone", pending[1].id).unwrap();
+        assert!(store.pending_device_gaps("phone", 0).unwrap().is_empty());
     }
 }

@@ -287,7 +287,7 @@ struct BriefView: View {
                 Menu {
                     ForEach(candidates) { s in
                         Button("\(s.agent.displayName) · \(s.name ?? s.repoName)") {
-                            connection.setBrief(session: session, text: brief.text, sendTo: [s.id])
+                            connection.setBrief(session: session, text: brief.text, sendTo: [s.id], revision: brief.rev)
                         }
                     }
                 } label: {
@@ -392,6 +392,7 @@ private struct BriefGoalCard: View {
 
     @State private var editing = false
     @State private var draft = ""
+    @State private var draftRevision = 0
     @FocusState private var focused: Bool
 
     private var sendTargets: [SessionSummary] {
@@ -424,6 +425,7 @@ private struct BriefGoalCard: View {
     }
 
     private func beginEdit() {
+        draftRevision = brief?.rev ?? 0
         draft = brief?.text ?? ""
         editing = true
         focused = true
@@ -439,7 +441,7 @@ private struct BriefGoalCard: View {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let targetIds = BriefModel.sendTargets(for: members)
-        if connection.setBrief(session: session, text: trimmed, sendTo: targetIds) {
+        if connection.setBrief(session: session, text: trimmed, sendTo: targetIds, revision: draftRevision) {
             editing = false
             focused = false
         }

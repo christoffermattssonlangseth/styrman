@@ -1,7 +1,7 @@
 use super::{Daemon, Store};
 use crate::api::Need;
 use crate::policy::{Mode, Person, Role};
-use crate::store::catch_up::{Gap, RESOLUTION_PAGE, ResolutionRef};
+use crate::store::catch_up::{Gap, PendingGap, RESOLUTION_PAGE, ResolutionRef};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ const RESOLUTION_BUDGET: usize = 8_192;
 
 pub(crate) struct CatchUpDelivery {
     gap: Gap,
+    delivered_through: i64,
     pub message: Option<ServerMsg>,
     history_limited: bool,
     contributed: HashSet<SessionId>,
@@ -46,7 +47,9 @@ impl CatchUpDelivery {
     /// A limited scan with no eligible items has not established an empty gap.
     pub(crate) fn finish(self, daemon: &Daemon, device: &str) {
         if self.message.is_some() || !self.history_limited {
-            daemon.phone_presence.finish(device, self.gap, self.lease);
+            daemon
+                .phone_presence
+                .finish(device, self.delivered_through, self.lease);
         }
     }
 }
@@ -60,7 +63,7 @@ struct Wait {
 struct CatchUpRequest {
     db: PathBuf,
     device: String,
-    gap: Gap,
+    gaps: Vec<PendingGap>,
     visible: HashSet<SessionId>,
     waits: HashMap<SessionId, Vec<Wait>>,
 }
@@ -75,9 +78,10 @@ impl Daemon {
             return Ok(None);
         };
         let lease = gate.lock_owned().await;
-        let Some(gap) = self.phone_presence.pending_gap(&device).await else {
+        let gaps = self.phone_presence.pending_gaps(&device).await;
+        if gaps.is_empty() {
             return Ok(None);
-        };
+        }
         let request = {
             let g = self.lock();
             let Some(db) = g.store.database_path() else {
@@ -108,7 +112,7 @@ impl Daemon {
             CatchUpRequest {
                 db,
                 device,
-                gap,
+                gaps,
                 visible,
                 waits,
             }
@@ -174,34 +178,53 @@ impl CatchUpRequest {
         let mut items = CatchUpItems::default();
         let mut counts = CatchUpCounts::default();
         let mut contributed = HashSet::new();
-        let mut cursor = None;
-        let history_limited = loop {
-            ensure!(!cancelled(), "catch-up socket closed");
-            let limit = budget.min(RESOLUTION_PAGE);
-            let page = store.catch_up_resolution_page(self.gap, cursor.as_ref(), limit + 1)?;
-            let more = page.len() > limit;
-            for entry in page.iter().take(limit) {
-                if self.visible.contains(&entry.session) {
-                    self.count_resolution(
-                        &store,
-                        entry,
-                        &mut items,
-                        &mut counts,
-                        &mut contributed,
-                    )?;
-                }
-            }
-            budget -= limit;
-            if !more || budget == 0 {
-                break more;
-            }
-            cursor = page.into_iter().nth(limit - 1);
+        let last = self.gaps.last().context("missing catch-up gap")?;
+        let gap = Gap {
+            start: self.gaps[0].gap.start,
+            end: last.gap.end,
         };
+        let mut history_limited = false;
+        // Count only absence intervals. Visit the newest first so the item cap
+        // still favors recent resolutions when several gaps need one report.
+        for pending in self.gaps.iter().rev() {
+            let mut cursor = None;
+            if budget == 0 {
+                history_limited = true;
+                break;
+            }
+            loop {
+                ensure!(!cancelled(), "catch-up socket closed");
+                let limit = budget.min(RESOLUTION_PAGE);
+                let page =
+                    store.catch_up_resolution_page(pending.gap, cursor.as_ref(), limit + 1)?;
+                let more = page.len() > limit;
+                for entry in page.iter().take(limit) {
+                    if self.visible.contains(&entry.session) {
+                        self.count_resolution(
+                            &store,
+                            entry,
+                            &mut items,
+                            &mut counts,
+                            &mut contributed,
+                        )?;
+                    }
+                }
+                budget -= page.len().min(limit);
+                if !more {
+                    break;
+                }
+                if budget == 0 {
+                    history_limited = true;
+                    break;
+                }
+                cursor = page.into_iter().nth(limit - 1);
+            }
+        }
         let mut waiting = Vec::new();
         for (session, requests) in &self.waits {
             ensure!(!cancelled(), "catch-up socket closed");
             if let Some((row, wait)) =
-                self.oldest_wait(&store, mode, actor.as_ref(), session, requests)?
+                self.oldest_wait(&store, mode, actor.as_ref(), session, requests, gap.end)?
             {
                 counts.waiting += 1;
                 contributed.insert(session.clone());
@@ -217,14 +240,15 @@ impl CatchUpRequest {
             }
         }
         let message = (counts != CatchUpCounts::default()).then_some(ServerMsg::CatchUp {
-            since_ms: self.gap.since_ms(),
-            until_ms: self.gap.end.at_ms,
+            since_ms: gap.since_ms(),
+            until_ms: gap.end.at_ms,
             items,
             counts,
             history_limited,
         });
         Ok(CatchUpDelivery {
-            gap: self.gap,
+            gap,
+            delivered_through: last.id,
             message,
             history_limited,
             contributed,
@@ -336,6 +360,7 @@ impl CatchUpRequest {
         actor: Option<&Person>,
         session: &SessionId,
         requests: &[Wait],
+        end: crate::store::catch_up::PresenceStamp,
     ) -> Result<Option<(CatchUpWait, Wait)>> {
         if mode == Mode::Team && actor.is_none_or(|actor| actor.role == Role::Viewer) {
             return Ok(None);
@@ -347,9 +372,7 @@ impl CatchUpRequest {
             let Some((seq, at_ms, body)) = store.permission_row(session, &wait.request)? else {
                 continue;
             };
-            if (at_ms, seq) >= first
-                || !store.request_before_gap_end(session, seq, at_ms, self.gap.end)?
-            {
+            if (at_ms, seq) >= first || !store.request_before_gap_end(session, seq, at_ms, end)? {
                 continue;
             }
             let Ok(EventKind::PermissionRequested {
@@ -521,10 +544,13 @@ mod tests {
             CatchUpRequest {
                 db: db.clone(),
                 device: "phone".into(),
-                gap: Gap {
-                    start: stamp(1),
-                    end: stamp(until_ms),
-                },
+                gaps: vec![PendingGap {
+                    id: 1,
+                    gap: Gap {
+                        start: stamp(1),
+                        end: stamp(until_ms),
+                    },
+                }],
                 visible,
                 waits: HashMap::new(),
             }
@@ -556,16 +582,15 @@ mod tests {
         assert!(limited.history_limited && limited.message.is_none());
         limited.finish(&daemon, "phone");
         assert_eq!(
-            daemon.phone_presence.pending_gap("phone").await,
-            Some(Gap {
+            daemon.phone_presence.pending_gaps("phone").await[0].gap,
+            Gap {
                 start: stamp(1),
                 end: stamp(4)
-            })
+            }
         );
-
         let complete = collect(4, HashSet::new(), 3);
         assert!(!complete.history_limited && complete.message.is_none());
         complete.finish(&daemon, "phone");
-        assert_eq!(daemon.phone_presence.pending_gap("phone").await, None);
+        assert!(daemon.phone_presence.pending_gaps("phone").await.is_empty());
     }
 }

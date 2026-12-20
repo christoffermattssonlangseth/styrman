@@ -6,7 +6,6 @@ use super::{BusMsg, Daemon, learn, pipeline};
 use crate::policy::Person;
 use crate::store::notes_store::Author;
 use anyhow::{Context, Result, bail, ensure};
-use std::collections::HashMap;
 use std::path::Path;
 use styr_core::event::now_ms;
 use styr_core::ids::{AgentKind, SessionId};
@@ -116,41 +115,54 @@ impl Daemon {
         id: i64,
         text: Option<&str>,
         pinned: Option<bool>,
+        revision: Option<i64>,
     ) -> Result<()> {
         let text = text
             .map(|t| note_text(t, crate::prompts::MAX_PROMPT_CHARS))
             .transpose()?;
         ensure!(
-            self.lock().store.edit_note(id, text, pinned, now_ms())?,
-            "no note {id}"
+            self.lock()
+                .store
+                .edit_note(id, text, pinned, now_ms(), revision)?,
+            "Note {id} changed or was removed. Reload Notes before saving."
         );
         self.notes_changed();
         Ok(())
     }
 
-    pub(crate) fn delete_note(&self, id: i64) -> Result<()> {
-        ensure!(self.lock().store.delete_note(id)?, "no note {id}");
+    pub(crate) fn delete_note(&self, id: i64, revision: Option<i64>) -> Result<()> {
+        ensure!(
+            self.lock().store.delete_note(id, revision)?,
+            "Note {id} changed or was removed. Reload Notes before saving."
+        );
         self.notes_changed();
         Ok(())
     }
 
     /// Add a proposal (as it is, or with the user's `text`).
-    pub(crate) fn accept_note(&self, id: i64, text: Option<&str>) -> Result<()> {
+    pub(crate) fn accept_note(
+        &self,
+        id: i64,
+        text: Option<&str>,
+        revision: Option<i64>,
+    ) -> Result<()> {
         let text = text
             .map(|t| note_text(t, crate::prompts::MAX_PROMPT_CHARS))
             .transpose()?;
         ensure!(
-            self.lock().store.accept_note(id, text, now_ms())?,
-            "no proposal {id} (added or dismissed already?)"
+            self.lock()
+                .store
+                .accept_note(id, text, now_ms(), revision)?,
+            "Proposal {id} changed or was removed. Reload Notes before saving."
         );
         self.notes_changed();
         Ok(())
     }
 
-    pub(crate) fn dismiss_note(&self, id: i64) -> Result<()> {
+    pub(crate) fn dismiss_note(&self, id: i64, revision: Option<i64>) -> Result<()> {
         ensure!(
-            self.lock().store.dismiss_note(id, now_ms())?,
-            "no proposal {id} (added or dismissed already?)"
+            self.lock().store.dismiss_note(id, now_ms(), revision)?,
+            "Proposal {id} changed or was removed. Reload Notes before saving."
         );
         self.notes_changed();
         Ok(())
@@ -164,9 +176,9 @@ impl Daemon {
             .note(id)?
             .context(format!("no note {id}"))?;
         if note.proposed {
-            self.dismiss_note(id)
+            self.dismiss_note(id, None)
         } else {
-            self.delete_note(id)
+            self.delete_note(id, None)
         }
     }
 
@@ -259,22 +271,26 @@ impl Daemon {
         Ok(Some(format!("{HEADING}\n\n{text}")))
     }
 
-    /// One rule per scope for older apps, plus the versions from the same read.
-    pub(crate) fn rules_snapshot(&self) -> Result<(HashMap<String, i64>, Vec<Rule>)> {
+    pub(crate) fn rules_snapshot(&self) -> Result<Vec<Rule>> {
         let (versions, notes) = self.lock().store.rules_snapshot()?;
-        Ok((versions, rules_projection(notes)))
+        let mut rules = rules_projection(notes);
+        for rule in &mut rules {
+            rule.revision = Some(versions.get(&rule.scope).copied().unwrap_or_default());
+        }
+        Ok(rules)
     }
 
     pub(crate) fn set_rule(&self, scope: &str, text: &str) -> Result<()> {
-        self.replace_rule(scope, text, None).map(drop)
+        self.replace_rule(scope, text, None, false)
     }
 
     pub(crate) fn replace_rule(
         &self,
         scope: &str,
         text: &str,
-        versions: Option<&HashMap<String, i64>>,
-    ) -> Result<(String, i64)> {
+        revision: Option<i64>,
+        from_phone: bool,
+    ) -> Result<()> {
         let scope = if scope.is_empty() {
             String::new()
         } else {
@@ -282,15 +298,15 @@ impl Daemon {
                 .to_string_lossy()
                 .into_owned()
         };
-        let expected = versions.map(|versions| versions.get(&scope).copied().unwrap_or_default());
-        let (version, changed) =
-            self.lock()
-                .store
-                .replace_scope_notes(&scope, text, now_ms(), expected)?;
+        let changed = self
+            .lock()
+            .store
+            .replace_scope_notes(&scope, text, now_ms(), revision, from_phone)?
+            .1;
         if changed {
             self.notes_changed();
         }
-        Ok((scope, version))
+        Ok(())
     }
 }
 
@@ -305,6 +321,7 @@ pub(crate) fn rules_projection(mut notes: Vec<Note>) -> Vec<Rule> {
                 r.updated_ms = r.updated_ms.max(n.updated_ms);
             }
             _ => rules.push(Rule {
+                revision: None,
                 scope: n.scope,
                 text: n.text.trim().to_owned(),
                 updated_ms: n.updated_ms,
@@ -1018,7 +1035,7 @@ mod tests {
         let root = "/test-notes/repo";
         d.add_note("", "global", false, None).unwrap();
         let old = d.add_note(root, "older", false, None).unwrap();
-        d.lock().store.edit_note(old, None, None, 0).unwrap();
+        d.lock().store.edit_note(old, None, None, 0, None).unwrap();
         d.add_note(root, "newer", false, None).unwrap();
         d.add_note(root, "pinned", true, None).unwrap();
         d.add_note("/test-notes/other", "unrelated", false, None)
@@ -1087,15 +1104,15 @@ mod tests {
         d.add_note("/test-notes/repo", "a", false, None).unwrap();
         d.add_note("/test-notes/repo", "b", true, None).unwrap();
         d.add_note("", "g", false, None).unwrap();
-        let rules = d.rules_snapshot().unwrap().1;
+        let rules = d.rules_snapshot().unwrap();
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].scope, "");
         assert_eq!(rules[1].text, "b\n\na");
         // Setting a rule replaces the folder's notes with it; empty removes them.
         d.set_rule("/test-notes/repo", "only this").unwrap();
-        assert_eq!(d.rules_snapshot().unwrap().1[1].text, "only this");
+        assert_eq!(d.rules_snapshot().unwrap()[1].text, "only this");
         d.set_rule("/test-notes/repo", "  ").unwrap();
-        assert_eq!(d.rules_snapshot().unwrap().1.len(), 1);
+        assert_eq!(d.rules_snapshot().unwrap().len(), 1);
         assert!(d.set_rule("relative", "x").is_err());
     }
 
@@ -1124,12 +1141,12 @@ mod tests {
         d.propose_note(&session, "second").unwrap();
         let third = d.propose_note(&session, "third").unwrap();
         // Three an hour: the fourth is refused, even after one was dismissed.
-        d.dismiss_note(third.id).unwrap();
+        d.dismiss_note(third.id, None).unwrap();
         let err = d.propose_note(&session, "fourth").unwrap_err();
         assert!(err.to_string().contains("last hour"), "{err}");
 
         // Accepted (edited): now every agent in the repo gets it.
-        d.accept_note(note.id, Some("Never run hook_e2e: it hangs"))
+        d.accept_note(note.id, Some("Never run hook_e2e: it hangs"), None)
             .unwrap();
         let context = d.notes_context(Some(&base)).unwrap().unwrap();
         assert!(
@@ -1138,8 +1155,8 @@ mod tests {
         );
         assert!(!context.contains("second"));
         // A dismissed or accepted proposal can't be decided again.
-        assert!(d.accept_note(third.id, None).is_err());
-        assert!(d.dismiss_note(note.id).is_err());
+        assert!(d.accept_note(third.id, None, None).is_err());
+        assert!(d.dismiss_note(note.id, None).is_err());
 
         // `styr notes` lists notes, then proposals.
         let listed = d.notes_for(&base).unwrap();

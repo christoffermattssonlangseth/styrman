@@ -1543,9 +1543,9 @@ final class DaemonConnection {
     /// Sets the goal of the work `session` leads and sends it to `sendTo` (the lead
     /// and its helpers that should hear it). False when this Mac can't keep briefs.
     @discardableResult
-    func setBrief(session: String, text: String, sendTo: [String]) -> Bool {
+    func setBrief(session: String, text: String, sendTo: [String], revision: Int? = nil) -> Bool {
         guard state == .connected, briefsSupported else { return false }
-        send(.setBrief(session: session, text: text, sendTo: sendTo))
+        send(.setBrief(session: session, text: text, sendTo: sendTo, revision: revision))
         return true
     }
 
@@ -1767,32 +1767,32 @@ final class DaemonConnection {
     func editNote(_ note: Note, text: String? = nil, pinned: Bool? = nil) {
         let text = text?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let text, text.isEmpty { return deleteNote(note) }
-        guard sendNote(.editNote(id: note.id, text: text, pinned: pinned)) else { return }
+        guard sendNote(.editNote(id: note.id, text: text, pinned: pinned, revision: note.revision)) else { return }
         replaceNote(note.id) { old in
             Note(id: old.id, scope: old.scope, text: text ?? old.text, by: old.by, agent: old.agent,
                  session: old.session, createdMs: old.createdMs, updatedMs: old.updatedMs,
-                 pinned: pinned ?? old.pinned, proposed: old.proposed)
+                 pinned: pinned ?? old.pinned, proposed: old.proposed, revision: old.revision)
         }
     }
 
     func deleteNote(_ note: Note) {
-        guard sendNote(.deleteNote(id: note.id)) else { return }
+        guard sendNote(.deleteNote(id: note.id, revision: note.revision)) else { return }
         notes.removeAll { $0.id == note.id }
     }
 
     /// Add a proposal, as it is or with the user's `text`.
     func acceptNote(_ note: Note, text: String? = nil) {
         let text = text?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard sendNote(.acceptNote(id: note.id, text: text == note.text ? nil : text)) else { return }
+        guard sendNote(.acceptNote(id: note.id, text: text == note.text ? nil : text, revision: note.revision)) else { return }
         replaceNote(note.id) { old in
             Note(id: old.id, scope: old.scope, text: text ?? old.text, by: old.by, agent: old.agent,
                  session: old.session, createdMs: old.createdMs, updatedMs: old.updatedMs,
-                 pinned: old.pinned, proposed: false)
+                 pinned: old.pinned, proposed: false, revision: old.revision)
         }
     }
 
     func dismissNote(_ note: Note) {
-        guard sendNote(.dismissNote(id: note.id)) else { return }
+        guard sendNote(.dismissNote(id: note.id, revision: note.revision)) else { return }
         notes.removeAll { $0.id == note.id }
     }
 
@@ -1860,9 +1860,9 @@ final class DaemonConnection {
 
     func clearRoutingError() { routingError = nil }
 
-    func setRule(scope: String, text: String) {
+    func setRule(scope: String, text: String, revision: Int64? = nil) {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
-        send(.setRule(scope: scope, text: text))
+        send(.setRule(scope: scope, text: text, revision: revision))
     }
 
     func listTasks() {
