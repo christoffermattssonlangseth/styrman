@@ -734,7 +734,10 @@ impl Store {
                     rev: row.get(2)?,
                     updated_ms: row.get(3)?,
                     sent: Default::default(),
-                    adoption: Some(Default::default()),
+                    adoption: Some(styr_core::phone::BriefAdoption {
+                        resend_supported: true,
+                        ..Default::default()
+                    }),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -743,7 +746,7 @@ impl Store {
                  FROM brief_sent s JOIN briefs b ON b.session = s.session
                  LEFT JOIN brief_adoption p ON p.session = s.session AND p.member = s.member
                  LEFT JOIN brief_revisions r ON r.session = s.session
-                     AND r.rev = COALESCE(NULLIF(p.picked_up, 0), s.rev) AND r.rev < b.rev",
+                     AND r.rev = p.picked_up AND r.rev < b.rev",
         )?;
         let sent = stmt
             .query_map([], |row| {

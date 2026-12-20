@@ -2134,7 +2134,7 @@ async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() 
         }
     }
 
-    async fn pick_up(server: &Server, script: &mut ClaudeScript, rev: u32) {
+    async fn pick_up(server: &Server, script: &mut ClaudeScript, rev: u32) -> String {
         let mut wait = hook(script.stop(""));
         wait.event = "StopWait".into();
         let exit = timeout(Duration::from_secs(2), server.daemon.handle_hook(wait))
@@ -2149,6 +2149,7 @@ async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() 
                 script.prompt(&ClaudeScript::rewake_prompt(&exit.stderr)),
             ))
             .await;
+        exit.stderr
     }
 
     let home = tempfile::tempdir().unwrap();
@@ -2228,7 +2229,13 @@ async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() 
         Some(original)
     );
     pick_up(&server, &mut lead_script, 2).await;
-    pick_up(&server, &mut helper_script, 2).await;
+    daemon
+        .send_prompt(&helper, "A second prompt in the batch", DEVICE.into(), None)
+        .unwrap();
+    let late_stop = hook(helper_script.stop("A late answer from the previous turn"));
+    let batch = pick_up(&server, &mut helper_script, 2).await;
+    assert!(batch.contains("A second prompt in the batch"));
+    daemon.handle_hook(late_stop).await;
     server
         .daemon
         .handle_hook(hook(lead_script.stop("I saw revision two")))
@@ -2242,10 +2249,22 @@ async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() 
     assert_eq!(adoption.answered.get(&helper), Some(&1));
     assert_eq!(adoption.picked_up.get(&lagging), Some(&1));
     assert_eq!(adoption.answered.get(&lagging), Some(&1));
+    daemon
+        .handle_hook(hook(helper_script.stop("The final reply to the batch")))
+        .await;
+    brief_matching(&mut phone, |b| {
+        b.adoption.as_ref().unwrap().answered.get(&helper) == Some(&2)
+    })
+    .await;
 
     phone
         .send(json!({"type":"resend_brief", "session":lead}))
         .await;
+    let result = brief_resend_result(&mut phone, &lead).await;
+    assert_eq!(result.queued, 1);
+    assert_eq!(result.waiting, 1);
+    assert!(result.skipped.is_empty());
+    phone.send(json!({"type":"get_briefs"})).await;
     let queued = brief_matching(&mut phone, |b| b.sent.get(&lagging) == Some(&2)).await;
     assert_eq!(queued.adoption.unwrap().picked_up.get(&lagging), Some(&1));
     assert!(
@@ -2262,13 +2281,32 @@ async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() 
         .unwrap();
     assert_eq!(waiting, [lagging.as_str()]);
 
+    // The queued resend must never take the place of the user's own message.
+    daemon
+        .send_prompt(
+            &lagging,
+            "User message while the agent is working",
+            DEVICE.into(),
+            None,
+        )
+        .unwrap();
+    let Some(TerminalAction::Type(typed)) = timeout(Duration::from_secs(2), &mut terminal)
+        .await
+        .unwrap()
+    else {
+        panic!("the user's message should overtake the resend");
+    };
+    assert_eq!(typed, "User message while the agent is working");
+    let next_terminal = daemon.attach_terminal("adoption-wrapper", false);
+    tokio::pin!(next_terminal);
+    assert!(futures_util::poll!(&mut next_terminal).is_pending());
     server
         .daemon
         .handle_hook(wrapped(hook(
             lagging_script.stop("Finished the earlier turn"),
         )))
         .await;
-    let Some(TerminalAction::Type(text)) = timeout(Duration::from_secs(2), &mut terminal)
+    let Some(TerminalAction::Type(text)) = timeout(Duration::from_secs(2), &mut next_terminal)
         .await
         .unwrap()
     else {
@@ -2296,6 +2334,166 @@ async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() 
         Store::open(&paths.db).unwrap().briefs().unwrap(),
         [answered]
     );
+    drop(phone);
+    server.stop().await;
+}
+
+async fn brief_resend_result(
+    phone: &mut Phone,
+    lead: &SessionId,
+) -> styr_core::phone::BriefResendResult {
+    loop {
+        match phone.recv().await {
+            ServerMsg::BriefResent { session, result } if &session == lead => return result,
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn pre_upgrade_goal_recovers_launch_pickup_and_resends_only_to_known_permitted_members() {
+    use styr_core::event::{Origin, StartKind};
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let mut store = Store::open(&db).unwrap();
+    store
+        .insert_device(DEVICE, "Member phone", &auth::hash_secret(SECRET), 1)
+        .unwrap();
+    store
+        .add_person("member", "Member", Role::Member, 1)
+        .unwrap();
+    store.link_device_to_person(DEVICE, Some("member")).unwrap();
+    store.set_team_mode(Mode::Team).unwrap();
+    let [lead, allowed, denied, unknown, unsent] = [
+        "legacy-lead",
+        "legacy-allowed",
+        "legacy-denied",
+        "legacy-unknown",
+        "legacy-unsent",
+    ]
+    .map(|name| {
+        let native = native(name);
+        let update = SessionUpdate {
+            cwd: Some(home.path().to_path_buf()),
+            ..SessionUpdate::for_native(native.clone())
+        };
+        let (record, _) = store.upsert_session(&update, 1).unwrap();
+        store.set_shared(&record.id, true, 1).unwrap();
+        store
+            .append(
+                &record.id,
+                EventSource::Daemon,
+                EventKind::SessionStarted {
+                    agent: AgentKind::Claude,
+                    native,
+                    cwd: update.cwd,
+                    workspace_roots: vec![],
+                    model: None,
+                    title: None,
+                    start: StartKind::New,
+                },
+                1,
+            )
+            .unwrap();
+        record.id
+    });
+    for member in [&allowed, &unknown, &unsent] {
+        store
+            .set_session_started_by(member, Some("member"))
+            .unwrap();
+    }
+    for member in [&allowed, &denied, &unknown, &unsent] {
+        store
+            .set_meta(&format!("helper_of.{member}"), lead.as_str())
+            .unwrap();
+    }
+    store.set_brief(&lead, "Original launch goal", 2).unwrap();
+    for member in [&lead, &allowed, &denied, &unknown] {
+        store.mark_brief_sent(&lead, member, 1).unwrap();
+    }
+    for member in [&lead, &allowed, &denied, &unsent] {
+        for event in [
+            EventKind::TurnStarted {
+                turn: Some("initial".into()),
+            },
+            EventKind::UserMessage {
+                text: "Original launch goal".into(),
+                origin: Origin::Remote(DEVICE.into()),
+                prompt_id: None,
+            },
+            EventKind::TurnEnded {
+                turn: Some("initial".into()),
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("Working on the initial goal".into()),
+            },
+        ] {
+            store.append(member, EventSource::Hook, event, 3).unwrap();
+        }
+    }
+    store.set_brief(&lead, "Updated goal", 4).unwrap();
+    drop(store);
+    let legacy = rusqlite::Connection::open(&db).unwrap();
+    legacy
+        .execute_batch(
+            "DROP TABLE brief_adoption; DROP TABLE brief_revisions;
+         DELETE FROM meta WHERE key = 'brief_adoption_turns_backfilled';",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let server = Server::open(&db);
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::AddWorkspace {
+                path: home.path().to_path_buf(),
+                name: Some("legacy goal".into()),
+            })
+            .await,
+        Response::Ok
+    );
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::SetWorkspacePerson {
+                workspace: "legacy goal".into(),
+                person: "member".into(),
+                approver: false,
+                remove: false,
+            })
+            .await,
+        Response::Ok
+    );
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let store = Store::open(&db).unwrap();
+    let adoption = store.briefs().unwrap().remove(0).adoption.unwrap();
+    assert_eq!(adoption.picked_up, adoption.answered);
+    assert_eq!(adoption.picked_up.len(), 3);
+    assert_eq!(adoption.picked_up.get(&allowed), Some(&1));
+    assert_eq!(adoption.picked_up.get(&unknown), None);
+
+    phone
+        .send(json!({"type":"resend_brief", "session":lead}))
+        .await;
+    let result = brief_resend_result(&mut phone, &lead).await;
+    assert_eq!(result.queued, 1);
+    assert_eq!(result.skipped.len(), 2);
+    for member in [&lead, &denied] {
+        assert!(
+            result
+                .skipped
+                .iter()
+                .any(|skip| &skip.member == member && skip.reason.starts_with("Not allowed:"))
+        );
+    }
+    let brief = store.briefs().unwrap().remove(0);
+    assert_eq!(brief.sent.get(&allowed), Some(&2));
+    assert_eq!(brief.sent.get(&unknown), Some(&1));
+    assert!(!brief.sent.contains_key(&unsent));
     drop(phone);
     server.stop().await;
 }

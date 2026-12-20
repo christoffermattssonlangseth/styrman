@@ -530,8 +530,7 @@ impl Terminals {
     pub fn enqueue(&self, session: &SessionId, p: QueuedPrompt) -> usize {
         let mut g = self.lock();
         let q = g.queue.entry(session.clone()).or_default();
-        q.push_back(p);
-        q.len()
+        crate::prompts::enqueue_prompt(q, p)
     }
 
     /// Take a queued prompt back (the wrapper is gone; deliver another way).
@@ -694,13 +693,14 @@ impl Terminals {
     #[cfg(test)]
     pub fn try_deliver(&self, session: &SessionId, pipeline_idle: bool) -> bool {
         let _delivery = self.delivery_gate.lock().unwrap_or_else(|p| p.into_inner());
-        self.try_deliver_locked(session, pipeline_idle, None, |_| {})
+        self.try_deliver_locked(session, pipeline_idle, pipeline_idle, None, |_| {})
     }
 
     pub(crate) fn try_deliver_locked(
         &self,
         session: &SessionId,
         pipeline_idle: bool,
+        resend_idle: bool,
         mut store: Option<&mut crate::store::Store>,
         handed_off: impl FnOnce(&QueuedPrompt),
     ) -> bool {
@@ -721,13 +721,13 @@ impl Terminals {
         if let (Some(store), Some(queue)) = (store.as_deref(), g.queue.get_mut(session)) {
             queue.retain(|prompt| store.goal_still_waiting(session, prompt));
         }
-        if !pipeline_idle
-            && g.queue
-                .get(session)
-                .and_then(|q| q.front())
-                .is_some_and(|p| {
-                    p.is_brief_resend() || p.device.as_str() == crate::daemon::pipeline::DEVICE
-                })
+        if g.queue
+            .get(session)
+            .and_then(|q| q.front())
+            .is_some_and(|p| {
+                (p.is_brief_resend() && !resend_idle)
+                    || (!pipeline_idle && p.device.as_str() == crate::daemon::pipeline::DEVICE)
+            })
         {
             return false;
         }

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use styr_core::SessionStatus;
 use styr_core::ids::{DeviceId, SessionId};
-use styr_core::phone::ServerMsg;
+use styr_core::phone::{BriefResendResult, BriefResendSkip, ServerMsg};
 
 #[derive(Default)]
 pub(super) struct BriefGates(Mutex<HashMap<SessionId, Weak<Mutex<()>>>>);
@@ -122,8 +122,8 @@ impl Daemon {
         &self,
         lead: &SessionId,
         device: DeviceId,
-        authorize: impl FnOnce(&[SessionId]) -> Result<()>,
-    ) -> Result<()> {
+        authorize: impl Fn(&SessionId) -> Result<()>,
+    ) -> Result<BriefResendResult> {
         let gate = self.brief_gates.for_lead(lead);
         let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
         let summaries = self.summary_list(false, false, false)?.0;
@@ -141,55 +141,63 @@ impl Daemon {
             for s in summaries {
                 if s.accepts_prompts
                     && s.status != SessionStatus::Done
-                    && (&s.id == lead
-                        || s.helper_of.as_ref() == Some(lead)
-                        || g.store.was_sent_brief(lead, &s.id)?)
+                    && g.store.was_sent_brief(lead, &s.id)?
                     && g.store.brief_needs_resend(lead, &s.id, rev)?
                 {
-                    let parts = serde_json::to_string(&(lead, &s.id, rev))?;
-                    let original = format!("{DELIVERY_PREFIX}{parts}");
-                    let resend = format!("{RESEND_PREFIX}{parts}");
-                    if !g.store.brief_prompt_in_flight(&s.id, &original, &resend)? {
-                        targets.push(s.id);
-                    }
+                    targets.push(s.id);
                 }
             }
             (text, rev, targets)
         };
-        authorize(&targets)?;
-        let mut failed = Vec::new();
+        let mut result = BriefResendResult::default();
         for member in targets {
+            if let Err(error) = authorize(&member) {
+                result.skipped.push(BriefResendSkip {
+                    member,
+                    reason: format!("{error:#}"),
+                });
+                continue;
+            }
             let parts = serde_json::to_string(&(lead, &member, rev))?;
             let original = format!("{DELIVERY_PREFIX}{parts}");
             let resend = format!("{RESEND_PREFIX}{parts}");
             let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
             {
                 let g = self.lock();
-                if !g.store.brief_needs_resend(lead, &member, rev)?
-                    || g.store
-                        .brief_prompt_in_flight(&member, &original, &resend)?
+                if !g.store.brief_needs_resend(lead, &member, rev)? {
+                    continue;
+                }
+                if g.store
+                    .brief_prompt_in_flight(&member, &original, &resend)?
                 {
+                    result.awaiting_pickup += 1;
                     continue;
                 }
             }
-            if let Err(error) = self.send_phone_prompt(
+            let working = self
+                .pump_state(&member)
+                .is_some_and(|(_, status)| status == SessionStatus::Working);
+            match self.send_phone_prompt(
                 &member,
                 &message(rev, &text),
                 device.clone(),
                 Some(resend),
                 false,
             ) {
-                failed.push((member, error));
+                Ok(_) => {
+                    result.queued += 1;
+                    if working {
+                        result.waiting += 1;
+                    }
+                }
+                Err(error) => result.skipped.push(BriefResendSkip {
+                    member,
+                    reason: format!("{error:#}"),
+                }),
             }
         }
         let _ = self.bus.send(BusMsg::BriefsChanged);
-        if let Some((member, error)) = failed.first() {
-            anyhow::bail!(
-                "Couldn't queue the goal for {} of the agents ({member}: {error:#})",
-                failed.len()
-            );
-        }
-        Ok(())
+        Ok(result)
     }
 
     /// A session started from the phone with its first message as the goal.
@@ -211,7 +219,7 @@ impl Daemon {
             }
         }
         for member in members {
-            g.store.mark_initial_brief(lead, member)?;
+            g.store.mark_initial_brief(lead, member, text.trim())?;
         }
         let _ = self.bus.send(BusMsg::BriefsChanged);
         Ok(())
@@ -259,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_launched_goal_tracks_pickup_on_either_side_of_brief_creation() {
-        use styr_core::event::{EventKind, EventSource, Origin, TextMode};
+        use styr_core::event::{EventKind, EventSource, Origin, TurnEndReason};
         use styr_core::ids::{AgentKind, NativeSessionRef};
         use styr_core::ipc::SessionUpdate;
 
@@ -273,15 +281,16 @@ mod tests {
                 &SessionUpdate::for_native(native),
                 EventSource::Hook,
                 vec![
+                    EventKind::TurnStarted { turn: None },
                     EventKind::UserMessage {
                         text: "The launch goal".into(),
                         origin: Origin::Remote("phone".into()),
                         prompt_id: None,
                     },
-                    EventKind::AssistantMessage {
-                        message: "reply".into(),
-                        text: "I saw the goal".into(),
-                        mode: TextMode::Final,
+                    EventKind::TurnEnded {
+                        turn: None,
+                        reason: TurnEndReason::EndTurn,
+                        last_message: Some("I saw the goal".into()),
                     },
                 ],
             )
@@ -301,6 +310,25 @@ mod tests {
         assert_eq!(adoption.answered.get(&lead_id), Some(&1));
         assert_eq!(adoption.picked_up.get(&helper_id), None);
 
+        d.ingest(
+            &SessionUpdate::for_native(helper.clone()),
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: "An unrelated phone prompt".into(),
+                origin: Origin::Remote("phone".into()),
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+        assert!(
+            d.lock().store.briefs().unwrap()[0]
+                .adoption
+                .as_ref()
+                .unwrap()
+                .picked_up
+                .get(&helper_id)
+                .is_none()
+        );
         reply_to_goal(helper);
         let adoption = d.lock().store.briefs().unwrap().remove(0).adoption.unwrap();
         assert_eq!(adoption.picked_up.get(&helper_id), Some(&1));

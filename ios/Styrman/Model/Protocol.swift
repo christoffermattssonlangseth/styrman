@@ -943,6 +943,7 @@ enum ServerMsg: Decodable, Sendable {
     case ideas([RemoteIdea])
     /// The goal briefs kept on this machine.
     case briefs([Brief])
+    case briefResent(session: String, result: BriefResendResult)
     /// "While you were away" digest since `sinceMs`.
     case digest(sinceMs: Int64, items: [DigestItem])
     case catchUp(CatchUpSummary)
@@ -1137,6 +1138,9 @@ enum ServerMsg: Decodable, Sendable {
                                     suggestion: try c.decode(AllowSuggestion.self, forKey: .suggestion))
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
+        case "brief_resent":
+            self = .briefResent(session: try c.decode(String.self, forKey: .session),
+                                result: try c.decode(BriefResendResult.self, forKey: .result))
         case "catch_up": self = .catchUp(try CatchUpSummary(from: decoder))
         case "digest": self = .digest(sinceMs: try c.decode(Int64.self, forKey: .sinceMs),
                                       items: try c.decode(Lossy<DigestItem>.self, forKey: .items).values)
@@ -1762,14 +1766,43 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
 }
 
 struct BriefAdoption: Codable, Hashable, Sendable {
+    let resendSupported: Bool?
     let pickedUp: [String: Int]
     let answered: [String: Int]
     let previousText: [String: String]
 
     enum CodingKeys: String, CodingKey {
+        case resendSupported = "resend_supported"
         case pickedUp = "picked_up"
         case answered
         case previousText = "previous_text"
+    }
+}
+
+struct BriefResendResult: Decodable, Sendable {
+    struct Skip: Decodable, Sendable, Identifiable {
+        let member: String
+        let reason: String
+        var id: String { member }
+    }
+
+    let queued: Int
+    let waiting: Int
+    let awaitingPickup: Int
+    let skipped: [Skip]
+
+    enum CodingKeys: String, CodingKey {
+        case queued, waiting, skipped
+        case awaitingPickup = "awaiting_pickup"
+    }
+
+    var summary: String {
+        var parts: [String] = []
+        if queued > 0 { parts.append("Queued for \(queued)") }
+        if waiting > 0 { parts.append("Waiting: \(waiting) working") }
+        if awaitingPickup > 0 { parts.append("Awaiting pickup: \(awaitingPickup)") }
+        if !skipped.isEmpty { parts.append("Skipped: \(skipped.count)") }
+        return parts.isEmpty ? "No lagging agents to resend to" : parts.joined(separator: " · ")
     }
 }
 

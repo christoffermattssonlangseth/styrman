@@ -3149,12 +3149,21 @@ impl Connection {
                                 "The goal is saved, but it couldn't be sent to {} of the agents ({member}: {error})",
                                 failed.len()
                             )),
-                        }),
-                    ClientMsg::ResendBrief { .. } => daemon.resend_brief(session, device.as_str().into(), authorize),
+                        }).map(|()| Vec::new()),
+                    ClientMsg::ResendBrief { .. } => authorize(&[]).and_then(|()| {
+                        daemon.resend_brief(session, device.as_str().into(), |member| {
+                            daemon.check_phone_targets(&device, [(Need::Prompt, Some(member))], "")
+                                .map(|_| ())
+                                .map_err(|(need, target, denied)| {
+                                    audit_denial(&daemon, &device, need, target, &denied);
+                                    anyhow::anyhow!("Not allowed: {denied}.")
+                                })
+                        }).map(|result| vec![ServerMsg::BriefResent { session: session.clone(), result }])
+                    }),
                     _ => unreachable!("only goal changes use this worker"),
                 };
                 match result {
-                    Ok(()) => Vec::new(),
+                    Ok(messages) => messages,
                     Err(error) => vec![or_error(Err(error))],
                 }
             }).await.unwrap_or_else(|error| vec![or_error(Err(error.into()))]);
@@ -4786,8 +4795,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::DismissNote { .. }
         | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
         ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
+        ClientMsg::ResendBrief { session } => (Need::Read, Some(session), ""),
         ClientMsg::SetBrief { session, .. }
-        | ClientMsg::ResendBrief { session }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::SetNotifyReplies { session, .. }
         | ClientMsg::ReopenSession { session }

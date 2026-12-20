@@ -120,11 +120,29 @@ import Testing
 
         let old = try session("old")
         let oldRow = BriefModel.revState(brief: brief, member: old, hasAnswer: true)
-        #expect(oldRow.badgeText == "rev 2 · behind by 2")
-        #expect(oldRow.note == "rev 2 sent · awaiting pickup")
+        #expect(oldRow.badgeText == "rev 2 · pickup unknown")
+        #expect(!oldRow.isStale)
+        #expect(oldRow.previousRevision == nil)
+
+        let unsent = try session("unsent")
+        let unsentRow = BriefModel.revState(brief: brief, member: unsent, hasAnswer: false)
+        #expect(unsentRow.badgeText == "pickup unknown")
+        #expect(unsentRow.note == "rev 4 not sent yet")
+        #expect(!unsentRow.isStale)
 
         let justPickedUp = BriefRevState.tracked(sent: 4, pickedUp: 4, answered: 2, current: 4)
         #expect(justPickedUp.badgeText == "rev 4 · picked up")
+    }
+
+    @Test func resendFeedbackUsesDaemonCountsAndSkipReasons() throws {
+        let payload = """
+        {"queued":2,"waiting":1,"awaiting_pickup":0,
+         "skipped":[{"member":"other","reason":"Not allowed."}]}
+        """
+        let result = try JSONDecoder().decode(BriefResendResult.self, from: Data(payload.utf8))
+        #expect(result.summary == "Queued for 2 · Waiting: 1 working · Skipped: 1")
+        #expect(result.skipped.first?.member == "other")
+        #expect(result.skipped.first?.reason == "Not allowed.")
     }
 
     @Test func goalDiffShowsOnlyChangedLinesAndCapsThePreview() throws {

@@ -176,6 +176,7 @@ final class DaemonConnection {
     private(set) var ideasSupported = true
     /// Goal briefs on this Mac, by lead session.
     private(set) var briefs: [String: Brief] = [:]
+    private(set) var briefResendResults: [String: BriefResendResult] = [:]
     private(set) var briefsSupported = true
     /// "While you were away" digest from this Mac.
     private(set) var digest: Digest?
@@ -1132,6 +1133,7 @@ final class DaemonConnection {
             sessionBranches.removeAll()
             sailBoardSupported = true
             briefsSupported = true
+            briefResendResults.removeAll()
             digestSupported = true
             morningBriefSupported = true
             checkpointsSupported = true
@@ -1336,6 +1338,8 @@ final class DaemonConnection {
             allowSuggestions.append(PendingAllowSuggestion(session: session, request: request, suggestion: suggestion))
         case .briefs(let list):
             briefs = Dictionary(list.map { ($0.session, $0) }, uniquingKeysWith: { $1 })
+        case .briefResent(let session, let result):
+            briefResendResults[session] = result
         case .digest(let sinceMs, let items):
             digest = items.isEmpty ? nil : Digest(sinceMs: sinceMs, items: items)
         case .catchUp(let summary):
@@ -1554,7 +1558,8 @@ final class DaemonConnection {
     }
 
     func resendBrief(session: String) {
-        guard state == .connected, briefs[session]?.adoption != nil else { return }
+        guard state == .connected, briefs[session]?.adoption?.resendSupported == true else { return }
+        briefResendResults.removeValue(forKey: session)
         send(.resendBrief(session: session))
     }
 

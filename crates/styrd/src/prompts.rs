@@ -144,9 +144,11 @@ impl QueuedPrompt {
 pub(crate) fn take_batch(queue: &mut VecDeque<QueuedPrompt>) -> Option<QueuedPrompt> {
     let first = queue.pop_front()?;
     let can_batch = |p: &QueuedPrompt| {
-        !p.device
-            .as_str()
-            .starts_with(crate::peers::AGENT_DEVICE_PREFIX)
+        !p.is_brief_resend()
+            && !p
+                .device
+                .as_str()
+                .starts_with(crate::peers::AGENT_DEVICE_PREFIX)
             && p.device.as_str() != crate::daemon::pipeline::DEVICE
             && !crate::daemon::notes::is_handoff_prompt(&p.text)
             && !p.text.trim_start().starts_with('/')
@@ -166,6 +168,20 @@ pub(crate) fn take_batch(queue: &mut VecDeque<QueuedPrompt>) -> Option<QueuedPro
         parts.push(p);
     }
     Some(QueuedPrompt::combine(parts))
+}
+
+/// Keep resend work behind the user's messages, even after restoring a queue.
+pub(crate) fn enqueue_prompt(queue: &mut VecDeque<QueuedPrompt>, prompt: QueuedPrompt) -> usize {
+    let index = if prompt.is_brief_resend() {
+        queue.len()
+    } else {
+        queue
+            .iter()
+            .position(QueuedPrompt::is_brief_resend)
+            .unwrap_or(queue.len())
+    };
+    queue.insert(index, prompt);
+    index + 1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,15 +274,16 @@ impl Prompts {
             None => prompt,
         };
         let q = g.queues.entry(session.clone()).or_default();
-        q.push_back(prompt);
-        let n = q.len();
-        Delivery::Queued(n)
+        Delivery::Queued(enqueue_prompt(q, prompt))
     }
 
     /// Queue a held group as a unit; an already waiting hook takes the batch.
     pub fn submit_many(&self, session: &SessionId, prompts: Vec<QueuedPrompt>) {
         let mut g = self.lock();
-        g.queues.entry(session.clone()).or_default().extend(prompts);
+        let queue = g.queues.entry(session.clone()).or_default();
+        for prompt in prompts {
+            enqueue_prompt(queue, prompt);
+        }
         if let Some((_, tx)) = g.waiters.remove(session) {
             if let Some(p) = g.queues.get_mut(session).and_then(take_batch) {
                 if let Err(Some(back)) = tx.send(Some(p)) {
@@ -353,7 +370,11 @@ impl Prompts {
         let mut g = self.lock();
         let q = g.queues.entry(session.clone()).or_default();
         for p in p.into_parts().into_iter().rev() {
-            q.push_front(p);
+            if p.is_brief_resend() {
+                q.push_back(p);
+            } else {
+                q.push_front(p);
+            }
         }
     }
 

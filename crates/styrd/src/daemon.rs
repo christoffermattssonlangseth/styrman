@@ -3204,13 +3204,17 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
-        let idle = idle
+        let resend_idle = idle
             && g.trackers.get(session).is_none_or(|tracker| {
                 self.terminals.delivery_status(session, tracker)
                     == styr_core::SessionStatus::Waiting
             });
-        self.terminals
-            .try_deliver_locked(session, idle, Some(&mut g.store), |prompt| {
+        self.terminals.try_deliver_locked(
+            session,
+            idle,
+            resend_idle,
+            Some(&mut g.store),
+            |prompt| {
                 self.publish_prompt_handoff(session, prompt);
             })
     }

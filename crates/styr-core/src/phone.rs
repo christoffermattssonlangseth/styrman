@@ -204,10 +204,27 @@ pub struct Brief {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BriefAdoption {
+    #[serde(default)]
+    pub resend_supported: bool,
     pub picked_up: std::collections::BTreeMap<SessionId, u32>,
     pub answered: std::collections::BTreeMap<SessionId, u32>,
     /// Old goal texts still needed for a member's diff.
     pub previous_text: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefResendResult {
+    pub queued: u32,
+    /// Members counted in `queued` that were working when the prompt was queued.
+    pub waiting: u32,
+    pub awaiting_pickup: u32,
+    pub skipped: Vec<BriefResendSkip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefResendSkip {
+    pub member: SessionId,
+    pub reason: String,
 }
 
 /// What one shared session did while the user was away (`ServerMsg::Digest`).
@@ -1023,6 +1040,10 @@ pub enum ServerMsg {
     },
     Briefs {
         briefs: Vec<Brief>,
+    },
+    BriefResent {
+        session: SessionId,
+        result: BriefResendResult,
     },
     Digest {
         since_ms: i64,

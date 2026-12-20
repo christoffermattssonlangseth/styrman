@@ -26,21 +26,20 @@ enum BriefRevState: Equatable, Sendable {
                 else if answered == pickedUp { "rev \(pickedUp) · picked up · answered" }
                 else { "rev \(pickedUp) · picked up" }
             } else if let sent {
-                if sent < current { "rev \(sent) · behind by \(current - sent)" }
-                else { "rev \(sent) · sent" }
+                "rev \(sent) · pickup unknown"
             } else {
-                "not sent"
+                "pickup unknown"
             }
         }
     }
 
-    /// True when this agent has not been sent the latest revision at all.
+    /// True when the revision this agent is working from is behind.
     var isStale: Bool {
         switch self {
         case .notSent, .behind: true
         case .none, .workingOnLatest, .current: false
-        case .tracked(let sent, let pickedUp, _, let current):
-            (pickedUp ?? sent ?? 0) < current
+        case .tracked(_, let pickedUp, _, let current):
+            pickedUp.map { $0 < current } ?? false
         }
     }
 
@@ -57,8 +56,10 @@ enum BriefRevState: Equatable, Sendable {
         case .tracked(let sent, let pickedUp, let answered, let current):
             if pickedUp == current {
                 answered == current ? nil : "Awaiting a reply after rev \(current)"
-            } else if let sent, sent > (pickedUp ?? 0) {
+            } else if let sent, let pickedUp, sent > pickedUp {
                 "rev \(sent) sent · awaiting pickup"
+            } else if sent != nil && pickedUp == nil {
+                nil
             } else {
                 "rev \(current) not sent yet"
             }
@@ -66,8 +67,8 @@ enum BriefRevState: Equatable, Sendable {
     }
 
     var previousRevision: Int? {
-        guard case .tracked(let sent, let pickedUp, _, let current) = self,
-              let revision = pickedUp ?? sent, revision < current else { return nil }
+        guard case .tracked(_, let pickedUp, _, let current) = self,
+              let revision = pickedUp, revision < current else { return nil }
         return revision
     }
 }
@@ -370,15 +371,17 @@ struct BriefView: View {
         }
     }
 
-    private var membersHeader: some View {
+    @ViewBuilder private var membersHeader: some View {
         HStack {
             Text("Agents")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.textSecondary)
             Spacer()
-            if let brief, let adoption = brief.adoption,
-               members.contains(where: {
-                   $0.acceptsPrompts && $0.status != .done && (adoption.pickedUp[$0.id] ?? 0) < brief.rev
+            if let brief, let adoption = brief.adoption, adoption.resendSupported == true,
+               members.contains(where: { member in
+                   guard member.acceptsPrompts, member.status != .done,
+                         brief.sent[member.id] != nil, let pickedUp = adoption.pickedUp[member.id] else { return false }
+                   return pickedUp < brief.rev
                }) {
                 Button("Resend to lagging") { connection.resendBrief(session: session) }
                     .font(.caption.weight(.semibold))
@@ -400,6 +403,19 @@ struct BriefView: View {
             }
         }
         .padding(.horizontal, 4)
+
+        if let result = connection.briefResendResults[session] {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(result.summary)
+                ForEach(result.skipped) { skipped in
+                    let name = members.first { $0.id == skipped.member }.map(memberLabel) ?? skipped.member
+                    Text("\(name) · \(skipped.reason)")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Theme.textSecondary)
+            .padding(.horizontal, 4)
+        }
     }
 
     private var membersSection: some View {
@@ -753,7 +769,7 @@ private struct BriefMemberRow: View {
                                 state.isStale ? Theme.attention.opacity(0.14) : Theme.bubble,
                                 in: Capsule()
                             )
-                            .lineLimit(2)
+                            .lineLimit(1)
                     }
                 }
             }
