@@ -8,6 +8,7 @@ struct LeadRowView: View {
     let open: () -> Void
     let pick: (String?) -> Void
     let rename: () -> Void
+    @State private var reposExpanded = false
 
     private var statusText: String {
         switch row.session.status {
@@ -46,7 +47,7 @@ struct LeadRowView: View {
             .contextMenu {
                 Button(action: rename) { Label("Rename…", systemImage: "pencil") }
             }
-            ForEach(row.repos) { line in
+            ForEach(reposExpanded ? row.repos[...] : row.collapsedRepos) { line in
                 Button { pick(selectedRepo == line.repo ? nil : line.repo) } label: {
                     HStack {
                         Text(line.title)
@@ -60,6 +61,23 @@ struct LeadRowView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("lead-repo-\(line.repo)")
+            }
+            if row.hiddenRepoCount > 0 {
+                let count = row.hiddenRepoCount
+                Button {
+                    reposExpanded.toggle()
+                } label: {
+                    HStack {
+                        Text(reposExpanded ? "Show fewer repos" : "\(count) more \(count == 1 ? "repo" : "repos")")
+                        Spacer(minLength: 8)
+                        Image(systemName: reposExpanded ? "chevron.up" : "chevron.down")
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("lead-repos-toggle")
             }
             if let selectedRepo, let shown = row.repos.first(where: { $0.repo == selectedRepo }) {
                 Button("Showing \(shown.title) · show all") { pick(nil) }

@@ -6,11 +6,13 @@ import Testing
 struct LeadRowTests {
     private func make(
         _ id: String, cwd: String = "/w/harbor", status: String = "working", role: String? = nil,
-        helperOf: String? = nil, updated: Int64 = 2_000, ownRepo: String? = nil, name: String? = nil
+        helperOf: String? = nil, updated: Int64 = 2_000, ownRepo: String? = nil, name: String? = nil,
+        terminalMenuOpen: Bool = false
     ) -> SessionSummary {
         var obj: [String: Any] = [
             "id": id, "agent": "claude", "native_id": "n-\(id)", "cwd": cwd, "shared": true,
             "status": status, "created_ms": 1_000, "updated_ms": updated, "last_seq": 1,
+            "terminal_menu_open": terminalMenuOpen,
         ]
         if let role { obj["role"] = role }
         if let helperOf { obj["helper_of"] = helperOf }
@@ -58,12 +60,52 @@ struct LeadRowTests {
         let row = try #require(LeadIndex.build(from: sessions).row)
         #expect(row.session.id == "l")
         #expect(row.repos == [
-            LeadRepoLine(repo: "/w/harbor", title: "harbor", working: 3, needYou: 2),
+            LeadRepoLine(repo: "/w/harbor", title: "harbor", working: 3, needYou: 1),
             LeadRepoLine(repo: "/w/beacon", title: "beacon", working: 2, needYou: 0),
         ])
-        #expect(row.repos[0].detail == "3 working · 2 need you")
+        #expect(row.repos[0].detail == "3 working · 1 needs you")
         #expect(LeadRepoLine(repo: "/x", title: "x", working: 0, needYou: 1).detail == "1 needs you")
-        #expect(LeadRepoLine(repo: "/x", title: "x", working: 0, needYou: 0).detail == "quiet")
+        #expect(LeadRepoLine(repo: "/x", title: "x", working: 0, needYou: 0).detail == "idle")
+    }
+
+    @Test func worktreesInsideGitGroupUnderTheMainRepo() throws {
+        let sessions = [
+            make("lead", role: "lead"),
+            make("main"),
+            make("claude", cwd: "/w/harbor/.git/claude-wt/topic/ios"),
+            make("styrman", cwd: "/w/harbor/.git/styrman-worktrees/another"),
+            make("branch", cwd: "/w/external/topic", ownRepo: "/w/harbor/.git/other/topic/"),
+        ]
+        let index = LeadIndex.build(from: sessions)
+        let row = try #require(index.row)
+        #expect(row.repos == [LeadRepoLine(repo: "/w/harbor", title: "harbor", working: 4, needYou: 0)])
+        #expect(index.filter(sessions, repo: "/w/harbor").map(\.id) == ["main", "claude", "styrman", "branch"])
+    }
+
+    @Test func waitingMenuNeedsYouAndIdleReposStayCollapsed() throws {
+        let row = try #require(LeadIndex.build(from: [
+            make("lead", role: "lead"),
+            make("idle", cwd: "/w/idle", status: "waiting"),
+            make("menu", cwd: "/w/menu", status: "waiting", terminalMenuOpen: true),
+        ]).row)
+        #expect(row.repos == [
+            LeadRepoLine(repo: "/w/menu", title: "menu", working: 0, needYou: 1),
+            LeadRepoLine(repo: "/w/idle", title: "idle", working: 0, needYou: 0),
+        ])
+        #expect(row.collapsedRepos.map(\.title) == ["menu"])
+        #expect(row.hiddenRepoCount == 1)
+    }
+
+    @Test func collapsedRowShowsFiveActiveReposAndCountsTheRest() throws {
+        let sessions = [
+            make("lead", role: "lead"),
+            make("approval", cwd: "/w/request", status: "needs_approval"),
+            make("idle", cwd: "/w/idle", status: "waiting"),
+        ] + (1...6).map { make("worker-\($0)", cwd: "/w/worker-\($0)") }
+        let row = try #require(LeadIndex.build(from: sessions).row)
+        #expect(row.collapsedRepos.map(\.title) == ["request", "worker-1", "worker-2", "worker-3", "worker-4"])
+        #expect(row.hiddenRepoCount == 3)
+        #expect(row.repos.suffix(3).map(\.title) == ["worker-5", "worker-6", "idle"])
     }
 
     @Test func sameNamedFoldersStayApart() throws {
