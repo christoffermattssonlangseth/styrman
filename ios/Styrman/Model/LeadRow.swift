@@ -27,6 +27,11 @@ struct LeadRepoLine: Equatable, Identifiable, Sendable {
 struct LeadRow: Equatable, Sendable {
     let session: SessionSummary
     let repos: [LeadRepoLine]
+
+    var title: String {
+        guard let name = session.name, !name.isEmpty else { return "Lead" }
+        return name
+    }
 }
 
 /// The Lead row and what the repo filter needs, worked out once per change of the

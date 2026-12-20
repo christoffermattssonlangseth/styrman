@@ -23,7 +23,7 @@ const MAX_ENTRIES: usize = 400;
 const MAX_RECENT: usize = 12;
 const MAX_FILES: usize = 200;
 
-fn home() -> Result<PathBuf> {
+pub(crate) fn home() -> Result<PathBuf> {
     let h = std::env::var_os("HOME").context("HOME is not set")?;
     Ok(std::fs::canonicalize(h)?)
 }
@@ -363,7 +363,7 @@ impl Daemon {
     {
         self.launch_at_with_role(
             agent, cwd, prompt, device, workspace, started_by, launch, size, form, area,
-            include_handoffs, None, open,
+            include_handoffs, None, None, open,
         )
     }
 
@@ -381,14 +381,16 @@ impl Daemon {
         area: Option<&str>,
         include_handoffs: bool,
         role: Option<styr_core::ipc::SessionRole>,
+        lead_name: Option<&str>,
         open: F,
     ) -> Result<SessionId>
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
         let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
+        let lead_name = lead_name.filter(|name| !name.is_empty()).unwrap_or("Lead");
         let prompt = if is_lead {
-            Some(self.lead_prompt(prompt.as_deref())?)
+            Some(self.lead_prompt(Some(lead_name), prompt.as_deref())?)
         } else {
             prompt
         };
@@ -419,7 +421,7 @@ impl Daemon {
             let _ = self.forget_session(&session);
             return Err(e);
         }
-        if is_lead && let Err(error) = self.mark_lead(&session) {
+        if is_lead && let Err(error) = self.mark_lead(&session, lead_name) {
             let _ = self.forget_session(&session);
             return Err(error.context("saving Lead before launch"));
         }
@@ -507,7 +509,7 @@ impl Daemon {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "~".into());
         let title = if is_lead {
-            "Lead".into()
+            lead_name.into()
         } else {
             format!("{} · {folder}", agent_label(agent))
         };

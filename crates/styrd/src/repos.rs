@@ -1,6 +1,6 @@
 //! The Mac-local repo digest and the terminal session that reads it.
 
-use super::{Daemon, caller::Origin, policy::Mode, sizes::SizeRequest};
+use super::{Daemon, caller::Origin, normalize_session_name, policy::Mode, sizes::SizeRequest};
 use anyhow::{Context, Result, ensure};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use styr_core::SessionStatus;
 use styr_core::checks::ChecksState;
 use styr_core::event::EventKind;
-use styr_core::ids::{AgentKind, SessionId};
+use styr_core::ids::{AgentKind, DeviceId, SessionId};
 use styr_core::ipc::{RepoApprovals, RepoDigest, RepoSession, Response, SessionRole};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -26,14 +26,28 @@ impl Daemon {
         peer_pid: Option<u32>,
         workspace: Option<String>,
         force: bool,
+        name: Option<String>,
+    ) -> Result<Response> {
+        ensure!(
+            self.caller_is_owner(peer_pid),
+            "only the machine owner may start a Lead; run styr lead from your own terminal"
+        );
+        self.start_lead(agent, cwd, workspace, force, "cli".into(), name)
+            .await
+    }
+
+    pub(crate) async fn start_lead(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: PathBuf,
+        workspace: Option<String>,
+        force: bool,
+        device: DeviceId,
+        name: Option<String>,
     ) -> Result<Response> {
         ensure!(
             self.lock().store.team_mode()? == Mode::Personal,
             "styr lead is personal-mode only for now"
-        );
-        ensure!(
-            self.caller_is_owner(peer_pid),
-            "only the machine owner may start a Lead; run styr lead from your own terminal"
         );
         ensure!(
             matches!(
@@ -42,6 +56,10 @@ impl Daemon {
             ),
             "Lead supports claude, codex or agy"
         );
+        let name = name
+            .map(|name| normalize_session_name(&without_controls(&name)))
+            .transpose()?
+            .filter(|name| !name.is_empty());
         self.start_cli_request(
             agent,
             cwd,
@@ -57,7 +75,7 @@ impl Daemon {
             None,
             None,
             None,
-            Some(force),
+            Some((force, device, name)),
         )
         .await
     }
@@ -91,16 +109,26 @@ impl Daemon {
         crate::launcher::inside_home(cwd)
     }
 
-    pub(crate) fn lead_prompt(&self, continuation: Option<&str>) -> Result<String> {
+    pub(crate) fn lead_prompt(
+        &self,
+        name: Option<&str>,
+        continuation: Option<&str>,
+    ) -> Result<String> {
         let notes = self
             .data_dir()
             .context("no Styrman data folder")?
             .join("lead/notes.md");
-        let playbook = format!(
+        let mut playbook = format!(
             "{}\n\nFor this Styrman instance, your notes file is `{}`.",
             PLAYBOOK.trim_end(),
             notes.display()
         );
+        if let Some(name) = name.filter(|name| *name != "Lead") {
+            let name = prompt_name(name);
+            playbook.push_str(&format!(
+                "\nYour name is {name}. Refer to yourself as {name} in replies and digests."
+            ));
+        }
         Ok(match continuation {
             Some(text) => super::notes::with_background(&playbook, Some(text)),
             None => playbook,
@@ -148,8 +176,25 @@ impl Daemon {
         Ok(())
     }
 
-    pub(crate) fn mark_lead(&self, id: &SessionId) -> Result<()> {
-        self.lock().store.mark_lead(id)
+    pub(crate) fn mark_lead(&self, id: &SessionId, name: &str) -> Result<()> {
+        self.lock().store.mark_lead(id, name)
+    }
+
+    pub(crate) fn notify_lead_of_rename(&self, id: &SessionId, name: &str, device: DeviceId) {
+        let Ok(Some(session)) = self.summary(id) else {
+            return;
+        };
+        if !session.shared
+            || session.role != Some(SessionRole::Lead)
+            || session.status == SessionStatus::Done
+        {
+            return;
+        }
+        let name = prompt_name(name);
+        let text = format!("Your name is now {name}.");
+        if let Err(error) = self.send_prompt(id, &text, device, None) {
+            tracing::warn!(%id, %error, "couldn't tell the Lead about its rename");
+        }
     }
 
     pub(crate) fn live_lead(&self) -> Result<Option<SessionId>> {
@@ -210,7 +255,11 @@ impl Daemon {
                 sessions.push(RepoSession {
                     id: s.id,
                     agent: s.agent,
-                    name: s.name.or(s.title),
+                    name: if s.role == Some(SessionRole::Lead) {
+                        s.name
+                    } else {
+                        s.name.or(s.title)
+                    },
                     role: s.role,
                     status: s.status,
                     updated_ms: s.updated_ms,
@@ -285,6 +334,26 @@ impl Daemon {
         let truncated = cap_digest(&mut repos)?;
         Ok(Response::Repos { repos, truncated })
     }
+}
+
+pub(super) fn without_controls(name: &str) -> String {
+    name.chars()
+        .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
+        .filter(|ch| !ch.is_control())
+        .collect()
+}
+
+fn prompt_name(name: &str) -> String {
+    let clean: String = without_controls(name)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(40)
+        .collect();
+    // Quote the name as a data value so it cannot change the structure of the line.
+    let name = if clean.is_empty() { "Lead" } else { &clean };
+    serde_json::Value::from(name).to_string()
 }
 
 struct Checkout {

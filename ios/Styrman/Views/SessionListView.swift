@@ -686,9 +686,12 @@ struct SessionListView: View {
         // On the left, on its own: on an iPhone the right side is full, and a sixth
         // button there drops into an overflow menu where nobody finds it.
         ToolbarItem(placement: .topBarLeading) {
-            Button { showNewSession = true } label: { Image(systemName: "plus") }
-                .accessibilityLabel("New session")
-                .disabled(machines.isDemo || !machines.all.contains { $0.state == .connected })
+            StartLeadMenu(connection: machines.current, showStartLead: machines.leadIndex.row == nil,
+                          newSession: { showNewSession = true }) {
+                Image(systemName: "plus")
+            }
+            .accessibilityLabel("New session")
+            .disabled(machines.isDemo || !machines.all.contains { $0.state == .connected })
         }
         ToolbarItem(placement: .topBarTrailing) {
             let inboxCount = self.inboxCount
@@ -759,12 +762,15 @@ struct SessionListView: View {
         VStack(spacing: 0) {
             Divider().overlay(Theme.hairline)
             HStack(spacing: 4) {
-                Button { showNewSession = true } label: {
+                StartLeadMenu(connection: machines.shortcutConnection, showStartLead: machines.leadIndex.row == nil,
+                              newSession: { showNewSession = true }) {
                     Label("New", systemImage: "plus")
                         .font(.footnote.weight(.medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
                 }
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
                 .macHoverHighlight(cornerRadius: 6)
                 .help("New Session (⌘N)")
                 .disabled(machines.isDemo || !machines.all.contains { $0.state == .connected })
@@ -2687,10 +2693,13 @@ private struct LeadSection: View {
     let selectedRepo: String?
     let open: (String) -> Void
     let pick: (String?) -> Void
+    @State private var renaming: SessionSummary? = nil
 
     var body: some View {
         if let row {
-            LeadRowView(row: row, selectedRepo: selectedRepo, open: { open(row.session.id) }, pick: pick)
+            LeadRowView(row: row, selectedRepo: selectedRepo, open: { open(row.session.id) },
+                        pick: pick, rename: { renaming = row.session })
+                .renameSession($renaming)
                 .plainRow(top: 4, bottom: 4)
         }
     }

@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::event::{Event, EventKind, OptionKind, now_ms};
-use styr_core::ids::{RequestId, SessionId};
-use styr_core::ipc::{CheckoutActivity, SessionSummary};
+use styr_core::ids::{AgentKind, RequestId, SessionId};
+use styr_core::ipc::{CheckoutActivity, Response as IpcResponse, SessionSummary};
 use styr_core::phone::{
     ClientMsg, PHONE_PROTOCOL, PROMPT_RECEIPTS_HEADER, PairRequest, SESSION_ENRICHMENT_HEADER,
     ServerMsg, SessionEnrichment,
@@ -1872,6 +1872,7 @@ pub(crate) fn submit_phone_start(
                 detached: false,
                 read_only: false,
                 role: None,
+                lead_name: None,
             },
             false,
             false,
@@ -4121,6 +4122,35 @@ impl Connection {
                 });
                 Ok(())
             }
+            ClientMsg::StartLead { agent, name } => {
+                let (daemon, jobs, device) =
+                    (self.daemon.clone(), self.jobs.clone(), self.device.clone());
+                tokio::spawn(async move {
+                    let result = async {
+                        let agent = match agent.as_deref().unwrap_or("claude") {
+                            "claude" => AgentKind::Claude,
+                            "codex" => AgentKind::Codex,
+                            "agy" => AgentKind::Antigravity,
+                            _ => anyhow::bail!("Lead supports claude, codex or agy"),
+                        };
+                        let cwd = crate::launcher::home()?;
+                        match daemon
+                            .start_lead(agent, cwd, None, false, device.into(), name)
+                            .await?
+                        {
+                            IpcResponse::SessionStarting { session, .. }
+                            | IpcResponse::LeadAlreadyLive { session } => {
+                                Ok(ServerMsg::SessionStarting { session })
+                            }
+                            IpcResponse::QueuedStart { start } => Ok(ServerMsg::StartQueued { start }),
+                            reply => anyhow::bail!("unexpected Lead launch reply: {reply:?}"),
+                        }
+                    }
+                    .await;
+                    let _ = jobs.send(vec![or_error(result)]);
+                });
+                Ok(())
+            }
             ClientMsg::GetCheckoutPeers { id, cwd } => {
                 let daemon = self.daemon.clone();
                 let device = self.device.clone();
@@ -4618,7 +4648,15 @@ impl Connection {
                 session,
                 command: styr_core::Command::Rename { name },
             } => match self.daemon.rename_shared(&session, &name) {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    if actor.map_or(mode == crate::policy::Mode::Personal, |actor| {
+                        actor.role == crate::policy::Role::Owner
+                    }) {
+                        self.daemon
+                            .notify_lead_of_rename(&session, &name, self.device.as_str().into());
+                    }
+                    Ok(())
+                }
                 Err(e) => {
                     send(
                         tx,
@@ -4852,6 +4890,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
             (Need::Read, Some(session), "")
         }
         ClientMsg::StartSession { cwd, .. } => (Need::Start, None, cwd),
+        // The home launch has no workspace scope.
+        ClientMsg::StartLead { .. } => (Need::Start, None, ""),
         ClientMsg::OpenShell { .. }
         | ClientMsg::ListShells
         | ClientMsg::AttachShell { .. }
@@ -5053,6 +5093,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }
+        ClientMsg::StartLead { agent, .. } => (
+            AuditKind::StartSession,
+            format!("Lead ({})", agent.as_deref().unwrap_or("claude")),
+            None,
+        ),
         ClientMsg::SetNotifyReplies { session, on } => (
             AuditKind::Prompt,
             format!("notify replies: {on}"),

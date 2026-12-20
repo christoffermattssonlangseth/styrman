@@ -1516,6 +1516,10 @@ final class DaemonConnection {
                 morningBriefSupported = false
                 break
             }
+            if message.contains("unknown variant `start_lead`") {
+                lastError = "Update Styrman on this Mac to start the Lead from the app."
+                break
+            }
             if message.contains("unknown variant `get_checkpoints`")
                 || message.contains("unknown variant `preview_revert`")
                 || message.contains("unknown variant `revert_turn`") {
@@ -2691,6 +2695,16 @@ final class DaemonConnection {
                            compare: startPrompt == nil ? nil : compare,
                            goal: startPrompt != nil && goal, worktree: worktree, size: size))
         return true
+    }
+
+    func startLead(name: String?) {
+        guard state == .connected else {
+            lastError = "Not connected to your Mac."
+            return
+        }
+        send(.startLead(name: name)) { [weak self] in
+            self?.lastError = "The Lead request didn't reach the Mac. Try again."
+        }
     }
 
     /// Advisory only. A lost or slow preview falls through to the ordinary start.

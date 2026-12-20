@@ -50,6 +50,8 @@ pub(crate) struct SessionLaunch {
     pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<styr_core::ipc::SessionRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_name: Option<String>,
 }
 
 impl SessionLaunch {
@@ -626,6 +628,7 @@ impl Daemon {
                     launch.area.as_deref(),
                     include_handoffs,
                     launch.role,
+                    launch.lead_name.as_deref(),
                     |title, cwd, command, id, workspace| {
                         let command = if launch.read_only {
                             crate::launcher::read_only_command(agent, command)?
@@ -1444,6 +1447,7 @@ mod tests {
                 detached: false,
                 read_only: false,
                 role: None,
+                lead_name: None,
             }),
             false,
             wait_ok,

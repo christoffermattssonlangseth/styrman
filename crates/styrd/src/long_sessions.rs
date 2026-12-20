@@ -1099,7 +1099,7 @@ impl Daemon {
         let state_folder = old.fresh_state_folder.as_deref().filter(|_| !is_lead);
         let ask = notes::handoff_ask(state_folder);
         let playbook_chars = if is_lead {
-            self.lead_prompt(None)?.chars().count()
+            self.lead_prompt(old.name.as_deref(), None)?.chars().count()
         } else {
             0
         };
@@ -1178,6 +1178,7 @@ impl Daemon {
         let d = self.clone();
         let old_id = old.id.clone();
         let agent = old.agent;
+        let lead_name = s.name.as_deref().map(super::repos::without_controls);
         let replacement = tokio::task::spawn_blocking(move || -> Result<SessionId> {
             let new = d.launch_at_with_role(
                 agent,
@@ -1192,6 +1193,7 @@ impl Daemon {
                 None,
                 false,
                 role,
+                lead_name.as_deref(),
                 open,
             )?;
             let setup = || -> Result<()> {

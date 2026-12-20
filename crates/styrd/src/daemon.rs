@@ -368,6 +368,15 @@ fn first_line_title(text: &str) -> String {
     }
 }
 
+fn normalize_session_name(name: &str) -> Result<String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    anyhow::ensure!(
+        name.chars().count() <= 80,
+        "a name can be 80 characters at most"
+    );
+    Ok(name)
+}
+
 /// The stand-in native id of a session shared before its agent created it.
 pub(crate) fn placeholder_native(agent: AgentKind, launch: &str) -> NativeSessionRef {
     NativeSessionRef::new(agent, format!("launch:{launch}"))
@@ -3801,11 +3810,7 @@ impl Daemon {
     /// Name a session (empty: its own title again). Phones show the name; its cmux
     /// tab takes it too when it runs in a `styr` new enough to title tabs.
     pub fn rename(&self, session: &SessionId, name: &str) -> Result<()> {
-        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        anyhow::ensure!(
-            name.chars().count() <= 80,
-            "a name can be 80 characters at most"
-        );
+        let name = normalize_session_name(name)?;
         self.summary(session)?.context("unknown session")?;
         self.lock()
             .store
@@ -6019,8 +6024,9 @@ impl Daemon {
                 prompt: _,
                 cmux_workspace,
                 force,
+                name,
             } => {
-                self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force)
+                self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force, name)
                     .await
             }
             Request::Ingest {
@@ -7004,7 +7010,11 @@ impl Daemon {
                 .try_for_each(|id| self.forget_session(id).map(|_| ()))
                 .map(|()| Response::Ok),
             Request::RenameSession { session, name } => {
-                self.rename(&session, &name).map(|()| Response::Ok)
+                self.rename(&session, &name)?;
+                if self.caller_is_owner(peer_pid) {
+                    self.notify_lead_of_rename(&session, &name, "cli".into());
+                }
+                Ok(Response::Ok)
             }
             Request::NotifyReplies {
                 session,

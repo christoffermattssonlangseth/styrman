@@ -6,7 +6,7 @@ import Testing
 struct LeadRowTests {
     private func make(
         _ id: String, cwd: String = "/w/harbor", status: String = "working", role: String? = nil,
-        helperOf: String? = nil, updated: Int64 = 2_000, ownRepo: String? = nil
+        helperOf: String? = nil, updated: Int64 = 2_000, ownRepo: String? = nil, name: String? = nil
     ) -> SessionSummary {
         var obj: [String: Any] = [
             "id": id, "agent": "claude", "native_id": "n-\(id)", "cwd": cwd, "shared": true,
@@ -15,6 +15,7 @@ struct LeadRowTests {
         if let role { obj["role"] = role }
         if let helperOf { obj["helper_of"] = helperOf }
         if let ownRepo { obj["own_branch_repo"] = ownRepo }
+        if let name { obj["name"] = name }
         return try! JSONDecoder().decode(SessionSummary.self, from: JSONSerialization.data(withJSONObject: obj))
     }
 
@@ -30,6 +31,15 @@ struct LeadRowTests {
     @Test func roleDecodesAndIsOptional() {
         #expect(make("l", role: "lead").role == "lead")
         #expect(make("a").role == nil)
+    }
+
+    @Test func titleUsesTheSessionNameOrLead() {
+        let named = make("l", role: "lead", name: "Captain Nimbus")
+        #expect(LeadIndex.build(from: [named]).row?.title == "Captain Nimbus")
+        let unnamed = make("l", role: "lead")
+        #expect(LeadIndex.build(from: [unnamed]).row?.title == "Lead")
+        let blank = make("l", role: "lead", name: "")
+        #expect(LeadIndex.build(from: [blank]).row?.title == "Lead")
     }
 
     @Test func countsPerRepoByFullPath() throws {

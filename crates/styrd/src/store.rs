@@ -1778,16 +1778,16 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn mark_lead(&mut self, id: &SessionId) -> Result<()> {
+    pub(crate) fn mark_lead(&mut self, id: &SessionId, name: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE sessions SET role = 'lead' WHERE id = ?1",
             [id.as_str()],
         )?;
         tx.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, 'Lead')
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [format!("name.{id}")],
+            params![format!("name.{id}"), name],
         )?;
         tx.commit()?;
         Ok(())

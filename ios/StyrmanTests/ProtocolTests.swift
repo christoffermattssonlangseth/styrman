@@ -866,6 +866,19 @@ private final class RecallTestDaemon: LocalDaemon {
         #expect(list["path"] == nil)
     }
 
+    @Test func startLeadMatchesRust() throws {
+        let encoder = JSONEncoder()
+        let defaultLead = try JSONSerialization.jsonObject(with: encoder.encode(ClientMsg.startLead())) as! [String: Any]
+        #expect(defaultLead["type"] as? String == "start_lead")
+        #expect(defaultLead["agent"] == nil)
+        #expect(defaultLead["name"] == nil)
+        let agyLead = try JSONSerialization.jsonObject(with: encoder.encode(
+            ClientMsg.startLead(agent: .antigravity, name: "Captain Nimbus"))) as! [String: Any]
+        #expect(agyLead["type"] as? String == "start_lead")
+        #expect(agyLead["agent"] as? String == "agy")
+        #expect(agyLead["name"] as? String == "Captain Nimbus")
+    }
+
     @Test func startSessionCarriesItsSize() throws {
         let data = try JSONEncoder().encode(ClientMsg.startSession(agent: .claude, cwd: "/x", prompt: nil, size: .small))
         let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]

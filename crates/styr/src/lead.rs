@@ -10,6 +10,7 @@ const PLAYBOOK: &str = include_str!("../../../docs/lead.md");
 fn launch_request(
     cwd: PathBuf,
     agent: AgentKind,
+    name: Option<String>,
     force: bool,
     cmux_workspace: Option<String>,
     data_dir: &Path,
@@ -18,6 +19,7 @@ fn launch_request(
     Request::StartLead {
         agent,
         cwd,
+        name,
         prompt: format!(
             "{}\n\nFor this Styrman instance, your notes file is `{}`.",
             PLAYBOOK.trim_end(),
@@ -28,7 +30,12 @@ fn launch_request(
     }
 }
 
-pub(crate) fn run(dir: Option<PathBuf>, agent: AgentKind, force: bool) -> Result<()> {
+pub(crate) fn run(
+    dir: Option<PathBuf>,
+    agent: AgentKind,
+    name: Option<String>,
+    force: bool,
+) -> Result<()> {
     let cwd = match dir {
         Some(dir) => std::path::absolute(dir)?,
         None => std::env::var_os("HOME")
@@ -39,6 +46,7 @@ pub(crate) fn run(dir: Option<PathBuf>, agent: AgentKind, force: bool) -> Result
     let request = launch_request(
         cwd,
         agent,
+        name,
         force,
         std::env::var("CMUX_WORKSPACE_ID").ok(),
         &paths.data_dir,
@@ -67,15 +75,16 @@ mod tests {
     fn lead_command_builds_the_first_prompt_and_launch_request() {
         let cli = crate::Cli::try_parse_from(["styr", "lead"]).unwrap();
         assert!(
-            matches!(cli.cmd, crate::Cmd::Lead { dir: None, agent, new: false } if agent == "claude")
+            matches!(cli.cmd, crate::Cmd::Lead { dir: None, agent, name: None, new: false } if agent == "claude")
         );
         let cli = crate::Cli::try_parse_from([
-            "styr", "lead", "-C", "/repo", "--agent", "codex", "--new",
+            "styr", "lead", "-C", "/repo", "--agent", "codex", "--name", "Captain", "--new",
         ])
         .unwrap();
         let crate::Cmd::Lead {
             dir: Some(dir),
             agent,
+            name,
             new,
         } = cli.cmd
         else {
@@ -84,6 +93,7 @@ mod tests {
         let request = launch_request(
             dir,
             agent.parse().unwrap(),
+            name,
             new,
             Some("workspace".into()),
             Path::new("/data"),
@@ -91,6 +101,7 @@ mod tests {
         let Request::StartLead {
             agent,
             cwd,
+            name,
             prompt,
             cmux_workspace,
             force,
@@ -100,6 +111,7 @@ mod tests {
         };
         assert_eq!(agent, AgentKind::Codex);
         assert_eq!(cwd, Path::new("/repo"));
+        assert_eq!(name.as_deref(), Some("Captain"));
         assert_eq!(cmux_workspace.as_deref(), Some("workspace"));
         assert!(force);
         assert!(prompt.starts_with(PLAYBOOK.trim_end()));

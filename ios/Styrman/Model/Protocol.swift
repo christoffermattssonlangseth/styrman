@@ -1206,6 +1206,7 @@ enum ClientMsg: Encodable, Sendable {
     /// brief. `goal`: the first message becomes the new session's goal brief.
     /// `size`: the task's size, picking the agent's model and effort (nil: its default).
     case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false, size: TaskSize? = nil)
+    case startLead(agent: AgentKind? = nil, name: String? = nil)
     case getCheckoutPeers(id: String, cwd: String)
     case getSessionBranches
     case reviewSessionBranch(session: String, action: SessionBranchAction)
@@ -1516,6 +1517,10 @@ enum ClientMsg: Encodable, Sendable {
             if goal { try c.encode(true, forKey: .goal) }
             if worktree { try c.encode(true, forKey: .worktree) }
             try c.encodeIfPresent(size?.rawValue, forKey: .size)
+        case .startLead(let agent, let name):
+            try c.encode("start_lead", forKey: .type)
+            try c.encodeIfPresent(agent == .antigravity ? "agy" : agent?.rawValue, forKey: .agent)
+            try c.encodeIfPresent(name, forKey: .name)
         case .registerActivityToken(let kind, let token):
             try c.encode("register_activity_token", forKey: .type); try c.encode(kind, forKey: .kind)
             try c.encodeIfPresent(token, forKey: .token)
