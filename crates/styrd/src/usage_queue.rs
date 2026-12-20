@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use styr_core::budget::{AgentBudget, Budget};
-use styr_core::ids::{AgentKind, DeviceId, SessionId};
+use styr_core::event::{OptionKind, PermissionOutcome};
+use styr_core::ids::{AgentKind, DeviceId, RequestId, SessionId};
 use styr_core::jobs::RunTrigger;
 use styr_core::size::{SizeChoice, TaskSize};
 use styr_core::usage::{QueuedStart, StartChoice, StartState};
@@ -109,6 +110,16 @@ struct Entry {
     unattended: bool,
     #[serde(default)]
     terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    goal_gate: Option<GoalGate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GoalGate {
+    lead: SessionId,
+    request: RequestId,
+    /// Some(wait_ok) when routing still has to happen after approval.
+    resume_request: Option<bool>,
 }
 
 impl Entry {
@@ -193,26 +204,29 @@ impl Daemon {
         &self,
         edit: impl FnOnce(&mut BTreeMap<String, Entry>) -> Result<T>,
     ) -> Result<T> {
-        let mut g = self.lock();
-        let mut queue = g
-            .store
-            .meta(KEY)?
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?
-            .unwrap_or_default();
+        Self::edit_starts_in(&mut self.lock().store, edit)
+    }
+
+    fn edit_starts_in<T>(
+        store: &mut super::Store,
+        edit: impl FnOnce(&mut BTreeMap<String, Entry>) -> Result<T>,
+    ) -> Result<T> {
+        let mut queue = Self::read_starts(store)?;
         let result = edit(&mut queue)?;
-        g.store.set_meta(KEY, &serde_json::to_string(&queue)?)?;
+        store.set_meta(KEY, &serde_json::to_string(&queue)?)?;
         Ok(result)
     }
 
-    fn starts(&self) -> Result<BTreeMap<String, Entry>> {
-        Ok(self
-            .lock()
-            .store
+    fn read_starts(store: &super::Store) -> Result<BTreeMap<String, Entry>> {
+        Ok(store
             .meta(KEY)?
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default())
+    }
+
+    fn starts(&self) -> Result<BTreeMap<String, Entry>> {
+        Self::read_starts(&self.lock().store)
     }
 
     pub(crate) fn job_start_pending(&self, repo: &str, name: &str) -> Result<bool> {
@@ -281,7 +295,7 @@ impl Daemon {
             self.check_phone_targets(device, [(crate::api::Need::Start, None)], &launch.cwd)
                 .map_err(|(_, _, reason)| anyhow::anyhow!("{reason}"))?;
         }
-        let start = self.edit_starts(|queue| {
+        let (start, gate) = self.edit_starts(|queue| {
             let row = queue.get_mut(id).context("No such queued start.")?;
             ensure!(
                 row.start.state == StartState::Asking
@@ -292,11 +306,20 @@ impl Daemon {
                 choice == StartChoice::Cancel || row.start.deadline_ms.is_none_or(|at| at > now),
                 "The decision deadline has passed."
             );
+            let gate = if row.start.awaiting_goal_approval {
+                row.start.awaiting_goal_approval = false;
+                row.goal_gate.clone()
+            } else {
+                None
+            };
             row.choose(choice, now, false)?;
-            Ok(row.start.clone())
+            Ok((row.start.clone(), gate))
         })?;
         self.sync_queued_job_history(&start, now)?;
         self.usage_queue_changed();
+        if let Some(gate) = gate {
+            self.broker.close(&gate.lead, &gate.request);
+        }
         Ok(start)
     }
 
@@ -372,6 +395,7 @@ impl Daemon {
                 suggested,
                 reason,
                 routing_reason,
+                awaiting_goal_approval: false,
                 note: None,
                 session: None,
             },
@@ -380,6 +404,7 @@ impl Daemon {
             updated_ms: now,
             unattended,
             terminal,
+            goal_gate: None,
         };
         if wait_now {
             row.choose(StartChoice::Wait, now, false)?;
@@ -394,7 +419,13 @@ impl Daemon {
                 return Ok((same.start.clone(), false));
             }
             if let Some(existing) = queue.get(&id) {
-                return Ok((existing.start.clone(), false));
+                let Some(gate) = &existing.goal_gate else {
+                    return Ok((existing.start.clone(), false));
+                };
+                if existing.start.state != StartState::Launching || gate.resume_request.is_none() {
+                    return Ok((existing.start.clone(), false));
+                }
+                row.goal_gate = Some(GoalGate { resume_request: None, ..gate.clone() });
             }
             let start = row.start.clone();
             queue.insert(id, row);
@@ -468,6 +499,48 @@ impl Daemon {
                 return Err(error);
             }
         }
+        if let Some(parent) = &launch.parent {
+            let now = now_ms();
+            let entry = Entry {
+                start: QueuedStart {
+                    id: ulid::Ulid::generate().to_string(),
+                    title: Path::new(&launch.cwd)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "helper".into()),
+                    agent: launch.agent,
+                    substitute: None,
+                    reset_ms: None,
+                    deadline_ms: None,
+                    state: StartState::Waiting,
+                    suggested: StartChoice::Cancel,
+                    reason: String::new(),
+                    routing_reason: None,
+                    awaiting_goal_approval: false,
+                    note: None,
+                    session: None,
+                },
+                target: Target::Session(launch.clone()),
+                updated_ms: now,
+                actual: launch.agent,
+                unattended: launch.is_helper(),
+                terminal,
+                goal_gate: None,
+            };
+            if let Some(start) = self.queue_goal_reserve(parent, &entry, Some(wait_ok))? {
+                return Ok(Err(start));
+            }
+        }
+        self.submit_routed_session(launch, wait_ok, terminal, None)
+    }
+
+    fn submit_routed_session(
+        self: &Arc<Self>,
+        mut launch: SessionLaunch,
+        wait_ok: bool,
+        terminal: bool,
+        queued: Option<&str>,
+    ) -> Result<std::result::Result<SessionId, QueuedStart>> {
         if !launch.size.auto_agent || launch.compare.is_some() {
             launch.size.pin_agent = true;
         }
@@ -484,7 +557,9 @@ impl Daemon {
                 .map(|n| n.to_string_lossy())
                 .unwrap_or("session".into());
             if let Some(start) = self.defer_start(
-                ulid::Ulid::generate().to_string(),
+                queued
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| ulid::Ulid::generate().to_string()),
                 name.into(),
                 picked,
                 Target::Session(SessionLaunch {
@@ -602,9 +677,6 @@ impl Daemon {
                 |agent| !launch.read_only || matches!(agent, AgentKind::Claude | AgentKind::Codex),
             )?
         };
-        if let Some(parent) = &launch.parent {
-            self.check_goal_reserve(parent)?;
-        }
         let include_handoffs = launch.include_handoffs && approved.is_none();
         let first = launch
             .prompt
@@ -725,6 +797,138 @@ impl Daemon {
         Ok(id)
     }
 
+    fn queue_goal_reserve(
+        self: &Arc<Self>,
+        parent: &SessionId,
+        entry: &Entry,
+        resume_request: Option<bool>,
+    ) -> Result<Option<QueuedStart>> {
+        let id = &entry.start.id;
+        let mut stored = false;
+        let staged = self.stage_goal_reserve(parent, |store, lead, request, reason, expires| {
+            let mut row = entry.clone();
+            row.goal_gate = Some(GoalGate {
+                lead: lead.clone(),
+                request: request.clone(),
+                resume_request,
+            });
+            row.start.state = StartState::Waiting;
+            row.start.awaiting_goal_approval = true;
+            if resume_request.is_some() {
+                row.start.reason = reason.into();
+            }
+            row.start.deadline_ms = Some(expires);
+            row.start.reset_ms = None;
+            row.updated_ms = now_ms();
+            Self::edit_starts_in(store, |queue| {
+                queue.insert(id.clone(), row.clone());
+                Ok(())
+            })?;
+            stored = true;
+            Ok(row.start)
+        });
+        let Some((start, wait)) = (match staged {
+            Ok(staged) => staged,
+            Err(error) => {
+                if stored {
+                    self.complete_usage_start(id, now_ms(), Err(anyhow::anyhow!("{error:#}")))?;
+                }
+                return Err(error);
+            }
+        }) else {
+            return Ok(None);
+        };
+        tokio::spawn(wait);
+        self.usage_queue_changed();
+        Ok(Some(start))
+    }
+
+    fn refresh_goal_reserves(&self, now: i64, recovering: bool) -> Result<()> {
+        let mut g = self.lock();
+        let mut queue = Self::read_starts(&g.store)?;
+        let mut changed = false;
+        let mut close = Vec::new();
+        for row in queue
+            .values_mut()
+            .filter(|row| row.start.awaiting_goal_approval)
+        {
+            let gate = row
+                .goal_gate
+                .as_ref()
+                .context("missing goal reserve request")?;
+            let outcome = g.store.goal_permission_outcome(&gate.lead, &gate.request)?;
+            if outcome.is_none() && !recovering && row.start.deadline_ms.is_some_and(|at| at > now)
+            {
+                continue;
+            }
+            row.start.awaiting_goal_approval = false;
+            row.start.deadline_ms = None;
+            row.updated_ms = now;
+            changed = true;
+            if outcome.is_none() {
+                close.push((gate.lead.clone(), gate.request.clone()));
+            }
+            match outcome {
+                Some(PermissionOutcome::Selected {
+                    kind: OptionKind::AllowOnce,
+                    ..
+                }) => {
+                    row.start.state = StartState::Ready;
+                }
+                other => {
+                    row.start.state = StartState::Canceled;
+                    row.start.note = Some(match other {
+                        Some(PermissionOutcome::Selected { kind: OptionKind::RejectOnce, .. }) =>
+                            "Helper start refused. The owner denied spending the goal's review reserve.",
+                        _ if recovering => "Helper start canceled. The daemon restarted before goal reserve approval.",
+                        _ => "Helper start canceled. Approval to spend the goal's review reserve expired or closed.",
+                    }.into());
+                }
+            }
+        }
+        if changed {
+            g.store.set_meta(KEY, &serde_json::to_string(&queue)?)?;
+            drop(g);
+            for (lead, request) in close {
+                self.broker.close(&lead, &request);
+            }
+            self.usage_queue_changed();
+        }
+        Ok(())
+    }
+
+    fn launch_queued_session(self: &Arc<Self>, entry: &Entry, now: i64) -> Result<()> {
+        let Target::Session(launch) = &entry.target else {
+            unreachable!()
+        };
+        let result = (|| {
+            if let Some(wait_ok) = entry
+                .goal_gate
+                .as_ref()
+                .and_then(|gate| gate.resume_request)
+            {
+                return self.submit_routed_session(
+                    launch.clone(),
+                    wait_ok,
+                    entry.terminal,
+                    Some(&entry.start.id),
+                );
+            }
+            if entry.goal_gate.is_none()
+                && let Some(parent) = &launch.parent
+                && let Some(pending) = self.queue_goal_reserve(parent, entry, None)?
+            {
+                return Ok(Err(pending));
+            }
+            self.perform_queued(entry, None).map(Ok)
+        })();
+        match result {
+            Ok(Err(_)) => Ok(()), // Waiting for a reserve or provider-usage decision.
+            Ok(Ok(session)) => self.complete_usage_start(&entry.start.id, now, Ok(session)),
+            Err(error) => self.complete_usage_start(&entry.start.id, now, Err(error)),
+        }
+    }
+
     fn tick_usage_queue(self: &Arc<Self>, now: i64) -> Result<()> {
         self.dispatch_usage_queue(now, |entry| {
             if let Target::Job { name, .. } = &entry.target {
@@ -750,6 +954,8 @@ impl Daemon {
                     }
                 });
                 Ok(())
+            } else if matches!(entry.target, Target::Session(_)) {
+                self.launch_queued_session(&entry, now)
             } else {
                 let result = self.perform_queued(&entry, None);
                 self.complete_usage_start(&entry.start.id, now, result)
@@ -774,7 +980,12 @@ impl Daemon {
         now: i64,
         dispatch: impl Fn(Entry) -> Result<()>,
     ) -> Result<()> {
-        let pending = self.starts()?.into_values().any(|e| match e.start.state {
+        let mut starts = self.starts()?;
+        if starts.values().any(|e| e.start.awaiting_goal_approval) {
+            self.refresh_goal_reserves(now, false)?;
+            starts = self.starts()?;
+        }
+        let pending = starts.into_values().any(|e| match e.start.state {
             StartState::Asking => e.start.deadline_ms.is_some_and(|at| at <= now),
             StartState::Waiting => e.start.reset_ms.is_some_and(|at| at <= now),
             StartState::Ready => !e.target.runner_owned(),
@@ -939,6 +1150,7 @@ impl Daemon {
     ) -> Result<()> {
         let start = self.edit_starts(|queue| {
             let e = queue.get_mut(id).context("No such queued start.")?;
+            e.start.awaiting_goal_approval = false;
             match result {
                 Ok(session) => {
                     e.start.session = Some(session);
@@ -1082,6 +1294,7 @@ impl Daemon {
                         suggested: StartChoice::Wait,
                         reason,
                         routing_reason: None,
+                        awaiting_goal_approval: false,
                         note: None,
                         session: None,
                     },
@@ -1093,6 +1306,7 @@ impl Daemon {
                     actual: agent,
                     unattended,
                     terminal: false,
+                    goal_gate: None,
                 },
             );
             Ok((ready.then_some(id.clone()), true))
@@ -1131,6 +1345,7 @@ impl Daemon {
     }
 
     pub(crate) fn recover_usage_queue(&self) -> Result<()> {
+        self.refresh_goal_reserves(now_ms(), true)?;
         let starts = self.edit_starts(|queue| {
             for e in queue
                 .values_mut()
@@ -1240,6 +1455,148 @@ mod tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn goal_budget_waits_in_the_queue_without_delaying_other_starts() {
+        use crate::daemon::tokens::{Cursor, Sample};
+        use styr_core::event::{EventKind, EventSource, TurnEndReason};
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+        use styr_core::usage::Tokens;
+
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "goal-lead");
+        let lead = d.set_sharing(&native, true).unwrap();
+        let helper = d
+            .set_sharing(
+                &NativeSessionRef::new(AgentKind::Codex, "goal-helper"),
+                true,
+            )
+            .unwrap();
+        d.remember_helper(&lead, AgentKind::Codex, &helper);
+        d.brief_from_start(&lead, "Ship it", std::slice::from_ref(&lead))
+            .unwrap();
+        d.lock()
+            .store
+            .save_token_samples(
+                &lead,
+                &Cursor::default(),
+                &[Sample {
+                    key: "usage".into(),
+                    turn: 1,
+                    model: Some("claude-haiku".into()),
+                    at: 1,
+                    tokens: Tokens {
+                        input: 4_200_000,
+                        ..Default::default()
+                    },
+                }],
+            )
+            .unwrap();
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+        let mut launch =
+            super::super::context_packs::pack_launch(AgentKind::Claude, &cwd, "helper task");
+        launch.parent = Some(helper.clone());
+        launch.detached = false;
+        launch.size = Default::default();
+        let blocked = |limit| {
+            d.set_goal_budget(&lead, limit, None).unwrap();
+            d.stage_goal_reserve(&helper, |_, _, _, _, _| -> Result<()> {
+                panic!("should start without asking")
+            })
+            .unwrap()
+            .is_some()
+        };
+        assert!(!blocked(None));
+        assert!(!blocked(Some(600)));
+        assert!(!blocked(Some(525)));
+        d.set_goal_budget(&lead, Some(500), None).unwrap();
+        let approved = d
+            .submit_usage_session(launch.clone(), false, false)
+            .unwrap()
+            .unwrap_err();
+        let denied = d
+            .submit_usage_session(launch.clone(), false, false)
+            .unwrap()
+            .unwrap_err();
+        let expired = d
+            .submit_usage_session(launch, false, false)
+            .unwrap()
+            .unwrap_err();
+        assert!(approved.awaiting_goal_approval);
+        assert!(
+            approved
+                .reason
+                .contains("Goal Ship it has used $4.20 of $5.00")
+        );
+        let now = now_ms();
+        let unrelated = queue(&d, now, Some(now + 100), true, false);
+        assert!(
+            d.starts().unwrap()[&approved.id]
+                .goal_gate
+                .as_ref()
+                .unwrap()
+                .resume_request
+                .is_some()
+        );
+        let launches = std::cell::RefCell::new(Vec::new());
+        d.tick_usage_queue_with(now + 100, |e| {
+            launches.borrow_mut().push(e.start.id.clone());
+            Ok(SessionId::new("other-session"))
+        })
+        .unwrap();
+        assert_eq!(&*launches.borrow(), &[unrelated.id.clone()]);
+        assert!(
+            d.usage_start(&approved.id, None)
+                .unwrap()
+                .awaiting_goal_approval
+        );
+
+        d.ingest(
+            &SessionUpdate::for_native(native),
+            EventSource::Hook,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: None,
+            }],
+        )
+        .unwrap();
+        for (start, answer) in [(&approved, "allow"), (&denied, "deny")] {
+            let entries = d.starts().unwrap();
+            let gate = entries[&start.id].goal_gate.as_ref().unwrap();
+            assert_eq!(gate.lead, lead);
+            d.answer_permission(&lead, &gate.request, answer, "fake-phone".into())
+                .await
+                .unwrap();
+        }
+        let deadline = expired.deadline_ms.unwrap();
+        d.tick_usage_queue_with(deadline, |e| {
+            assert!(e.goal_gate.is_some());
+            launches.borrow_mut().push(e.start.id.clone());
+            Ok(SessionId::new("approved-helper"))
+        })
+        .unwrap();
+        assert_eq!(&*launches.borrow(), &[unrelated.id, approved.id.clone()]);
+        assert_eq!(
+            d.usage_start(&approved.id, None).unwrap().state,
+            StartState::Started
+        );
+        assert!(
+            d.usage_start(&denied.id, None)
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("owner denied")
+        );
+        assert!(
+            d.usage_start(&expired.id, None)
+                .unwrap()
+                .note
+                .unwrap()
+                .contains("expired")
+        );
     }
 
     #[tokio::test]

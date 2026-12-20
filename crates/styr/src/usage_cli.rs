@@ -23,6 +23,9 @@ pub fn print_start(s: &QueuedStart) -> std::io::Result<()> {
     let who = label(s.agent);
     let status = match s.state {
         StartState::Asking => format!("Waiting for a decision about {who}"),
+        StartState::Waiting if s.awaiting_goal_approval => {
+            "Waiting for approval on the phone".into()
+        }
         StartState::Waiting => format!(
             "Queued for {who} at {}",
             s.reset_ms.map(clock).unwrap_or_else(|| "reset".into())
@@ -120,7 +123,29 @@ fn closed_input(events: libc::c_short) -> bool {
     events & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
+fn queued_start(id: &str) -> Result<QueuedStart> {
+    let Response::UsageQueue { starts } = super::call(Request::UsageQueue)? else {
+        bail!("unexpected usage queue response");
+    };
+    starts
+        .into_iter()
+        .find(|row| row.id == id)
+        .ok_or_else(|| anyhow::anyhow!("No such queued start."))
+}
+
 pub fn resolve(mut start: QueuedStart, terminal: bool) -> Result<()> {
+    if start.awaiting_goal_approval {
+        print_start(&start)?;
+        while start.awaiting_goal_approval
+            || matches!(start.state, StartState::Ready | StartState::Launching)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            start = queued_start(&start.id)?;
+        }
+        if matches!(start.state, StartState::Canceled | StartState::Failed) {
+            bail!("{}", start.note.as_deref().unwrap_or(&start.reason));
+        }
+    }
     if terminal && start.state == StartState::Asking {
         let signals = AskSignals::install();
         let mut options = Vec::new();

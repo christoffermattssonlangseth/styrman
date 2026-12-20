@@ -334,6 +334,9 @@ pub enum OptionKind {
     Other,
 }
 
+/// The daemon's approval card for an independently queued helper launch.
+pub const GOAL_RESERVE_TOOL: &str = "Goal review reserve";
+
 /// The option a question (Claude's AskUserQuestion) offers: the phone answers it
 /// with `answer:` followed by a JSON object of question → chosen label(s).
 pub const ANSWER_OPTION: &str = "answer";

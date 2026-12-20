@@ -555,7 +555,7 @@ private struct BriefGoalCard: View {
                 editorBody
             }
             if let brief {
-                let spend = GoalSpend(lead: session, members: members)
+                let spend = GoalSpend(lead: session, members: members, priorLeads: brief.priorLeads ?? [])
                 Text(spend.line)
                     .font(.subheadline.weight(.medium))
                 Text("\(CostFormat.tokens(spend.totalTokens)) tokens · estimated at API rates")

@@ -38,7 +38,7 @@ enum Phase {
 pub struct StatusTracker {
     phase: Phase,
     /// Requests and their list titles, in arrival order.
-    open_requests: Vec<(RequestId, Option<String>)>,
+    open_requests: Vec<(RequestId, Option<String>, bool)>,
     ended: bool,
     shared: bool,
     /// One line on what the session is doing or last said, for the phone's list.
@@ -89,7 +89,7 @@ impl StatusTracker {
                 self.asking_in_terminal = None;
                 self.ended = false;
                 self.phase = Phase::Waiting;
-                self.open_requests.clear();
+                self.open_requests.retain(|(_, _, goal)| *goal);
             }
             SessionEnded { .. } => {
                 self.ended = true;
@@ -128,15 +128,22 @@ impl StatusTracker {
                     self.asked_while_waiting = self.phase == Phase::Waiting;
                 }
                 self.phase = Phase::Working;
-                self.open_requests.retain(|(id, _)| id != request);
-                self.open_requests
-                    .push((request.clone(), first_line(&tool.title)));
+                self.open_requests.retain(|(id, _, _)| id != request);
+                self.open_requests.push((
+                    request.clone(),
+                    first_line(&tool.title),
+                    tool.name == crate::event::GOAL_RESERVE_TOOL,
+                ));
             }
             PermissionResolved {
                 request, outcome, ..
             } => {
-                if let Some(index) = self.open_requests.iter().position(|(id, _)| id == request) {
-                    let (request, title) = self.open_requests.remove(index);
+                if let Some(index) = self
+                    .open_requests
+                    .iter()
+                    .position(|(id, _, _)| id == request)
+                {
+                    let (request, title, _) = self.open_requests.remove(index);
                     if *outcome == crate::event::PermissionOutcome::TimedOut {
                         let title = title.map_or_else(
                             || "Asking in the terminal".into(),
@@ -154,7 +161,7 @@ impl StatusTracker {
                 last_message,
                 ..
             } => {
-                self.open_requests.clear();
+                self.open_requests.retain(|(_, _, goal)| *goal);
                 self.asking_in_terminal = None;
                 if let Some(l) = last_message.as_deref().and_then(first_line) {
                     self.activity = Some(l);
@@ -195,7 +202,7 @@ impl StatusTracker {
         self.open_requests
             .iter()
             .rev()
-            .find_map(|(_, title)| title.clone())
+            .find_map(|(_, title, _)| title.clone())
             .or_else(|| {
                 self.asking_in_terminal
                     .as_ref()
@@ -210,7 +217,14 @@ impl StatusTracker {
 
     /// Permission requests that never got a `PermissionResolved`.
     pub fn open_requests(&self) -> impl Iterator<Item = &RequestId> {
-        self.open_requests.iter().map(|(request, _)| request)
+        self.open_requests.iter().map(|(request, _, _)| request)
+    }
+
+    pub fn turn_requests(&self) -> impl Iterator<Item = &RequestId> {
+        self.open_requests
+            .iter()
+            .filter(|(_, _, goal)| !goal)
+            .map(|(request, _, _)| request)
     }
 
     /// The request that timed out on the phone and is still in the agent's terminal.

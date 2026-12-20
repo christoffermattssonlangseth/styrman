@@ -8,7 +8,9 @@ struct MacInspectorView: View {
 
     private var summary: SessionSummary? { connection.session(sessionId) }
     private var timeline: SessionTimeline { connection.timeline(for: sessionId) }
-    private var briefLead: String { summary?.helperOf ?? sessionId }
+    private var briefLead: String {
+        BriefModel.lead(for: sessionId, in: connection.sessionsForNavigation, briefs: connection.briefs)
+    }
 
     var body: some View {
         List {
@@ -19,7 +21,7 @@ struct MacInspectorView: View {
                     if let cost = s.tokenUsage?.estimateLabel {
                         LabeledContent("Cost", value: "\(cost) (estimated)")
                     }
-                    if let brief = connection.briefs[sessionId] {
+                    if briefLead == sessionId, let brief = connection.briefs[sessionId] {
                         GoalSpendRow(brief: brief, connection: connection)
                     }
                     if !connection.host.isEmpty {

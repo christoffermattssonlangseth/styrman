@@ -3451,13 +3451,12 @@ impl Connection {
                     actor.cloned(),
                     self.device.as_str().to_owned(),
                 );
-                self.spawn_job(move || {
-                    let message = match d.review_session_branch_tiered(
-                        &session,
-                        action,
-                        Some(p.as_ref()),
-                        &[],
-                    ) {
+                let jobs = self.jobs.clone();
+                tokio::spawn(async move {
+                    let message = match d
+                        .review_session_branch_tiered(&session, action, Some(p.as_ref()), &[])
+                        .await
+                    {
                         Ok(result) => {
                             let kind = match action {
                                 BranchAction::Apply => Some(AuditKind::Approve),
@@ -3480,7 +3479,7 @@ impl Connection {
                             id: Some(format!("branch-{session}")),
                         },
                     };
-                    vec![message]
+                    let _ = jobs.send(vec![message]);
                 });
                 Ok(())
             }

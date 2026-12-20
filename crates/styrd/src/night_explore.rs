@@ -3955,10 +3955,10 @@ impl Daemon {
         dead_end: bool,
         phone: Option<Option<&crate::policy::Person>>,
     ) -> Result<LeadResult> {
-        self.night_lead_with(id, lead, action, dead_end, phone, None)
+        self.night_lead_step(id, lead, action, dead_end, phone, None, false)
     }
 
-    pub(crate) fn night_lead_tiered(
+    pub(crate) async fn night_lead_tiered(
         self: &std::sync::Arc<Self>,
         id: &str,
         lead: u32,
@@ -3966,19 +3966,37 @@ impl Daemon {
         dead_end: bool,
         phone: Option<Option<&crate::policy::Person>>,
     ) -> Result<LeadResult> {
-        self.night_lead_with(
-            id,
-            lead,
-            action,
-            dead_end,
-            phone,
-            Some(&|repo, base, tip| {
-                self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str()))
-            }),
-        )
+        let phone = phone.map(|person| person.cloned());
+        let actor = phone
+            .as_ref()
+            .and_then(|p| p.as_ref())
+            .map(|p| p.id.clone());
+        let parent = self
+            .lock()
+            .store
+            .meta(&format!(
+                "{}{id}",
+                crate::store::night_store::NIGHT_STARTER_KEY
+            ))?
+            .map(SessionId::new);
+        let id = id.to_owned();
+        let daemon = self.clone();
+        self.apply_with_review(actor, parent, move |review, resume| {
+            daemon.night_lead_step(
+                &id,
+                lead,
+                action,
+                dead_end,
+                phone.as_ref().map(|p| p.as_ref()),
+                Some(review),
+                resume,
+            )
+        })
+        .await
     }
 
-    fn night_lead_with(
+    #[allow(clippy::too_many_arguments)]
+    fn night_lead_step(
         &self,
         id: &str,
         lead: u32,
@@ -3986,6 +4004,7 @@ impl Daemon {
         dead_end: bool,
         phone: Option<Option<&crate::policy::Person>>,
         review: Option<&crate::daemon::session_branches::BranchReviewer<'_>>,
+        resume_review: bool,
     ) -> Result<LeadResult> {
         let n = self.night_by_id(id)?;
         let (e, attempt) = self.lead_attempt(&n, lead, dead_end)?;
@@ -4008,7 +4027,7 @@ impl Daemon {
                 .as_deref()
                 .map(SessionId::from)
                 .context("that attempt never started")?;
-        let res = self.review_session_branch_with(
+        let res = self.review_session_branch_step(
             &session,
             match action {
                 LeadAction::Apply => BranchAction::Apply,
@@ -4017,6 +4036,7 @@ impl Daemon {
             phone,
             &night_files(Path::new(&n.folder), &n.name),
             review,
+            resume_review,
         )?;
         if res.branch.review.is_some()
             && let Some(t) = &a.worktree

@@ -23,25 +23,27 @@ struct GoalBudget: Codable, Hashable, Sendable {
 }
 
 struct GoalSpend {
-    private let lead: TokenUsage?
+    private let lead: [TokenUsage]
     private let helpers: [TokenUsage]
     private let helperCount: Int
 
-    init(lead: String, members: [SessionSummary]) {
-        self.lead = members.first { $0.id == lead }?.tokenUsage
-        let helpers = members.filter { $0.id != lead }
+    init(lead: String, members: [SessionSummary], priorLeads: [String] = []) {
+        let leads = Set([lead] + priorLeads)
+        self.lead = members.filter { leads.contains($0.id) }.compactMap(\.tokenUsage)
+        let helpers = members.filter { !leads.contains($0.id) }
         self.helpers = helpers.compactMap(\.tokenUsage)
         helperCount = helpers.count
     }
 
     var totalTokens: Int64 {
-        helpers.reduce(lead?.totalTokens ?? 0) { $0 + $1.totalTokens }
+        (lead + helpers).reduce(0) { $0 + $1.totalTokens }
     }
 
     var line: String {
-        let leadUsage = lead.map { [$0] } ?? []
+        let usage = lead + helpers
         let count = helperCount == 1 ? "1 helper" : "\(helperCount) helpers"
-        return "Goal: \(amount(leadUsage + helpers)) · lead \(amount(leadUsage)) · \(count) \(amount(helpers))"
+        let unknown = usage.contains(where: \.hasUnpricedModels) ? " · spend partly unknown" : ""
+        return "Goal: \(amount(usage)) · lead \(amount(lead)) · \(count) \(amount(helpers))\(unknown)"
     }
 
     private func amount(_ usages: [TokenUsage]) -> String {

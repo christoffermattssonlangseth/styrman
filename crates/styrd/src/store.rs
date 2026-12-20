@@ -689,10 +689,26 @@ impl Store {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS goal_budgets (
                 session TEXT PRIMARY KEY NOT NULL REFERENCES briefs(session) ON DELETE CASCADE,
-                limit_cents INTEGER NOT NULL CHECK (limit_cents > 0),
+                limit_cents INTEGER CHECK (limit_cents > 0),
                 reserve_percent INTEGER NOT NULL CHECK (reserve_percent BETWEEN 0 AND 100)
             );",
         )?;
+        if conn.prepare(
+            "SELECT 1 FROM pragma_table_info('goal_budgets') WHERE name = 'limit_cents' AND [notnull] = 1",
+        )?.exists([])? {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "ALTER TABLE goal_budgets RENAME TO old_goal_budgets;
+                 CREATE TABLE goal_budgets (
+                     session TEXT PRIMARY KEY NOT NULL REFERENCES briefs(session) ON DELETE CASCADE,
+                     limit_cents INTEGER CHECK (limit_cents > 0),
+                     reserve_percent INTEGER NOT NULL CHECK (reserve_percent BETWEEN 0 AND 100)
+                 );
+                 INSERT INTO goal_budgets SELECT * FROM old_goal_budgets;
+                 DROP TABLE old_goal_budgets;",
+            )?;
+            tx.commit()?;
+        }
 
         let mut store = Self {
             committed_catch_up: catch_up::shared_cursor(&conn)?,
@@ -756,6 +772,7 @@ impl Store {
                         resend_supported: true,
                         ..Default::default()
                     }),
+                    prior_leads: vec![],
                     goal_budget: Some(GoalBudget {
                         limit_cents: row.get(4)?,
                         reserve_percent: row
@@ -801,16 +818,31 @@ impl Store {
                 }
             }
         }
+        for brief in &mut briefs {
+            brief.prior_leads = self.goal_prior_leads(&brief.session)?;
+        }
         Ok(briefs)
     }
 
-    pub(super) fn goal_budget(&self, lead: &SessionId) -> Result<Option<(i64, u8)>> {
+    pub(super) fn has_goal_limits(&self) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM goal_budgets WHERE limit_cents IS NOT NULL LIMIT 1")?
+            .exists([])?)
+    }
+
+    pub(super) fn goal_budget(&self, lead: &SessionId) -> Result<Option<GoalBudget>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT limit_cents, reserve_percent FROM goal_budgets WHERE session = ?1",
                 [lead.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok(GoalBudget {
+                        limit_cents: r.get(0)?,
+                        reserve_percent: r.get(1)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -820,20 +852,39 @@ impl Store {
             self.brief_revision(lead)?.is_some(),
             "Save the goal before setting its budget."
         );
-        if let Some(limit) = budget.limit_cents {
-            self.conn.execute(
-                "INSERT INTO goal_budgets (session, limit_cents, reserve_percent) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(session) DO UPDATE SET limit_cents = excluded.limit_cents,
-                     reserve_percent = excluded.reserve_percent",
-                params![lead.as_str(), limit, budget.reserve_percent],
-            )?;
-        } else {
-            self.conn.execute(
-                "DELETE FROM goal_budgets WHERE session = ?1",
-                [lead.as_str()],
-            )?;
-        }
+        self.conn.execute(
+            "INSERT INTO goal_budgets (session, limit_cents, reserve_percent) VALUES (?1, ?2, ?3)
+             ON CONFLICT(session) DO UPDATE SET limit_cents = excluded.limit_cents,
+                 reserve_percent = excluded.reserve_percent",
+            params![lead.as_str(), budget.limit_cents, budget.reserve_percent],
+        )?;
         Ok(())
+    }
+
+    pub(super) fn current_goal_lead(&self, lead: &SessionId) -> Result<SessionId> {
+        let mut current = lead.clone();
+        let mut visited = HashSet::new();
+        while visited.insert(current.clone()) {
+            let Some(next) = self.meta(&format!("goal_successor.{current}"))? else {
+                return Ok(current);
+            };
+            current = SessionId::new(next);
+        }
+        Ok(lead.clone())
+    }
+
+    pub(super) fn goal_prior_leads(&self, lead: &SessionId) -> Result<Vec<SessionId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "WITH RECURSIVE family(id) AS (
+                 SELECT ?1 UNION SELECT substr(m.key, 16) FROM meta m JOIN family f ON m.value = f.id
+                 WHERE m.key GLOB 'goal_successor.*'
+             ) SELECT id FROM family WHERE id != ?1 ORDER BY id",
+        )?;
+        Ok(stmt
+            .query_map([lead.as_str()], |row| {
+                row.get::<_, String>(0).map(SessionId::new)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub(super) fn goal_added_members(&self, lead: &SessionId) -> Result<HashSet<SessionId>> {
@@ -1643,6 +1694,51 @@ impl Store {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![format!("fresh_successor.{old}"), new.as_str()],
         )?;
+        if old != new
+            && tx
+                .prepare("SELECT 1 FROM briefs WHERE session = ?1")?
+                .exists([old.as_str()])?
+        {
+            // Keep the original brief for its in-flight deliveries and history.
+            // A rollback may make an earlier lead current again.
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                [format!("goal_successor.{new}")],
+            )?;
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![format!("goal_successor.{old}"), new.as_str()],
+            )?;
+            let ids = params![new.as_str(), old.as_str()];
+            tx.execute(
+                "INSERT OR IGNORE INTO briefs SELECT ?1, text, rev, updated_ms FROM briefs WHERE session = ?2",
+                ids,
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO brief_revisions SELECT ?1, rev, text FROM brief_revisions WHERE session = ?2",
+                ids,
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO brief_sent SELECT ?1, member, rev FROM brief_sent WHERE session = ?2",
+                ids,
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO brief_adoption
+                 SELECT ?1, member, picked_up, answered, awaiting_start, turn_seq FROM brief_adoption WHERE session = ?2",
+                ids,
+            )?;
+            tx.execute(
+                "INSERT INTO goal_budgets SELECT ?1, limit_cents, reserve_percent FROM goal_budgets WHERE session = ?2
+                 ON CONFLICT(session) DO UPDATE SET limit_cents = excluded.limit_cents,
+                     reserve_percent = excluded.reserve_percent",
+                ids,
+            )?;
+            tx.execute(
+                "DELETE FROM goal_budgets WHERE session = ?1",
+                [old.as_str()],
+            )?;
+        }
         let starter = night_store::NIGHT_STARTER_KEY;
         tx.execute(
             "UPDATE meta SET value = ?1 WHERE value = ?2 AND substr(key, 1, length(?3)) = ?3",
@@ -2342,6 +2438,30 @@ impl Store {
              AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END) = ?2",
             )?
             .exists(params![session.as_str(), request.as_str()])?)
+    }
+
+    pub(super) fn goal_permission_outcome(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<Option<styr_core::event::PermissionOutcome>> {
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT body FROM events WHERE session_id = ?1 AND kind = 'permission_resolved'
+             AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END) = ?2
+             ORDER BY seq DESC LIMIT 1",
+                params![session.as_str(), request.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        body.map(|body| {
+            let EventKind::PermissionResolved { outcome, .. } = serde_json::from_str(&body)? else {
+                bail!("invalid permission resolution event");
+            };
+            Ok(outcome)
+        })
+        .transpose()
     }
 
     pub fn event_kinds(&self, session: &SessionId) -> Result<Vec<EventKind>> {

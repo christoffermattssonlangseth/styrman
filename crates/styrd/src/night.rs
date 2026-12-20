@@ -570,19 +570,16 @@ impl Daemon {
                             )
                         })?;
                     NightResponse::Lead {
-                        result: Box::new({
-                            let d = self.clone();
-                            tokio::task::spawn_blocking(move || {
-                                d.night_lead_tiered(
-                                    &id,
-                                    lead - 1,
-                                    styr_core::night::LeadAction::Apply,
-                                    false,
-                                    None,
-                                )
-                            })
-                            .await??
-                        }),
+                        result: Box::new(
+                            self.night_lead_tiered(
+                                &id,
+                                lead - 1,
+                                styr_core::night::LeadAction::Apply,
+                                false,
+                                None,
+                            )
+                            .await?,
+                        ),
                     }
                 } else {
                     NightResponse::Applied {
@@ -599,13 +596,10 @@ impl Daemon {
                 action,
                 dead_end,
             } => NightResponse::Lead {
-                result: Box::new({
-                    let d = self.clone();
-                    tokio::task::spawn_blocking(move || {
-                        d.night_lead_tiered(&id, lead, action, dead_end, None)
-                    })
-                    .await??
-                }),
+                result: Box::new(
+                    self.night_lead_tiered(&id, lead, action, dead_end, None)
+                        .await?,
+                ),
             },
         })
     }

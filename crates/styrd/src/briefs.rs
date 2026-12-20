@@ -17,7 +17,8 @@ use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{BriefResendResult, BriefResendSkip, GoalBudget, ServerMsg};
 use styr_core::usage::TokenUsage;
 
-pub(crate) const RESERVE_TOOL: &str = "Goal review reserve";
+pub(crate) use styr_core::event::GOAL_RESERVE_TOOL as RESERVE_TOOL;
+type ReserveWait = std::pin::Pin<Box<dyn Future<Output = PermissionOutcome> + Send>>;
 const RESERVE_WAIT: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
@@ -81,22 +82,28 @@ impl Daemon {
         limit_cents: Option<i64>,
         reserve_percent: Option<u8>,
     ) -> Result<()> {
-        let reserve_percent = reserve_percent.unwrap_or(GoalBudget::DEFAULT_RESERVE_PERCENT);
         ensure!(
             limit_cents.is_none_or(|limit| limit > 0),
             "Enter a positive goal limit."
         );
         ensure!(
-            reserve_percent <= 100,
+            reserve_percent.is_none_or(|reserve| reserve <= 100),
             "Enter a review reserve between 0 and 100 percent."
         );
         let g = self.lock();
+        let lead = g.store.current_goal_lead(lead)?;
         ensure!(
-            g.store.session(lead)?.is_some_and(|s| s.shared),
+            g.store.session(&lead)?.is_some_and(|s| s.shared),
             "that session isn't shared"
         );
+        let reserve_percent = reserve_percent
+            .or(g
+                .store
+                .goal_budget(&lead)?
+                .map(|budget| budget.reserve_percent))
+            .unwrap_or(GoalBudget::DEFAULT_RESERVE_PERCENT);
         g.store.write_goal_budget(
-            lead,
+            &lead,
             GoalBudget {
                 limit_cents,
                 reserve_percent,
@@ -107,67 +114,113 @@ impl Daemon {
         Ok(())
     }
 
-    fn goal_usage(&self, lead: &SessionId) -> Result<TokenUsage> {
+    fn goal_ancestry<'a>(
+        session: &'a SessionId,
+        parents: &'a HashMap<SessionId, SessionId>,
+    ) -> Vec<&'a SessionId> {
+        let mut path = Vec::new();
+        let mut current = Some(session);
+        while let Some(id) = current {
+            if path.contains(&id) {
+                break;
+            }
+            path.push(id);
+            current = parents.get(id);
+        }
+        path
+    }
+
+    fn goal_usage(
+        store: &mut super::Store,
+        prices: &super::tokens::Prices,
+        lead: &SessionId,
+        parents: &HashMap<SessionId, SessionId>,
+        sessions: &[styr_core::ipc::SessionSummary],
+    ) -> Result<TokenUsage> {
+        let mut members = store.goal_added_members(lead)?;
+        members.extend(store.goal_prior_leads(lead)?);
+        members.insert(lead.clone());
+        let mut rows = Vec::new();
+        for session in sessions {
+            if Self::goal_ancestry(&session.id, parents)
+                .iter()
+                .any(|id| members.contains(*id))
+            {
+                rows.extend(store.summary_token_totals(&session.id, i64::MAX)?);
+            }
+        }
+        Ok(super::tokens::breakdown(prices, rows).0.unwrap_or_default())
+    }
+
+    /// The lead of the shared goal whose brief contains the parent. Callers without
+    /// a related session, including new sessions from the phone, have no goal.
+    pub(super) fn goal_lead_for(&self, parent: &SessionId) -> Result<Option<SessionId>> {
+        let parent = self.fresh_successor(parent);
         let sessions = self.summary_list(false, false, false)?.0;
+        let parents = Self::goal_parents(&sessions);
+        Self::goal_lead_in(&self.lock().store, &parent, &parents)
+    }
+
+    fn goal_parents(sessions: &[styr_core::ipc::SessionSummary]) -> HashMap<SessionId, SessionId> {
+        sessions
+            .iter()
+            .filter_map(|s| Some((s.id.clone(), s.helper_of.clone()?)))
+            .collect()
+    }
+
+    fn goal_lead_in(
+        store: &super::Store,
+        parent: &SessionId,
+        parents: &HashMap<SessionId, SessionId>,
+    ) -> Result<Option<SessionId>> {
+        let path = Self::goal_ancestry(parent, parents);
+        for id in path.iter().rev() {
+            if store.brief_revision(id)?.is_some() {
+                return Ok(Some(store.current_goal_lead(id)?));
+            }
+        }
+        for brief in store.briefs()? {
+            if path.iter().any(|id| brief.sent.contains_key(*id)) {
+                return Ok(Some(store.current_goal_lead(&brief.session)?));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn stage_goal_reserve<T>(
+        self: &Arc<Self>,
+        parent: &SessionId,
+        stage: impl FnOnce(&mut super::Store, &SessionId, &RequestId, &str, i64) -> Result<T>,
+    ) -> Result<Option<(T, ReserveWait)>> {
+        if !self.lock().store.has_goal_limits()? {
+            return Ok(None);
+        }
+        let parent = self.fresh_successor(parent);
+        let sessions = self.summary_list(false, false, false)?.0;
+        let parents = Self::goal_parents(&sessions);
         let prices = self.token_prices();
         let mut g = self.lock();
-        let added = g.store.goal_added_members(lead)?;
-        let mut rows = Vec::new();
-        // Match BriefModel.members. Ended sessions are still in the shared list.
-        for s in sessions {
-            if &s.id == lead || s.helper_of.as_ref() == Some(lead) || added.contains(&s.id) {
-                rows.extend(g.store.summary_token_totals(&s.id, i64::MAX)?);
-            }
-        }
-        Ok(super::tokens::breakdown(&prices, rows)
-            .0
-            .unwrap_or_default())
-    }
-
-    pub(super) fn check_goal_reserve(self: &Arc<Self>, lead: &SessionId) -> Result<()> {
-        let lead = self.fresh_successor(lead);
-        if self.lock().store.goal_budget(&lead)?.is_none() {
-            return Ok(());
-        }
-        let used = self.goal_usage(&lead)?.estimated_usd.unwrap_or_default();
-        let g = self.lock();
-        let Some((limit, reserve)) = g.store.goal_budget(&lead)? else {
-            return Ok(());
+        let Some(lead) = Self::goal_lead_in(&g.store, &parent, &parents)? else {
+            return Ok(None);
         };
-        let limit_usd = limit as f64 / 100.0;
+        let Some(GoalBudget {
+            limit_cents: Some(limit),
+            reserve_percent: reserve,
+        }) = g.store.goal_budget(&lead)?
+        else {
+            return Ok(None);
+        };
+        // Account and register the start against the same locked budget snapshot.
+        let spend = Self::goal_usage(&mut g.store, &prices, &lead, &parents, &sessions)?;
+        let used = spend.estimated_usd.unwrap_or_default();
         let threshold = limit as f64 * f64::from(100 - reserve) / 10_000.0;
-        if used - threshold <= f64::EPSILON * used.max(threshold) * 4.0 {
-            return Ok(());
+        if !spend.has_unpriced_models
+            && used - threshold <= f64::EPSILON * used.max(threshold) * 4.0
+        {
+            return Ok(None);
         }
-        let wait = self.open_goal_reserve(g, &lead, used, limit_usd)?;
-        // The shared session launcher runs on a blocking worker, including when
-        // the usage queue rechecks a start after its provider's usage window resets.
-        match tokio::runtime::Handle::current().block_on(wait) {
-            PermissionOutcome::Selected {
-                kind: OptionKind::AllowOnce,
-                ..
-            } => Ok(()),
-            PermissionOutcome::Selected {
-                kind: OptionKind::RejectOnce,
-                ..
-            } => {
-                anyhow::bail!(
-                    "Helper start refused. The owner denied spending the goal's review reserve."
-                )
-            }
-            _ => anyhow::bail!(
-                "Helper start refused. Spending the goal's review reserve needs the owner's approval."
-            ),
-        }
-    }
-
-    fn open_goal_reserve(
-        self: &Arc<Self>,
-        g: std::sync::MutexGuard<'_, super::Inner>,
-        lead: &SessionId,
-        used: f64,
-        limit: f64,
-    ) -> Result<impl Future<Output = PermissionOutcome> + use<>> {
+        let limit = limit as f64 / 100.0;
+        let lead = &lead;
         let session = g
             .store
             .session(lead)?
@@ -196,6 +249,16 @@ impl Daemon {
                 label: "Deny".into(),
             },
         ];
+        let amount = if spend.has_unpriced_models {
+            format!("${used:.2} of ${limit:.2} (spend partly unknown)")
+        } else {
+            format!("${used:.2} of ${limit:.2}")
+        };
+        let title = format!(
+            "Goal {title} has used {amount}. Starting another helper would spend the review reserve. Start anyway?"
+        );
+        let expires = now_ms() + RESERVE_WAIT.as_millis() as i64;
+        let start = stage(&mut g.store, lead, &request, &title, expires)?;
         let wait = self.register_permission_wait(
             lead.clone(),
             request.clone(),
@@ -208,16 +271,14 @@ impl Daemon {
             call: None,
             tool: ToolInfo {
                 name: RESERVE_TOOL.into(),
-                title: format!(
-                    "Goal {title} has used ${used:.2} of ${limit:.2}. Starting another helper would spend the review reserve. Start anyway?"
-                ),
+                title,
                 kind: ToolKind::Other,
                 input: serde_json::Value::Null,
                 locations: vec![],
             },
             reason: None,
             options,
-            expires_at_ms: Some(now_ms() + RESERVE_WAIT.as_millis() as i64),
+            expires_at_ms: Some(expires),
             decided_by: None,
         };
         let (_, seqs, _) = self.ingest_current(
@@ -228,7 +289,7 @@ impl Daemon {
             Default::default(),
         )?;
         ensure!(!seqs.is_empty(), "Couldn't open the goal reserve approval.");
-        Ok(wait)
+        Ok(Some((start, Box::pin(wait))))
     }
 
     /// Saves `text` as the next revision of `session`'s brief and sends it to each
@@ -424,142 +485,128 @@ mod tests {
         (native, id)
     }
 
-    #[test]
-    fn goal_budget_sums_the_lead_helpers_and_added_members() {
+    fn usage(d: &Daemon, lead: &SessionId) -> TokenUsage {
+        let sessions = d.summary_list(false, false, false).unwrap().0;
+        let parents = Daemon::goal_parents(&sessions);
+        let prices = d.token_prices();
+        Daemon::goal_usage(&mut d.lock().store, &prices, lead, &parents, &sessions).unwrap()
+    }
+
+    #[tokio::test]
+    async fn goal_budget_sums_descendants_and_keeps_spend_and_settings_across_refresh() {
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let (_, lead) = goal_budget_session(&d, "lead", 1_100_000);
         let (_, helper) = goal_budget_session(&d, "helper", 1_000_000);
-        let (ended_native, ended) = goal_budget_session(&d, "ended", 1_500_000);
+        let (ended_native, ended) = goal_budget_session(&d, "ended grandchild", 1_500_000);
         let (_, added) = goal_budget_session(&d, "added", 600_000);
         let (_, unrelated) = goal_budget_session(&d, "unrelated", 10_000_000);
         d.remember_helper(&lead, AgentKind::Claude, &helper);
-        d.remember_helper(&lead, AgentKind::Claude, &ended);
+        d.remember_helper(&helper, AgentKind::Claude, &ended);
         d.ingest(
             &SessionUpdate::for_native(ended_native),
             EventSource::Hook,
             vec![EventKind::SessionEnded { reason: None }],
         )
         .unwrap();
-        d.brief_from_start(&lead, "Ship it", &[lead.clone(), helper, added])
+        d.brief_from_start(&lead, "Ship it", &[lead.clone(), helper.clone(), added])
             .unwrap();
-        let spend = d.goal_usage(&lead).unwrap();
+        let spend = usage(&d, &lead);
         assert_eq!(spend.tokens.input, 4_200_000);
         assert!((spend.estimated_usd.unwrap() - 4.20).abs() < 1e-10);
-        assert_eq!(d.goal_usage(&unrelated).unwrap().estimated_usd, Some(10.0));
+        assert_eq!(usage(&d, &unrelated).estimated_usd, Some(10.0));
+
+        d.set_goal_budget(&lead, Some(500), Some(35)).unwrap();
+        let (_, fresh) = goal_budget_session(&d, "replacement lead", 0);
+        d.move_fresh_crew(&lead, &fresh, AgentKind::Claude, None)
+            .unwrap();
+        assert_eq!(d.goal_lead_for(&helper).unwrap(), Some(fresh.clone()));
+        let fresh_spend = usage(&d, &fresh);
+        assert_eq!(fresh_spend.tokens, spend.tokens);
+        assert!((fresh_spend.estimated_usd.unwrap() - 4.20).abs() < 1e-10);
+        let brief = d
+            .lock()
+            .store
+            .briefs()
+            .unwrap()
+            .into_iter()
+            .find(|brief| brief.session == fresh)
+            .unwrap();
+        assert_eq!(brief.prior_leads, [lead.clone()]);
+        assert_eq!(
+            brief.goal_budget.unwrap(),
+            GoalBudget {
+                limit_cents: Some(500),
+                reserve_percent: 35
+            }
+        );
+
+        d.set_goal_budget(&lead, None, None).unwrap();
+        assert!(!d.lock().store.has_goal_limits().unwrap());
+        d.set_goal_budget(&fresh, Some(500), None).unwrap();
+        assert_eq!(
+            d.lock()
+                .store
+                .goal_budget(&fresh)
+                .unwrap()
+                .unwrap()
+                .reserve_percent,
+            35
+        );
     }
 
     #[tokio::test]
-    async fn goal_budget_gates_each_helper_start_at_the_reserve() {
-        use crate::daemon::usage_queue::SessionLaunch;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use styr_core::size::SizeChoice;
-
+    async fn goal_budget_checks_unknown_spend_and_the_full_reserve() {
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        let (_, lead) = goal_budget_session(&d, "lead", 4_200_000);
-        d.brief_from_start(&lead, "Ship it", std::slice::from_ref(&lead))
+        let (_, lead) = goal_budget_session(&d, "lead", 0);
+        let (_, helper) = goal_budget_session(&d, "helper", 0);
+        d.remember_helper(&lead, AgentKind::Claude, &helper);
+        d.brief_from_start(&lead, "Ship it", &[lead.clone()])
             .unwrap();
-        let opens = Arc::new(AtomicUsize::new(0));
-        let start = || {
-            let d = d.clone();
-            let opens = opens.clone();
-            let launch = SessionLaunch {
-                agent: AgentKind::Claude,
-                cwd: "/tmp".into(),
-                prompt: None,
-                parent: Some(lead.clone()),
-                workspace: None,
-                worktree: false,
-                base: None,
-                ladder_minutes: None,
-                ladder_commit: None,
-                size: Default::default(),
-                size_prompt: None,
-                routed: Some((
-                    AgentKind::Claude,
-                    SizeChoice::explicit(AgentKind::Claude, None, None),
-                )),
-                device: "cli".into(),
-                owner: None,
-                goal: false,
-                compare: None,
-                area: None,
-                include_handoffs: true,
-                background: None,
-                pack_notice: None,
-                detached: false,
-                read_only: false,
-                role: None,
-            };
-            tokio::task::spawn_blocking(move || {
-                d.launch_usage_session_with(launch, None, |_, _, _, _, _| {
-                    let number = opens.fetch_add(1, Ordering::SeqCst);
-                    Ok(goal_budget_session(&d, &format!("helper-{number}"), 0).1)
-                })
+        d.set_goal_budget(&lead, Some(500), Some(100)).unwrap();
+        assert!(
+            d.stage_goal_reserve(&helper, |_, _, _, _, _| -> Result<()> {
+                panic!("zero spend is at the threshold")
             })
+            .unwrap()
+            .is_none()
+        );
+        let mut sample = Sample {
+            key: "usage".into(),
+            turn: 1,
+            model: Some("claude-haiku".into()),
+            at: 1,
+            tokens: Tokens {
+                input: 1,
+                ..Default::default()
+            },
         };
-        let mut bus = d.subscribe();
-        assert!(
-            start().await.unwrap().is_ok(),
-            "an unlimited goal starts immediately"
-        );
-        d.set_goal_budget(&lead, Some(600), None).unwrap();
-        assert!(start().await.unwrap().is_ok(), "spend is below the reserve");
-        d.set_goal_budget(&lead, Some(525), None).unwrap();
-        assert!(start().await.unwrap().is_ok(), "spend equals the threshold");
-        d.set_goal_budget(&lead, Some(500), None).unwrap();
-
-        for (answer, expected_opens) in [("allow", 4), ("deny", 4)] {
-            let pending = start();
-            let request = tokio::time::timeout(Duration::from_secs(3), async {
-                loop {
-                    if let BusMsg::Event(event) = bus.recv().await.unwrap()
-                        && let EventKind::PermissionRequested {
-                            request,
-                            tool,
-                            options,
-                            ..
-                        } = event.kind
-                    {
-                        assert_eq!(event.session, lead);
-                        assert_eq!(tool.name, RESERVE_TOOL);
-                        assert!(tool.title.contains("Goal Ship it has used $4.20 of $5.00"));
-                        assert_eq!(
-                            options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-                            ["allow", "deny"]
-                        );
-                        break request;
-                    }
-                }
-            })
-            .await
+        d.lock()
+            .store
+            .save_token_samples(&helper, &Cursor::default(), std::slice::from_ref(&sample))
             .unwrap();
-            assert!(!pending.is_finished());
-            assert_eq!(
-                opens.load(Ordering::SeqCst),
-                expected_opens - usize::from(answer == "allow")
-            );
-            d.answer_permission(&lead, &request, answer, "fake-phone".into())
-                .await
-                .unwrap();
-            let result = pending.await.unwrap();
-            if answer == "allow" {
-                assert_eq!(d.helper_of(&result.unwrap()).as_ref(), Some(&lead));
-            } else {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("owner denied spending")
-                );
-            }
-            assert_eq!(opens.load(Ordering::SeqCst), expected_opens);
-            assert!(!d.request_open(&lead, &request));
-        }
-        d.set_goal_budget(&lead, None, None).unwrap();
-        assert!(
-            start().await.unwrap().is_ok(),
-            "clearing the limit removes the gate"
-        );
+        let ((anchor, message), wait) = d
+            .stage_goal_reserve(&helper, |_, lead, _, message, _| {
+                Ok((lead.clone(), message.to_owned()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(anchor, lead);
+        assert!(!message.contains("partly unknown"));
+        drop(wait);
+
+        d.set_goal_budget(&lead, Some(500), Some(20)).unwrap();
+        sample.key = "unpriced".into();
+        sample.model = Some("unpriced-fixture".into());
+        d.lock()
+            .store
+            .save_token_samples(&helper, &Cursor::default(), &[sample])
+            .unwrap();
+        let (message, wait) = d
+            .stage_goal_reserve(&helper, |_, _, _, message, _| Ok(message.to_owned()))
+            .unwrap()
+            .unwrap();
+        assert!(message.contains("spend partly unknown"));
+        drop(wait);
     }
 
     #[test]

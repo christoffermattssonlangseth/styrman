@@ -347,22 +347,32 @@ impl Daemon {
 
     /// Production Apply uses the shared review pipeline. The callback is run
     /// after stopping the writer and checking its committed tip.
-    pub(crate) fn review_session_branch_tiered(
+    pub(crate) async fn review_session_branch_tiered(
         self: &Arc<Self>,
         session: &SessionId,
         action: BranchAction,
         phone: Option<Option<&crate::policy::Person>>,
         ignore_untracked: &[String],
     ) -> Result<BranchResult> {
-        self.review_session_branch_with(
-            session,
-            action,
-            phone,
-            ignore_untracked,
-            Some(&|repo, base, tip| {
-                self.review_before_apply(repo, base, tip, phone.flatten().map(|p| p.id.as_str()))
-            }),
-        )
+        let session = session.clone();
+        let phone = phone.map(|person| person.cloned());
+        let actor = phone
+            .as_ref()
+            .and_then(|p| p.as_ref())
+            .map(|p| p.id.clone());
+        let ignore_untracked = ignore_untracked.to_vec();
+        let daemon = self.clone();
+        self.apply_with_review(actor, Some(session.clone()), move |review, resume| {
+            daemon.review_session_branch_step(
+                &session,
+                action,
+                phone.as_ref().map(|p| p.as_ref()),
+                &ignore_untracked,
+                Some(review),
+                resume,
+            )
+        })
+        .await
     }
 
     pub(super) fn review_session_branch_with(
@@ -372,6 +382,18 @@ impl Daemon {
         phone: Option<Option<&crate::policy::Person>>,
         ignore_untracked: &[String],
         review: Option<&BranchReviewer<'_>>,
+    ) -> Result<BranchResult> {
+        self.review_session_branch_step(session, action, phone, ignore_untracked, review, false)
+    }
+
+    pub(super) fn review_session_branch_step(
+        &self,
+        session: &SessionId,
+        action: BranchAction,
+        phone: Option<Option<&crate::policy::Person>>,
+        ignore_untracked: &[String],
+        review: Option<&BranchReviewer<'_>>,
+        resume_review: bool,
     ) -> Result<BranchResult> {
         let operation = self
             .branch_operation
@@ -389,7 +411,14 @@ impl Daemon {
                 self.may_act_on_jobs(person, &row.info.repo)?;
             }
         }
-        let message = self.act_on_branch(&mut row, action, ignore_untracked, review, operation)?;
+        let message = self.act_on_branch(
+            &mut row,
+            action,
+            ignore_untracked,
+            review,
+            operation,
+            resume_review,
+        )?;
         if action != BranchAction::Show {
             self.notify_session_changed(session);
         }
@@ -406,6 +435,7 @@ impl Daemon {
         ignore_untracked: &[String],
         review: Option<&BranchReviewer<'_>>,
         mut operation: MutexGuard<'a, ()>,
+        resume_review: bool,
     ) -> Result<String> {
         if action == BranchAction::Show {
             self.refresh_branch(row)?;
@@ -434,6 +464,14 @@ impl Daemon {
             return Ok("discarded: worktree and branch removed".into());
         }
 
+        if resume_review && let Some(review) = review {
+            let tip = branch_tip(repo, branch)?;
+            ensure!(
+                self.branch_review_current(row, &tip, row.tree.exists())?,
+                "branch or worktree moved during review; recheck first"
+            );
+            review(repo, &row.base_commit, &tip)?;
+        }
         self.stop_branch_session(&row.info.session)?;
         let mut tip = branch_tip(repo, branch)?;
         if action == BranchAction::Apply
@@ -558,8 +596,7 @@ impl Daemon {
             .and_then(|report_id| report_id.split_once(':'))
             .is_some_and(|(reviewed_tip, _)| reviewed_tip == tip);
         let (operation, report) = if let Some(review) = review
-            && self.review_on_apply(None)?
-            && !override_review
+            && (resume_review || (self.review_on_apply(None)? && !override_review))
         {
             drop(operation);
             let report = review(repo, &row.base_commit, &tip);

@@ -1764,8 +1764,14 @@ impl Daemon {
                         | EventKind::SessionEnded { .. }
                         | EventKind::SessionStarted { .. }
                 ) {
-                    // Close the outstanding cards before the tracker moves to the next turn.
-                    before_boundary.extend(tracker.open_requests().map(|request| {
+                    // Reserve cards belong to a queued start, not an agent turn.
+                    let ended = matches!(kind, EventKind::SessionEnded { .. });
+                    let requests: Vec<_> = if ended {
+                        tracker.open_requests().collect()
+                    } else {
+                        tracker.turn_requests().collect()
+                    };
+                    before_boundary.extend(requests.into_iter().map(|request| {
                         (
                             EventKind::PermissionResolved {
                                 request: request.clone(),
@@ -2580,7 +2586,9 @@ impl Daemon {
         old: &SessionId,
         new: &SessionId,
     ) -> Result<Vec<SessionId>> {
-        self.lock().store.save_fresh_successor(old, new)
+        let moved = self.lock().store.save_fresh_successor(old, new)?;
+        let _ = self.bus.send(BusMsg::BriefsChanged);
+        Ok(moved)
     }
 
     pub(crate) fn fresh_successor(&self, id: &SessionId) -> SessionId {
@@ -5846,10 +5854,19 @@ impl Daemon {
                         on_apply,
                     })
             }),
-            Request::ContextPack { cwd, area } => self
-                .context_pack(&cwd, area.as_deref())
-                .await
-                .map(|text| Response::ContextText { text }),
+            Request::ContextPack {
+                cwd,
+                area,
+                launch_id,
+            } => {
+                let source = launch_id
+                    .as_deref()
+                    .and_then(|id| self.session_of_launch(id))
+                    .map(|s| s.id);
+                self.context_pack(&cwd, area.as_deref(), source)
+                    .await
+                    .map(|text| Response::ContextText { text })
+            }
             Request::NotesFor { cwd } => {
                 self.notes_for(&cwd).map(|notes| Response::Notes { notes })
             }
@@ -6218,7 +6235,13 @@ impl Daemon {
                 terminal,
             } => {
                 let (background, pack_notice) = if pack {
-                    context_packs::pack_background(self.context_pack(&cwd, area.as_deref()).await)
+                    let source = launch_id
+                        .as_deref()
+                        .and_then(|id| self.session_of_launch(id))
+                        .map(|s| s.id);
+                    context_packs::pack_background(
+                        self.context_pack(&cwd, area.as_deref(), source).await,
+                    )
                 } else {
                     (None, None)
                 };
@@ -6464,16 +6487,10 @@ impl Daemon {
                 .night_ipc(night, folder.as_deref())
                 .await
                 .map(|night| Response::Night { night }),
-            Request::Branch { session, action } => {
-                let d = self.clone();
-                tokio::task::spawn_blocking(move || {
-                    d.review_session_branch_tiered(&session, action, None, &[])
-                })
+            Request::Branch { session, action } => self
+                .review_session_branch_tiered(&session, action, None, &[])
                 .await
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
-                .map(|result| Response::Branch { review: result })
-            }
+                .map(|result| Response::Branch { review: result }),
             Request::Forms { forms } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || d.forms_ipc(forms, peer_pid))

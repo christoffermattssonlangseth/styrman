@@ -203,6 +203,8 @@ pub struct Brief {
     /// Present on daemons that support goal budgets, even for an unlimited goal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_budget: Option<GoalBudget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_leads: Vec<SessionId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

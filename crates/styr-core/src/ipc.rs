@@ -152,6 +152,8 @@ pub enum Request {
         cwd: std::path::PathBuf,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         area: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
     },
     /// The notes (and proposals) that apply in `cwd` (`Response::Notes`).
     NotesFor {

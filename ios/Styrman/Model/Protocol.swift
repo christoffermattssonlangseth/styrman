@@ -1761,9 +1761,10 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
     let sent: [String: Int]
     let adoption: BriefAdoption?
     let goalBudget: GoalBudget?
+    let priorLeads: [String]?
 
     init(session: String, text: String, rev: Int, updatedMs: Int64, sent: [String: Int], adoption: BriefAdoption? = nil,
-         goalBudget: GoalBudget? = nil) {
+         goalBudget: GoalBudget? = nil, priorLeads: [String]? = nil) {
         self.session = session
         self.text = text
         self.rev = rev
@@ -1771,6 +1772,7 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
         self.sent = sent
         self.adoption = adoption
         self.goalBudget = goalBudget
+        self.priorLeads = priorLeads
     }
 
     var id: String { session }
@@ -1778,7 +1780,7 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case session, text, rev, sent, adoption
         case updatedMs = "updated_ms"
-        case goalBudget = "goal_budget"
+        case goalBudget = "goal_budget", priorLeads = "prior_leads"
     }
 }
 
@@ -1790,9 +1792,12 @@ enum BriefModel {
         if let leadSession = sessions.first(where: { $0.id == lead }) {
             result.append(leadSession)
         }
-        let added = Set(brief?.sent.keys.map { $0 } ?? [])
+        let roots = Set([lead] + (brief?.priorLeads ?? []) + (brief?.sent.keys.map { $0 } ?? []))
+        let parents = Dictionary(uniqueKeysWithValues: sessions.compactMap { row in
+            row.helperOf.map { (row.id, $0) }
+        })
         let helpers = sessions
-            .filter { ($0.helperOf == lead || added.contains($0.id)) && $0.id != lead }
+            .filter { $0.id != lead && ancestry(from: $0.id, parents: parents).contains(where: roots.contains) }
             .sorted { a, b in
                 if a.createdMs != b.createdMs { return a.createdMs < b.createdMs }
                 return a.id < b.id
@@ -1800,6 +1805,33 @@ enum BriefModel {
         result.append(contentsOf: helpers)
         return result
     }
+
+    private static func ancestry(from id: String, parents: [String: String]) -> [String] {
+        var path: [String] = []
+        var visited: Set<String> = []
+        var next: String? = id
+        while let current = next, visited.insert(current).inserted {
+            path.append(current)
+            next = parents[current]
+        }
+        return path
+    }
+
+    static func lead(for session: String, in sessions: [SessionSummary], briefs: [String: Brief]) -> String {
+        let parents = Dictionary(uniqueKeysWithValues: sessions.compactMap { row in
+            row.helperOf.map { (row.id, $0) }
+        })
+        let path = ancestry(from: session, parents: parents)
+        if let refreshed = briefs.values.filter({ $0.priorLeads?.contains(session) == true })
+            .max(by: { ($0.priorLeads?.count ?? 0) < ($1.priorLeads?.count ?? 0) }) {
+            return refreshed.session
+        }
+        if let lead = path.last(where: { briefs[$0] != nil }) { return lead }
+        return briefs.values.sorted { $0.session < $1.session }.first { brief in
+            path.contains { brief.sent[$0] != nil }
+        }?.session ?? path.last ?? session
+    }
+
 }
 
 struct BriefAdoption: Codable, Hashable, Sendable {

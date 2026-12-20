@@ -666,7 +666,7 @@ struct SessionDetailView: View {
 
     /// The session whose goal brief this one shares: its asker, if it's a helper.
     private var briefLead: String {
-        connection.session(sessionId)?.helperOf ?? sessionId
+        BriefModel.lead(for: sessionId, in: connection.sessionsForNavigation, briefs: connection.briefs)
     }
 
     @ViewBuilder
@@ -950,13 +950,14 @@ struct SessionDetailView: View {
                             Label(why, systemImage: "ruler")
                         }
                     }
-                    if summary.tokenUsage?.estimateLabel != nil || connection.briefs[sessionId] != nil {
+                    let goal = briefLead == sessionId ? connection.briefs[sessionId] : nil
+                    if summary.tokenUsage?.estimateLabel != nil || goal != nil {
                         // Quiet, and said to be a guess: API rates, not a bill.
                         Section("Cost so far") {
                             if let cost = summary.tokenUsage?.estimateLabel {
                                 Label("\(cost) estimated", systemImage: "dollarsign.circle")
                             }
-                            if let brief = connection.briefs[sessionId] {
+                            if let brief = goal {
                                 GoalSpendRow(brief: brief, connection: connection)
                             }
                         }

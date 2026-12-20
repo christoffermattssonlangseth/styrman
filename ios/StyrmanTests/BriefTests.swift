@@ -70,8 +70,28 @@ import Testing
 
         added.tokenUsage = TokenUsage(cacheRead: 25, hasUnpricedModels: true)
         let partial = GoalSpend(lead: lead.id, members: [lead, added])
-        #expect(partial.line == "Goal: $1.10+ · lead $1.10 · 1 helper unpriced")
+        #expect(partial.line == "Goal: $1.10+ · lead $1.10 · 1 helper unpriced · spend partly unknown")
         #expect(partial.totalTokens == 125)
+    }
+
+    @Test func aFreshLeadKeepsItsPriorSpendAndNestedHelpers() throws {
+        let fresh = try session("fresh", createdMs: 200)
+        var old = try session("old", status: "done", createdMs: 100)
+        old.tokenUsage = TokenUsage(input: 100, estimatedUsd: 1.10)
+        let helper = try session("helper", helperOf: "fresh", createdMs: 300)
+        var grandchild = try session("grandchild", status: "done", helperOf: "helper", createdMs: 400)
+        grandchild.tokenUsage = TokenUsage(output: 50, estimatedUsd: 2)
+        let all = [grandchild, old, helper, fresh]
+        let brief = Brief(session: fresh.id, text: "Ship it", rev: 1, updatedMs: 1, sent: [:],
+                          priorLeads: [old.id])
+
+        let members = BriefModel.members(lead: fresh.id, in: all, brief: brief)
+        #expect(members.map(\.id) == ["fresh", "old", "helper", "grandchild"])
+        #expect(BriefModel.lead(for: grandchild.id, in: all, briefs: [fresh.id: brief]) == fresh.id)
+        #expect(BriefModel.lead(for: old.id, in: all, briefs: [fresh.id: brief]) == fresh.id)
+        let spend = GoalSpend(lead: fresh.id, members: members, priorLeads: [old.id])
+        #expect(spend.line == "Goal: $3.10 · lead $1.10 · 2 helpers $2.00")
+        #expect(spend.totalTokens == 150)
     }
 
     @Test func revStateCoversNoBriefNotSentBehindWorkingAndCurrent() throws {

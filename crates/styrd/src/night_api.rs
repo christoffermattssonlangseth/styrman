@@ -161,16 +161,13 @@ async fn act(
         Ok((_, p)) => p,
         Err(r) => return r,
     };
-    let d = st.daemon.clone();
-    // Applying runs the project's checks: off the async threads.
-    let res = tokio::task::spawn_blocking(move || {
-        d.night_lead_tiered(&id, n, action, dead_end, Some(person.as_ref()))
-    })
-    .await;
-    match res {
-        Ok(Ok(r)) => Json(r).into_response(),
-        Ok(Err(e)) => not_found_or(e),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+    match st
+        .daemon
+        .night_lead_tiered(&id, n, action, dead_end, Some(person.as_ref()))
+        .await
+    {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => not_found_or(e),
     }
 }
 

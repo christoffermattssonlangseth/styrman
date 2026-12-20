@@ -40,6 +40,8 @@ pub struct QueuedStart {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_goal_approval: bool,
     pub note: Option<String>,
     pub session: Option<SessionId>,
 }

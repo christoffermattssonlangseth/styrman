@@ -20,12 +20,14 @@ struct UsageStart: Decodable, Identifiable, Sendable {
     let state: State
     let suggested: UsageStartChoice
     let reason: String
+    let awaitingGoalApproval: Bool?
     let note: String?
     let session: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, title, agent, substitute, state, suggested, reason, note, session
         case resetMs = "reset_ms", deadlineMs = "deadline_ms"
+        case awaitingGoalApproval = "awaiting_goal_approval"
     }
 
     static func label(_ name: String) -> String {
@@ -44,6 +46,7 @@ struct UsageStart: Decodable, Identifiable, Sendable {
     var status: String {
         switch state {
         case .asking: "Waiting for a decision"
+        case .waiting where awaitingGoalApproval == true: "Waiting for approval on the phone"
         case .waiting: "Queued for \(Self.label(agent)) at \(resetTime ?? "reset")"
         case .ready, .launching: "Starting"
         case .started: "Started"

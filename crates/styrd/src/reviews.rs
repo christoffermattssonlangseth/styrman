@@ -311,7 +311,7 @@ struct Tier {
     findings: Vec<Finding>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ApplyReview {
     pub text: String,
     pub blocks_apply: bool,
@@ -438,7 +438,7 @@ impl Daemon {
         Ok(g.store.meta("review_on_apply")?.as_deref() == Some("true"))
     }
 
-    fn review_snapshot(&self, cwd: &Path, target: &str) -> Result<Snapshot> {
+    fn review_snapshot(&self, cwd: &Path, target: &str) -> Result<(Snapshot, Option<SessionId>)> {
         ensure!(
             !target.trim().is_empty(),
             "review needs a branch or session"
@@ -449,18 +449,20 @@ impl Daemon {
             && let Ok(tip) = super::worktrees::branch_tip(&root, target)
         {
             let repo = super::worktrees::repo_top(&root)?;
-            let saved_base = self
+            let saved = self
                 .lock()
                 .store
                 .pending_session_branches()?
                 .into_iter()
-                .find(|row| row.info.branch == target && Path::new(&row.info.repo) == repo)
-                .map(|row| row.base_commit);
-            let base = match saved_base {
-                Some(base) => base,
+                .find(|row| row.info.branch == target && Path::new(&row.info.repo) == repo);
+            let base = match &saved {
+                Some(row) => row.base_commit.clone(),
                 None => default_base(&root, &tip)?,
             };
-            return Snapshot::read(repo, base, Some(tip));
+            return Ok((
+                Snapshot::read(repo, base, Some(tip))?,
+                saved.map(|row| row.info.session),
+            ));
         }
         let upper = target.to_ascii_uppercase();
         let matches: Vec<_> = self
@@ -487,10 +489,16 @@ impl Daemon {
                 && super::worktrees::on_branch(&row.tree, &row.info.branch)
                 && !git(&row.tree, &["status", "--porcelain"])?.is_empty()
             {
-                return Snapshot::read(row.tree, row.base_commit, None);
+                return Ok((
+                    Snapshot::read(row.tree, row.base_commit, None)?,
+                    Some(session.id.clone()),
+                ));
             }
             let tip = super::worktrees::branch_tip(&root, &row.info.branch)?;
-            return Snapshot::read(root, row.base_commit, Some(tip));
+            return Ok((
+                Snapshot::read(root, row.base_commit, Some(tip))?,
+                Some(session.id.clone()),
+            ));
         }
         let cwd = session
             .cwd
@@ -499,7 +507,7 @@ impl Daemon {
         let (_, _, root) = super::context_packs::scope(cwd, None)?;
         let tip = git(&root, &["rev-parse", "HEAD"])?;
         let base = default_base(&root, &tip)?;
-        Snapshot::read(root, base, None)
+        Ok((Snapshot::read(root, base, None)?, Some(session.id.clone())))
     }
 
     pub(crate) async fn review_target(
@@ -515,35 +523,105 @@ impl Daemon {
             caller.is_owner() || session.is_some(),
             "share this agent session before requesting a review"
         );
-        let actor = session.and_then(|s| self.session_owner(&s.id));
+        let actor = session.as_ref().and_then(|s| self.session_owner(&s.id));
         let owner = self.job_owner(actor.as_deref())?;
         let d = self.clone();
-        let snapshot =
+        let (snapshot, target_session) =
             tokio::task::spawn_blocking(move || d.review_snapshot(&cwd, &target)).await??;
+        let parent = self.review_goal_parent(session.map(|s| s.id), target_session)?;
         let threshold = self.review_config(None)?;
-        Ok(self.run_review(snapshot, owner, threshold).await?.text)
+        Ok(self
+            .run_review(snapshot, owner, threshold, parent)
+            .await?
+            .text)
     }
 
-    /// Called from the branch operation's blocking worker, after checks and
-    /// before fast-forward. Reuse complete reports for the exact reviewed diff.
-    pub(super) fn review_before_apply(
+    fn review_goal_parent(
+        &self,
+        from: Option<SessionId>,
+        target: Option<SessionId>,
+    ) -> Result<Option<SessionId>> {
+        for session in from.into_iter().chain(target) {
+            if let Some(lead) = self.goal_lead_for(&session)? {
+                return Ok(Some(lead));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prepare and revalidate the branch in blocking workers. The review
+    /// itself runs in between so a reserve decision holds no worker or branch lock.
+    pub(super) async fn apply_with_review<T, F>(
         self: &Arc<Self>,
-        root: &Path,
-        base: &str,
-        tip: &str,
-        actor: Option<&str>,
-    ) -> Result<ApplyReview> {
-        let snapshot = Snapshot::read(root.to_owned(), base.to_owned(), Some(tip.to_owned()))?;
+        actor: Option<String>,
+        source: Option<SessionId>,
+        operation: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&super::session_branches::BranchReviewer<'_>, bool) -> Result<T>
+            + Send
+            + Sync
+            + 'static,
+    {
+        #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+        #[error("The committed diff needs review")]
+        struct ReviewNeeded {
+            root: PathBuf,
+            base: String,
+            tip: String,
+        }
+
+        let operation = Arc::new(operation);
+        let prepare = operation.clone();
+        let wanted = match tokio::task::spawn_blocking(move || {
+            prepare(
+                &|root, base, tip| {
+                    Err(ReviewNeeded {
+                        root: root.into(),
+                        base: base.into(),
+                        tip: tip.into(),
+                    }
+                    .into())
+                },
+                false,
+            )
+        })
+        .await?
+        {
+            Ok(result) => return Ok(result),
+            Err(error) => error.downcast::<ReviewNeeded>()?,
+        };
+        let root = wanted.root.clone();
+        let base = wanted.base.clone();
+        let tip = wanted.tip.clone();
+        let snapshot =
+            tokio::task::spawn_blocking(move || Snapshot::read(root, base, Some(tip))).await??;
         let threshold = self.review_config(None)?;
-        if let Some(cached) = self
+        let cached = self
             .lock()
             .store
-            .meta(&snapshot.cache_key(threshold).expect("committed diff"))?
-        {
-            return Ok(serde_json::from_str(&cached)?);
-        }
-        let owner = self.job_owner(actor)?;
-        tokio::runtime::Handle::current().block_on(self.run_review(snapshot, owner, threshold))
+            .meta(&snapshot.cache_key(threshold).expect("committed diff"))?;
+        let report = if let Some(cached) = cached {
+            serde_json::from_str(&cached)?
+        } else {
+            let owner = self.job_owner(actor.as_deref())?;
+            let parent = self.review_goal_parent(source, None)?;
+            self.run_review(snapshot, owner, threshold, parent).await?
+        };
+        tokio::task::spawn_blocking(move || {
+            operation(
+                &|root, base, tip| {
+                    ensure!(
+                        wanted.root == root && wanted.base == base && wanted.tip == tip,
+                        "branch moved during review; recheck first"
+                    );
+                    Ok(report.clone())
+                },
+                true,
+            )
+        })
+        .await?
     }
 
     async fn run_review(
@@ -551,6 +629,7 @@ impl Daemon {
         snapshot: Snapshot,
         owner: Option<String>,
         threshold: u64,
+        parent: Option<SessionId>,
     ) -> Result<ApplyReview> {
         let tiers = collect_tiers(
             &snapshot.paths,
@@ -559,7 +638,11 @@ impl Daemon {
             |kind, why, prior| {
                 let snapshot = &snapshot;
                 let owner = owner.clone();
-                async move { self.review_tier(snapshot, kind, why, &prior, owner).await }
+                let parent = parent.clone();
+                async move {
+                    self.review_tier(snapshot, kind, why, &prior, owner, parent)
+                        .await
+                }
             },
         )
         .await
@@ -610,6 +693,7 @@ impl Daemon {
         why: String,
         prior: &[Finding],
         owner: Option<String>,
+        parent: Option<SessionId>,
     ) -> Result<Tier> {
         let prompt = snapshot.prompt(kind, prior)?;
         let root = snapshot.launch_root.clone();
@@ -652,6 +736,7 @@ impl Daemon {
             launch.size = super::sizes::SizeRequest::default();
             launch.read_only = true;
             launch.owner = owner;
+            launch.parent = parent;
             launch.routed = Some((agent, choice));
             d.submit_usage_session(launch, false, false)
         })

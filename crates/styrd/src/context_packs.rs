@@ -165,7 +165,12 @@ impl Daemon {
         self: &Arc<Self>,
         cwd: &Path,
         area: Option<&str>,
+        source: Option<SessionId>,
     ) -> Result<String> {
+        let parent = match source {
+            Some(source) => self.goal_lead_for(&source)?,
+            None => None,
+        };
         let daemon = self.clone();
         let cwd = cwd.to_owned();
         let area = area.map(str::to_owned);
@@ -182,11 +187,9 @@ impl Daemon {
                                 .into_iter()
                                 .find(|a| crate::launcher::launchable_agents().contains(a))
                                 .context("no strong agent installed")?;
-                            launcher.submit_usage_session(
-                                pack_launch(agent, &root, &message),
-                                false,
-                                false,
-                            )
+                            let mut launch = pack_launch(agent, &root, &message);
+                            launch.parent = parent;
+                            launcher.submit_usage_session(launch, false, false)
                         })
                         .await?
                     },
@@ -635,6 +638,7 @@ mod tests {
                 d2.handle(Request::ContextPack {
                     cwd: path,
                     area: None,
+                    launch_id: None,
                 })
                 .await
             });

@@ -1,16 +1,12 @@
 import SwiftUI
 
-// Settings › Usage (estimated spend) and Settings › Routing (which model each kind of work gets).
-// Both load on appear and read only their own machine's report/rules: no timelines, no session
-// list, so nothing here redraws while agents stream.
-
 struct GoalSpendRow: View {
     let brief: Brief
     let connection: DaemonConnection
 
     var body: some View {
         let members = BriefModel.members(lead: brief.session, in: connection.sessions, brief: brief)
-        Label(GoalSpend(lead: brief.session, members: members).line, systemImage: "dollarsign.circle")
+        Label(GoalSpend(lead: brief.session, members: members, priorLeads: brief.priorLeads ?? []).line, systemImage: "dollarsign.circle")
     }
 }
 
@@ -85,6 +81,10 @@ struct GoalBudgetEditor: View {
         }
     }
 }
+
+// Settings › Usage (estimated spend) and Settings › Routing (which model each kind of work gets).
+// Both load on appear and read only their own machine's report/rules: no timelines, no session
+// list, so nothing here redraws while agents stream.
 
 // MARK: - Usage
 

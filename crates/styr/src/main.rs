@@ -1776,6 +1776,9 @@ fn main() -> Result<()> {
                     )
                 }
                 Response::AskReply { .. } => println!("sent"),
+                Response::QueuedStart { start } if start.awaiting_goal_approval => {
+                    usage_cli::resolve(start, usage_cli::terminal())?
+                }
                 Response::QueuedStart { start } => usage_cli::print_start(&start)?,
                 other => bail!("unexpected response: {other:?}"),
             }
@@ -1924,6 +1927,7 @@ fn main() -> Result<()> {
             context_text(Request::ContextPack {
                 cwd: std::fs::canonicalize(repo)?,
                 area,
+                launch_id: launch_id(),
             })?;
         }
         Cmd::New {
