@@ -86,7 +86,7 @@ import Testing
     @Test func aQuestionIsReadWithNumberedOptionsAndAnsweredByNumber() {
         let c = card(question(["Now", "Later", "After the review"]))
         #expect(c.spoken() == "Claude in styrman asks: When should it ship? 1, Now. 2, Later. 3, After the review. Say the number.")
-        guard case .ask(let option, let said, let readback) = c.outcome(for: .option(2)) else { return Issue.record("not asked") }
+        guard case .ask(let option, let said, let readback) = c.outcome(for: .option(2)) else { Issue.record("not asked"); return }
         #expect(AgentQuestion.answers(in: option) == ["When should it ship?": "Later"])
         #expect(said == "Answered Later.")
         #expect(readback == "Answer Later? Say confirm.")
@@ -189,20 +189,25 @@ import Testing
     @Test func cardsAreTakenInInboxOrder() {
         var q = InboxWalkQueue()
         q.sync(cards("a", "b", "c"))
-        #expect(q.advance()?.request == "a")
+        let r1 = q.advance()
+        #expect(r1?.request == "a")
         q.finish()
-        #expect(q.advance()?.request == "b")
+        let r2 = q.advance()
+        #expect(r2?.request == "b")
         q.finish()
-        #expect(q.advance()?.request == "c")
+        let r3 = q.advance()
+        #expect(r3?.request == "c")
         q.finish()
-        #expect(q.advance() == nil)
+        let r4 = q.advance()
+        #expect(r4 == nil)
         #expect(q.isEmpty)
     }
 
     @Test func aNewCardNeverJumpsTheOneBeingRead() {
         var q = InboxWalkQueue()
         q.sync(cards("a", "b"))
-        #expect(q.advance()?.request == "a")
+        let r5 = q.advance()
+        #expect(r5?.request == "a")
         // A more urgent card arrives first in the Inbox while "a" is being read.
         let gone = q.sync(cards("z", "a", "b"))
         #expect(!gone)
@@ -210,7 +215,8 @@ import Testing
         #expect(q.pending.map(\.request) == ["z", "b"])
         // The Inbox order decides among the cards not yet read.
         q.finish()
-        #expect(q.advance()?.request == "z")
+        let r6 = q.advance()
+        #expect(r6?.request == "z")
     }
 
     @Test func nextSkipsWithoutReadingItAgain() {
@@ -219,12 +225,15 @@ import Testing
         _ = q.advance()
         q.skip()
         #expect(q.skippedCount == 1)
-        #expect(q.advance()?.request == "b")
+        let r7 = q.advance()
+        #expect(r7?.request == "b")
         q.finish()
-        #expect(q.advance() == nil)
+        let r8 = q.advance()
+        #expect(r8 == nil)
         // Still in the Inbox, so still skipped; gone from it, forgotten.
         q.sync(cards("a"))
-        #expect(q.advance() == nil)
+        let r9 = q.advance()
+        #expect(r9 == nil)
         q.sync([])
         #expect(q.skippedCount == 0)
     }
@@ -235,7 +244,8 @@ import Testing
         _ = q.advance()
         q.finish()
         q.sync(cards("a"))  // the answer hasn't reached the Inbox yet
-        #expect(q.advance() == nil)
+        let r10 = q.advance()
+        #expect(r10 == nil)
         #expect(q.isEmpty)
     }
 
@@ -243,22 +253,29 @@ import Testing
         var q = InboxWalkQueue()
         q.sync(cards("a", "b"))
         _ = q.advance()
-        #expect(q.sync(cards("b")))
+        let r11 = q.sync(cards("b"))
+        #expect(r11)
         #expect(q.current == nil)
-        #expect(q.advance()?.request == "b")
+        let r12 = q.advance()
+        #expect(r12?.request == "b")
     }
 
     @Test func onlyCardsThatComeAfterTheStartAreArrivals() {
         var q = InboxWalkQueue()
         q.sync(cards("a"))
-        #expect(q.takeArrivals().isEmpty)
+        let r13 = q.takeArrivals()
+        #expect(r13.isEmpty)
         _ = q.advance()
         q.finish()
-        #expect(q.advance() == nil)
+        let r14 = q.advance()
+        #expect(r14 == nil)
         q.sync(cards("b"))
-        #expect(q.takeArrivals().map(\.request) == ["b"])
-        #expect(q.takeArrivals().isEmpty)
-        #expect(q.advance()?.request == "b")
+        let r15 = q.takeArrivals()
+        #expect(r15.map(\.request) == ["b"])
+        let r16 = q.takeArrivals()
+        #expect(r16.isEmpty)
+        let r17 = q.advance()
+        #expect(r17?.request == "b")
     }
 
     @Test func aWaitingCardIsANewCardWhenTheSessionChanges() {
@@ -270,7 +287,8 @@ import Testing
         _ = q.advance()
         q.skip()
         q.sync([later])
-        #expect(q.advance()?.id == later.id)
+        let r18 = q.advance()
+        #expect(r18?.id == later.id)
     }
 
     @Test func everyOpenRequestOfASessionIsItsOwnCard() {
@@ -280,12 +298,15 @@ import Testing
         q.sync([first])
         _ = q.advance()
         // A second request in the same session arrives while the first is read.
-        #expect(!q.sync([first, second]))
+        let r19 = q.sync([first, second])
+        #expect(!r19)
         #expect(q.current?.request == "r1")
         #expect(q.pending.map(\.request) == ["r2"])
-        #expect(q.takeArrivals().map(\.request) == ["r2"])
+        let r20 = q.takeArrivals()
+        #expect(r20.map(\.request) == ["r2"])
         q.finish()
-        #expect(q.advance()?.request == "r2")
+        let r21 = q.advance()
+        #expect(r21?.request == "r2")
     }
 
     @MainActor @Test func onlyOneWalkModeRunsAtATime() {
@@ -369,17 +390,22 @@ import Testing
         t.reset()  // the old reading was stopped
         t.add(ObjectIdentifier(current))
         // The old one's cancel arrives late: ignored, and the new reading is not cut off by it.
-        #expect(!t.ended(ObjectIdentifier(old), completed: false))
+        let r22 = t.ended(ObjectIdentifier(old), completed: false)
+        #expect(!r22)
         #expect(!t.cutOff)
-        #expect(!t.ended(ObjectIdentifier(other), completed: true))
-        #expect(t.ended(ObjectIdentifier(current), completed: true))
+        let r23 = t.ended(ObjectIdentifier(other), completed: true)
+        #expect(!r23)
+        let r24 = t.ended(ObjectIdentifier(current), completed: true)
+        #expect(r24)
         #expect(!t.cutOff)
         // The same one reported twice counts once.
-        #expect(!t.ended(ObjectIdentifier(current), completed: true))
+        let r25 = t.ended(ObjectIdentifier(current), completed: true)
+        #expect(!r25)
         // A cut-off utterance of the current reading is noticed.
         t.reset()
         t.add(ObjectIdentifier(current))
-        #expect(t.ended(ObjectIdentifier(current), completed: false))
+        let r26 = t.ended(ObjectIdentifier(current), completed: false)
+        #expect(r26)
         #expect(t.cutOff)
     }
 }
