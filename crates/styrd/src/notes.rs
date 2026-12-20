@@ -6,6 +6,7 @@ use super::{BusMsg, Daemon, learn, pipeline};
 use crate::policy::Person;
 use crate::store::notes_store::Author;
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::HashMap;
 use std::path::Path;
 use styr_core::event::now_ms;
 use styr_core::ids::{AgentKind, SessionId};
@@ -258,37 +259,22 @@ impl Daemon {
         Ok(Some(format!("{HEADING}\n\n{text}")))
     }
 
-    /// The notes as one rule per scope (their texts joined), for older apps.
-    pub(crate) fn rules(&self) -> Result<Vec<Rule>> {
-        let mut notes = self.lock().store.notes()?;
-        notes.retain(|n| !n.proposed);
-        background_order(&mut notes);
-        let mut rules: Vec<Rule> = Vec::new();
-        for n in notes {
-            match rules.last_mut() {
-                Some(r) if r.scope == n.scope => {
-                    r.text.push_str("\n\n");
-                    r.text.push_str(n.text.trim());
-                    r.updated_ms = r.updated_ms.max(n.updated_ms);
-                }
-                _ => rules.push(Rule {
-                    scope: n.scope,
-                    text: n.text.trim().to_owned(),
-                    updated_ms: n.updated_ms,
-                }),
-            }
-        }
-        rules.sort_by(|a, b| a.scope.cmp(&b.scope));
-        Ok(rules)
+    /// One rule per scope for older apps, plus the versions from the same read.
+    pub(crate) fn rules_snapshot(&self) -> Result<(HashMap<String, i64>, Vec<Rule>)> {
+        let (versions, notes) = self.lock().store.rules_snapshot()?;
+        Ok((versions, rules_projection(notes)))
     }
 
-    /// Setting a rule (older apps, `styr rules set`): the folder's notes become
-    /// this one text; empty deletes them. The folder is kept as given.
     pub(crate) fn set_rule(&self, scope: &str, text: &str) -> Result<()> {
-        ensure!(
-            text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS,
-            "rule text is too long"
-        );
+        self.replace_rule(scope, text, None).map(drop)
+    }
+
+    pub(crate) fn replace_rule(
+        &self,
+        scope: &str,
+        text: &str,
+        versions: Option<&HashMap<String, i64>>,
+    ) -> Result<(String, i64)> {
         let scope = if scope.is_empty() {
             String::new()
         } else {
@@ -296,12 +282,37 @@ impl Daemon {
                 .to_string_lossy()
                 .into_owned()
         };
-        self.lock()
-            .store
-            .replace_scope_notes(&scope, text.trim(), now_ms())?;
-        self.notes_changed();
-        Ok(())
+        let expected = versions.map(|versions| versions.get(&scope).copied().unwrap_or_default());
+        let (version, changed) =
+            self.lock()
+                .store
+                .replace_scope_notes(&scope, text, now_ms(), expected)?;
+        if changed {
+            self.notes_changed();
+        }
+        Ok((scope, version))
     }
+}
+
+pub(crate) fn rules_projection(mut notes: Vec<Note>) -> Vec<Rule> {
+    background_order(&mut notes);
+    let mut rules: Vec<Rule> = Vec::new();
+    for n in notes {
+        match rules.last_mut() {
+            Some(r) if r.scope == n.scope => {
+                r.text.push_str("\n\n");
+                r.text.push_str(n.text.trim());
+                r.updated_ms = r.updated_ms.max(n.updated_ms);
+            }
+            _ => rules.push(Rule {
+                scope: n.scope,
+                text: n.text.trim().to_owned(),
+                updated_ms: n.updated_ms,
+            }),
+        }
+    }
+    rules.sort_by(|a, b| a.scope.cmp(&b.scope));
+    rules
 }
 
 // Unlike standing rules, handoffs are historical context from a specific task.
@@ -1076,15 +1087,15 @@ mod tests {
         d.add_note("/test-notes/repo", "a", false, None).unwrap();
         d.add_note("/test-notes/repo", "b", true, None).unwrap();
         d.add_note("", "g", false, None).unwrap();
-        let rules = d.rules().unwrap();
+        let rules = d.rules_snapshot().unwrap().1;
         assert_eq!(rules.len(), 2);
         assert_eq!(rules[0].scope, "");
         assert_eq!(rules[1].text, "b\n\na");
         // Setting a rule replaces the folder's notes with it; empty removes them.
         d.set_rule("/test-notes/repo", "only this").unwrap();
-        assert_eq!(d.rules().unwrap()[1].text, "only this");
+        assert_eq!(d.rules_snapshot().unwrap().1[1].text, "only this");
         d.set_rule("/test-notes/repo", "  ").unwrap();
-        assert_eq!(d.rules().unwrap().len(), 1);
+        assert_eq!(d.rules_snapshot().unwrap().1.len(), 1);
         assert!(d.set_rule("relative", "x").is_err());
     }
 

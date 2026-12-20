@@ -1830,6 +1830,7 @@ struct Connection {
     catch_up_gap: Duration,
     session_enrichment: bool,
     prompt_receipts: bool,
+    legacy_rule_versions: Option<HashMap<String, i64>>,
     workload_subscribed: bool,
     last_workload: Option<Workload>,
     next_workload: tokio::time::Instant,
@@ -1992,6 +1993,7 @@ impl Connection {
             catch_up_gap,
             session_enrichment,
             prompt_receipts,
+            legacy_rule_versions: None,
             workload_subscribed: false,
             last_workload: None,
             next_workload: tokio::time::Instant::now(),
@@ -2111,7 +2113,7 @@ impl Connection {
             return send(tx, &denial_message(&denied)).await;
         }
         let connected_at = now_ms();
-        let pending =
+        let mut pending =
             self.daemon
                 .phone_presence
                 .connected(&self.device, connected_at, self.catch_up_gap);
@@ -2122,9 +2124,12 @@ impl Connection {
             }
         }
         let _live = Live(self.daemon.clone(), self.device.clone());
-        let catch_up_since_ms = PhonePresence::gap_from(pending)
-            .await
-            .filter(|since| *since <= connected_at);
+        let initial_gap = PhonePresence::gap_from(&mut pending).await;
+        let catch_up_since_ms = initial_gap
+            .as_ref()
+            .ok()
+            .and_then(|gap| *gap)
+            .map(|gap| gap.since_ms());
         let (lan_urls, lan_cert) = self.daemon.lan();
         // Bound the hello's pending requests to the session snapshot this phone receives.
         let (sessions, pending_requests) = self.daemon.phone_snapshot(!self.session_enrichment)?;
@@ -2175,11 +2180,11 @@ impl Connection {
         let start_catch_up = |connection: &Self| {
             Box::pin(connection.daemon.clone().phone_catch_up(
                 connection.device.clone(),
-                connected_at,
                 connection.known.keys().cloned().collect(),
             ))
         };
         let mut catch_up = catch_up_since_ms.map(|_| start_catch_up(&self));
+        let mut waiting_for_presence = initial_gap.is_err();
         let mut retry_catch_up = true;
         loop {
             let history = self
@@ -2238,7 +2243,7 @@ impl Connection {
                     // No ids: a phone must not learn ids of tasks it may not see.
                     Ok(BusMsg::HumanTasksChanged) => send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
-                    Ok(BusMsg::NotesChanged) => send(tx, &self.daemon.notes_message()?).await?,
+                    Ok(BusMsg::NotesChanged) => self.send_notes_refresh(tx).await?,
                     Ok(BusMsg::UsageQueueChanged) => {
                         if let Ok(starts) = self.daemon.starts_for(Some(self.device.as_str())) {
                             send(tx, &ServerMsg::UsageQueue { starts }).await?;
@@ -2289,7 +2294,7 @@ impl Connection {
                         send(tx, &self.daemon.tasks_message()?).await?;
                         send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
-                        send(tx, &self.daemon.notes_message()?).await?;
+                        self.send_notes_refresh(tx).await?;
                         for (shell, owner) in std::mem::take(&mut self.shells) {
                             if self.can_view_shell(&owner) {
                                 if self.daemon.shells.attach(&shell, &owner).is_ok() {
@@ -2330,6 +2335,12 @@ impl Connection {
                         checkout = Some(self.start_initial_checkout());
                     }
                 }
+                result = &mut pending, if waiting_for_presence => {
+                    waiting_for_presence = false;
+                    if result.ok().flatten().is_some() {
+                        catch_up = Some(start_catch_up(&self));
+                    }
+                }
                 result = async { catch_up.as_mut().expect("pending catch-up").await }, if catch_up.is_some() => {
                     catch_up = None;
                     match result {
@@ -2338,6 +2349,10 @@ impl Connection {
                         ) => {
                             if let Some(message) = &delivery.message {
                                 send(tx, message).await?;
+                            } else if catch_up_since_ms.is_none() {
+                                // Hello could not announce this gap. An empty frame
+                                // clears the client's previous catch-up card.
+                                send(tx, &delivery.empty_message()).await?;
                             }
                             delivery.finish(&self.daemon, &self.device);
                         }
@@ -2878,6 +2893,16 @@ impl Connection {
         Ok(())
     }
 
+    async fn send_notes_refresh(&self, tx: &mut Tx) -> anyhow::Result<()> {
+        send(tx, &self.daemon.notes_message()?).await?;
+        if self.legacy_rule_versions.is_some() {
+            // An unsolicited refresh may arrive while the editor holds an older draft.
+            let (_, rules) = self.daemon.rules_snapshot()?;
+            send(tx, &ServerMsg::Rules { rules }).await?;
+        }
+        Ok(())
+    }
+
     async fn orchestration_reply(
         &self,
         tx: &mut Tx,
@@ -3011,11 +3036,11 @@ impl Connection {
             | ClientMsg::WorkloadCancel { .. }
             | ClientMsg::WorkloadPause { .. } => unreachable!("handled as a workload action"),
             ClientMsg::GetRules => {
-                self.orchestration_reply(
-                    tx,
-                    self.daemon.rules().map(|rules| ServerMsg::Rules { rules }),
-                )
-                .await
+                let reply = self.daemon.rules_snapshot().map(|(versions, rules)| {
+                    self.legacy_rule_versions = Some(versions);
+                    ServerMsg::Rules { rules }
+                });
+                self.orchestration_reply(tx, reply).await
             }
             ClientMsg::GetSizes => {
                 let table = self.daemon.size_table();
@@ -3082,11 +3107,17 @@ impl Connection {
                 self.orchestration_reply(tx, reply).await
             }
             ClientMsg::SetRule { scope, text } => {
-                let reply = self
-                    .daemon
-                    .set_rule(&scope, &text)
-                    .and_then(|_| self.daemon.rules())
-                    .map(|rules| ServerMsg::Rules { rules });
+                let reply = (|| {
+                    let versions = self
+                        .legacy_rule_versions
+                        .as_mut()
+                        .context("Reload Rules on this connection before saving.")?;
+                    let (scope, version) =
+                        self.daemon.replace_rule(&scope, &text, Some(versions))?;
+                    versions.insert(scope, version);
+                    let (_, rules) = self.daemon.rules_snapshot()?;
+                    Ok(ServerMsg::Rules { rules })
+                })();
                 self.orchestration_reply(tx, reply).await
             }
             // Changes reach every phone (this one too) as `Notes`.

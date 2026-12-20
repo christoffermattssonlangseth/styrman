@@ -170,6 +170,7 @@ pub struct Daemon {
     mail: mail::Mail,
     pub(crate) callers: caller::Peers,
     pub(crate) prompt_gate: Mutex<()>,
+    brief_gates: briefs::BriefGates,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -495,6 +496,7 @@ impl Daemon {
             mail: Default::default(),
             callers: Default::default(),
             prompt_gate: Default::default(),
+            brief_gates: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             shells: Default::default(),

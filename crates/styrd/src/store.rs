@@ -261,6 +261,7 @@ impl Store {
         }
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(SCHEMA_V2)?;
+        catch_up::migrate(&conn)?;
         conn.execute_batch(SCHEMA_AUDIT)?;
         conn.execute_batch(branch_store::SCHEMA)?;
         conn.execute_batch(size_store::SCHEMA)?;
@@ -742,14 +743,7 @@ impl Store {
             text.chars().count() <= 8000,
             "the goal is too long (maximum 8000 characters)"
         );
-        let current: Option<(String, u32)> = self
-            .conn
-            .query_row(
-                "SELECT text, rev FROM briefs WHERE session = ?1",
-                [session.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let current = self.brief_revision(session)?;
         if let Some((old, rev)) = &current
             && old == text
         {
@@ -764,6 +758,34 @@ impl Store {
         Ok(rev)
     }
 
+    pub(crate) fn brief_revision(&self, session: &SessionId) -> Result<Option<(String, u32)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT text, rev FROM briefs WHERE session = ?1",
+                [session.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn brief_needs_send(
+        &self,
+        session: &SessionId,
+        member: &SessionId,
+        rev: u32,
+    ) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM briefs WHERE session = ?1 AND rev = ?3
+             AND NOT EXISTS (
+                 SELECT 1 FROM brief_sent WHERE session = ?1 AND member = ?2 AND rev >= ?3
+             )",
+            )?
+            .exists(params![session.as_str(), member.as_str(), rev])?)
+    }
+
     pub fn mark_brief_sent(
         &mut self,
         session: &SessionId,
@@ -772,7 +794,7 @@ impl Store {
     ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO brief_sent(session, member, rev) VALUES (?1, ?2, ?3)
-             ON CONFLICT(session, member) DO UPDATE SET rev=excluded.rev",
+             ON CONFLICT(session, member) DO UPDATE SET rev=MAX(brief_sent.rev, excluded.rev)",
             params![session.as_str(), member.as_str(), rev],
         )?;
         Ok(())

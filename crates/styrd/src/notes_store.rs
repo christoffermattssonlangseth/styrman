@@ -5,8 +5,9 @@
 //! note once (`migrate_rules`), and the `rules` table is left as it was.
 
 use super::Store;
-use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Result, ensure};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::HashMap;
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::phone::Note;
 
@@ -26,6 +27,25 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE INDEX IF NOT EXISTS notes_scope ON notes(scope, state);
 CREATE INDEX IF NOT EXISTS notes_session ON notes(session, created_ms);
+CREATE TABLE IF NOT EXISTS note_scope_versions (
+    scope TEXT PRIMARY KEY NOT NULL,
+    version INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS note_scope_insert AFTER INSERT ON notes
+WHEN NEW.state = 'active' BEGIN
+    INSERT INTO note_scope_versions VALUES (NEW.scope, 1)
+    ON CONFLICT(scope) DO UPDATE SET version = version + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS note_scope_edit AFTER UPDATE ON notes
+WHEN OLD.state = 'active' OR NEW.state = 'active' BEGIN
+    INSERT INTO note_scope_versions VALUES (NEW.scope, 1)
+    ON CONFLICT(scope) DO UPDATE SET version = version + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS note_scope_delete AFTER DELETE ON notes
+WHEN OLD.state = 'active' BEGIN
+    INSERT INTO note_scope_versions VALUES (OLD.scope, 1)
+    ON CONFLICT(scope) DO UPDATE SET version = version + 1;
+END;
 "#;
 
 /// Set once the rules have been copied into notes.
@@ -206,24 +226,81 @@ impl Store {
         Ok(())
     }
 
-    /// Replace the notes of `scope` with one note by you (`text` empty: none), as
-    /// setting a rule did: what older apps and `styr rules set` send.
-    pub(crate) fn replace_scope_notes(&mut self, scope: &str, text: &str, now: i64) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+    pub(crate) fn rules_snapshot(&self) -> Result<(HashMap<String, i64>, Vec<Note>)> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let versions = tx
+            .prepare("SELECT scope, version FROM note_scope_versions")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let notes = active_notes(&tx, None)?;
+        tx.commit()?;
+        Ok((versions, notes))
+    }
+
+    /// The legacy editor replaces the whole scope only if its read is current.
+    /// A matching projection leaves even oversized or separately authored notes intact.
+    pub(crate) fn replace_scope_notes(
+        &mut self,
+        scope: &str,
+        text: &str,
+        now: i64,
+        expected: Option<i64>,
+    ) -> Result<(i64, bool)> {
+        let tx = self.conn.transaction()?;
+        let current = scope_version(&tx, scope)?;
+        ensure!(
+            expected.is_none_or(|version| version == current),
+            "These notes changed since you opened Rules. Reload Rules before saving."
+        );
+        let projection = crate::daemon::notes::rules_projection(active_notes(&tx, Some(scope))?);
+        let current_text = projection.first().map_or("", |rule| rule.text.as_str());
+        if current_text == text.trim() {
+            return Ok((current, false));
+        }
+        ensure!(
+            text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS
+                && (expected.is_none()
+                    || current_text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS),
+            "Rule text is too long. Use Notes to edit individual notes in this scope."
+        );
+        let text = text.trim();
         tx.execute(
             "DELETE FROM notes WHERE scope = ?1 AND state = 'active'",
             [scope],
         )?;
-        if !text.trim().is_empty() {
+        if !text.is_empty() {
             tx.execute(
                 "INSERT INTO notes (scope, text, by_label, created_ms, updated_ms, state)
                  VALUES (?1, ?2, 'you', ?3, ?3, 'active')",
                 params![scope, text, now],
             )?;
         }
+        let version = scope_version(&tx, scope)?;
         tx.commit()?;
-        Ok(())
+        Ok((version, true))
     }
+}
+
+fn scope_version(conn: &rusqlite::Connection, scope: &str) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT version FROM note_scope_versions WHERE scope = ?1",
+            [scope],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn active_notes(conn: &rusqlite::Connection, scope: Option<&str>) -> Result<Vec<Note>> {
+    let sql = match scope {
+        Some(_) => format!("SELECT {COLS} FROM notes WHERE scope = ?1 AND state = 'active'"),
+        None => format!("SELECT {COLS} FROM notes WHERE state = 'active'"),
+    };
+    let mut statement = conn.prepare(&sql)?;
+    Ok(statement
+        .query_map(rusqlite::params_from_iter(scope), note_row)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

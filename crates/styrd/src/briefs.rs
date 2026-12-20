@@ -5,8 +5,26 @@
 
 use super::{BusMsg, Daemon, now_ms};
 use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use styr_core::ids::{DeviceId, SessionId};
 use styr_core::phone::ServerMsg;
+
+#[derive(Default)]
+pub(super) struct BriefGates(Mutex<HashMap<SessionId, Weak<Mutex<()>>>>);
+
+impl BriefGates {
+    fn for_lead(&self, lead: &SessionId) -> Arc<Mutex<()>> {
+        let mut gates = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gate) = gates.get(lead).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(lead.clone(), Arc::downgrade(&gate));
+        gate
+    }
+}
 
 /// What an agent is told when the goal is set or changed.
 fn message(rev: u32, text: &str) -> String {
@@ -41,21 +59,24 @@ impl Daemon {
             self.summary(session)?.is_some_and(|s| s.shared),
             "that session isn't shared"
         );
+        let gate = self.brief_gates.for_lead(session);
+        let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
         let rev = self.lock().store.set_brief(session, text, now_ms())?;
-        let sent = self
-            .lock()
-            .store
-            .briefs()?
-            .into_iter()
-            .find(|b| &b.session == session)
-            .map(|b| b.sent)
-            .unwrap_or_default();
         let mut failed = Vec::new();
         for member in send_to {
-            if sent.get(member).is_some_and(|r| *r >= rev) {
+            if !self.lock().store.brief_needs_send(session, member, rev)? {
                 continue;
             }
-            match self.send_prompt(member, &message(rev, text.trim()), device.clone(), None) {
+            let key = format!(
+                "goal-brief:{}",
+                serde_json::to_string(&(session, member, rev))?
+            );
+            match self.send_prompt(
+                member,
+                &message(rev, text.trim()),
+                device.clone(),
+                Some(key),
+            ) {
                 Ok(_) => self.lock().store.mark_brief_sent(session, member, rev)?,
                 Err(e) => failed.push((member.clone(), format!("{e:#}"))),
             }
@@ -73,9 +94,16 @@ impl Daemon {
         text: &str,
         members: &[SessionId],
     ) -> Result<()> {
-        let rev = self.lock().store.set_brief(lead, text, now_ms())?;
+        let gate = self.brief_gates.for_lead(lead);
+        let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        let rev = match g.store.brief_revision(lead)? {
+            Some((current, 1)) if current == text.trim() => 1,
+            Some(_) => return Ok(()),
+            None => g.store.set_brief(lead, text, now_ms())?,
+        };
         for member in members {
-            self.lock().store.mark_brief_sent(lead, member, rev)?;
+            g.store.mark_brief_sent(lead, member, rev)?;
         }
         let _ = self.bus.send(BusMsg::BriefsChanged);
         Ok(())
@@ -104,6 +132,8 @@ mod tests {
             .mark_brief_sent(&s, &SessionId::new("helper"), 1)
             .unwrap();
         store.mark_brief_sent(&s, &s, 2).unwrap();
+        store.mark_brief_sent(&s, &s, 1).unwrap();
+        assert!(!store.brief_needs_send(&s, &"unsent".into(), 1).unwrap());
         let briefs = store.briefs().unwrap();
         assert_eq!(briefs.len(), 1);
         assert_eq!(briefs[0].text, "ship ideas sync to both Macs");

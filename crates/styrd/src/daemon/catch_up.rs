@@ -1,7 +1,7 @@
 use super::{Daemon, Store};
 use crate::api::Need;
 use crate::policy::{Mode, Person, Role};
-use crate::store::catch_up::{RESOLUTION_PAGE, ResolutionRef};
+use crate::store::catch_up::{Gap, RESOLUTION_PAGE, ResolutionRef};
 use anyhow::{Context, Result, ensure};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ const ITEM_LIMIT: usize = 20;
 const RESOLUTION_BUDGET: usize = 8_192;
 
 pub(crate) struct CatchUpDelivery {
-    since_ms: TimestampMs,
+    gap: Gap,
     pub message: Option<ServerMsg>,
     history_limited: bool,
     contributed: HashSet<SessionId>,
@@ -33,12 +33,20 @@ pub(crate) struct CatchUpDelivery {
 }
 
 impl CatchUpDelivery {
+    pub(crate) fn empty_message(&self) -> ServerMsg {
+        ServerMsg::CatchUp {
+            since_ms: self.gap.since_ms(),
+            until_ms: self.gap.end.at_ms,
+            items: CatchUpItems::default(),
+            counts: CatchUpCounts::default(),
+            history_limited: self.history_limited,
+        }
+    }
+
     /// A limited scan with no eligible items has not established an empty gap.
     pub(crate) fn finish(self, daemon: &Daemon, device: &str) {
         if self.message.is_some() || !self.history_limited {
-            daemon
-                .phone_presence
-                .finish(device, self.since_ms, self.lease);
+            daemon.phone_presence.finish(device, self.gap, self.lease);
         }
     }
 }
@@ -52,8 +60,7 @@ struct Wait {
 struct CatchUpRequest {
     db: PathBuf,
     device: String,
-    since_ms: TimestampMs,
-    until_ms: TimestampMs,
+    gap: Gap,
     visible: HashSet<SessionId>,
     waits: HashMap<SessionId, Vec<Wait>>,
 }
@@ -62,19 +69,13 @@ impl Daemon {
     pub(crate) async fn phone_catch_up(
         self: Arc<Self>,
         device: String,
-        until_ms: TimestampMs,
         mut visible: HashSet<SessionId>,
     ) -> Result<Option<CatchUpDelivery>> {
         let Some(gate) = self.phone_presence.delivery_gate(&device) else {
             return Ok(None);
         };
         let lease = gate.lock_owned().await;
-        let Some(since_ms) = self
-            .phone_presence
-            .pending_gap(&device)
-            .await
-            .filter(|since| *since <= until_ms)
-        else {
+        let Some(gap) = self.phone_presence.pending_gap(&device).await else {
             return Ok(None);
         };
         let request = {
@@ -107,8 +108,7 @@ impl Daemon {
             CatchUpRequest {
                 db,
                 device,
-                since_ms,
-                until_ms,
+                gap,
                 visible,
                 waits,
             }
@@ -178,12 +178,7 @@ impl CatchUpRequest {
         let history_limited = loop {
             ensure!(!cancelled(), "catch-up socket closed");
             let limit = budget.min(RESOLUTION_PAGE);
-            let page = store.catch_up_resolution_page(
-                self.since_ms,
-                self.until_ms,
-                cursor.as_ref(),
-                limit + 1,
-            )?;
+            let page = store.catch_up_resolution_page(self.gap, cursor.as_ref(), limit + 1)?;
             let more = page.len() > limit;
             for entry in page.iter().take(limit) {
                 if self.visible.contains(&entry.session) {
@@ -222,14 +217,14 @@ impl CatchUpRequest {
             }
         }
         let message = (counts != CatchUpCounts::default()).then_some(ServerMsg::CatchUp {
-            since_ms: self.since_ms,
-            until_ms: self.until_ms,
+            since_ms: self.gap.since_ms(),
+            until_ms: self.gap.end.at_ms,
             items,
             counts,
             history_limited,
         });
         Ok(CatchUpDelivery {
-            since_ms: self.since_ms,
+            gap: self.gap,
             message,
             history_limited,
             contributed,
@@ -352,7 +347,9 @@ impl CatchUpRequest {
             let Some((seq, at_ms, body)) = store.permission_row(session, &wait.request)? else {
                 continue;
             };
-            if (at_ms, seq) >= first {
+            if (at_ms, seq) >= first
+                || !store.request_before_gap_end(session, seq, at_ms, self.gap.end)?
+            {
                 continue;
             }
             let Ok(EventKind::PermissionRequested {
@@ -456,6 +453,7 @@ fn answer_source(store: &Store, by: Resolver, next: Option<&EventKind>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::catch_up::PresenceStamp;
     use styr_core::event::{EventSource, ToolKind};
     use styr_core::ids::{AgentKind, NativeSessionRef};
     use styr_core::ipc::SessionUpdate;
@@ -514,13 +512,19 @@ mod tests {
                 )
                 .unwrap();
         }
+        let stamp = |at_ms| PresenceStamp {
+            at_ms,
+            cursor: None,
+        };
         let collect = |until_ms, visible, budget| {
             let lease = Arc::new(Mutex::new(())).try_lock_owned().unwrap();
             CatchUpRequest {
                 db: db.clone(),
                 device: "phone".into(),
-                since_ms: 1,
-                until_ms,
+                gap: Gap {
+                    start: stamp(1),
+                    end: stamp(until_ms),
+                },
                 visible,
                 waits: HashMap::new(),
             }
@@ -541,13 +545,23 @@ mod tests {
         assert_eq!(counts.expired, 1);
         assert_eq!(items.expired[0].request.as_str(), "newer");
 
-        store.begin_device_connection("phone", 1, 1).unwrap();
-        store.begin_device_connection("phone", 4, 1).unwrap();
+        store
+            .begin_device_connection("phone", stamp(1), Some(1), None)
+            .unwrap();
+        store
+            .begin_device_connection("phone", stamp(4), Some(1), None)
+            .unwrap();
         let daemon = Daemon::open(store, vec![]).unwrap();
         let limited = collect(4, [session.id].into(), 1);
         assert!(limited.history_limited && limited.message.is_none());
         limited.finish(&daemon, "phone");
-        assert_eq!(daemon.phone_presence.pending_gap("phone").await, Some(1));
+        assert_eq!(
+            daemon.phone_presence.pending_gap("phone").await,
+            Some(Gap {
+                start: stamp(1),
+                end: stamp(4)
+            })
+        );
 
         let complete = collect(4, HashSet::new(), 3);
         assert!(!complete.history_limited && complete.message.is_none());
