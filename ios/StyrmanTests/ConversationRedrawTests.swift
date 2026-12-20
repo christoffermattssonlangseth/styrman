@@ -57,9 +57,10 @@ import UIKit
         #expect(t.conversationHistory.items.count == 5)
     }
 
-    @Test func historyCanBeReadWithATurnIndexFromTheLargerPrepend() async throws {
+    @Test func prependPublishesRebuiltHistoryBeforeNotifyingObservers() async throws {
         let t = SessionTimeline(sessionId: "S")
         t.acceptWindow([try toolCall(3)], from: 3, through: 3)
+        #expect(t.conversationHistory.items.map(\.id) == ["3"])
         let page = [
             try event(1, #"{"type":"user_message","text":"First","origin":{"from":"terminal"}}"#),
             try event(2, #"{"type":"user_message","text":"Second","origin":{"from":"terminal"}}"#),
@@ -68,11 +69,9 @@ import UIKit
         withObservationTracking {
             _ = t.activeFollowUpTurn
         } onChange: {
-            // Prepending has rebased the turn to index 2, but the original
-            // one-item window is still installed at this notification.
             MainActor.assumeIsolated {
                 observed.fired = true
-                #expect(t.conversationHistory.items.map(\.id) == ["3"])
+                #expect(t.conversationHistory.items.map(\.id) == ["1", "2", "3"])
             }
         }
 

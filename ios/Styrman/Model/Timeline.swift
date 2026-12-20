@@ -250,7 +250,8 @@ final class SessionTimeline {
             visible = lastPreview.visible
         } else {
             var recent: [String: (raw: String, normalized: String)] = [:]
-            for case .assistant(let id, let raw, _) in storedItems[turnStartIndex...].suffix(12) {
+            let start = min(turnStartIndex, storedItems.count)
+            for case .assistant(let id, let raw, _) in storedItems[start...].suffix(12) {
                 if let cached = recentReplies[id], cached.raw == raw {
                     recent[id] = cached
                 } else {
@@ -1003,6 +1004,12 @@ final class SessionTimeline {
         }
         if next == 1 { replyPlacements.removeAll() }
 
+        // Install the rebuilt projection before any observer can read it.
+        // The next layout needs these rows so ScrollViewReader can place the anchor.
+        storedItems = rebuilt.storedItems
+        historyItemsRevision &+= 1
+        historyBuiltAt = .distantPast
+        answersRefreshedAt = .distantPast
         toolIndex = rebuilt.toolIndex
         permissionIndex = rebuilt.permissionIndex
         messageIndex = rebuilt.messageIndex
@@ -1013,19 +1020,17 @@ final class SessionTimeline {
         toolSeen = rebuilt.toolSeen
         planIndex = rebuilt.planIndex
         _hasContent = rebuilt._hasContent
+        followUpTurns = rebuilt.followUpTurns
+        windowEvents = rebuilt.windowEvents
+
         if tasks != rebuilt.tasks { tasks = rebuilt.tasks }
         activity.restore(from: rebuilt.activity)
-        followUpTurns = rebuilt.followUpTurns
         followUpTurnRevision &+= 1
         permissionsRevision &+= 1
         repliesRevision &+= 1
         if latestReplyID != rebuilt.latestReplyID { latestReplyID = rebuilt.latestReplyID }
-        windowEvents = rebuilt.windowEvents
-        // A user-requested prepend needs its new rows at the next layout for
-        // ScrollViewReader to place the anchor. Live appends still use the throttle.
-        historyBuiltAt = .distantPast
-        answersRefreshedAt = .distantPast
-        replaceItems(rebuilt.storedItems, refreshHistory: true)
+        itemsRevision &+= 1
+        historyChanged()
         loadingEarlier = false
         historyBefore = rebuilt.historyBefore
 
@@ -1156,7 +1161,7 @@ final class SessionTimeline {
         // conversation, rebuild once when it is revealed.
         let refreshHistory = slotChanged || (itemsChanged && (visibleItemsChanged || !hadContent
                               || newItems.count <= Self.throttledAbove))
-        let pendingChanged = newPending.count != storedPending.count
+        let pendingChanged = newPending != storedPending
 
         // Observation can synchronously read the timeline on any notification.
         // Commit the rows, their projection revision and the pending prompts first.
