@@ -21,6 +21,8 @@ struct MacConversationView: View {
     @State private var selectedWorkItems: MacWorkPopoverPayload?
     @State private var demoDrafts = ComposerDrafts(defaults: nil)
     @State private var recallEditorID = UUID()
+    @State private var mentioned: URL?
+    @State private var openingMention: String?
     private var drafts: ComposerDrafts { connection.isDemo ? demoDrafts : .standard }
 
     private var timeline: SessionTimeline { connection.timeline(for: sessionId) }
@@ -332,10 +334,32 @@ struct MacConversationView: View {
         .background(terminalLook || theme.isCode
                     ? Theme.agentHint(Theme.canvas, codeAgentTint, by: Theme.codeConversationTint)
                     : Color(nsColor: .textBackgroundColor))
+        .environment(\.openURL, OpenURLAction { url in
+            guard let path = FilePreviewRoute.mentionedPath(for: url) else { return .systemAction }
+            if openingMention == nil { openingMention = path }
+            return .handled
+        })
+        .modifier(DocumentFilePreview(file: $mentioned))
+        .task(id: openingMention) {
+            guard let path = openingMention else { return }
+            defer { if !Task.isCancelled { openingMention = nil } }
+            do {
+                let file = try await connection.mentionedFile(session: sessionId, path: path)
+                if !Task.isCancelled { mentioned = file }
+            } catch {
+                if !Task.isCancelled {
+                    connection.lastError = "Couldn't open \(path): \(error.localizedDescription)"
+                }
+            }
+        }
         .environment(\.terminalLook, terminalLook)
         .environment(\.terminalFont, terminalSize.font)
         .onAppear { syncWatch() }
-        .onChange(of: sessionId) { _, _ in syncWatch() }
+        .onChange(of: sessionId) { _, _ in
+            openingMention = nil
+            mentioned = nil
+            syncWatch()
+        }
         .onDisappear {
             if let prev = watchedTarget {
                 prev.connection.unwatch(prev.id)

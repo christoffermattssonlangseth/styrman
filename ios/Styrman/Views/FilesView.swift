@@ -1,6 +1,6 @@
 // The files a session produced or talked about, in one list: ones the agent showed
 // (`styr show`), ones it wrote or edited, and ones its replies name. Tap one to open
-// it from the Mac in Quick Look (zoom, share, Save to Files); swipe to hide one.
+// a preview from the Mac; swipe to hide one.
 
 import QuickLook
 import SwiftUI
@@ -188,7 +188,7 @@ struct FilesSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
-            .quickLookPreview($preview)
+            .modifier(DocumentFilePreview(file: $preview))
         }
     }
 

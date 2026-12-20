@@ -54,12 +54,58 @@ struct FileBrowserTests {
         #expect(SyntaxColor.highlight(code, name: "a.unknown").runs.count == 1)
     }
 
-    @Test func markdownHeadingsAndLists() {
-        let blocks = MarkdownDocument.blocks("# Title\nIntro\n\n## Part\n- one\n* two\n```\n# not a heading\n- not a bullet\n```\n#hashtag")
+    @Test func routesMarkdownFilesAndPDFs() {
+        #expect(FilePreviewRoute(URL(fileURLWithPath: "/tmp/notes.md")) == .markdown)
+        #expect(FilePreviewRoute(URL(fileURLWithPath: "/tmp/notes.MARKDOWN")) == .markdown)
+        #expect(FilePreviewRoute(URL(fileURLWithPath: "/tmp/report.pdf")) == .quickLook)
+        #expect(FilePreviewRoute.mentionedPath(for: URL(string: "docs/field%20notes.md")!) == "docs/field notes.md")
+        #expect(FilePreviewRoute.mentionedPath(for: URL(string: "https://example.com/notes.md")!) == nil)
+    }
+
+    @Test func markdownHeadingsInlineStylesListsAndTables() {
+        let blocks = MarkdownDocument.blocks("""
+        # Title
+        Intro with **bold**, *italic* and `code`.
+
+        ## Part
+        - one
+        * two
+        3. three
+        > a quote
+
+        | Name | Value |
+        | --- | --- |
+        | **One** | 1 |
+
+        Item | Status
+        --- | ---
+        Two | Ready
+
+        ```text
+        # not a heading
+        - not a bullet
+        | not | a table |
+        | --- | --- |
+        ```
+        #hashtag
+        """)
         #expect(blocks == [
-            .heading(1, "Title"), .body("Intro"), .heading(2, "Part"),
-            .body("• one\n• two\n```\n# not a heading\n- not a bullet\n```\n#hashtag"),
+            .heading(1, "Title"),
+            .paragraph("Intro with **bold**, *italic* and `code`."),
+            .heading(2, "Part"),
+            .listItem(indent: "", marker: "•", text: "one"),
+            .listItem(indent: "", marker: "•", text: "two"),
+            .listItem(indent: "", marker: "3.", text: "three"),
+            .quote("a quote"),
+            .table(header: ["Name", "Value"], rows: [["**One**", "1"]]),
+            .table(header: ["Item", "Status"], rows: [["Two", "Ready"]]),
+            .code("# not a heading\n- not a bullet\n| not | a table |\n| --- | --- |"),
+            .paragraph("#hashtag"),
         ])
+        let inline = ReplyText.inlineProse("**bold** *italic* `code`")
+        #expect(inline.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+        #expect(inline.runs.contains { $0.inlinePresentationIntent?.contains(.emphasized) == true })
+        #expect(inline.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
     }
 
     @Test func demoHasFiles() async throws {

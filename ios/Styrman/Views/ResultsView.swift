@@ -288,7 +288,7 @@ struct ResultDetailView: View {
                     #endif
             }
         }
-        .quickLookPreview($preview)
+        .modifier(DocumentFilePreview(file: $preview))
         .task { if let fixture { detail = fixture } else { await load() } }
         .refreshable { await load() }
     }
