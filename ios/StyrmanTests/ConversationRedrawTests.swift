@@ -57,6 +57,54 @@ import UIKit
         #expect(t.conversationHistory.items.count == 5)
     }
 
+    @Test func historyCanBeReadWithATurnIndexFromTheLargerPrepend() async throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.acceptWindow([try toolCall(3)], from: 3, through: 3)
+        let page = [
+            try event(1, #"{"type":"user_message","text":"First","origin":{"from":"terminal"}}"#),
+            try event(2, #"{"type":"user_message","text":"Second","origin":{"from":"terminal"}}"#),
+        ]
+        let observed = Box()
+        withObservationTracking {
+            _ = t.activeFollowUpTurn
+        } onChange: {
+            // Prepending has rebased the turn to index 2, but the original
+            // one-item window is still installed at this notification.
+            MainActor.assumeIsolated {
+                observed.fired = true
+                #expect(t.conversationHistory.items.map(\.id) == ["3"])
+            }
+        }
+
+        let prepended = await t.prependHistory(page, before: 3, next: 1)
+        #expect(prepended)
+        #expect(observed.fired)
+        #expect(t.conversationHistory.items.map(\.id) == ["1", "2", "3"])
+    }
+
+    @Test func pendingPromptEchoPublishesTogetherWithHistory() throws {
+        let t = try timeline(tools: 0)
+        let id = t.addPending("Continue")
+        let other = t.addPending("Keep queued")
+        #expect(t.conversationHistory.items.map(\.id) == ["1"])
+
+        let observed = Box()
+        withObservationTracking {
+            _ = t.pending
+        } onChange: {
+            MainActor.assumeIsolated {
+                observed.fired = true
+                #expect(t.pending.map(\.id) == [other])
+                #expect(t.conversationHistory.items.map(\.id) == ["1", "2"])
+            }
+        }
+        t.apply([try event(2, #"{"type":"user_message","text":"Continue","origin":{"from":"remote"},"prompt_id":"\#(id.uuidString)"}"#)])
+
+        #expect(observed.fired)
+        #expect(t.pending.map(\.id) == [other])
+        #expect(t.conversationHistory.items.map(\.id) == ["1", "2"])
+    }
+
     @Test func openApprovalsRedrawOnlyWhenOneComesOrGoes() throws {
         let t = try timeline(tools: 3)
         let quiet = try fires({ _ = t.openPermissions }, when: { t.apply([try toolCall(50)]) })

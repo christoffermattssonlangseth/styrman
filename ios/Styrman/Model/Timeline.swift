@@ -101,18 +101,17 @@ final class SessionTimeline {
     /// observing the items redrew the whole conversation for every event.
     @ObservationIgnored private var storedItems: [TimelineItem] = []
     var items: [TimelineItem] {
-        access(keyPath: \.items)
+        _ = itemsRevision
         return storedItems
     }
 
     private func replaceItems(_ items: [TimelineItem], refreshHistory: Bool) {
-        withMutation(keyPath: \.items) { storedItems = items }
+        storedItems = items
+        if refreshHistory { historyItemsRevision &+= 1 }
         itemsRevision &+= 1
-        if refreshHistory {
-            projectionChanged()
-        }
+        if refreshHistory { historyChanged() }
     }
-    @ObservationIgnored private var itemsRevision = 0
+    private var itemsRevision = 0
     @ObservationIgnored private var historyItemsRevision = 0
     /// Bumped when an approval or question comes or goes: views showing the open
     /// ones (the waiting bar, the session list) follow this, not every event.
@@ -347,7 +346,18 @@ final class SessionTimeline {
     /// The history has been fully loaded at least once (it stays cached after that).
     private(set) var loaded = false
     /// Prompts sent from this phone that the agent hasn't picked up yet.
-    private(set) var pending: [PendingPrompt] = []
+    @ObservationIgnored private var storedPending: [PendingPrompt] = []
+    private var pendingRevision = 0
+    private(set) var pending: [PendingPrompt] {
+        get {
+            _ = pendingRevision
+            return storedPending
+        }
+        _modify {
+            defer { pendingRevision &+= 1 }
+            yield &storedPending
+        }
+    }
 
     struct PendingPrompt: Identifiable, Hashable, Sendable {
         var id = UUID()
@@ -618,9 +628,16 @@ final class SessionTimeline {
     /// when the message carries an id that isn't ours, any of ours.
     func dropPending(_ text: String, fromPhone: Bool = false, promptId: String? = nil,
                      eligible: Set<UUID>? = nil) {
+        if let index = Self.pendingIndexToDrop(in: storedPending, text: text, fromPhone: fromPhone,
+                                               promptId: promptId, eligible: eligible) {
+            pending.remove(at: index)
+        }
+    }
+
+    private static func pendingIndexToDrop(in pending: [PendingPrompt], text: String, fromPhone: Bool,
+                                           promptId: String?, eligible: Set<UUID>? = nil) -> Int? {
         if let promptId {
-            if let i = pending.firstIndex(where: { $0.wireId == promptId && !$0.recallRefused }) { pending.remove(at: i) }
-            return
+            return pending.firstIndex { $0.wireId == promptId && !$0.recallRefused }
         }
         func canMatch(_ prompt: PendingPrompt) -> Bool {
             prompt.failed == nil && !prompt.recalling && !prompt.recallRefused
@@ -628,11 +645,11 @@ final class SessionTimeline {
         }
         let words = text.split(whereSeparator: \.isWhitespace)
         if let i = pending.firstIndex(where: { canMatch($0) && !$0.outbox && $0.text.split(whereSeparator: \.isWhitespace) == words }) {
-            pending.remove(at: i)
-        } else if fromPhone, let i = pending.firstIndex(where: { canMatch($0) && $0.delivered })
-            ?? pending.firstIndex(where: { canMatch($0) && $0.queued }) {
-            pending.remove(at: i)
+            return i
         }
+        guard fromPhone else { return nil }
+        return pending.firstIndex { canMatch($0) && $0.delivered }
+            ?? pending.firstIndex { canMatch($0) && $0.queued }
     }
 
     @ObservationIgnored private var toolIndex: [String: Int] = [:]
@@ -792,25 +809,28 @@ final class SessionTimeline {
         // Build both forms from the same snapshot. While a rebuild is throttled,
         // its previous snapshot still owns the live row and displays its text.
         let live = liveReply
-        let followsUser: Bool = if turnStartIndex > 0, case .user = storedItems[turnStartIndex - 1] {
+        let snapshot = storedItems
+        let turnStartIndex = self.turnStartIndex
+        let followsUser: Bool = if turnStartIndex > 0, turnStartIndex <= snapshot.count,
+                                   case .user = snapshot[turnStartIndex - 1] {
             true
         } else { false }
         if reasoningIndex == nil, reasoningSlotID == nil, isLive, !turnEnded,
-           live != nil || followsUser || (_hasContent && storedItems.count > turnStartIndex) {
+           live != nil || followsUser || (_hasContent && snapshot.count > turnStartIndex) {
             reasoningSlotID = "reasoning-\(UUID())"
         }
         var visible: [TimelineItem] = []
         var recordedIDs: [String: String] = [:]
-        visible.reserveCapacity(storedItems.count + 2)
-        for i in 0...storedItems.count {
+        visible.reserveCapacity(snapshot.count + 2)
+        for i in 0...snapshot.count {
             if i == turnStartIndex, let id = reasoningSlotID, reasoningIndex == nil {
                 visible.append(.reasoning(id: id, notes: []))
             }
             if i == liveReplyIndex, let live {
                 visible.append(.assistant(id: live.id, text: "", at: .distantPast))
             }
-            guard i < storedItems.count else { break }
-            let item = storedItems[i]
+            guard i < snapshot.count else { break }
+            let item = snapshot[i]
             if case .tool(let id, _) = item, holdUntil[id] != nil { continue }
             if let alias = rowAliases[item.id] {
                 switch item {
@@ -833,7 +853,7 @@ final class SessionTimeline {
         cachedHistory = (revision, revealed, value)
         // Tools only append, so the last item's sequence covers every tool
         // in this build. Reading the transport cursor would observe each event.
-        if let tail = storedItems.last, let seq = UInt64(tail.id) {
+        if let tail = snapshot.last, let seq = UInt64(tail.id) {
             projectedThrough = max(projectedThrough, seq)
         }
         historyBuiltAt = Date()
@@ -1069,9 +1089,11 @@ final class SessionTimeline {
     func apply(_ events: some Collection<Event>, reconcilePending: Bool = true) {
         guard events.contains(where: { $0.seq > lastSeq }) else { return }
         var newItems = items
+        var newPending = storedPending
         var newTasks = tasks
         var newLastSeq = lastSeq
         var newStatus = status
+        var activityEvents: [Event] = []
         var itemsChanged = false
         var visibleItemsChanged = false
         let hadContent = _hasContent
@@ -1086,11 +1108,12 @@ final class SessionTimeline {
             if historyBefore != nil { windowEvents.append(e) }
             let beforeWindow = historyBefore.map { e.seq < $0 } ?? false
             if !beforeWindow {
-                activity.note(e)
+                activityEvents.append(e)
                 if trackTask(e, into: &newTasks) { tasksChanged = true }
             }
             let promote = canPromotePreview(for: e, in: newItems, batch: events)
-            if apply(e, items: &newItems, promotePreview: promote, status: &newStatus, reconcilePending: reconcilePending) {
+            if apply(e, items: &newItems, promotePreview: promote, status: &newStatus,
+                     pending: &newPending, reconcilePending: reconcilePending) {
                 itemsChanged = true
                 if !visibleItemsChanged {
                     if case .toolCall(let call, _, _, _) = e.kind {
@@ -1128,16 +1151,23 @@ final class SessionTimeline {
             }
         }
 
-        if repliesChanged { repliesRevision &+= 1 }
         let slotChanged = previousPreviewID != liveReply?.id || previousReasoningSlot != reasoningSlotID
-        if itemsChanged {
-            // A held step doesn't change the recorded rows yet. In a long
-            // conversation, rebuild once when it is revealed.
-            replaceItems(newItems, refreshHistory: visibleItemsChanged || slotChanged || !hadContent
-                         || newItems.count <= Self.throttledAbove)
-        } else if slotChanged {
-            projectionChanged()
-        }
+        // A held step doesn't change the recorded rows yet. In a long
+        // conversation, rebuild once when it is revealed.
+        let refreshHistory = slotChanged || (itemsChanged && (visibleItemsChanged || !hadContent
+                              || newItems.count <= Self.throttledAbove))
+        let pendingChanged = newPending.count != storedPending.count
+
+        // Observation can synchronously read the timeline on any notification.
+        // Commit the rows, their projection revision and the pending prompts first.
+        if itemsChanged { storedItems = newItems }
+        if pendingChanged { storedPending = newPending }
+        if refreshHistory { historyItemsRevision &+= 1 }
+
+        if repliesChanged { repliesRevision &+= 1 }
+        if itemsChanged { itemsRevision &+= 1 }
+        if refreshHistory { historyChanged() }
+        if pendingChanged { pendingRevision &+= 1 }
         if permissionsChanged { permissionsRevision &+= 1 }
         if repliesChanged {
             let id = latestReply?.id
@@ -1147,6 +1177,7 @@ final class SessionTimeline {
         if tasksChanged { tasks = newTasks }
         if newLastSeq != lastSeq { lastSeq = newLastSeq }
         if newStatus != status { status = newStatus }
+        for event in activityEvents { activity.note(event) }
     }
 
     private func append(_ item: TimelineItem, to items: inout [TimelineItem]) {
@@ -1253,7 +1284,7 @@ final class SessionTimeline {
     ]
 
     private func apply(_ e: Event, items: inout [TimelineItem], promotePreview: Bool,
-                       status: inout WorkStatus?, reconcilePending: Bool) -> Bool {
+                       status: inout WorkStatus?, pending: inout [PendingPrompt], reconcilePending: Bool) -> Bool {
         let key = "\(e.seq)"
         switch e.kind {
         case .sessionStarted, .sessionEnded, .userMessage:
@@ -1288,7 +1319,10 @@ final class SessionTimeline {
             let text = Self.unwrappedUserText(raw)
             // Match by text too: if the Mac lost track (restart), the prompt we
             // typed comes back looking like terminal input.
-            if reconcilePending { dropPending(text, fromPhone: fromPhone, promptId: promptId) }
+            if reconcilePending, let index = Self.pendingIndexToDrop(in: pending, text: text, fromPhone: fromPhone,
+                                                                    promptId: promptId) {
+                pending.remove(at: index)
+            }
             let appPrompt = e.appPromptRead && fromPhone && promptId != nil
             append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at,
                          readAt: appPrompt && e.atMs > 0 ? e.at : nil), to: &items)
