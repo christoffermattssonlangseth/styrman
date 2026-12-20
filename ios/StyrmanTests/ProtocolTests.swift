@@ -1063,10 +1063,10 @@ private final class RecallTestDaemon: LocalDaemon {
         #expect(CommitText.result(commit: c, pushed: pushed) == "Committed abc1234 Fix it and pushed")
 
         let ch = try decode(ServerMsg.self, #"{"type":"changes","session":"S","diff":"","ahead":2}"#)
-        guard case .changes(_, _, _, _, let ahead) = ch else { Issue.record("\(ch)"); return }
+        guard case .changes(_, _, _, _, let ahead, nil) = ch else { Issue.record("\(ch)"); return }
         #expect(ahead == 2)
         let none = try decode(ServerMsg.self, #"{"type":"changes","session":"S","diff":""}"#)
-        guard case .changes(_, _, _, _, nil) = none else { Issue.record("no upstream: \(none)"); return }
+        guard case .changes(_, _, _, _, nil, nil) = none else { Issue.record("no upstream: \(none)"); return }
     }
 
     @Test func agentMessagesAreRecognised() {

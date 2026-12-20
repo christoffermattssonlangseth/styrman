@@ -3078,6 +3078,18 @@ impl Connection {
         });
     }
 
+    fn review_device(
+        &self,
+        actor: Option<&Person>,
+        mode: crate::policy::Mode,
+        requested: bool,
+    ) -> Option<String> {
+        (requested
+            && (mode == crate::policy::Mode::Personal
+                || actor.is_some_and(|p| p.role == crate::policy::Role::Owner)))
+        .then(|| self.device.clone())
+    }
+
     async fn handle_client(
         &mut self,
         tx: &mut Tx,
@@ -4125,7 +4137,20 @@ impl Connection {
                     }
                 }
             }
-            ClientMsg::GetChanges { session } => {
+            ClientMsg::GetChanges {
+                session,
+                review,
+                mark_reviewed,
+            } => {
+                let device = self.review_device(actor, mode, review || mark_reviewed.is_some());
+                if mark_reviewed.is_some() && device.is_none() {
+                    return self
+                        .orchestration_reply(
+                            tx,
+                            Err(anyhow::anyhow!("Only the owner can mark changes reviewed.")),
+                        )
+                        .await;
+                }
                 let cwd = self
                     .daemon
                     .summary(&session)?
@@ -4141,14 +4166,15 @@ impl Connection {
                     )
                     .await;
                 };
+                let daemon = self.daemon.clone();
                 self.spawn_job(move || {
-                    vec![match crate::changes::read(&cwd) {
-                        Ok(c) => changes_msg(session, c),
-                        Err(e) => ServerMsg::Error {
-                            message: format!("{e:#}"),
-                            id: None,
-                        },
-                    }]
+                    vec![or_error(changes_msg(
+                        &daemon,
+                        session,
+                        &cwd,
+                        device.as_deref(),
+                        mark_reviewed.as_deref(),
+                    ))]
                 });
                 Ok(())
             }
@@ -4181,8 +4207,13 @@ impl Connection {
                 });
                 Ok(())
             }
-            ClientMsg::RevertTurn { session, seq } => {
+            ClientMsg::RevertTurn {
+                session,
+                seq,
+                review,
+            } => {
                 let daemon = self.daemon.clone();
+                let device = self.review_device(actor, mode, review);
                 self.spawn_job(move || match daemon.revert_turn(&session, seq) {
                     Ok(res) => {
                         let mut msgs = vec![ServerMsg::Reverted {
@@ -4198,9 +4229,10 @@ impl Connection {
                         }
                         if let Ok(Some(cwd)) =
                             daemon.summary(&session).map(|s| s.and_then(|s| s.cwd))
-                            && let Ok(c) = crate::changes::read(&cwd)
+                            && let Ok(c) =
+                                changes_msg(&daemon, session, &cwd, device.as_deref(), None)
                         {
-                            msgs.push(changes_msg(session, c));
+                            msgs.push(c);
                         }
                         msgs
                     }
@@ -4232,6 +4264,7 @@ impl Connection {
                 session,
                 message,
                 push,
+                review,
             } => {
                 let summary = self.daemon.summary(&session)?.filter(|s| s.shared);
                 let fail = |message: String| ServerMsg::Error { message, id: None };
@@ -4248,6 +4281,8 @@ impl Connection {
                     .await;
                 }
                 tracing::info!(%session, push, "commit from the phone");
+                let daemon = self.daemon.clone();
+                let device = self.review_device(actor, mode, review);
                 self.spawn_job(move || {
                     let mut out = vec![match crate::changes::commit(&cwd, &message, push) {
                         Ok(c) => ServerMsg::Committed {
@@ -4258,8 +4293,8 @@ impl Connection {
                         Err(e) => fail(format!("{e:#}")),
                     }];
                     // What's left (or the error's state) either way.
-                    if let Ok(c) = crate::changes::read(&cwd) {
-                        out.push(changes_msg(session, c));
+                    if let Ok(c) = changes_msg(&daemon, session, &cwd, device.as_deref(), None) {
+                        out.push(c);
                     }
                     out
                 });
@@ -4497,14 +4532,25 @@ fn or_error(r: anyhow::Result<ServerMsg>) -> ServerMsg {
     })
 }
 
-fn changes_msg(session: SessionId, c: crate::changes::Changes) -> ServerMsg {
-    ServerMsg::Changes {
+fn changes_msg(
+    daemon: &Daemon,
+    session: SessionId,
+    cwd: &std::path::Path,
+    device: Option<&str>,
+    mark_reviewed: Option<&str>,
+) -> anyhow::Result<ServerMsg> {
+    let (c, review) = match device {
+        Some(device) => daemon.changes_with_review(cwd, &session, device, mark_reviewed)?,
+        None => (crate::changes::read(cwd)?, None),
+    };
+    Ok(ServerMsg::Changes {
         session,
         branch: c.branch,
         diff: c.diff,
         truncated: c.truncated,
         ahead: c.ahead,
-    }
+        review,
+    })
 }
 
 /// What a phone message asks of the policy: read, start work, steer a session
@@ -4578,7 +4624,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::Subscribe { session, .. }
         | ClientMsg::GetHistoryPage { session, .. }
         | ClientMsg::Unsubscribe { session }
-        | ClientMsg::GetChanges { session }
+        | ClientMsg::GetChanges { session, .. }
         | ClientMsg::GetCheckpoints { session }
         | ClientMsg::PreviewRevert { session, .. }
         | ClientMsg::GetModels { session }
@@ -4809,6 +4855,7 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
             session,
             message,
             push,
+            ..
         } => {
             let d = if *push {
                 format!("{message} (and push)")
@@ -4817,7 +4864,7 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
             };
             (AuditKind::Commit, d, Some(session))
         }
-        ClientMsg::RevertTurn { session, seq } => (
+        ClientMsg::RevertTurn { session, seq, .. } => (
             AuditKind::Commit,
             format!("revert to before turn {seq}"),
             Some(session),

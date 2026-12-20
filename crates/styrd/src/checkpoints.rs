@@ -288,6 +288,34 @@ pub(crate) fn snapshot_tree_excluding(root: &Path, exclusions: &[&str]) -> Resul
     let mut args = vec!["add", "-A", "--", "."];
     args.extend(exclusions);
     git_cmd(root, &args, Some(&tmp.path), &[])?;
+    write_snapshot_tree(root, &tmp)
+}
+
+/// Reviews also include files that were force-added to the real index.
+pub(crate) fn snapshot_review_tree(root: &Path, env: &[(&str, &str)]) -> Result<String> {
+    let tmp = TempIndex::new();
+    let index = git_cmd(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        None,
+        env,
+    )?;
+    match std::fs::copy(index.trim_end_matches('\n'), &tmp.path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("couldn't copy the Git index"),
+    }
+    git_cmd(
+        root,
+        &["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "add", "-A", "--", "."],
+        Some(&tmp.path),
+        env,
+    )?;
+    let tree = git_cmd(root, &["write-tree"], Some(&tmp.path), env)?;
+    Ok(tree.trim().to_owned())
+}
+
+fn write_snapshot_tree(root: &Path, tmp: &TempIndex) -> Result<String> {
     let tree = git_cmd(root, &["write-tree"], Some(&tmp.path), &[])?;
     Ok(tree.trim().to_owned())
 }

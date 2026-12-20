@@ -12,6 +12,7 @@ use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
 pub(crate) mod catch_up;
+pub(crate) mod review_store;
 
 pub(crate) struct TurnBaselineRecord {
     pub session: SessionId,
@@ -651,6 +652,7 @@ impl Store {
         learn_store::init(&conn)?;
         project_store::init(&conn)?;
         checks_store::init(&conn)?;
+        conn.execute_batch(review_store::SCHEMA)?;
         // Shared notes (what rules became), see notes_store.rs: created if missing,
         // and each scope's rule copied into one note once.
         conn.execute_batch(notes_store::SCHEMA)?;
@@ -2785,10 +2787,16 @@ impl Store {
 
     /// Returns whether a device was revoked.
     pub fn revoke_device(&mut self, id: &str) -> Result<bool> {
-        Ok(self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let revoked = tx.execute(
             "UPDATE devices SET revoked = 1 WHERE id = ?1 AND revoked = 0",
             [id],
-        )? > 0)
+        )? > 0;
+        if revoked {
+            tx.execute("DELETE FROM changes_reviews WHERE device_id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(revoked)
     }
 }
 

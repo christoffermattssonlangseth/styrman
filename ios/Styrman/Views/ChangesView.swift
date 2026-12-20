@@ -11,6 +11,7 @@ struct ChangesSheet: View {
     let cwd: String?
     /// The review being written: kept on the device until sent.
     @State private var review = ReviewDraft()
+    @State private var reviewFilter = ChangesReviewFilter()
     @State private var loaded = false
     @State private var showCommit = false
     @State private var showSendReview = false
@@ -29,11 +30,18 @@ struct ChangesSheet: View {
                 if connection.branchResults[sessionId]?.branch.review != nil {
                     ContentUnavailableView("Branch reviewed", systemImage: "checkmark.circle")
                 } else if let c = connection.changes[sessionId] {
-                    if c.files.isEmpty && checkpoints.isEmpty && connection.lastRevertUndo[sessionId]?.undoSeq == nil {
-                        ContentUnavailableView("No changes", systemImage: "checkmark.circle",
-                                               description: Text(connection.commitResult[sessionId] ?? "Nothing uncommitted in this folder."))
+                    let since = c.review?.since
+                    let shown = reviewFilter.isActive(hasBookmark: since != nil) ? since : nil
+                    let files = shown?.files ?? c.files
+                    let truncated = shown?.truncated ?? c.truncated
+                    let empty = files.isEmpty && checkpoints.isEmpty && connection.lastRevertUndo[sessionId]?.undoSeq == nil
+                    if empty && since == nil && c.review?.checksStale != true && c.review?.error == nil {
+                        noChanges
                     } else {
                         List {
+                            if let review = c.review {
+                                reviewStatus(review)
+                            }
                             if let undoSeq = connection.lastRevertUndo[sessionId]?.undoSeq, connection.checkpointsSupported {
                                 Section {
                                     HStack {
@@ -41,16 +49,25 @@ struct ChangesSheet: View {
                                             .font(.subheadline)
                                         Spacer()
                                         Button("Undo revert") {
-                                            connection.revertTurn(sessionId, seq: undoSeq)
+                                            connection.revertTurn(sessionId, seq: undoSeq, review: true)
                                         }
                                         .font(.subheadline.weight(.semibold))
                                         .buttonStyle(.bordered)
                                     }
                                 }
                             }
-                            if !c.files.isEmpty {
+                            if files.isEmpty && shown != nil {
                                 Section {
-                                    ForEach(c.files, id: \.path) { f in
+                                    if let done = connection.commitResult[sessionId] {
+                                        Label(done, systemImage: "checkmark.circle").textCase(nil)
+                                    }
+                                    Text("No changes since your last review.").foregroundStyle(.secondary)
+                                }
+                            } else if empty {
+                                noChanges
+                            } else if !files.isEmpty {
+                                Section {
+                                    ForEach(files, id: \.path) { f in
                                         NavigationLink {
                                             FileReviewView(file: f, agent: agent, review: $review)
                                         } label: {
@@ -77,15 +94,15 @@ struct ChangesSheet: View {
                                         if let done = connection.commitResult[sessionId] {
                                             Label(done, systemImage: "checkmark.circle").textCase(nil)
                                         }
-                                        Text("\(c.files.count) changed file\(c.files.count == 1 ? "" : "s")" + (c.branch.map { " on \($0)" } ?? ""))
+                                        Text("\(files.count) changed file\(files.count == 1 ? "" : "s")" + (c.branch.map { " on \($0)" } ?? ""))
                                     }
                                 } footer: {
-                                    if c.truncated { Text("Long diff: only the first part is shown.") }
+                                    if truncated { Text("Long diff: only the first part is shown.") }
                                     else { Text("Tap a line in a file to comment on it; long-press (or right-click) for several lines. Comments go to the agent together, as one review.") }
                                 }
                             }
                             if !review.comments.isEmpty {
-                                pendingReview(files: c.files)
+                                pendingReview(files: c.files + (since?.files ?? []))
                             }
                             if !checkpoints.isEmpty {
                                 Section("Recent turns") {
@@ -143,10 +160,20 @@ struct ChangesSheet: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        connection.getChanges(sessionId)
+                        connection.getChanges(sessionId, review: true)
                         connection.getCheckpoints(sessionId)
                     } label: { Image(systemName: "arrow.clockwise") }
                         .accessibilityLabel("Refresh")
+                }
+                if connection.branchResults[sessionId]?.branch.review == nil,
+                   let review = connection.changes[sessionId]?.review {
+                    ToolbarItem(placement: .secondaryAction) {
+                        Button(review.snapshot == nil ? "Prepare review bookmark" : "Mark reviewed",
+                               systemImage: "checkmark") {
+                            connection.getChanges(sessionId, review: true, markReviewed: review.snapshot ?? "")
+                        }
+                        .disabled(connection.state != .connected)
+                    }
                 }
             }
             .safeAreaInset(edge: .top) {
@@ -155,12 +182,12 @@ struct ChangesSheet: View {
             .safeAreaInset(edge: .bottom) { bottomBar }
             .waitingSheet(isPresented: $showCommit) {
                 CommitSheet(branch: connection.changes[sessionId]?.branch, agent: agent) { message, push in
-                    connection.commit(sessionId, message: message, push: push)
+                    connection.commit(sessionId, message: message, push: push, review: true)
                 }
                 .presentationDetents([.medium])
             }
             .waitingSheet(item: $revertTarget) { cp in
-                RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label)
+                RevertPreviewSheet(sessionId: sessionId, agent: agent, seq: cp.seq, title: cp.label, reviewChanges: true)
             }
         }
         .onAppear {
@@ -168,7 +195,7 @@ struct ChangesSheet: View {
                 review = ReviewDraft.load(session: sessionId)
                 loaded = true
             }
-            connection.getChanges(sessionId)
+            connection.getChanges(sessionId, review: true)
             connection.getCheckpoints(sessionId)
             if connection.session(sessionId)?.ownBranch != nil { connection.getSessionBranches() }
         }
@@ -194,6 +221,40 @@ struct ChangesSheet: View {
         }
     }
 
+    private var noChanges: some View {
+        ContentUnavailableView("No changes", systemImage: "checkmark.circle",
+                               description: Text(connection.commitResult[sessionId] ?? "Nothing uncommitted in this folder."))
+    }
+
+    @ViewBuilder private func reviewStatus(_ status: ChangesReviewInfo) -> some View {
+        if status.since != nil || status.checksStale == true || status.error != nil {
+            Section {
+                if let since = status.since {
+                    Toggle("Since your last review", isOn: Binding(
+                        get: { reviewFilter.isActive(hasBookmark: true) },
+                        set: { reviewFilter.preference = $0 }
+                    ))
+                    reviewDate(since)
+                }
+                if status.checksStale == true {
+                    Label("Checks ran on an older version", systemImage: "exclamationmark.triangle")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.attention)
+                }
+                if let error = status.error {
+                    Text(error).font(.subheadline).foregroundStyle(Theme.attention)
+                }
+            }
+        }
+    }
+
+    private func reviewDate(_ since: ChangesSinceReview) -> some View {
+        let date = Date(timeIntervalSince1970: Double(since.atMs) / 1000)
+        let relative = date.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
+        let label = since.commit.map { "Reviewed \(relative) at \($0.prefix(7))" } ?? "Reviewed \(relative)"
+        return Text(label).font(.caption).foregroundStyle(.secondary)
+    }
+
     /// Why the session can't take the review now, or nil when it can.
     private var notTakingMessages: String? {
         guard let s = connection.session(sessionId) else { return nil }
@@ -206,9 +267,9 @@ struct ChangesSheet: View {
     private func pendingReview(files: [FileDiff]) -> some View {
         Section {
             ForEach(ReviewMessage.sorted(review.comments)) { c in
-                let shown = files.first { $0.path == c.path }.map { f in
-                    f.lines.contains { ReviewLine($0) == c.anchor }
-                } ?? false
+                let shown = files.contains { f in
+                    f.path == c.path && f.lines.contains { ReviewLine($0) == c.anchor }
+                }
                 Button {
                     editing = ReviewEditTarget(path: c.path, lines: c.lines, existing: c)
                 } label: {
@@ -263,7 +324,7 @@ struct ChangesSheet: View {
                 barButton("Commit…") { showCommit = true }
             }
         } else if let ahead = c?.ahead, ahead > 0 {
-            barButton(CommitText.push(ahead)) { connection.commit(sessionId, message: "", push: true) }
+            barButton(CommitText.push(ahead)) { connection.commit(sessionId, message: "", push: true, review: true) }
         }
     }
 

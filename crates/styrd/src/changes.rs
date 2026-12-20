@@ -1,7 +1,7 @@
 //! A session folder's uncommitted changes, for the phone's Changes view: `git diff
 //! HEAD` (staged and unstaged) plus new, untracked files as additions. Reading is
-//! read-only (no `git add -N`, no index writes); only `commit`, which the phone asks
-//! for explicitly, changes the repository.
+//! read-only for the user's index and checkout. Review bookmarks use checkpoint
+//! trees and pin them in a private ref so Git retains them across garbage collection.
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -28,7 +28,7 @@ pub struct Changes {
     pub ahead: Option<u32>,
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     git_for(dir, args, Duration::from_secs(10))
 }
 
@@ -132,6 +132,16 @@ pub fn read(dir: &Path) -> Result<Changes> {
     {
         diff.push_str(&new_file_diff(dir, path));
     }
+    let truncated = truncate_diff(&mut diff);
+    Ok(Changes {
+        branch,
+        diff,
+        truncated,
+        ahead: ahead(dir),
+    })
+}
+
+pub(crate) fn truncate_diff(diff: &mut String) -> bool {
     let truncated = diff.len() > MAX_DIFF;
     if truncated {
         let mut cut = MAX_DIFF;
@@ -144,12 +154,7 @@ pub fn read(dir: &Path) -> Result<Changes> {
             diff.truncate(nl + 1);
         }
     }
-    Ok(Changes {
-        branch,
-        diff,
-        truncated,
-        ahead: ahead(dir),
-    })
+    truncated
 }
 
 fn ahead(dir: &Path) -> Option<u32> {

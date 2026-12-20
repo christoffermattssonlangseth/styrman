@@ -87,6 +87,7 @@ struct RevertPreviewSheet: View {
     let agent: AgentKind
     let seq: UInt64
     let title: String
+    var reviewChanges = false
 
     @State private var confirmed = false
 
@@ -122,7 +123,7 @@ struct RevertPreviewSheet: View {
                             .multilineTextAlignment(.center)
                         Button("Undo revert") {
                             confirmed = false
-                            connection.revertTurn(sessionId, seq: undoSeq)
+                            connection.revertTurn(sessionId, seq: undoSeq, review: reviewChanges)
                             dismiss()
                         }
                         .buttonStyle(StyrmanPrimaryButtonStyle(fullWidth: true))
@@ -175,7 +176,7 @@ struct RevertPreviewSheet: View {
                                 } else {
                                     Button(role: .destructive) {
                                         confirmed = true
-                                        connection.revertTurn(sessionId, seq: seq)
+                                        connection.revertTurn(sessionId, seq: seq, review: reviewChanges)
                                     } label: {
                                         Text("Confirm revert")
                                     }

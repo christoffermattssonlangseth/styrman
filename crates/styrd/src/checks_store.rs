@@ -199,6 +199,24 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn latest_review_checks_baseline(
+        &self,
+        session: &SessionId,
+        root: &Path,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT baseline FROM checks_runs
+                 WHERE session_id = ?1 AND root = ?2 AND state IN ('passed', 'failed')
+             ORDER BY started_ms DESC, rowid DESC LIMIT 1",
+                params![session.as_str(), root.to_string_lossy()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Capture IDs before accepting requests; load check output only during
     /// background recovery.
     pub(crate) fn running_check_ids(&self) -> Result<Vec<String>> {

@@ -585,6 +585,11 @@ pub enum ClientMsg {
     /// The session folder's uncommitted git changes (answered with `Changes`).
     GetChanges {
         session: SessionId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
+        /// Prepare a snapshot (empty string), or mark a previously returned snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark_reviewed: Option<String>,
     },
     /// The models this session's agent can be switched to (answered with `Models`).
     GetModels {
@@ -598,6 +603,8 @@ pub enum ClientMsg {
         message: String,
         #[serde(default)]
         push: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
     },
     /// Show me this session's terminal for the next 20 s (sent again to keep it up):
     /// the screen comes as `ServerMsg::Screen`. Only for sessions in `styr <agent>`.
@@ -734,6 +741,8 @@ pub enum ClientMsg {
     RevertTurn {
         session: SessionId,
         seq: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        review: bool,
     },
 }
 
@@ -1195,6 +1204,8 @@ pub enum ServerMsg {
         /// Commits not yet pushed; absent when the branch has no upstream.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ahead: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<ChangesReview>,
     },
     /// What a session's agent can be switched to (`Command::SetModel`).
     Models {
@@ -1269,6 +1280,29 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         undo_seq: Option<u64>,
     },
+}
+
+/// Review data for an owner viewing a session's Changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangesReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<ChangesSinceReview>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangesSinceReview {
+    pub at_ms: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub diff: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// One per-turn working-tree checkpoint stored under `refs/styrman/checkpoints/<session>/<seq>`.
@@ -1437,7 +1471,8 @@ mod tests {
             ClientMsg::Commit {
                 session: "S".into(),
                 message: "Fix it".into(),
-                push: true
+                push: true,
+                review: false,
             }
         );
         let push_only: ClientMsg =
