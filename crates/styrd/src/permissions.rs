@@ -18,6 +18,9 @@ use styr_core::event::{OptionKind, PermissionOption, PermissionOutcome, Resolver
 use styr_core::ids::{DeviceId, RequestId, SessionId};
 use tokio::sync::oneshot;
 
+/// How long an answer handler waits for the hook to persist its outcome.
+pub(crate) const COMMIT_RECEIPT_TIMEOUT: Duration = Duration::from_millis(500);
+
 struct Answer {
     option: String,
     kind: OptionKind,
@@ -451,6 +454,40 @@ mod tests {
             .unwrap();
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].device_id.as_deref(), Some("phone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_hook_returns_an_unconfirmed_answer_and_commits_once() {
+        let daemon = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (session, request, wait) = open_request(&daemon);
+        let answer = tokio::time::timeout(
+            COMMIT_RECEIPT_TIMEOUT * 2,
+            daemon.answer_permission_with_audit(&session, &request, "yes", "phone".into(), None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!answer.confirmed);
+        assert!(answer.suggestion.is_none());
+        assert!(daemon.request_open(&session, &request));
+        assert!(
+            daemon
+                .answer_permission(&session, &request, "yes", "other-phone".into())
+                .await
+                .is_err()
+        );
+
+        assert!(matches!(wait.await, PermissionOutcome::Selected { option, .. } if option == "yes"));
+        let events = daemon.events(&session, 0, 100).unwrap();
+        let resolutions: Vec<_> = events
+            .iter()
+            .filter(|ev| matches!(&ev.kind, EventKind::PermissionResolved { request: id, .. } if id == &request))
+            .collect();
+        assert_eq!(resolutions.len(), 1);
+        assert!(matches!(
+            &resolutions[0].kind,
+            EventKind::PermissionResolved { by: Resolver::Phone(device), .. } if device.as_str() == "phone"
+        ));
     }
 
     /// A question is answered only with what was picked: a bare "answer" (a one-tap
