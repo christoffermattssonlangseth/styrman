@@ -1550,13 +1550,46 @@ impl Store {
         menu_key: Option<&str>,
     ) -> Result<Event> {
         let tx = self.conn.transaction()?;
+        let event = Self::append_with_effects(&tx, session, source, kind, at_ms)?;
+        if let Some(audit) = audit {
+            Self::write_audit(&tx, audit)?;
+        }
+        if let Some(key) = menu_key {
+            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        }
+        tx.commit()?;
+        Ok(event)
+    }
+
+    pub(crate) fn append_automatic_permission(
+        &mut self,
+        session: &SessionId,
+        source: EventSource,
+        request: EventKind,
+        resolution: EventKind,
+        at_ms: TimestampMs,
+    ) -> Result<[Event; 2]> {
+        let tx = self.conn.transaction()?;
+        let request = Self::append_with_effects(&tx, session, source, request, at_ms)?;
+        let resolution = Self::append_with_effects(&tx, session, source, resolution, at_ms)?;
+        tx.commit()?;
+        Ok([request, resolution])
+    }
+
+    fn append_with_effects(
+        conn: &Connection,
+        session: &SessionId,
+        source: EventSource,
+        kind: EventKind,
+        at_ms: TimestampMs,
+    ) -> Result<Event> {
         match &kind {
             EventKind::SessionEnded { .. } => {
-                tx.execute(
+                conn.execute(
                     "DELETE FROM queued_prompts WHERE session = ?1 AND batch IS NULL",
                     [session.as_str()],
                 )?;
-                tx.execute(
+                conn.execute(
                     "UPDATE queued_prompts SET review_after_ms = MIN(review_after_ms, ?2), review_only = 1
                      WHERE session = ?1 AND batch IS NOT NULL",
                     params![session.as_str(), at_ms],
@@ -1566,28 +1599,20 @@ impl Store {
                 prompt_id: Some(id),
                 ..
             } => {
-                tx.execute(
+                conn.execute(
                     "DELETE FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND NOT anonymous AND batch IS NULL",
                     params![session.as_str(), id],
                 )?;
             }
             EventKind::PermissionResolved { .. } => {
-                tx.execute(
+                conn.execute(
                     "DELETE FROM inbox_claims WHERE item_kind = 'session' AND item_id = ?1",
                     [session.as_str()],
                 )?;
             }
             _ => {}
         }
-        let event = Self::append_event(&tx, session, source, kind, at_ms)?;
-        if let Some(audit) = audit {
-            Self::write_audit(&tx, audit)?;
-        }
-        if let Some(key) = menu_key {
-            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
-        }
-        tx.commit()?;
-        Ok(event)
+        Self::append_event(conn, session, source, kind, at_ms)
     }
 
     /// Sharing and its event commit together, with the lead and owner for a
@@ -1939,6 +1964,13 @@ impl Store {
             )
             .optional()?;
         Ok(ended)
+    }
+
+    pub(crate) fn session_closed_since(&self, session: &SessionId, since: u64) -> Result<bool> {
+        Ok(self.conn.prepare_cached(
+            "SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2
+             AND (kind = 'session_ended' OR (kind = 'sharing_changed' AND json_extract(body, '$.shared') = 0))",
+        )?.exists(params![session.as_str(), since as i64])?)
     }
 
     /// All event kinds of a session, oldest first (for rebuilding status on start).
@@ -2563,6 +2595,7 @@ impl Store {
             id: if anonymous { None } else { key.clone() },
             app: row.get(start + 4)?,
             key,
+            session_since: None,
             parts: vec![],
         })
     }

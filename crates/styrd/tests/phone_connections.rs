@@ -4854,3 +4854,180 @@ async fn events_peer_wait_recovers_the_requested_turn_after_lag() {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+async fn events_review_automatic_permission_is_atomic_and_survives_notice_failure() {
+    use styr_core::team::ApprovalLevel;
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::AddWorkspaceRule {
+                workspace: "review".into(),
+                tool_kind: "execute".into(),
+                prefix: Some("pwd".into()),
+                level: ApprovalLevel::Deny,
+                allow_shell_chaining: false,
+            })
+            .await,
+        Response::Ok,
+    );
+    let (script, session) = review_wrapped_session(&server, &db, home.path(), "auto-denial").await;
+    let cursor = server.daemon.summary(&session).unwrap().unwrap().last_seq;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_resolution BEFORE INSERT ON events
+         WHEN NEW.kind = 'permission_resolved'
+         BEGIN SELECT RAISE(ABORT, 'resolution write failed'); END;",
+    )
+    .unwrap();
+    let permission = || hook(script.permission("Bash", json!({"command": "pwd"})));
+    let output = server.daemon.handle_hook(permission()).await;
+    assert!(output.stdout.is_none());
+    assert!(
+        server
+            .daemon
+            .events(&session, cursor, 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    conn.execute_batch(
+        "DROP TRIGGER reject_resolution;
+         CREATE TRIGGER reject_notice BEFORE INSERT ON events
+         WHEN NEW.kind = 'notice'
+         BEGIN SELECT RAISE(ABORT, 'notice write failed'); END;",
+    )
+    .unwrap();
+    let output = server.daemon.handle_hook(permission()).await;
+    assert_eq!(
+        output.stdout.unwrap()["hookSpecificOutput"]["decision"]["behavior"],
+        "deny"
+    );
+    let history = server.daemon.events(&session, cursor, 10).unwrap();
+    let [requested, resolved] = history.as_slice() else {
+        panic!("expected committed pair: {history:?}")
+    };
+    assert!(matches!((&requested.kind, &resolved.kind),
+        (EventKind::PermissionRequested { request, .. },
+         EventKind::PermissionResolved { request: answered, outcome: PermissionOutcome::Selected { kind: OptionKind::RejectOnce, .. }, by: Resolver::Daemon })
+            if request == answered && !server.daemon.request_open(&session, request)
+    ));
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_review_internal_turn_cannot_answer_a_peer_after_lag() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let daemon = &server.daemon;
+    let (mut helper, session) = share(&server, "interrupted-helper", home.path()).await;
+    share(&server, "noise", home.path()).await;
+    {
+        let ask = daemon.handle_as_test_owner(Request::Ask {
+            launch_id: None,
+            to: session.to_string(),
+            text: "My question".into(),
+            wait_secs: Some(5),
+            cmux_workspace: None,
+            size: None,
+            model: None,
+            effort: None,
+        });
+        tokio::pin!(ask);
+        assert!(futures_util::poll!(&mut ask).is_pending());
+        let mut wait = hook(helper.stop(""));
+        wait.event = "StopWait".into();
+        let exit = daemon.handle_hook(wait).await.exit.unwrap();
+        daemon
+            .handle_hook(hook(
+                helper.prompt(&ClaudeScript::rewake_prompt(&exit.stderr)),
+            ))
+            .await;
+        assert!(futures_util::poll!(&mut ask).is_pending());
+
+        // The helper was interrupted without a Stop. Claude's internal prompt
+        // starts another turn without a user message or a prompt ID.
+        let mut next = hook(helper.prompt(
+            "<task-notification>\n<summary>Subagent finished</summary>\n</task-notification>",
+        ));
+        next.payload.as_object_mut().unwrap().remove("prompt_id");
+        daemon.handle_hook(next).await;
+        append(daemon, "noise", 1100);
+        let mut ended = hook(helper.stop("The subagent's unrelated answer"));
+        ended.payload.as_object_mut().unwrap().remove("prompt_id");
+        daemon.handle_hook(ended).await;
+        assert!(
+            matches!(ask.await, Response::Error { message } if message.contains("Another turn started"))
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn events_review_transcript_retries_only_the_unsaved_suffix_after_stop() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (mut script, session) = share(&server, "transcript-retry", home.path()).await;
+    let daemon = &server.daemon;
+    let path = home.path().join("fake-transcript.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let mut prompt = hook(script.prompt("do some work"));
+    prompt.payload["transcript_path"] = json!(path);
+    daemon.handle_hook(prompt).await;
+    let follower = styrd::follow::Follower::default();
+    let target = || {
+        daemon
+            .follow_targets()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == session)
+            .unwrap()
+    };
+    follower.step(daemon, &target());
+
+    let rows = [("one", "Already committed"), ("two", "Retry this final")].map(|(id, text)|
+        json!({"type": "assistant", "uuid": id, "message": {"content": [{"type": "text", "text": text}]}})
+    );
+    std::fs::write(&path, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_second_final BEFORE INSERT ON events
+         WHEN NEW.kind = 'assistant_message' AND json_extract(NEW.body, '$.text') = 'Retry this final'
+         BEGIN SELECT RAISE(ABORT, 'final write failed'); END;",
+    ).unwrap();
+    follower.step(daemon, &target());
+    let finals = || {
+        daemon
+            .events(&session, 0, 100)
+            .unwrap()
+            .into_iter()
+            .filter_map(|ev| {
+                if let EventKind::AssistantMessage { text, .. } = ev.kind {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(finals(), ["Already committed"]);
+    daemon.handle_hook(hook(script.stop(""))).await;
+    // Reset final-text deduplication before retrying. Replaying the saved
+    // prefix would now create a duplicate in history.
+    daemon
+        .handle_hook(hook(script.prompt("another turn")))
+        .await;
+    daemon.handle_hook(hook(script.stop(""))).await;
+    assert!(!target().active);
+    conn.execute_batch("DROP TRIGGER reject_second_final")
+        .unwrap();
+    follower.step(daemon, &target());
+    follower.step(daemon, &target());
+    assert_eq!(finals(), ["Already committed", "Retry this final"]);
+    server.stop().await;
+}

@@ -346,6 +346,14 @@ pub(super) fn attributed_events(
     else {
         return vec![(kind, source)];
     };
+    let text = if let Some(id) = &prompt_id
+        && is_handoff_prompt(&text)
+        && let Some(ask) = text.strip_suffix(&handoff_reference(id))
+    {
+        ask.to_owned()
+    } else {
+        text
+    };
     let (blocks, task) = split_background(&text);
     if blocks.is_empty() {
         return vec![(
@@ -397,6 +405,10 @@ pub(crate) const HANDOFF_PROMPT_PREFIX: &str = "Write a short handoff note for t
 
 pub(crate) fn is_handoff_prompt(text: &str) -> bool {
     text.starts_with(HANDOFF_PROMPT_PREFIX)
+}
+
+fn handoff_reference(id: &str) -> String {
+    format!("\n\n[Styrman handoff request {id}]")
 }
 
 use super::context_packs::{cap, scope};
@@ -553,7 +565,9 @@ impl Daemon {
             self.send_prompt_once(
                 session,
                 crate::prompts::QueuedPrompt::new(
-                    ask,
+                    // Legacy terminals echo only text. Distinguish a retry from
+                    // an earlier offer that can still echo after cancellation.
+                    &format!("{ask}{}", handoff_reference(&request.prompt_id)),
                     "cli".into(),
                     Some(request.prompt_id.clone()),
                 ),
@@ -643,15 +657,20 @@ mod tests {
         let _wrapper = d.terminals.attach(&launch);
         let reply = async {
             tokio::task::yield_now().await;
-            assert_eq!(d.terminals.take_queued(&session).unwrap().text, HANDOFF_ASK);
+            let prompt = d.terminals.take_queued(&session).unwrap();
+            let id = prompt.id.as_deref().expect("handoff prompt ID");
+            assert_eq!(
+                prompt.text,
+                format!("{HANDOFF_ASK}{}", handoff_reference(id))
+            );
             d.ingest(
                 &SessionUpdate::for_native(native),
                 EventSource::Daemon,
                 vec![
                     EventKind::UserMessage {
-                        text: HANDOFF_ASK.into(),
-                        origin: Origin::Terminal,
-                        prompt_id: None,
+                        text: prompt.text,
+                        origin: Origin::Remote(prompt.device),
+                        prompt_id: prompt.id,
                     },
                     EventKind::TurnEnded {
                         turn: None,
@@ -747,6 +766,65 @@ mod tests {
         let d = open();
         assert!(d.summary(&session).unwrap().unwrap().shared);
         assert!(d.wait_for_prompt(&session, Duration::ZERO).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn events_review_handoff_retry_claims_its_own_offer() {
+        use crate::terminals::TerminalAction;
+        use styr_core::event::{EventKind, EventSource, Origin, TurnEndReason};
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::ipc::SessionUpdate;
+
+        let home = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let native = NativeSessionRef::new(AgentKind::Codex, "handoff-retry");
+        let session = d.set_sharing(&native, true).unwrap();
+        let update = SessionUpdate {
+            cwd: Some(home.path().to_owned()),
+            ..SessionUpdate::for_native(native)
+        };
+        d.ingest(&update, EventSource::Hook, vec![]).unwrap();
+        d.terminals.link(&session, "retry-wrapper");
+        let mut attached = Box::pin(d.attach_terminal("retry-wrapper", false));
+        assert!(futures_util::poll!(&mut attached).is_pending());
+        let mut first = Box::pin(d.request_fresh_handoff(&session, HANDOFF_ASK));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let Some(TerminalAction::Type(old_text)) = attached.await else {
+            panic!("expected first offer")
+        };
+        drop(first);
+
+        let mut next = Box::pin(d.request_fresh_handoff(&session, HANDOFF_ASK));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let Some(TerminalAction::Type(text)) = d.attach_terminal("retry-wrapper", false).await
+        else {
+            panic!("expected retry offer")
+        };
+        assert_ne!(text, old_text);
+        let prompt = d.claim_terminal_prompt(&session, &text).unwrap().unwrap();
+        let old = d
+            .claim_terminal_prompt(&session, &old_text)
+            .unwrap()
+            .unwrap();
+        assert_ne!(prompt.id, old.id);
+        d.ingest(
+            &update,
+            EventSource::Hook,
+            vec![
+                EventKind::UserMessage {
+                    text: prompt.text,
+                    origin: Origin::Remote(prompt.device),
+                    prompt_id: prompt.id,
+                },
+                EventKind::TurnEnded {
+                    turn: None,
+                    reason: TurnEndReason::EndTurn,
+                    last_message: Some("Handoff from the retry".into()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(next.await.unwrap(), "Handoff from the retry");
     }
 
     #[tokio::test]

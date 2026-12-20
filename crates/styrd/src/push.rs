@@ -882,6 +882,8 @@ struct NotifierEvents {
     bus: broadcast::Receiver<BusMsg>,
     scheduled: HashSet<(SessionId, RequestId)>,
     recovered: VecDeque<Event>,
+    reconcile_at: Option<tokio::time::Instant>,
+    retry_delay: Duration,
 }
 
 impl NotifierEvents {
@@ -890,12 +892,40 @@ impl NotifierEvents {
             bus,
             scheduled: HashSet::new(),
             recovered: VecDeque::new(),
+            reconcile_at: None,
+            retry_delay: Duration::from_secs(1),
         }
     }
 
     fn schedule(&mut self, daemon: &Daemon, session: &SessionId, request: &RequestId) -> bool {
         daemon.notification_request_open(session, request)
             && self.scheduled.insert((session.clone(), request.clone()))
+    }
+
+    fn retry_reconciliation(&mut self) {
+        if self.reconcile_at.is_none() {
+            self.reconcile_at = Some(tokio::time::Instant::now() + self.retry_delay);
+            self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    fn reconcile(&mut self, daemon: &Daemon) {
+        self.reconcile_at = None;
+        match daemon.open_permission_events() {
+            Ok(events) => {
+                self.scheduled.retain(|(session, request)| {
+                    daemon.notification_request_open(session, request)
+                });
+                self.recovered.extend(events.into_iter().filter(|ev| {
+                    matches!(&ev.kind, EventKind::PermissionRequested { request, .. }
+                        if !self.scheduled.contains(&(ev.session.clone(), request.clone())))
+                }));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not recover approval alerts after event lag");
+                self.retry_reconciliation();
+            }
+        }
     }
 
     async fn next(&mut self, daemon: &Daemon, stop: &mut watch::Receiver<bool>) -> Option<Event> {
@@ -906,9 +936,23 @@ impl NotifierEvents {
             if let Some(ev) = self.recovered.pop_front() {
                 return Some(ev);
             }
+            if self.reconcile_at.is_none() {
+                self.retry_delay = Duration::from_secs(1);
+            }
+            let reconcile_at = self.reconcile_at;
             let msg = tokio::select! {
                 biased;
                 _ = stop.wait_for(|v| *v) => return None,
+                _ = async {
+                    if let Some(at) = reconcile_at {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.reconcile(daemon);
+                    continue;
+                }
                 m = self.bus.recv() => m,
             };
             match msg {
@@ -925,22 +969,10 @@ impl NotifierEvents {
                     });
                 }
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    match daemon.open_permission_events() {
-                        Ok(events) => {
-                            self.scheduled.retain(|(session, request)| {
-                                daemon.notification_request_open(session, request)
-                            });
-                            self.recovered.extend(events.into_iter().filter(|ev| {
-                                matches!(&ev.kind, EventKind::PermissionRequested { request, .. }
-                                    if !self.scheduled.contains(&(ev.session.clone(), request.clone())))
-                            }));
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "could not recover approval alerts after event lag")
-                        }
-                    }
+                Err(broadcast::error::RecvError::Lagged(_)) if self.reconcile_at.is_none() => {
+                    self.reconcile(daemon);
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -1006,8 +1038,16 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
         {
             continue;
         }
-        let Ok(Some(summary)) = daemon.summary(&ev.session) else {
-            continue;
+        let summary = match daemon.summary(&ev.session) {
+            Ok(Some(summary)) => summary,
+            Ok(None) => continue,
+            Err(error) => {
+                if matches!(ev.kind, EventKind::PermissionRequested { .. }) {
+                    tracing::warn!(%error, session = %ev.session, "could not prepare approval alert");
+                    events.retry_reconciliation();
+                }
+                continue;
+            }
         };
         if !summary.shared {
             continue;
@@ -1252,6 +1292,61 @@ mod tests {
         ] {
             assert!(reply.unwrap().stdout.is_none());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_review_notifier_retries_a_failed_reconciliation_without_more_lag() {
+        use styr_core::event::{EventSource, Level};
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("notify.sqlite");
+        let daemon = Daemon::open(crate::store::Store::open(&db).unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "approval");
+        let session = daemon.set_sharing(&native, true).unwrap();
+        let mut events = NotifierEvents::new(daemon.subscribe());
+        let (_stop, mut stopped) = watch::channel(false);
+        let ingest = |kinds| {
+            daemon
+                .ingest(
+                    &SessionUpdate::for_native(native.clone()),
+                    EventSource::Hook,
+                    kinds,
+                )
+                .unwrap()
+        };
+        let first = RequestId::from("first");
+        let mut first_event = perm();
+        if let EventKind::PermissionRequested { request, .. } = &mut first_event {
+            *request = first.clone();
+        }
+        ingest(vec![first_event]);
+        events.next(&daemon, &mut stopped).await.unwrap();
+        assert!(events.schedule(&daemon, &session, &first));
+
+        ingest(vec![perm()]);
+        ingest(vec![
+            EventKind::Notice {
+                level: Level::Info,
+                text: "progress".into()
+            };
+            1100
+        ]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("ALTER TABLE events RENAME TO events_unavailable")
+            .unwrap();
+        assert!(matches!(
+            events.next(&daemon, &mut stopped).await.unwrap().kind,
+            EventKind::Notice { .. }
+        ));
+        assert!(events.scheduled.contains(&(session.clone(), first)));
+        conn.execute_batch("ALTER TABLE events_unavailable RENAME TO events")
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let recovered = events.next(&daemon, &mut stopped).await.unwrap();
+        assert!(
+            matches!(recovered.kind, EventKind::PermissionRequested { request, .. } if request.as_str() == "r")
+        );
     }
 
     fn ended(reason: TurnEndReason) -> EventKind {

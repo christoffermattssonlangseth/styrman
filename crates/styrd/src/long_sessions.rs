@@ -809,6 +809,9 @@ impl Daemon {
         ensure!(e.held.is_empty(), "cache decision is already pending");
         {
             let mut g = self.lock();
+            if source.is_none() {
+                Self::validate_prompt_lifecycle(&g, id, &prompts[0])?;
+            }
             g.store
                 .set_meta(
                     &format!("cache_offer.{id}"),
@@ -1688,7 +1691,11 @@ mod tests {
             d,
             id,
             vec![
-                user(&ask, "cli"),
+                EventKind::UserMessage {
+                    text: p.text,
+                    origin: Origin::Remote(p.device),
+                    prompt_id: p.id,
+                },
                 ended("Finished step one. Plan: plan.md. Log: log.md."),
             ],
         );

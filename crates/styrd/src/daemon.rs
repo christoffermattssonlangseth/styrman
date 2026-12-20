@@ -260,6 +260,21 @@ struct ResolutionWrite<'a> {
     committed: bool,
 }
 
+struct AutomaticPermission {
+    request: RequestId,
+    outcome: PermissionOutcome,
+    committed: bool,
+}
+
+#[derive(Default)]
+struct IngestOptions<'a, 'b> {
+    reaping: Option<&'a SessionRecord>,
+    auto_helper: Option<(&'a SessionId, Option<&'a str>)>,
+    resolution: Option<&'a mut ResolutionWrite<'b>>,
+    automatic: Option<&'a mut AutomaticPermission>,
+    transcript_progress: Option<&'a mut usize>,
+}
+
 /// Publish in commit order for each session, even if an ingest doing lifecycle
 /// bookkeeping finishes after a later ingest.
 struct IngestPublication {
@@ -869,7 +884,7 @@ impl Daemon {
                     | EventKind::SessionEnded { .. }
             )
         });
-        let (shared_now, gone, auto_decision, permission, (id, _, baseline)) = {
+        let (shared_now, gone, permission, (id, _, baseline)) = {
             let mut pending_shares = hook.launch_id.as_ref().map(|launch| {
                 (launch, self.pending_shares.lock().unwrap_or_else(|p| p.into_inner()))
             });
@@ -906,11 +921,6 @@ impl Daemon {
                     tool,
                     options,
                 )? {
-                    events.push(EventKind::PermissionResolved {
-                        request: request.clone(),
-                        outcome: outcome.clone(),
-                        by: Resolver::Daemon,
-                    });
                     events.push(EventKind::Notice {
                         level: if warning {
                             styr_core::event::Level::Warning
@@ -919,7 +929,11 @@ impl Daemon {
                         },
                         text: notice,
                     });
-                    auto_decision = Some(outcome);
+                    auto_decision = Some(AutomaticPermission {
+                        request: request.clone(),
+                        outcome,
+                        committed: false,
+                    });
                 } else if shared_now {
                     // A phone can answer as soon as the event reaches its socket.
                     permission = Some(self.wait_for_permission(
@@ -950,14 +964,29 @@ impl Daemon {
                     },
                 );
             }
-            let ingested =
-                self.ingest_current(g, &update, EventSource::Hook, events, None, None, None)?;
+            let ingested = self.ingest_current(
+                g,
+                &update,
+                EventSource::Hook,
+                events,
+                IngestOptions {
+                    automatic: auto_decision.as_mut(),
+                    ..Default::default()
+                },
+            );
+            if let Some(automatic) = auto_decision
+                && automatic.committed
+            {
+                if let Err(error) = ingested {
+                    tracing::warn!(%error, session = %view.id, "automatic permission committed before a later hook write failed");
+                }
+                return Ok(HookDecision::Permission(automatic.outcome));
+            }
             (
                 shared_now,
                 ended || plan.set_sharing == Some(false),
-                auto_decision,
                 permission,
-                ingested,
+                ingested?,
             )
         };
         if let Some(baseline) = baseline {
@@ -967,9 +996,6 @@ impl Daemon {
         if refresh {
             let d = self.clone();
             tokio::task::spawn_blocking(move || d.refresh_tokens(&id));
-        }
-        if let Some(outcome) = auto_decision {
-            return Ok(HookDecision::Permission(outcome));
         }
         if hook.event == "SessionStart" && hook.payload["source"].as_str() != Some("compact") {
             // Next steps as buttons on the phone: only for sessions it shows.
@@ -1179,9 +1205,62 @@ impl Daemon {
         source: EventSource,
         events: Vec<EventKind>,
     ) -> Result<(SessionId, Vec<u64>)> {
-        let (id, seqs, _) =
-            self.ingest_current(self.lock(), update, source, events, None, None, None)?;
+        let (id, seqs, _) = self.ingest_current(
+            self.lock(),
+            update,
+            source,
+            events,
+            IngestOptions::default(),
+        )?;
         Ok((id, seqs))
+    }
+
+    /// Transcript events are one-to-one with the inputs. On a partial write,
+    /// return the length of the prefix the follower no longer needs to retry.
+    pub(crate) fn ingest_transcript(
+        &self,
+        session: &SessionId,
+        native: &NativeSessionRef,
+        events: &[EventKind],
+    ) -> std::result::Result<(), (usize, anyhow::Error)> {
+        let g = self.lock();
+        let record = g.store.session(session).map_err(|error| (0, error))?;
+        if !record.is_some_and(|r| r.shared && &r.native == native) {
+            return Ok(());
+        }
+        let mut progress = 0;
+        self.ingest_current(
+            g,
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Transcript,
+            events.to_vec(),
+            IngestOptions {
+                transcript_progress: Some(&mut progress),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| (progress, error))
+    }
+
+    pub(crate) fn ingest_screen_request(
+        &self,
+        session: &SessionId,
+        update: &SessionUpdate,
+        request: EventKind,
+    ) -> Result<bool> {
+        let g = self.lock();
+        if !g.shared_sessions.contains_key(session) {
+            return Ok(false);
+        }
+        let (_, seqs, _) = self.ingest_current(
+            g,
+            update,
+            EventSource::Pty,
+            vec![request],
+            IngestOptions::default(),
+        )?;
+        Ok(!seqs.is_empty())
     }
 
     async fn capture_turn_baseline(
@@ -1414,9 +1493,10 @@ impl Daemon {
                 outcome,
                 by,
             }],
-            None,
-            None,
-            Some(&mut write),
+            IngestOptions {
+                resolution: Some(&mut write),
+                ..Default::default()
+            },
         );
         if let Err(error) = result {
             if !write.committed {
@@ -1433,10 +1513,15 @@ impl Daemon {
         update: &SessionUpdate,
         source: EventSource,
         events: Vec<EventKind>,
-        reaping: Option<&SessionRecord>,
-        auto_helper: Option<(&SessionId, Option<&str>)>,
-        mut resolution_write: Option<&mut ResolutionWrite<'_>>,
+        options: IngestOptions<'_, '_>,
     ) -> Result<(SessionId, Vec<u64>, Option<TurnBaseline>)> {
+        let IngestOptions {
+            reaping,
+            auto_helper,
+            resolution: mut resolution_write,
+            mut automatic,
+            transcript_progress,
+        } = options;
         let now = now_ms();
         let inner = &mut *g;
         if let Some(previous) = reaping
@@ -1491,8 +1576,15 @@ impl Daemon {
         let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
+        let input_index = std::cell::Cell::new(0);
+        let mut committed_input_end = 0;
         let mut events = events
             .into_iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                input_index.set(index);
+                kind
+            })
             .flat_map(|kind| notes::attributed_events(kind, source))
             .flat_map(|(kind, source)| {
                 crate::launcher::split_checks_note(kind)
@@ -1532,6 +1624,31 @@ impl Daemon {
                 if let EventKind::PermissionRequested { request, .. } = &kind
                     && inner.store.permission_resolved(&rec.id, request)?
                 {
+                    continue;
+                }
+                if let EventKind::PermissionRequested { request, .. } = &kind
+                    && let Some(auto) = automatic.as_mut().filter(|auto| &auto.request == request)
+                {
+                    let resolution = EventKind::PermissionResolved {
+                        request: request.clone(),
+                        outcome: auto.outcome.clone(),
+                        by: Resolver::Daemon,
+                    };
+                    if shared {
+                        let pair = inner
+                            .store
+                            .append_automatic_permission(&rec.id, source, kind, resolution, now)?;
+                        for event in pair {
+                            tracker.apply(&event.kind);
+                            seqs.push(event.seq);
+                            published.push(event);
+                        }
+                    } else {
+                        tracker.apply(&kind);
+                        tracker.apply(&resolution);
+                    }
+                    auto.committed = true;
+                    urgent = true;
                     continue;
                 }
                 let closing = if let EventKind::PermissionResolved {
@@ -1617,6 +1734,7 @@ impl Daemon {
                         &cancelled,
                     )?;
                     for request in open {
+                        self.terminals.renew_screen_request(&rec.id, &request);
                         tracker.apply(&EventKind::PermissionResolved {
                             request: request.clone(),
                             outcome: PermissionOutcome::Cancelled,
@@ -1695,6 +1813,9 @@ impl Daemon {
                     _ => {}
                 }
                 if let Some(ev) = event {
+                    if transcript_progress.is_some() {
+                        committed_input_end = input_index.get() + 1;
+                    }
                     seqs.push(ev.seq);
                     if matches!(ev.kind, EventKind::SessionEnded { .. }) {
                         self.prompts.clear(&rec.id);
@@ -1758,6 +1879,9 @@ impl Daemon {
             }
             Ok(())
         })();
+        if let Some(progress) = transcript_progress {
+            *progress = input_index.get().max(committed_input_end);
+        }
         if let Some(t) = title
             && let Err(error) = inner.store.set_title_if_empty(&rec.id, &t)
         {
@@ -1915,9 +2039,7 @@ impl Daemon {
             &SessionUpdate::for_native(native.clone()),
             EventSource::Daemon,
             vec![EventKind::SharingChanged { shared }],
-            None,
-            None,
-            None,
+            IngestOptions::default(),
         )?;
         if !shared {
             self.clear_long_session(&id);
@@ -2657,9 +2779,10 @@ impl Daemon {
                 vec![EventKind::SessionEnded {
                     reason: Some("the agent process exited".into()),
                 }],
-                Some(&rec),
-                None,
-                None,
+                IngestOptions {
+                    reaping: Some(&rec),
+                    ..Default::default()
+                },
             )?;
             if ended.is_empty() {
                 continue;
@@ -3270,6 +3393,7 @@ impl Daemon {
         queue: &str,
         prompt: &mut crate::prompts::QueuedPrompt,
     ) -> Result<()> {
+        Self::validate_prompt_lifecycle(inner, session, prompt)?;
         anyhow::ensure!(
             inner
                 .trackers
@@ -3277,7 +3401,45 @@ impl Daemon {
                 .is_none_or(|t| t.status() != styr_core::SessionStatus::Done),
             "the session has ended"
         );
-        inner.store.enqueue_prompt(session, queue, prompt)
+        inner.store.enqueue_prompt(session, queue, prompt)?;
+        prompt.session_since = None;
+        Ok(())
+    }
+
+    fn validate_prompt_lifecycle(
+        inner: &Inner,
+        session: &SessionId,
+        prompt: &crate::prompts::QueuedPrompt,
+    ) -> Result<()> {
+        if let Some(since) = prompt.session_since {
+            anyhow::ensure!(
+                Self::peer_asker_active(inner, session, since)?,
+                "the session that asked for the reply closed or stopped sharing"
+            );
+        }
+        Ok(())
+    }
+
+    fn peer_asker_active(inner: &Inner, session: &SessionId, since: u64) -> Result<bool> {
+        Ok(inner.shared_sessions.contains_key(session)
+            && inner
+                .trackers
+                .get(session)
+                .is_some_and(|t| t.status() != styr_core::SessionStatus::Done)
+            && !inner.store.session_closed_since(session, since)?)
+    }
+
+    pub(crate) fn peer_asker_continues(&self, session: &SessionId, since: u64) -> Result<bool> {
+        Self::peer_asker_active(&self.lock(), session, since)
+    }
+
+    pub(crate) fn send_late_prompt(
+        &self,
+        session: &SessionId,
+        prompt: crate::prompts::QueuedPrompt,
+    ) -> Result<crate::prompts::Delivery> {
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        self.send_user_prompt(session, prompt)
     }
 
     fn send_prompt_once(

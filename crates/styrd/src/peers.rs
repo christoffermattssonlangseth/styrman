@@ -11,6 +11,7 @@
 //! turns, a pair needs human input to continue past the exchange limit.
 
 use crate::daemon::{BusMsg, Daemon};
+use crate::prompts::QueuedPrompt;
 use crate::push::Notification;
 use crate::runaway::{Admission, GLOBAL_LIMIT, Limit, PAIR_LIMIT, Runaway, SENDER_LIMIT};
 use anyhow::{Context, Result, bail};
@@ -93,6 +94,7 @@ impl Drop for PendingAsk<'_> {
 struct FollowUp {
     daemon: Weak<Daemon>,
     pair: PeerPair,
+    asker_since: u64,
     cancelled: oneshot::Receiver<()>,
 }
 
@@ -421,7 +423,12 @@ impl Daemon {
                 .late_replies
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            self.deliver_peer_prompt(from.as_ref(), &target, &key, &message, device, id)?;
+            self.deliver_peer_prompt(
+                from.as_ref(),
+                &target,
+                &key,
+                QueuedPrompt::new(&message, device, id),
+            )?;
             from.as_ref()
                 .and_then(|f| self.replace_follow_up_locked(&mut late, f, &target, wait.is_some()))
         };
@@ -468,7 +475,12 @@ impl Daemon {
             .context("unknown session")?;
         let device = DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", from.id));
         anyhow::ensure!(!text.trim().is_empty(), "empty prompt");
-        self.deliver_peer_prompt(Some(&from), &target, from.id.as_str(), text, device, None)
+        self.deliver_peer_prompt(
+            Some(&from),
+            &target,
+            from.id.as_str(),
+            QueuedPrompt::new(text, device, None),
+        )
     }
 
     fn deliver_peer_prompt(
@@ -476,15 +488,16 @@ impl Daemon {
         from: Option<&SessionSummary>,
         target: &SessionSummary,
         key: &str,
-        text: &str,
-        device: DeviceId,
-        id: Option<String>,
+        prompt: QueuedPrompt,
     ) -> Result<crate::prompts::Delivery> {
         let admission = self.admit_peer_message(from, Some(target), "")?;
         self.count_send(key, false)?;
-        let result = self
-            .send_prompt(&target.id, text, device, id)
-            .with_context(|| format!("couldn't reach {}", who(target)))?;
+        let result = if prompt.session_since.is_some() {
+            self.send_late_prompt(&target.id, prompt)
+        } else {
+            self.send_prompt(&target.id, &prompt.text, prompt.device, prompt.id)
+        }
+        .with_context(|| format!("couldn't reach {}", who(target)))?;
         if let Some(admission) = admission {
             admission.commit();
         }
@@ -616,6 +629,7 @@ impl Daemon {
         Some(FollowUp {
             daemon: Arc::downgrade(self),
             pair,
+            asker_since: from.last_seq,
             cancelled,
         })
     }
@@ -694,14 +708,17 @@ impl Daemon {
                 _ = &mut follow_up.cancelled => return,
                 end = reply.wait(&mut bus, &target.id, LATE_REPLY_LIMIT, None, Some(&follow_up.pair.0)) => end,
             };
-            follow_up
-                .finish(|daemon, asker| daemon.deliver_late_reply(asker, &target, end.outcome()));
+            let since = follow_up.asker_since;
+            follow_up.finish(|daemon, asker| {
+                daemon.deliver_late_reply(asker, since, &target, end.outcome());
+            });
         });
     }
 
     fn deliver_late_reply(
         self: &Arc<Self>,
         asker: &SessionId,
+        since: u64,
         target: &SessionSummary,
         outcome: AskOutcome,
     ) {
@@ -731,6 +748,9 @@ impl Daemon {
             }
             _ => return,
         };
+        if !self.peer_asker_continues(asker, since).unwrap_or(false) {
+            return;
+        }
         let Some(asker) = self
             .summary(asker)
             .ok()
@@ -748,19 +768,16 @@ impl Daemon {
             None => heading,
         };
         let device = DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", target.id));
-        match self.deliver_peer_prompt(
-            Some(target),
-            &asker,
-            target.id.as_str(),
-            &text,
-            device,
-            None,
-        ) {
+        let mut prompt = QueuedPrompt::new(&text, device, None);
+        prompt.session_since = Some(since);
+        match self.deliver_peer_prompt(Some(target), &asker, target.id.as_str(), prompt) {
             Ok(_) => self.note(&asker, note),
-            Err(error) => self.note(
-                &asker,
-                format!("{note}\n\nCould not deliver the message: {error:#}"),
-            ),
+            Err(error) if self.peer_asker_continues(&asker.id, since).unwrap_or(false) => self
+                .note(
+                    &asker,
+                    format!("{note}\n\nCould not deliver the message: {error:#}"),
+                ),
+            Err(_) => {}
         }
     }
 
@@ -1128,6 +1145,11 @@ impl ReplyWait {
         self.cursor = ev.seq;
         match ev.kind {
             EventKind::TurnStarted { turn } if !self.picked_up => self.turn = turn,
+            EventKind::TurnStarted { turn } if turn.is_none() || turn != self.turn => {
+                return Some(AskOutcome::Failed(Some(
+                    "Another turn started before the requested turn ended.".into(),
+                )));
+            }
             EventKind::UserMessage {
                 text,
                 origin,
@@ -1306,6 +1328,105 @@ impl ReplyWait {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn events_review_lagged_follow_up_cannot_reach_a_reopened_asker() {
+        use styr_core::event::{StartKind, TurnEndReason};
+        use styr_core::ids::NativeSessionRef;
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = |name| NativeSessionRef::new(AgentKind::Claude, name);
+        let asker = d.set_sharing(&native("asker"), true).unwrap();
+        let helper = d.set_sharing(&native("helper"), true).unwrap();
+        d.set_sharing(&native("noise"), true).unwrap();
+        let from = d.summary(&asker).unwrap().unwrap();
+        let target = d.summary(&helper).unwrap().unwrap();
+        let mut follow = d.replace_follow_up(&from, &target, true).unwrap();
+        let mut bus = d.subscribe();
+        let ingest = |name, events| {
+            d.ingest(
+                &SessionUpdate::for_native(native(name)),
+                EventSource::Hook,
+                events,
+            )
+            .unwrap()
+        };
+        let device = DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{asker}"));
+        let mut reply = ReplyWait::new(
+            &d,
+            target.last_seq,
+            ReplyPrompt::Queued {
+                id: "original".into(),
+                device: device.clone(),
+            },
+        );
+        ingest(
+            "helper",
+            vec![EventKind::UserMessage {
+                text: "question".into(),
+                origin: Origin::Remote(device),
+                prompt_id: Some("original".into()),
+            }],
+        );
+        let mut picking_up = Box::pin(reply.wait(
+            &mut bus,
+            &helper,
+            Duration::from_secs(5),
+            None,
+            Some(&asker),
+        ));
+        assert!(futures_util::poll!(&mut picking_up).is_pending());
+        drop(picking_up);
+        assert!(reply.picked_up);
+
+        ingest(
+            "asker",
+            vec![
+                EventKind::SessionEnded { reason: None },
+                EventKind::SessionStarted {
+                    agent: AgentKind::Claude,
+                    native: native("asker"),
+                    cwd: None,
+                    workspace_roots: vec![],
+                    model: None,
+                    title: None,
+                    start: StartKind::Resume,
+                },
+            ],
+        );
+        ingest(
+            "noise",
+            vec![
+                EventKind::Notice {
+                    level: Level::Info,
+                    text: "progress".into()
+                };
+                1100
+            ],
+        );
+        ingest(
+            "helper",
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("The original answer".into()),
+            }],
+        );
+        let candidate = reply
+            .wait(
+                &mut bus,
+                &helper,
+                Duration::from_secs(5),
+                None,
+                Some(&asker),
+            )
+            .await
+            .outcome();
+        assert_eq!(candidate, AskOutcome::Reply("The original answer".into()));
+        assert!(d.summary(&asker).unwrap().unwrap().accepts_prompts);
+        let since = follow.asker_since;
+        follow.finish(|daemon, asker| daemon.deliver_late_reply(asker, since, &target, candidate));
+        assert!(d.wait_for_prompt(&asker, Duration::ZERO).await.is_none());
+    }
 
     fn summary(id: &str, agent: AgentKind, cwd: &str, updated: i64, open: bool) -> SessionSummary {
         serde_json::from_value(serde_json::json!({

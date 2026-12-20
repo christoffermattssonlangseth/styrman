@@ -63,6 +63,8 @@ pub struct QueuedPrompt {
     pub(crate) app: bool,
     /// SQLite key, kept separate from the optional wire id.
     pub(crate) key: Option<String>,
+    /// Late replies must be queued in the same lifecycle that asked for them.
+    pub(crate) session_since: Option<u64>,
     /// Only set while delivering a batch, never persisted as one queue entry.
     pub parts: Vec<QueuedPrompt>,
 }
@@ -75,6 +77,7 @@ impl QueuedPrompt {
             id,
             app: false,
             key: None,
+            session_since: None,
             parts: vec![],
         }
     }
@@ -102,6 +105,7 @@ impl QueuedPrompt {
             id: None,
             app: false,
             key: None,
+            session_since: None,
             parts,
         }
     }
@@ -447,14 +451,7 @@ mod tests {
     use super::*;
 
     fn p(t: &str) -> QueuedPrompt {
-        QueuedPrompt {
-            parts: vec![],
-            text: t.into(),
-            device: "d".into(),
-            id: None,
-            app: false,
-            key: None,
-        }
+        QueuedPrompt::new(t, "d".into(), None)
     }
 
     #[test]
