@@ -305,6 +305,7 @@ impl Daemon {
                     detached: false,
                     read_only: false,
                     role: None,
+                    lead_name: None,
                 };
                 let daemon = self.clone();
                 let sender = from.clone();
@@ -831,11 +832,11 @@ impl Daemon {
         area: Option<String>,
         background: Option<String>,
         pack_notice: Option<String>,
-        lead_force: Option<bool>,
+        lead: Option<(bool, DeviceId, Option<String>)>,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _lead_start = if let Some(force) = lead_force {
+            let _lead_start = if let Some((force, _, _)) = &lead {
                 let guard = d.lead_start.lock().unwrap_or_else(|p| p.into_inner());
                 if !force && let Some(session) = d.live_lead()? {
                     return Ok(styr_core::ipc::Response::LeadAlreadyLive { session });
@@ -848,10 +849,13 @@ impl Daemon {
                 .as_deref()
                 .and_then(|l| d.session_of_launch(l))
                 .map(|s| s.id);
-            let device = parent.as_ref().map_or_else(
-                || DeviceId::from("cli"),
-                |id| DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{id}").as_str()),
-            );
+            let device = match &lead {
+                Some((_, device, _)) => device.clone(),
+                None => parent.as_ref().map_or_else(
+                    || DeviceId::from("cli"),
+                    |id| DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{id}").as_str()),
+                ),
+            };
             let owner = if worktree { d.job_owner(None)? } else { None };
             let launch = crate::daemon::usage_queue::SessionLaunch {
                 agent,
@@ -871,12 +875,13 @@ impl Daemon {
                 goal: false,
                 compare: None,
                 area,
-                include_handoffs: lead_force.is_none(),
+                include_handoffs: lead.is_none(),
                 background,
                 pack_notice,
                 detached: false,
                 read_only: false,
-                role: lead_force.map(|_| styr_core::ipc::SessionRole::Lead),
+                role: lead.as_ref().map(|_| styr_core::ipc::SessionRole::Lead),
+                lead_name: lead.and_then(|(_, _, name)| name),
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
                 Ok(session) => d.session_start_response(session),

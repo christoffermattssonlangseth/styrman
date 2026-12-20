@@ -184,7 +184,17 @@ struct WorkbenchView: View {
             }
             .buttonStyle(.plain)
             Spacer()
-            icon("plus", label: "New session") { sheet = .newSession }
+            StartLeadMenu(connection: machines.shortcutConnection, showStartLead: machines.leadIndex.row == nil,
+                          newSession: { sheet = .newSession }) {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .help("New session")
+            .accessibilityLabel("New session")
             icon("rectangle.bottomthird.inset.filled", label: "Toggle panel") { panel.toggle() }
             icon("gearshape", label: "Settings") { sheet = .settings }
         }

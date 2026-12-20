@@ -264,7 +264,10 @@ struct MacMainView: View {
                 Section {
                     LeadRowView(row: leadRow, selectedRepo: leadRepo, open: {
                         appState.selection = .session(leadRow.session.id)
-                    }) { repo in leadRepo = repo }
+                    }, pick: { repo in leadRepo = repo }, rename: {
+                        renameText = leadRow.session.name ?? ""
+                        appState.renaming = leadRow.session
+                    })
                 }
             }
 
@@ -512,9 +515,8 @@ struct MacMainView: View {
             .help("Morning brief: what your agents did, what waits for you, what broke")
         }
         ToolbarItem(placement: .primaryAction) {
-            Button {
-                appState.showNewSession = true
-            } label: {
+            StartLeadMenu(connection: machines.shortcutConnection, showStartLead: machines.leadIndex.row == nil,
+                          newSession: { appState.showNewSession = true }) {
                 Label("New Session", systemImage: "plus")
             }
             .help("New Session (⌘N)")

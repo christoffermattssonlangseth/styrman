@@ -368,6 +368,15 @@ fn first_line_title(text: &str) -> String {
     }
 }
 
+fn normalize_session_name(name: &str) -> Result<String> {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    anyhow::ensure!(
+        name.chars().count() <= 80,
+        "a name can be 80 characters at most"
+    );
+    Ok(name)
+}
+
 /// The stand-in native id of a session shared before its agent created it.
 pub(crate) fn placeholder_native(agent: AgentKind, launch: &str) -> NativeSessionRef {
     NativeSessionRef::new(agent, format!("launch:{launch}"))
@@ -3801,15 +3810,43 @@ impl Daemon {
     /// Name a session (empty: its own title again). Phones show the name; its cmux
     /// tab takes it too when it runs in a `styr` new enough to title tabs.
     pub fn rename(&self, session: &SessionId, name: &str) -> Result<()> {
-        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        anyhow::ensure!(
-            name.chars().count() <= 80,
-            "a name can be 80 characters at most"
-        );
-        self.summary(session)?.context("unknown session")?;
-        self.lock()
-            .store
-            .set_meta(&format!("name.{session}"), &name)?;
+        self.rename_session(session, name, false).map(|_| ())
+    }
+
+    /// Returns the new name when a shared, active Lead's display name changed.
+    pub(crate) fn rename_session(
+        &self,
+        session: &SessionId,
+        name: &str,
+        shared_only: bool,
+    ) -> Result<Option<String>> {
+        let (name, changed_lead) = {
+            let mut g = self.lock();
+            let record = g
+                .store
+                .session(session)?
+                .filter(|s| !shared_only || s.shared)
+                .context("unknown session")?;
+            let is_lead = record.role == Some(styr_core::ipc::SessionRole::Lead);
+            let name = if is_lead {
+                repos::normalize_lead_name(name)
+            } else {
+                normalize_session_name(name)?
+            };
+            let key = format!("name.{session}");
+            let active = g
+                .trackers
+                .get(session)
+                .is_none_or(|t| t.status() != styr_core::SessionStatus::Done);
+            let changed = if is_lead && record.shared && active {
+                let old = repos::normalize_lead_name(&g.store.meta(&key)?.unwrap_or_default());
+                repos::lead_display_name(&old) != repos::lead_display_name(&name)
+            } else {
+                false
+            };
+            g.store.set_meta(&key, &name)?;
+            (name, changed)
+        };
         if let Some(launch) = self
             .terminals
             .launch_of(session)
@@ -3819,15 +3856,12 @@ impl Daemon {
         }
         self.notify_session_changed(session);
         tracing::info!(%session, "renamed");
-        Ok(())
+        Ok(changed_lead.then_some(name))
     }
 
     /// `rename`, from the phone: shared sessions only.
     pub fn rename_shared(&self, session: &SessionId, name: &str) -> Result<()> {
-        self.summary(session)?
-            .filter(|s| s.shared)
-            .context("unknown session")?;
-        self.rename(session, name)
+        self.rename_session(session, name, true).map(|_| ())
     }
 
     /// Read or change the setting under the same lock used to forget sessions.
@@ -6019,8 +6053,9 @@ impl Daemon {
                 prompt: _,
                 cmux_workspace,
                 force,
+                name,
             } => {
-                self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force)
+                self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force, name)
                     .await
             }
             Request::Ingest {
@@ -7004,7 +7039,12 @@ impl Daemon {
                 .try_for_each(|id| self.forget_session(id).map(|_| ()))
                 .map(|()| Response::Ok),
             Request::RenameSession { session, name } => {
-                self.rename(&session, &name).map(|()| Response::Ok)
+                if let Some(name) = self.rename_session(&session, &name, false)?
+                    && self.caller_is_owner(peer_pid)
+                {
+                    self.notify_lead_of_rename(&session, &name, "cli".into(), None);
+                }
+                Ok(Response::Ok)
             }
             Request::NotifyReplies {
                 session,

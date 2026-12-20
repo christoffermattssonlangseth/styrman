@@ -780,6 +780,13 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
     },
+    /// Start or return the Lead on this Mac. The default agent is Claude.
+    StartLead {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Advisory launch preview for a folder, correlated by the client's id.
     GetCheckoutPeers {
         id: String,

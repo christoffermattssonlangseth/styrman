@@ -354,6 +354,9 @@ enum Cmd {
         dir: Option<std::path::PathBuf>,
         #[arg(long, default_value = "claude", value_parser = ["claude", "codex", "agy"])]
         agent: String,
+        /// Display name for the new Lead.
+        #[arg(long)]
+        name: Option<String>,
         /// Start a new Lead even when one is already live.
         #[arg(long)]
         new: bool,
@@ -1922,7 +1925,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Repos { since, json } => repos::run(&since, json)?,
-        Cmd::Lead { dir, agent, new } => lead::run(dir, parse_agent(&agent)?, new)?,
+        Cmd::Lead { dir, agent, name, new } => lead::run(dir, parse_agent(&agent)?, name, new)?,
         Cmd::Pack { repo, area } => {
             context_text(Request::ContextPack {
                 cwd: std::fs::canonicalize(repo)?,
@@ -2455,7 +2458,13 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
             cwd.push_str(" [own branch]");
         }
         if s.role == Some(styr_core::ipc::SessionRole::Lead) {
-            cwd.push_str(" [Lead]");
+            match s.name.as_deref().filter(|name| *name != "Lead") {
+                Some(name) => {
+                    let name: String = name.chars().filter(|ch| !ch.is_control()).collect();
+                    cwd.push_str(&format!(" [Lead: {name}]"));
+                }
+                None => cwd.push_str(" [Lead]"),
+            }
         }
         stdout_line(format_args!(
             "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",

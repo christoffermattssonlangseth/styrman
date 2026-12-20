@@ -124,6 +124,7 @@ pub(super) fn pack_launch(
         detached: true,
         read_only: false,
         role: None,
+        lead_name: None,
     }
 }
 

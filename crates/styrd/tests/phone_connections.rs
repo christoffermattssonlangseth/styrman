@@ -165,6 +165,117 @@ impl Server {
 
 struct Phone(WebSocketStream<DuplexStream>);
 
+#[tokio::test]
+async fn phone_start_lead_names_and_shares_a_single_lead() {
+    use styr_core::audit::AuditKind;
+    use styr_core::ipc::SessionRole;
+
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let server = Server::open(&fixture.paths.db);
+    server
+        .daemon
+        .reload_push(Some(&fixture.paths.data_dir))
+        .unwrap();
+    server
+        .daemon
+        .use_lead_test_terminal(|title, cwd, _, _, workspace| {
+            let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+            assert_eq!(title, format!("Captain Nimbus {}", "x".repeat(25)));
+            assert_eq!(cwd, home);
+            assert!(workspace.is_none());
+            Ok("fake Lead terminal")
+        });
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone
+        .send(json!({"type": "start_lead", "agent": "pty"}))
+        .await;
+    loop {
+        if let ServerMsg::Error { id, message } = phone.recv().await {
+            assert_eq!(id.as_deref(), Some("start-lead"));
+            assert!(message.contains("supports claude, codex or agy"));
+            break;
+        }
+    }
+
+    async fn start(phone: &mut Phone, message: Value) -> SessionId {
+        phone.send(message).await;
+        loop {
+            match phone.recv().await {
+                ServerMsg::SessionStarting { session } => return session,
+                ServerMsg::Error { message, .. } => panic!("Lead launch failed: {message}"),
+                ServerMsg::StartQueued { .. } => panic!("Lead unexpectedly queued"),
+                _ => {}
+            }
+        }
+    }
+
+    let long_name = format!("Captain\nNim\u{200b}bus\u{202e}\u{001b} {}", "x".repeat(51));
+    let lead = start(&mut phone, json!({"type": "start_lead", "name": long_name})).await;
+    let sessions = server.daemon.summaries(false).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, lead);
+    assert_eq!(sessions[0].role, Some(SessionRole::Lead));
+    assert_eq!(sessions[0].agent, AgentKind::Claude);
+    let name = format!("Captain Nimbus {}", "x".repeat(25));
+    assert_eq!(sessions[0].name.as_deref(), Some(name.as_str()));
+    assert_eq!(
+        start(&mut phone, json!({"type": "start_lead", "agent": "codex"})).await,
+        lead
+    );
+    assert_eq!(server.daemon.summaries(true).unwrap().len(), 1);
+
+    let store = Store::open(&fixture.paths.db).unwrap();
+    let queued = store.queued_prompts().unwrap();
+    assert_eq!(queued.len(), 1);
+    let (session, queue, prompt) = &queued[0];
+    assert_eq!(session, &lead);
+    assert_eq!(queue, "terminal");
+    let identity =
+        format!("Your name is \"{name}\". Refer to yourself as \"{name}\" in replies and digests.");
+    assert!(prompt.text.lines().any(|line| line == identity));
+
+    let audit = store.audit_entries(0, 20, None).unwrap();
+    assert!(audit.iter().any(|entry| {
+        entry.kind == AuditKind::StartSession
+            && entry.device_id.as_deref() == Some(DEVICE)
+            && entry.detail == "Lead (claude)"
+    }));
+
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn phone_start_lead_refuses_a_member_without_launch_rights() {
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let server = Server::open(&fixture.paths.db);
+    server
+        .daemon
+        .use_lead_test_terminal(|_, _, _, _, _| panic!("unauthorized launch"));
+    review_team_member(&server, &fixture.paths.db, &fixture.paths.data_dir).await;
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.send(json!({"type": "start_lead"})).await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::Error { id, message } => {
+                assert_eq!(id.as_deref(), Some("start-lead"));
+                assert!(message.starts_with("Not allowed:"), "{message}");
+                break;
+            }
+            ServerMsg::SessionStarting { .. } => panic!("unauthorized launch"),
+            _ => {}
+        }
+    }
+    assert!(server.daemon.summaries(true).unwrap().is_empty());
+
+    drop(phone);
+    server.stop().await;
+}
+
 impl Phone {
     async fn recv(&mut self) -> ServerMsg {
         timeout(Duration::from_secs(10), async {

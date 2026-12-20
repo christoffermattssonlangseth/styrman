@@ -701,6 +701,30 @@ fn session_start_response_routing_metadata_is_additive() {
 }
 
 #[test]
+fn start_lead_shape() {
+    use styr_core::phone::ClientMsg;
+
+    for (wire, agent, name) in [
+        (json!({"type": "start_lead"}), None, None),
+        (
+            json!({"type": "start_lead", "agent": "agy", "name": "Captain"}),
+            Some("agy"),
+            Some("Captain"),
+        ),
+    ] {
+        let expected = ClientMsg::StartLead {
+            agent: agent.map(str::to_owned),
+            name: name.map(str::to_owned),
+        };
+        assert_eq!(
+            serde_json::from_value::<ClientMsg>(wire.clone()).unwrap(),
+            expected
+        );
+        assert_eq!(serde_json::to_value(expected).unwrap(), wire);
+    }
+}
+
+#[test]
 fn new_session_shapes() {
     use styr_core::phone::{ClientMsg, FolderEntry, FolderListing, ServerMsg};
     let m: ClientMsg = serde_json::from_value(json!({"type": "list_folders"})).unwrap();

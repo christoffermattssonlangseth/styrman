@@ -506,17 +506,18 @@ lookback for ended sessions. The digest shows at most 300 characters per reply
 or approval excerpt. If the digest reaches its size limit, Styrman keeps the
 highest-priority groups and prints a warning to stderr.
 
-`styr lead [-C <dir>] [--agent claude|codex|agy]` starts a shared session named
-**Lead**. Only the machine owner can start it, and `styr lead` is personal-mode
+`styr lead [-C <dir>] [--agent claude|codex|agy] [--name <name>]` starts a shared session named
+**Lead** by default. Only the machine owner can start it, and `styr lead` is personal-mode
 only for now. It uses Claude in your home directory by default. If a Lead is
 already live, the command prints its session ID. Use `styr lead --new` to
 start another. The Lead follows the [playbook](lead.md), gives you one short
 update per repo, and starts helpers only when you ask. Its notes live at
 `lead/notes.md` in the Styrman data directory so it can pick up after a restart.
 A fresh Lead receives its predecessor’s handoff privately.
+When no Lead is showing, hold **+** in the app and choose **Start Lead** to start one on the current Mac. You can give it a name when starting it or rename it from the Lead row’s context menu.
 
 In the app (iPhone, Mac Catalyst and the native Mac), a live Lead is pinned at the top
-of the session list as a **Lead** row with its status. Under it is one line per repo:
+of the session list with its name and status. Under it is one line per repo:
 the repo name, how many sessions are working and how many need you. Tap a repo line to
 show only that repo in the list (tap it again, or "show all", to clear); tap the Lead
 row to open its conversation. With no live Lead there is no row. The counts come from

@@ -224,6 +224,8 @@ pub enum Request {
     StartLead {
         agent: AgentKind,
         cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         /// Legacy field. The daemon constructs the Lead playbook.
         prompt: String,
         cmux_workspace: Option<String>,
