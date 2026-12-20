@@ -866,6 +866,7 @@ final class DaemonConnection {
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
         req.setValue("1", forHTTPHeaderField: "Styr-Session-Enrichment")
         req.setValue("1", forHTTPHeaderField: "Styr-Prompt-Receipts")
+        req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
         let socket: any DaemonSocket
         if let makeSocket {
             socket = makeSocket(req)
@@ -2848,7 +2849,7 @@ final class DaemonConnection {
     }
 
     func typePromptNow(session: String, id: UUID, confirmedMenu: Bool) {
-        guard state == .connected, typeNowSupported,
+        guard state == .connected, typeNowSupported, self.session(session)?.canTypeNow == true,
               let timeline = existingTimeline(for: session), timeline.isLive,
               timeline.pending.contains(where: { $0.id == id && $0.canRecall && !$0.recalling })
         else { return }

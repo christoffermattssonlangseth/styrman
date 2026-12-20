@@ -25,7 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use styr_core::audit::{AuditEntry, AuditKind};
-use styr_core::event::{Event, OptionKind, now_ms};
+use styr_core::event::{Event, EventKind, OptionKind, now_ms};
 use styr_core::ids::{RequestId, SessionId};
 use styr_core::ipc::{CheckoutActivity, SessionSummary};
 use styr_core::phone::{
@@ -1705,6 +1705,9 @@ async fn ws(
     let prompt_receipts = headers
         .get(PROMPT_RECEIPTS_HEADER)
         .is_some_and(|value| value == "1");
+    let terminal_fallback_keys = headers
+        .get(styr_core::phone::TERMINAL_FALLBACK_KEYS_HEADER)
+        .is_some_and(|value| value == "1");
     upgrade
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
@@ -1714,6 +1717,7 @@ async fn ws(
                 device.clone(),
                 session_enrichment,
                 prompt_receipts,
+                terminal_fallback_keys,
                 catch_up_gap,
             )
             .run(socket, disconnect)
@@ -1831,6 +1835,7 @@ struct Connection {
     catch_up_gap: Duration,
     session_enrichment: bool,
     prompt_receipts: bool,
+    terminal_fallback_keys: bool,
     last_rules: Option<Vec<styr_core::phone::Rule>>,
     last_brief_save: Option<oneshot::Receiver<()>>,
     workload_subscribed: bool,
@@ -1985,6 +1990,7 @@ impl Connection {
         device: String,
         session_enrichment: bool,
         prompt_receipts: bool,
+        terminal_fallback_keys: bool,
         catch_up_gap: Duration,
     ) -> Self {
         let (jobs, done) = mpsc::unbounded_channel();
@@ -1995,6 +2001,7 @@ impl Connection {
             catch_up_gap,
             session_enrichment,
             prompt_receipts,
+            terminal_fallback_keys,
             last_rules: None,
             last_brief_save: None,
             workload_subscribed: false,
@@ -2207,7 +2214,7 @@ impl Connection {
                     }
                 }
                 b = bus.recv() => match b {
-                    Ok(BusMsg::Event(ev)) => {
+                    Ok(BusMsg::Event(mut ev)) => {
                         if let Some(&last) = self.subs.get(&ev.session)
                             && ev.seq > last
                         {
@@ -2219,6 +2226,7 @@ impl Connection {
                             } else if ev.seq == last + 1 {
                                 let session = ev.session.clone();
                                 let seq = ev.seq;
+                                self.phone_menu_options(std::slice::from_mut(&mut ev));
                                 send(tx, &ServerMsg::Event { event: ev }).await?;
                                 self.subs.insert(session, seq);
                             } else {
@@ -2431,9 +2439,12 @@ impl Connection {
         &mut self,
         tx: &mut Tx,
         with_projects: bool,
-        sessions: Vec<SessionSummary>,
+        mut sessions: Vec<SessionSummary>,
         core_only: bool,
     ) -> anyhow::Result<()> {
+        for summary in &mut sessions {
+            self.set_type_now_access(summary);
+        }
         self.known = sessions
             .iter()
             .map(|s| {
@@ -2689,8 +2700,47 @@ impl Connection {
         if !base.is_visible() || change.is_some_and(|change| !change.is_valid()) {
             return Ok(false);
         }
+        self.set_type_now_access(&mut summary);
         send(tx, &ServerMsg::SessionUpdated { session: summary }).await?;
         Ok(true)
+    }
+
+    fn phone_menu_options(&self, events: &mut [Event]) {
+        for event in events {
+            let EventKind::PermissionRequested { tool, options, .. } = &mut event.kind else {
+                continue;
+            };
+            if tool.name != "terminal" {
+                continue;
+            }
+            // Older versions may have persisted the presentation-only options.
+            options.retain(|option| !crate::terminals::is_fallback_key(&option.id));
+            if self.terminal_fallback_keys && options.is_empty() {
+                options.extend(crate::terminals::FALLBACK_KEYS.iter().map(|(key, label)| {
+                    styr_core::event::PermissionOption {
+                        id: format!("key-{key}"),
+                        label: (*label).into(),
+                        kind: styr_core::event::OptionKind::Other,
+                    }
+                }));
+            }
+        }
+    }
+
+    fn set_type_now_access(&self, summary: &mut SessionSummary) {
+        if summary.can_type_now {
+            summary.can_type_now = self
+                .daemon
+                .check_phone_targets(
+                    &self.device,
+                    [
+                        (Need::Manage, None),
+                        (Need::ControlTerminal, Some(&summary.id)),
+                    ],
+                    "",
+                )
+                .is_ok();
+        }
     }
 
     /// Catch up through a fixed head. Later broadcasts resume after that cursor
@@ -2712,6 +2762,7 @@ impl Connection {
             if let Some(event) = events.last() {
                 last = event.seq;
             }
+            self.phone_menu_options(&mut events);
             for events in by_size(events, PAGE_BYTES) {
                 send(
                     tx,
@@ -2768,7 +2819,7 @@ impl Connection {
                 self.subs.remove(session);
                 return Ok(());
             };
-            let (events, next, window) = if let Some((from, requests)) = window {
+            let (mut events, next, window) = if let Some((from, requests)) = window {
                 let sparse = requests.len().min(HISTORY_PAGE as usize);
                 let len = history_frame_len(requests.iter().take(sparse).chain(events.iter()));
                 let kept_sparse = len.min(sparse);
@@ -2802,6 +2853,7 @@ impl Connection {
                 events.truncate(len);
                 (events, next, None)
             };
+            self.phone_menu_options(&mut events);
             self.subs.insert(session.clone(), next);
             if let Some((window_from_seq, complete)) = window {
                 send(
@@ -2856,6 +2908,7 @@ impl Connection {
                 events[events.len() - len].seq
             };
             events.drain(..events.len() - len);
+            self.phone_menu_options(&mut events);
             send(
                 tx,
                 &ServerMsg::HistoryPage {

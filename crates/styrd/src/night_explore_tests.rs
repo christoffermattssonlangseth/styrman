@@ -2215,3 +2215,26 @@ fn build_folders_older_than_three_days_are_swept() {
     assert!(!targets.join("old").exists());
     assert!(targets.join("new").exists());
 }
+
+#[test]
+fn fallback_keyboard_controls_are_not_automatic_approval_choices() {
+    // Even malformed stored permission kinds must not turn a keyboard control
+    // into a choice for a learning rule or an unattended night.
+    let options = [
+        PermissionOption {
+            id: "key-enter".into(),
+            kind: OptionKind::AllowOnce,
+            label: "Enter".into(),
+        },
+        PermissionOption {
+            id: "key-esc".into(),
+            kind: OptionKind::RejectOnce,
+            label: "Esc".into(),
+        },
+    ];
+    assert!(crate::daemon::learn::allow_once(&options).is_none());
+    for (allow, expected) in [(true, "allow_once"), (false, "deny")] {
+        assert!(matches!(outcome_for(&options, allow),
+            PermissionOutcome::Selected { option, .. } if option == expected));
+    }
+}

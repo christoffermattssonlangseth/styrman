@@ -1429,7 +1429,7 @@ pub fn detect_claude_prompt(screen: &str) -> Option<TerminalPrompt> {
     let rows = claude_confirm_rows(&lines)?;
     claude_session_paused(rows)
         .or_else(|| claude_trust_prompt(rows))
-        .or_else(|| claude_arrow_prompt(rows))
+        .or_else(|| claude_arrow_prompt(&lines))
 }
 
 fn claude_trust_prompt(lines: &[&str]) -> Option<TerminalPrompt> {
@@ -1553,7 +1553,7 @@ pub use styr_core::agy_menu::detect_agy_prompt;
 use styr_core::agy_menu::numbered;
 pub use styr_core::codex_menu::detect_codex_prompt;
 pub use styr_core::terminal_menu::waiting_dialog;
-use styr_core::terminal_menu::{claude_arrow_prompt, claude_confirm_rows};
+use styr_core::terminal_menu::{claude_arrow_candidate, claude_arrow_prompt, claude_confirm_rows};
 
 pub fn run(
     bin: &Path,
@@ -1756,6 +1756,7 @@ pub fn run(
             let mut unread = UnreadCapture::default();
             let mut announcer = Announcer::default();
             let mut announced_id = None;
+            let mut announced_without_card = false;
             let mut unreadable_id = None;
             let mut waiting = Waiting::default();
             let mut blocked_since: Option<std::time::Instant> = None;
@@ -1770,10 +1771,23 @@ pub fn run(
                     (contents, known, menu_id)
                 };
                 let at = std::time::Instant::now();
+                let blocked_without_card = known.is_none()
+                    && agent == styr_core::ids::AgentKind::Claude
+                    && claude_arrow_candidate(&contents.lines().collect::<Vec<_>>());
                 let now = match known.clone() {
                     Some(p) => {
                         waiting = Waiting::default();
                         Some(p)
+                    }
+                    None if blocked_without_card => {
+                        waiting = Waiting::default();
+                        Some(TerminalPrompt {
+                            title: styr_core::ipc::WAITING_IN_TERMINAL.into(),
+                            detail: waiting_dialog(&contents).unwrap_or_default(),
+                            options: vec![],
+                            selected: 0,
+                            keys: Vec::new(),
+                        })
                     }
                     None => waiting.check(&contents, at, recheck),
                 };
@@ -1811,16 +1825,22 @@ pub fn run(
                 line.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .menu(now.is_some());
-                if recheck || menu_id != announced_id || announcer.due(&now, at, MENU_REANNOUNCE) {
+                if recheck
+                    || blocked_without_card != announced_without_card
+                    || menu_id != announced_id
+                    || announcer.due(&now, at, MENU_REANNOUNCE)
+                {
                     let _report = lock(&menu_reports);
                     let sent = client.call(&Request::TerminalPrompt {
                         launch_id: launch_id.clone(),
                         prompt: now.clone(),
                         menu_id: menu_id.clone(),
+                        blocked_without_card,
                     });
                     if delivered(&sent) {
                         *reported.lock().unwrap_or_else(|p| p.into_inner()) = now.clone();
                         announced_id = menu_id;
+                        announced_without_card = blocked_without_card;
                         announcer.sent(now, at);
                     } else if recheck {
                         recheck_menu.store(true, Ordering::Relaxed);
@@ -2436,8 +2456,11 @@ impl<W: Write> Ctx<W> {
                 };
                 let typing = lock(&self.line).typing(box_text, std::time::Instant::now());
                 // Any dialog, read or not: keys typed there would answer it.
-                let menu_open =
-                    self.menu(&contents).is_some() || waiting_dialog(&contents).is_some();
+                let menu_open = self.menu(&contents).is_some()
+                    || waiting_dialog(&contents).is_some()
+                    || (!self.codex
+                        && !self.agy
+                        && claude_arrow_candidate(&contents.lines().collect::<Vec<_>>()));
                 let ready = if self.codex {
                     codex_ready(&contents)
                 } else if self.agy {
@@ -3726,6 +3749,17 @@ mod tests {
             menu_keys(prompt.selected, 2),
             [b"\x1b[B".to_vec(), b"\x1b[B".to_vec(), b"\r".to_vec()]
         );
+    }
+
+    #[test]
+    fn claude_picker_with_description_columns_or_scroll_has_no_parsed_card() {
+        let picker = "  Choose a model\n  ❯ Opus   Extended reasoning\n    Sonnet   General work\n  enter to select · esc to cancel\n";
+        assert!(claude_arrow_candidate(&picker.lines().collect::<Vec<_>>()));
+        assert!(detect_claude_prompt(picker).is_none());
+        let scrolling = "  Choose a model\n  ↑ more above\n  ❯ Opus\n    Sonnet\n  enter to select · esc to cancel\n";
+        assert!(detect_claude_prompt(scrolling).is_none());
+        let footer = "  Choose a model\n  ❯ Opus\n    Sonnet\n  enter to select · ↑/↓ to scroll · esc to cancel\n";
+        assert!(detect_claude_prompt(footer).is_none());
     }
 
     /// Opus 5.5's safeguards pause a turn with a menu of their own (recorded screen,

@@ -121,6 +121,9 @@ impl Broker {
         audit: Option<AuditEntry>,
     ) -> Result<oneshot::Receiver<CommitReceipt>, ResolveError> {
         let mut map = self.lock();
+        if crate::terminals::is_fallback_key(option) {
+            return Err(ResolveError::BadOption(option.to_owned()));
+        }
         let key = (session.clone(), request.clone());
         let p = map.get(&key).ok_or(ResolveError::NotPending)?;
         let kind = p

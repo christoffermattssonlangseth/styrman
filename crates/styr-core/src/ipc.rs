@@ -285,6 +285,9 @@ pub enum Request {
         /// Identifies this appearance of a menu, independently of its text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         menu_id: Option<RequestId>,
+        /// A picker is visible but its layout is too ambiguous for a card.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        blocked_without_card: bool,
     },
     /// What happened to one `AnswerTerminalMenu` action.
     TerminalMenuOutcome {

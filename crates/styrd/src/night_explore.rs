@@ -1210,10 +1210,14 @@ fn outcome_for(options: &[PermissionOption], allow: bool) -> PermissionOutcome {
             kind: OptionKind::AllowOnce,
         });
     }
-    let opt = options
-        .iter()
+    let available = || {
+        options
+            .iter()
+            .filter(|o| !crate::terminals::is_fallback_key(&o.id))
+    };
+    let opt = available()
         .find(|o| o.kind == OptionKind::RejectOnce)
-        .or_else(|| options.iter().find(|o| o.kind == OptionKind::RejectAlways));
+        .or_else(|| available().find(|o| o.kind == OptionKind::RejectAlways));
     PermissionOutcome::Selected {
         option: opt.map(|o| o.id.clone()).unwrap_or_else(|| "deny".into()),
         kind: opt.map(|o| o.kind).unwrap_or(OptionKind::RejectOnce),

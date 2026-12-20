@@ -43,7 +43,9 @@ struct TerminalWaitingCard: View {
                     .frame(maxHeight: 140)
                     .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: 10))
                 }
-                TerminalKeys(sessionId: sessionId, menuOnly: true)
+                if item.options.contains(where: { $0.id.hasPrefix("key-") }) {
+                    TerminalKeys(sessionId: sessionId, menuOnly: true)
+                }
                 Text("You can also type in the terminal.")
                     .font(.footnote).foregroundStyle(.secondary)
                 Button { open = true } label: {

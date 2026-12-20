@@ -666,7 +666,7 @@ pub(crate) fn earns_suggestion(counts: DecisionCounts) -> bool {
 pub(crate) fn allow_once(options: &[PermissionOption]) -> Option<PermissionOutcome> {
     options
         .iter()
-        .find(|o| o.kind == OptionKind::AllowOnce)
+        .find(|o| o.kind == OptionKind::AllowOnce && !crate::terminals::is_fallback_key(&o.id))
         .map(|o| PermissionOutcome::Selected {
             option: o.id.clone(),
             kind: o.kind,
@@ -726,6 +726,9 @@ impl Daemon {
         let Some((tool, options)) = self.permission_record(session, request)? else {
             return Ok(None);
         };
+        if crate::terminals::is_fallback_key(option) {
+            return Ok(None);
+        }
         let allowed = match options.iter().find(|o| o.id == option).map(|o| o.kind) {
             Some(OptionKind::AllowOnce | OptionKind::AllowAlways) => true,
             Some(OptionKind::RejectOnce | OptionKind::RejectAlways) => false,

@@ -21,6 +21,8 @@ pub const PHONE_PROTOCOL: u32 = 1;
 pub const SESSION_ENRICHMENT_HEADER: &str = "styr-session-enrichment";
 /// A value of "1" opts into durable prompt status replies and live handoff updates.
 pub const PROMPT_RECEIPTS_HEADER: &str = "styr-prompt-receipts";
+/// The app can show a terminal keyboard alongside an unreadable menu.
+pub const TERMINAL_FALLBACK_KEYS_HEADER: &str = "styr-terminal-fallback-keys";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).

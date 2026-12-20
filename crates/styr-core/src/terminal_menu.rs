@@ -18,47 +18,101 @@ pub fn claude_confirm_rows<'a, 's>(lines: &'a [&'s str]) -> Option<&'a [&'s str]
     Some(&lines[..=last])
 }
 
-/// Read the contiguous choice rows by their indentation. A cursor occupies the
-/// two columns immediately before the text; the other rows indent past it.
+/// A Claude picker that can be handled in its terminal even if its layout is
+/// too ambiguous to offer as a card.
+pub fn claude_arrow_candidate(lines: &[&str]) -> bool {
+    claude_confirm_rows(lines)
+        .is_some_and(|rows| rows.iter().any(|row| row.trim_start().starts_with("❯ ")))
+}
+
+/// Read a single column of contiguous, one-line choices. The cursor occupies
+/// the two columns immediately before the text; siblings indent past it.
 pub fn claude_arrow_prompt(lines: &[&str]) -> Option<TerminalPrompt> {
-    let cursor = lines
+    let rows = claude_confirm_rows(lines)?;
+    let footer = lines
         .iter()
-        .rposition(|line| line.trim_start().starts_with("❯ "))?;
-    let indent = lines[cursor].len() - lines[cursor].trim_start().len() + 2;
-    let sibling = |line: &&str| {
-        let label = line.trim();
-        !label.is_empty()
-            && !label.starts_with('❯')
-            && line.len() - line.trim_start().len() == indent
-    };
-    if !lines[cursor + 1..].iter().all(sibling) {
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim();
+    let mut hints = footer
+        .split('·')
+        .map(|hint| hint.trim().to_ascii_lowercase());
+    if !matches!(
+        hints.next().as_deref(),
+        Some("enter to confirm" | "enter to select" | "enter confirm")
+    ) || !matches!(
+        hints.next().as_deref(),
+        None | Some("esc to cancel" | "esc to exit")
+    ) || hints.next().is_some()
+    {
+        return None;
+    }
+
+    let mut cursors = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.trim_start().starts_with("❯ "));
+    let (cursor, selected_row) = cursors.next()?;
+    if cursors.next().is_some() {
+        return None;
+    }
+    let indentation = |row: &str| row.len() - row.trim_start_matches(' ').len();
+    let indent = indentation(selected_row) + 2;
+    let sibling = |row: &&str| !row.trim().is_empty() && indentation(row) == indent;
+    if !rows[cursor + 1..].iter().all(sibling) {
         return None;
     }
     let first = cursor
-        - lines[..cursor]
+        - rows[..cursor]
             .iter()
             .rev()
-            .take_while(|line| sibling(line))
+            .take_while(|row| sibling(row))
             .count();
-    if lines.len() - first < 2 {
-        return None;
-    }
-    let options: Vec<_> = lines[first..]
-        .iter()
-        .map(|line| line.trim().trim_start_matches("❯ ").to_owned())
-        .collect();
-    if options.iter().any(|label| numbered(label).is_some()) {
-        return None;
-    }
-    let context = lines[..first]
+    let context = rows[..first]
         .rsplit(|line| line.trim().starts_with('─'))
         .next()?;
+    let previous = context.iter().rev().find(|row| !row.trim().is_empty());
+    if rows.len() - first < 2 || previous.is_some_and(|row| indentation(row) >= indent) {
+        return None;
+    }
+
+    let mut options = Vec::new();
+    for row in &rows[first..] {
+        let label = row.trim_start().trim_start_matches("❯ ").trim_end();
+        if label.is_empty()
+            || label.chars().count() > 48
+            || numbered(label).is_some()
+            || label
+                .chars()
+                .any(|c| (c.is_whitespace() && c != ' ') || c.is_control())
+            || [
+                "  ", " - ", " — ", " – ", " · ", " • ", ": ", "|", "│", "…", "...", "↑", "↓", "▲",
+                "▼",
+            ]
+            .iter()
+            .any(|separator| label.contains(separator))
+            || options.iter().any(|other| other == label)
+        {
+            return None;
+        }
+        options.push(label.to_owned());
+    }
+    if context.iter().rev().take(2).any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.contains("more above")
+            || line.contains("more below")
+            || line.starts_with("scroll")
+            || line.starts_with(['↑', '↓', '▲', '▼', '…'])
+    }) {
+        return None;
+    }
+
     let detail = context.join("\n").trim().to_owned();
     let title = detail
         .lines()
         .next()
-        .map(str::trim)
         .unwrap_or("Choose an option in the terminal")
+        .trim()
         .to_owned();
     Some(TerminalPrompt {
         title,
