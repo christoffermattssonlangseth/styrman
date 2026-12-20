@@ -518,72 +518,27 @@ struct SessionListView: View {
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
             projectChips
+            // Each big block is its own small View, so this list's generic type stays
+            // shallow (a deep one overflowed the phone's stack resolving its metadata).
             // Pinned lead session with a line per repo; nothing at all without one.
-            if let leadRow = machines.leadIndex.row {
-                LeadRowView(row: leadRow, selectedRepo: leadRepo, open: { show(leadRow.session.id) }) { repo in
-                    withAnimation { leadRepo = repo }
-                }
-                .plainRow(top: 4, bottom: 4)
+            LeadSection(row: machines.leadIndex.row, selectedRepo: leadRepo, open: { show($0) }) { repo in
+                withAnimation { leadRepo = repo }
             }
-            ForEach(machines.all, id: \.credentials?.deviceId) { conn in
-                ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
-                    RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
-                        .plainRow(top: 4, bottom: 4)
-                }
-                ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
-                    UsageStartRow(start: start) { conn.decideUsageStart(start.id, choice: $0) }
-                        .plainRow(top: 4, bottom: 4)
-                }
-            }
+            ConnectionNoticeRows(connections: machines.all)
             // Macs with the task queue list their decks among their tasks (below); older
             // ones list their decks here as before.
-            let shownDecks = machines.untaskedOpenDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) }
-            if shownDecks.count > 1 {
-                DeckGroupHeader(
-                    count: shownDecks.count,
-                    remaining: shownDecks.reduce(0) { $0 + $1.deck.remaining },
-                    expanded: decksExpanded
-                ) {
-                    withAnimation(.snappy) { decksExpanded.toggle() }
+            DeckRows(
+                shown: machines.untaskedOpenDecks.filter { !HiddenDecks.ids(hiddenDeckIds).contains($0.deck.id) },
+                several: machines.several,
+                expanded: decksExpanded,
+                toggle: { withAnimation(.snappy) { decksExpanded.toggle() } },
+                hide: { id in withAnimation { hiddenDeckIds = HiddenDecks.adding(id, to: hiddenDeckIds) } },
+                open: { entry in
+                    activeDeck = ActiveDeck(id: entry.deck.id, titleHint: entry.deck.title, connection: entry.connection)
                 }
-                .plainRow(top: 4, bottom: 4)
-            }
-            if shownDecks.count <= 1 || decksExpanded {
-                ForEach(shownDecks, id: \.deck.id) { entry in
-                    DeckSummaryRow(
-                        deck: entry.deck,
-                        machine: machines.several ? entry.connection.host : nil,
-                        connection: entry.connection,
-                        visibilityAction: {
-                            withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.deck.id, to: hiddenDeckIds) }
-                        }
-                    ) {
-                        activeDeck = ActiveDeck(id: entry.deck.id, titleHint: entry.deck.title, connection: entry.connection)
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button("Hide", systemImage: "eye.slash") {
-                            withAnimation { hiddenDeckIds = HiddenDecks.adding(entry.deck.id, to: hiddenDeckIds) }
-                        }
-                        .tint(.gray)
-                    }
-                    .plainRow(top: 4, bottom: 4)
-                }
-            }
+            )
             taskRows
-            ForEach(machines.all, id: \.credentials?.deviceId) { c in
-                if c.state == .unauthorized {
-                    UnpairedCard().environment(c).plainRow()
-                } else if c.needsReauth {
-                    ReauthBanner(connection: c) { reauthMachine = c }.plainRow()
-                } else if machines.several, c.troubled {
-                    // One machine down: say so here; the others carry on.
-                    OfflineRow().environment(c).plainRow()
-                }
-                ForEach(c.warnings, id: \.self) { w in
-                    Label(machines.several ? "\(c.host): \(w)" : w, systemImage: "exclamationmark.triangle")
-                        .font(.footnote).foregroundStyle(.orange).plainRow()
-                }
-            }
+            MachineNoticeRows(connections: machines.all, several: machines.several) { reauthMachine = $0 }
             if !machines.isDemo && order.mode == .fixed {
                 // One list in your order: nothing moves unless you move it.
                 let tops = orderedSessions
@@ -2692,5 +2647,100 @@ extension SessionListView {
                     if case .session(let s, _) = line { s.id } else { nil }
                 }
             }
+    }
+}
+
+// MARK: - Sections of the session list
+// Each takes plain values and builds its rows itself, keeping `list`'s type shallow.
+
+private struct LeadSection: View {
+    let row: LeadRow?
+    let selectedRepo: String?
+    let open: (String) -> Void
+    let pick: (String?) -> Void
+
+    var body: some View {
+        if let row {
+            LeadRowView(row: row, selectedRepo: selectedRepo, open: { open(row.session.id) }, pick: pick)
+                .plainRow(top: 4, bottom: 4)
+        }
+    }
+}
+
+private struct ConnectionNoticeRows: View {
+    let connections: [DaemonConnection]
+
+    var body: some View {
+        ForEach(connections, id: \.credentials?.deviceId) { conn in
+            ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
+                RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
+                    .plainRow(top: 4, bottom: 4)
+            }
+            ForEach(conn.usageStarts.filter { $0.state.pending || $0.state == .launching }) { start in
+                UsageStartRow(start: start) { conn.decideUsageStart(start.id, choice: $0) }
+                    .plainRow(top: 4, bottom: 4)
+            }
+        }
+    }
+}
+
+private struct DeckRows: View {
+    let shown: [(deck: DeckSummary, connection: DaemonConnection)]
+    let several: Bool
+    let expanded: Bool
+    let toggle: () -> Void
+    let hide: (String) -> Void
+    let open: ((deck: DeckSummary, connection: DaemonConnection)) -> Void
+
+    var body: some View {
+        if shown.count > 1 {
+            DeckGroupHeader(
+                count: shown.count,
+                remaining: shown.reduce(0) { $0 + $1.deck.remaining },
+                expanded: expanded,
+                toggle: toggle
+            )
+            .plainRow(top: 4, bottom: 4)
+        }
+        if shown.count <= 1 || expanded {
+            ForEach(shown, id: \.deck.id) { entry in
+                DeckSummaryRow(
+                    deck: entry.deck,
+                    machine: several ? entry.connection.host : nil,
+                    connection: entry.connection,
+                    visibilityAction: { hide(entry.deck.id) }
+                ) {
+                    open(entry)
+                }
+                .swipeActions(edge: .trailing) {
+                    Button("Hide", systemImage: "eye.slash") { hide(entry.deck.id) }
+                        .tint(.gray)
+                }
+                .plainRow(top: 4, bottom: 4)
+            }
+        }
+    }
+}
+
+private struct MachineNoticeRows: View {
+    let connections: [DaemonConnection]
+    let several: Bool
+    let reauth: (DaemonConnection) -> Void
+
+    var body: some View {
+        ForEach(connections, id: \.credentials?.deviceId) { c in
+            if c.state == .unauthorized {
+                UnpairedCard().environment(c).plainRow()
+            } else if c.needsReauth {
+                ReauthBanner(connection: c) { reauth(c) }.plainRow()
+            } else if several, c.troubled {
+                // One machine down: say so here; the others carry on.
+                OfflineRow().environment(c).plainRow()
+            }
+            ForEach(c.warnings, id: \.self) { w in
+                Label(several ? "\(c.host): \(w)" : w, systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(.orange).plainRow()
+            }
+        }
     }
 }
