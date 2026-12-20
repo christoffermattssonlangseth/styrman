@@ -298,6 +298,7 @@ final class DaemonConnection {
     private(set) var branchErrors: [String: String] = [:]
     private(set) var jobsSupported = true
     private(set) var workloadSupported = false
+    private(set) var typeNowSupported = false
     let workload = WorkloadModel()
     private(set) var jobRunDiff: JobRunDiff?
     private(set) var jobReviews: [String: (run: JobRun, message: String)] = [:]
@@ -865,6 +866,7 @@ final class DaemonConnection {
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
         req.setValue("1", forHTTPHeaderField: "Styr-Session-Enrichment")
         req.setValue("1", forHTTPHeaderField: "Styr-Prompt-Receipts")
+        req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
         let socket: any DaemonSocket
         if let makeSocket {
             socket = makeSocket(req)
@@ -1089,9 +1091,10 @@ final class DaemonConnection {
 
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
-        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported, let promptRecallSupported, let workloadSupported):
+        case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported, let promptRecallSupported, let workloadSupported, let typeNowSupported):
             self.historyWindowsSupported = historyWindowsSupported
             self.promptRecallSupported = promptRecallSupported
+            self.typeNowSupported = typeNowSupported
             self.checkoutPeersSupported = checkoutPeersSupported
             self.notifyRepliesSupported = notifyRepliesSupported
             self.projectsSupported = projectsSupported
@@ -2846,6 +2849,14 @@ final class DaemonConnection {
         saveOutbox()
         if let p = tl.pending.first(where: { $0.id == id }) { transmit(session: session, tl, p) }
         return id
+    }
+
+    func typePromptNow(session: String, id: UUID, confirmedMenu: Bool) {
+        guard state == .connected, typeNowSupported, self.session(session)?.canTypeNow == true,
+              let timeline = existingTimeline(for: session), timeline.isLive,
+              timeline.pending.contains(where: { $0.id == id && $0.canRecall && !$0.recalling })
+        else { return }
+        send(.typePromptNow(session: session, id: id.uuidString, confirmedMenu: confirmedMenu))
     }
 
     func recallPrompt(session: String, _ id: UUID, editorID: UUID) {

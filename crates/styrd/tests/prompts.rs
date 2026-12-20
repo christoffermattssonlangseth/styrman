@@ -1161,6 +1161,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     // The wrapper reports agy's menu; the phone gets a card with its options.
     let menu_id = styr_core::ids::RequestId::generate();
     d.call(Request::TerminalPrompt {
+        blocked_without_card: false,
         launch_id: l.into(),
         menu_id: Some(menu_id.clone()),
         prompt: Some(menu()),
@@ -1192,6 +1193,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
     );
     // Repeated reports of the same menu don't create new requests.
     d.call(Request::TerminalPrompt {
+        blocked_without_card: false,
         launch_id: l.into(),
         menu_id: Some(menu_id.clone()),
         prompt: Some(styr_core::ipc::TerminalPrompt {
@@ -1248,6 +1250,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
         }
     }
     d.call(Request::TerminalPrompt {
+        blocked_without_card: false,
         launch_id: l.into(),
         menu_id: None,
         prompt: None,
@@ -1256,6 +1259,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
 
     // Next menu answered at the keyboard: it disappears → resolved by the terminal.
     d.call(Request::TerminalPrompt {
+        blocked_without_card: false,
         launch_id: l.into(),
         menu_id: None,
         prompt: Some(styr_core::ipc::TerminalPrompt {
@@ -1272,6 +1276,7 @@ async fn agy_permission_menus_are_answered_from_the_phone_or_the_terminal() {
         }
     }
     d.call(Request::TerminalPrompt {
+        blocked_without_card: false,
         launch_id: l.into(),
         menu_id: None,
         prompt: None,

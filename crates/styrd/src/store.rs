@@ -2741,6 +2741,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn waiting_app_prompt(
+        &self,
+        session: &SessionId,
+        id: &str,
+        device: &str,
+    ) -> Result<Option<QueuedPrompt>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT text, device, prompt_id, anonymous, app FROM queued_prompts
+             WHERE session = ?1 AND prompt_id = ?2 AND device = ?3 AND app AND batch IS NULL",
+                params![session.as_str(), id, device],
+                |row| Self::decode_queued_prompt(row, 0),
+            )
+            .optional()?)
+    }
+
     /// Every queue of work still waiting for its first offer, in order.
     pub fn queued_prompts(&self) -> Result<Vec<(SessionId, String, QueuedPrompt)>> {
         let mut st = self.conn.prepare(

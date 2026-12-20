@@ -476,6 +476,7 @@ async fn screen_permission_reaches_a_watching_phone_live() {
     };
     let menu_id = RequestId::generate();
     d.call(Request::TerminalPrompt {
+        blocked_without_card: false,
         launch_id: "L".into(),
         menu_id: Some(menu_id.clone()),
         prompt: Some(prompt),

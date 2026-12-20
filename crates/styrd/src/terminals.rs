@@ -26,12 +26,13 @@ use styr_core::ids::AgentKind;
 use styr_core::ids::{DeviceId, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{
     SessionUpdate, TerminalMenuAnswer, TerminalMenuOutcome, TerminalPrompt,
-    WRAPPER_LEVEL_MENU_OUTCOME,
+    WRAPPER_LEVEL_LIVE_TERMINAL, WRAPPER_LEVEL_MENU_OUTCOME, WRAPPER_LEVEL_MENU_RECHECK,
 };
 use tokio::sync::oneshot;
 
 /// A wrapper that hasn't re-attached for this long is considered gone.
 const LIVE_GRACE: Duration = Duration::from_secs(15);
+const MENU_RECHECK_AFTER: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalAction {
@@ -55,6 +56,7 @@ pub enum TerminalAction {
     PressKeys(Vec<String>),
     /// Send the screen for a while (a phone is watching).
     WatchScreen,
+    CheckMenu,
     TerminalInput(String),
     TerminalResize {
         cols: u16,
@@ -90,8 +92,8 @@ struct ScreenPermission {
     prompt: TerminalPrompt,
     options: Vec<PermissionOption>,
     mapping_readable: bool,
-    /// Unsharing cancelled this request while the dialog itself stayed open.
-    renew_on_share: bool,
+    confirmed_at: Instant,
+    checked_at: Option<Instant>,
     /// An answer has been accepted from the phone, even if it is still in flight.
     answer_submitted: Option<RequestId>,
     /// When the wrapper last said it left the screen. A readable menu is closed
@@ -123,6 +125,19 @@ struct PendingMenuOutcome {
     saved: SavedMenuAnswer,
     dispatched: bool,
     reply: Option<oneshot::Sender<anyhow::Result<PermissionAnswer>>>,
+}
+
+pub(crate) const FALLBACK_KEYS: [(&str, &str); 6] = [
+    ("esc", "Esc"),
+    ("up", "↑"),
+    ("down", "↓"),
+    ("left", "←"),
+    ("right", "→"),
+    ("enter", "Enter"),
+];
+
+pub(crate) fn is_fallback_key(option: &str) -> bool {
+    option.starts_with("key-")
 }
 
 const MENU_ANSWER_PREFIX: &str = "terminal_menu_answer:";
@@ -241,6 +256,11 @@ struct Inner {
     modes: HashMap<String, String>,
     /// The permission menu currently on screen, per launch.
     on_screen: HashMap<String, ScreenPermission>,
+    /// A picker whose layout cannot safely be offered as a permission card.
+    blocked_without_card: HashMap<String, Instant>,
+    /// The screen is gone or its answer was handed off, but SQLite rejected the outcome.
+    failed_screen_closes: HashMap<SessionId, std::collections::HashSet<RequestId>>,
+    menu_checks: std::collections::HashSet<String>,
     /// The last tool the agent announced, per session (to describe a menu).
     last_tool: HashMap<SessionId, ToolInfo>,
     /// Launch → (agent, canonical folder, first seen), as the wrapper reported them.
@@ -257,6 +277,14 @@ struct Inner {
 }
 
 impl Inner {
+    fn menu_blocks(&self, session: &SessionId) -> bool {
+        self.launch_of.get(session).is_some_and(|launch| {
+            self.on_screen.contains_key(launch) || self.blocked_without_card.contains_key(launch)
+        }) || self.dialog.get(session).is_some_and(|until| {
+            until.is_none_or(|until| until > Instant::now())
+        })
+    }
+
     fn menu_answer_queued(&self, launch: &str, id: &RequestId) -> bool {
         matches!(self.menu_answers.get(launch), Some((_, TerminalAction::AnswerMenu { attempt, .. })) if attempt == id)
     }
@@ -617,6 +645,12 @@ impl Terminals {
                 .then_some(action)
         }) {
             let _ = tx.send(action);
+        } else if g.menu_checks.remove(launch) {
+            let _ = tx.send(match g.levels.get(launch).copied().unwrap_or_default() {
+                WRAPPER_LEVEL_MENU_RECHECK.. => TerminalAction::CheckMenu,
+                1.. => TerminalAction::WatchScreen,
+                _ => return rx,
+            });
         } else if let Some(m) = g.mode_sets.remove(launch) {
             let _ = tx.send(TerminalAction::Mode(m));
         } else {
@@ -678,10 +712,7 @@ impl Terminals {
         let Some(launch) = g.launch_of.get(session).cloned() else {
             return false;
         };
-        if g.closing.contains_key(&launch)
-            || !g.held_open(&launch)
-            || g.on_screen.contains_key(&launch)
-        {
+        if g.closing.contains_key(&launch) || !g.held_open(&launch) || g.menu_blocks(session) {
             return false;
         }
         if let (Some(store), Some(queue)) = (store.as_deref(), g.queue.get_mut(session)) {
@@ -786,23 +817,111 @@ impl Terminals {
             .insert(launch.to_owned(), (request.clone(), action));
     }
 
-    /// The menu `request` left the screen: drop its on-screen entry and any answer
-    /// to it still waiting for the wrapper.
-    fn menu_gone(&self, launch: &str, request: &RequestId) -> bool {
+    /// Release the menu and any answer that has yet to reach the wrapper.
+    /// A dispatched answer still has a durable outcome to reconcile.
+    pub(crate) fn release_screen_request(&self, session: &SessionId, request: &RequestId) -> bool {
         let mut g = self.lock();
-        if g.on_screen
-            .get(launch)
-            .is_some_and(|p| &p.request == request)
-        {
+        let launch = g.on_screen.iter().find_map(|(launch, p)| {
+            (&p.session == session && &p.request == request).then(|| launch.clone())
+        });
+        if let Some(launch) = &launch {
             g.on_screen.remove(launch);
+            g.menu_checks.remove(launch);
         }
-        if g.menu_answers
-            .get(launch)
-            .is_some_and(|(r, _)| r == request)
+        let mut failed = false;
+        if let Some(requests) = g.failed_screen_closes.get_mut(session) {
+            failed = requests.remove(request);
+            if requests.is_empty() {
+                g.failed_screen_closes.remove(session);
+            }
+        }
+        let queued = g
+            .menu_answers
+            .iter()
+            .find_map(|(launch, (r, _))| (r == request).then(|| launch.clone()));
+        if let Some(launch) = queued {
+            g.drop_queued_menu_answer(&launch);
+        }
+        g.menu_outcomes
+            .retain(|_, pending| &pending.permission.request != request || pending.dispatched);
+        launch.is_some() || failed
+    }
+
+    pub(crate) fn note_failed_screen_close(&self, session: &SessionId, request: &RequestId) {
+        self.lock()
+            .failed_screen_closes
+            .entry(session.clone())
+            .or_default()
+            .insert(request.clone());
+    }
+
+    pub(crate) fn delivery_status(
+        &self,
+        session: &SessionId,
+        tracker: &styr_core::status::StatusTracker,
+    ) -> SessionStatus {
+        if tracker.status() != SessionStatus::NeedsApproval {
+            return tracker.status();
+        }
+        let g = self.lock();
+        let Some(failed) = g.failed_screen_closes.get(session) else {
+            return tracker.status();
+        };
+        let mut tracker = tracker.clone();
+        for request in failed {
+            tracker.apply(&EventKind::PermissionResolved {
+                request: request.clone(),
+                outcome: PermissionOutcome::Cancelled,
+                by: Resolver::Daemon,
+            });
+        }
+        tracker.status()
+    }
+
+    /// Check once as soon as the agent moves on, then retry after twelve
+    /// seconds without a fresh confirmation while its output keeps arriving.
+    pub(crate) fn note_menu_activity(&self, session: &SessionId) {
+        let mut g = self.lock();
+        let Some(launch) = g.launch_of.get(session).cloned() else {
+            return;
+        };
+        let level = g.levels.get(&launch).copied().unwrap_or_default();
+        let now = Instant::now();
+        if let Some(screen) = g
+            .on_screen
+            .get_mut(&launch)
+            .filter(|p| &p.session == session)
         {
-            g.drop_queued_menu_answer(launch);
+            if screen.checked_at.is_some_and(|checked| {
+                now.duration_since(checked.max(screen.confirmed_at)) < MENU_RECHECK_AFTER
+            }) {
+                return;
+            }
+            screen.checked_at = Some(now);
+        } else if let Some(last) = g.blocked_without_card.get_mut(&launch) {
+            if now.duration_since(*last) < MENU_RECHECK_AFTER {
+                return;
+            }
+            *last = now;
+        } else {
+            return;
         }
-        g.awaiting_menu_outcome(request)
+        let action = match level {
+            WRAPPER_LEVEL_MENU_RECHECK.. => TerminalAction::CheckMenu,
+            1.. => TerminalAction::WatchScreen,
+            _ => return,
+        };
+        if !g
+            .attached
+            .remove(&launch)
+            .is_some_and(|tx| tx.send(action).is_ok())
+        {
+            g.menu_checks.insert(launch);
+        }
+    }
+
+    pub(crate) fn menu_blocks(&self, session: &SessionId) -> bool {
+        self.lock().menu_blocks(session)
     }
 
     /// Ask the wrapper to switch its agent's permission mode.
@@ -919,7 +1038,7 @@ impl Terminals {
     pub fn live_action(&self, launch: &str, action: TerminalAction) -> anyhow::Result<()> {
         let mut g = self.lock();
         anyhow::ensure!(
-            g.levels.get(launch).copied().unwrap_or_default() >= 5,
+            g.levels.get(launch).copied().unwrap_or_default() >= WRAPPER_LEVEL_LIVE_TERMINAL,
             "This session was started before Styrman was updated. Start it again to use the live terminal."
         );
         let action = match g.attached.remove(launch) {
@@ -933,6 +1052,62 @@ impl Terminals {
         anyhow::ensure!(queue.len() < 64, "The live terminal is busy. Try again.");
         queue.push_back(action);
         Ok(())
+    }
+
+    /// Hand off one queued prompt as live terminal input. The durable claim
+    /// keeps normal delivery, Recall and repeated taps from sending it twice.
+    pub(crate) fn type_queued_prompt_now(
+        &self,
+        session: &SessionId,
+        mut prompt: QueuedPrompt,
+        confirmed_menu: bool,
+        agent: AgentKind,
+        store: &mut crate::store::Store,
+    ) -> anyhow::Result<QueuedPrompt> {
+        use anyhow::Context;
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let mut g = self.lock();
+        let launch = g
+            .launch_of
+            .get(session)
+            .cloned()
+            .context("No live terminal for this session.")?;
+        anyhow::ensure!(
+            g.levels.get(&launch).copied().unwrap_or_default() >= WRAPPER_LEVEL_LIVE_TERMINAL
+                && !g.closing.contains_key(&launch)
+                && g.held_open(&launch),
+            "The live terminal is busy or unavailable. Try again."
+        );
+        anyhow::ensure!(
+            confirmed_menu || !g.menu_blocks(session),
+            "A menu is open in the terminal. Type anyway?"
+        );
+        crate::prompts::strip_terminal_controls(&mut prompt.text);
+        anyhow::ensure!(
+            !prompt.text.trim().is_empty(),
+            "This prompt has no text to type."
+        );
+        let (mut bytes, enter) =
+            styr_core::ipc::prompt_keystrokes(&prompt.text, agent == AgentKind::Codex);
+        bytes.extend(enter);
+        anyhow::ensure!(
+            bytes.len() <= styr_core::ipc::MAX_TERMINAL_INPUT_BYTES,
+            "Terminal input exceeds 64 KiB."
+        );
+        let batch = store
+            .mark_prompt_dispatch(session, "terminal", &prompt)?
+            .context("That prompt is no longer waiting.")?;
+        let tx = g.attached.remove(&launch).expect("checked terminal");
+        if tx
+            .send(TerminalAction::TerminalInput(STANDARD.encode(bytes)))
+            .is_err()
+        {
+            store.undo_prompt_dispatch(session, &batch)?;
+            anyhow::bail!("The live terminal disconnected. Try again.");
+        }
+        g.last_seen.insert(launch, Instant::now());
+        Ok(prompt)
     }
 
     /// Ask the wrapper to quit its agent.
@@ -1055,14 +1230,6 @@ impl Terminals {
         g.typed.remove(session);
     }
 
-    pub(crate) fn renew_screen_request(&self, session: &SessionId, request: &RequestId) {
-        for screen in self.lock().on_screen.values_mut() {
-            if &screen.session == session && &screen.request == request {
-                screen.renew_on_share = true;
-            }
-        }
-    }
-
     /// What's waiting to be typed for it, left in place.
     pub fn queued(&self, session: &SessionId) -> Vec<QueuedPrompt> {
         self.lock()
@@ -1073,11 +1240,26 @@ impl Terminals {
     }
 
     pub fn forget(&self, session: &SessionId) {
-        let mut g = self.lock();
-        if let Some(l) = g.launch_of.remove(session) {
-            g.on_screen.remove(&l);
-            g.drop_queued_menu_answer(&l);
+        let request = {
+            let g = self.lock();
+            g.launch_of
+                .get(session)
+                .and_then(|launch| g.on_screen.get(launch))
+                .filter(|screen| &screen.session == session)
+                .map(|screen| screen.request.clone())
+        };
+        if let Some(request) = request {
+            self.release_screen_request(session, &request);
         }
+        let mut g = self.lock();
+        if let Some(launch) = g.launch_of.remove(session)
+            && !g.launch_of.values().any(|other| other == &launch)
+        {
+            g.menu_checks.remove(&launch);
+            g.blocked_without_card.remove(&launch);
+        }
+        g.dialog.remove(session);
+        g.failed_screen_closes.remove(session);
         g.queue.remove(session);
         g.typed.remove(session);
         g.last_tool.remove(session);
@@ -1223,6 +1405,9 @@ impl Daemon {
                 }
                 // Old wrappers accept the original actions but have no outcome
                 // report. Record the handoff while the request is still open.
+                if let Some(pending) = self.terminals.lock().menu_outcomes.get_mut(attempt) {
+                    pending.dispatched = true;
+                }
                 let result = self.persist_menu_resolution(
                     &saved.session,
                     &saved.request,
@@ -1282,16 +1467,46 @@ impl Daemon {
     /// `Ok(true)`: a readable menu was reported gone; call `menu_still_gone`
     /// after `MENU_GONE_AFTER` to close its card if it hasn't come back.
     pub fn terminal_prompt(
-        &self,
+        self: &Arc<Self>,
         launch: &str,
         prompt: Option<TerminalPrompt>,
         menu_id: Option<RequestId>,
+    ) -> anyhow::Result<bool> {
+        self.terminal_prompt_report(launch, prompt, menu_id, false)
+    }
+
+    pub(crate) fn terminal_prompt_report(
+        self: &Arc<Self>,
+        launch: &str,
+        prompt: Option<TerminalPrompt>,
+        menu_id: Option<RequestId>,
+        blocked_without_card: bool,
     ) -> anyhow::Result<bool> {
         let _menu = self
             .terminals
             .menu_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if blocked_without_card {
+            let (changed, previous) = {
+                let mut g = self.terminals.lock();
+                g.menu_checks.remove(launch);
+                let changed = g
+                    .blocked_without_card
+                    .insert(launch.to_owned(), Instant::now())
+                    .is_none();
+                (changed, g.on_screen.get(launch).cloned())
+            };
+            if let Some(previous) = previous {
+                self.dismiss_screen_permission(&previous);
+            }
+            if changed {
+                for session in self.terminals.sessions_of(launch) {
+                    self.notify_session_changed(&session);
+                }
+            }
+            return Ok(false);
+        }
         if prompt.is_some()
             && self
                 .terminals
@@ -1323,17 +1538,17 @@ impl Daemon {
                 _ => p,
             }
         });
-        let previous = self.terminals.lock().on_screen.get(launch).cloned();
-        let renew = previous
-            .as_ref()
-            .is_some_and(|prev| prev.renew_on_share && self.pump_state(&prev.session).is_some());
+        let previous = {
+            let mut g = self.terminals.lock();
+            g.menu_checks.remove(launch);
+            g.on_screen.get(launch).cloned()
+        };
         match (prompt, previous) {
             // Same menu (maybe the highlight moved, or a long list scrolled so it
             // shows fewer or more of its options): nothing new. A new card each time
             // would swap under the user's finger.
             (Some(p), Some(prev))
-                if !renew
-                    && prev.menu_id == menu_id
+                if prev.menu_id == menu_id
                     && prev.prompt.title == p.title
                     && prev.prompt.detail == p.detail
                     && prev.prompt.keys == p.keys
@@ -1346,6 +1561,7 @@ impl Daemon {
                 if let Some(e) = self.terminals.lock().on_screen.get_mut(launch) {
                     e.prompt = p;
                     e.gone_since = None;
+                    e.confirmed_at = Instant::now();
                     e.mapping_readable = !e.prompt.options.is_empty();
                 }
             }
@@ -1355,13 +1571,13 @@ impl Daemon {
             // The same for an unreadable dialog whose text changes between reports
             // (a timer, a spinner): one card, not a new one every 5 s.
             (Some(p), Some(prev))
-                if !renew
-                    && p.options.is_empty()
+                if p.options.is_empty()
                     && (prev.menu_id == menu_id || prev.gone_since.is_some())
                     && same_dialog(&prev.prompt.detail, &p.detail) =>
             {
                 if let Some(e) = self.terminals.lock().on_screen.get_mut(launch) {
                     e.mapping_readable = false;
+                    e.confirmed_at = Instant::now();
                     if prev.prompt.options.is_empty() {
                         e.prompt = p;
                     }
@@ -1380,9 +1596,6 @@ impl Daemon {
                             && self.broker.has_pending(s)
                     }) => {}
             (Some(p), prev) => {
-                if let Some(prev) = prev {
-                    self.dismiss_screen_permission(launch, &prev);
-                }
                 // The most recently active shared session in this wrapper.
                 let Some(summary) = self
                     .terminals
@@ -1409,6 +1622,7 @@ impl Daemon {
                         locations: vec![],
                     }
                 } else if from_screen.kind != ToolKind::Other
+                    || summary.agent == AgentKind::Claude
                     || self.mode() == crate::policy::Mode::Team
                     // A night's session: only what the screen itself says (the
                     // night refuses what it can't read), never an older tool.
@@ -1442,12 +1656,16 @@ impl Daemon {
                         session: summary.id.clone(),
                         prompt: p.clone(),
                         options: options.clone(),
-                        mapping_readable: !options.is_empty(),
-                        renew_on_share: false,
+                        mapping_readable: !p.options.is_empty(),
+                        confirmed_at: Instant::now(),
+                        checked_at: None,
                         answer_submitted: None,
                         gone_since: None,
                     },
                 );
+                if let Some(prev) = prev {
+                    self.dismiss_screen_permission(&prev);
+                }
                 tracing::info!(session = %summary.id, title = %p.title, "permission menu on screen");
                 let recorded = self.ingest_screen_request(
                     &summary.id,
@@ -1462,7 +1680,8 @@ impl Daemon {
                     },
                 );
                 if !matches!(recorded, Ok(true)) {
-                    self.terminals.renew_screen_request(&summary.id, &request);
+                    self.terminals.release_screen_request(&summary.id, &request);
+                    self.pump_terminal(&summary.id);
                 }
                 recorded?;
             }
@@ -1471,6 +1690,7 @@ impl Daemon {
             (None, Some(prev))
                 if !prev.prompt.options.is_empty()
                     && prev.answer_submitted.is_none()
+                    && prev.checked_at.is_none()
                     && self.request_open(&prev.session, &prev.request)
                     && self
                         .summary(&prev.session)
@@ -1486,18 +1706,65 @@ impl Daemon {
                 }
             }
             (None, Some(prev)) => {
-                self.dismiss_screen_permission(launch, &prev);
-                // Typing may be safe again.
-                self.pump_terminal(&prev.session);
+                self.dismiss_screen_permission(&prev);
             }
             (None, None) => {}
+        }
+        let picker_gone = self
+            .terminals
+            .lock()
+            .blocked_without_card
+            .remove(launch)
+            .is_some();
+        if picker_gone {
+            for session in self.terminals.sessions_of(launch) {
+                self.notify_session_changed(&session);
+                self.pump_terminal(&session);
+            }
         }
         Ok(false)
     }
 
+    /// Before wrappers could recheck menus directly, they already knew how to
+    /// return a screen snapshot. Only use it after agent activity asked for one.
+    pub(crate) fn recheck_legacy_terminal_menu(self: &Arc<Self>, launch: &str, text: &str) {
+        let _menu = self
+            .terminals
+            .menu_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(screen) = ({
+            let g = self.terminals.lock();
+            (g.levels.get(launch).copied().unwrap_or_default() < WRAPPER_LEVEL_MENU_RECHECK)
+                .then(|| {
+                    g.on_screen
+                        .get(launch)
+                        .filter(|p| p.checked_at.is_some())
+                        .cloned()
+                })
+                .flatten()
+        }) else {
+            return;
+        };
+        // Codex can redraw with neither its footer nor a complete menu visible.
+        // Its command (or comparable dialog text on older wrappers) is evidence
+        // that this snapshot still belongs to the same menu.
+        if styr_core::terminal_menu::waiting_dialog(text).is_some()
+            || styr_core::codex_menu::detect_codex_prompt(text).is_some()
+            || styr_core::agy_menu::detect_agy_prompt(text).is_some()
+            || same_dialog(&screen.prompt.detail, text)
+        {
+            if let Some(current) = self.terminals.lock().on_screen.get_mut(launch) {
+                current.confirmed_at = Instant::now();
+            }
+            return;
+        }
+        self.dismiss_screen_permission(&screen);
+    }
+
     /// A readable menu reported gone `MENU_GONE_AFTER` ago: close its card if it
     /// didn't come back meanwhile.
-    pub fn menu_still_gone(&self, launch: &str) {
+    pub fn menu_still_gone(self: &Arc<Self>, launch: &str) {
         let _menu = self
             .terminals
             .menu_gate
@@ -1511,27 +1778,54 @@ impl Daemon {
         {
             return;
         }
-        self.dismiss_screen_permission(launch, &prev);
-        self.pump_terminal(&prev.session);
+        self.dismiss_screen_permission(&prev);
     }
 
-    fn dismiss_screen_permission(&self, launch: &str, p: &ScreenPermission) {
-        if !self.terminals.menu_gone(launch, &p.request) {
-            self.close_screen_permission(p, Resolver::Terminal);
+    fn dismiss_screen_permission(self: &Arc<Self>, p: &ScreenPermission) {
+        let dispatched = self
+            .terminals
+            .lock()
+            .menu_outcomes
+            .values()
+            .any(|answer| answer.dispatched && answer.permission.request == p.request);
+        if dispatched {
+            self.terminals
+                .release_screen_request(&p.session, &p.request);
+            self.notify_session_changed(&p.session);
+            self.pump_terminal(&p.session);
+        } else if self.close_screen_permission(p, Resolver::Terminal).is_err() {
+            // The queue is already released. Retry the history write independently.
+            let daemon = Arc::downgrade(self);
+            let p = p.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    for _ in 0..3 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let Some(daemon) = daemon.upgrade() else {
+                            return;
+                        };
+                        if daemon
+                            .close_screen_permission(&p, Resolver::Terminal)
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
         }
     }
 
-    fn close_screen_permission(&self, p: &ScreenPermission, by: Resolver) {
-        if let Err(error) = self.persist_menu_resolution(
+    fn close_screen_permission(&self, p: &ScreenPermission, by: Resolver) -> anyhow::Result<()> {
+        self.persist_menu_resolution(
             &p.session,
             &p.request,
             PermissionOutcome::Cancelled,
             by,
             None,
             None,
-        ) {
-            tracing::warn!(%error, request = %p.request, "could not close terminal menu");
-        }
+        )?;
+        Ok(())
     }
 
     /// Send an on-screen menu answer and wait for confirmation when supported.
@@ -1545,6 +1839,11 @@ impl Daemon {
         interactive: bool,
         audit: Option<AuditEntry>,
     ) -> Option<anyhow::Result<PermissionAnswer>> {
+        if is_fallback_key(option) {
+            return Some(Err(anyhow::anyhow!(
+                "Use the agent's terminal controls to press that key."
+            )));
+        }
         let (attempt, reply) = {
             let _menu = self
                 .terminals
@@ -1706,8 +2005,9 @@ impl Daemon {
         } else if !g.awaiting_menu_outcome(&perm.request) {
             drop(g);
             // Styrman closed the vanished menu after the dispatch failed.
-            self.close_screen_permission(perm, Resolver::Daemon);
-            self.pump_terminal(&perm.session);
+            if let Err(error) = self.close_screen_permission(perm, Resolver::Daemon) {
+                tracing::warn!(%error, request = %perm.request, "could not close terminal menu");
+            }
         }
     }
 
@@ -2060,7 +2360,8 @@ mod tests {
                 },
                 options: vec![],
                 mapping_readable: false,
-                renew_on_share: false,
+                confirmed_at: Instant::now(),
+                checked_at: None,
                 answer_submitted: None,
                 gone_since: None,
             },
@@ -2079,7 +2380,7 @@ mod tests {
             TerminalAction::PressKeys(vec!["enter".into()]),
         );
         // The menu goes away before the wrapper comes back: the answer goes with it.
-        t.menu_gone("L", &first);
+        t.release_screen_request(&SessionId::from("S"), &first);
         assert!(t.lock().menu_answers.is_empty());
 
         // Replaced by another menu while the answer waits: not selected in the new one.
@@ -2149,6 +2450,140 @@ mod tests {
             selected: 0,
             keys: Vec::new(),
         }
+    }
+
+    #[test]
+    fn recorded_claude_computer_use_menu_has_arrow_choices() {
+        let screen = include_str!("../tests/fixtures/claude-computer-use-menu.txt");
+        use styr_core::terminal_menu::claude_arrow_prompt;
+        let parse = |screen: &str| {
+            let lines: Vec<_> = screen.lines().collect();
+            claude_arrow_prompt(&lines).unwrap()
+        };
+        let prompt = parse(screen);
+        assert_eq!(prompt.title, "Turn on computer use?");
+        assert_eq!(prompt.options, ["Not now", "Turn off", "Turn on"]);
+        assert_eq!(prompt.selected, 0);
+        let moved = screen
+            .replace("  ❯ Not now", "    Not now")
+            .replace("    Turn off", "  ❯ Turn off");
+        let changed = parse(&moved);
+        assert_eq!(changed.selected, 1);
+        assert_eq!(changed.options, prompt.options);
+        assert_eq!(changed.detail, prompt.detail);
+
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let session = d
+            .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "cl"), true)
+            .unwrap();
+        d.terminals.link(&session, "L");
+        d.terminal_prompt("L", Some(prompt), Some(RequestId::generate()))
+            .unwrap();
+        assert_eq!(shown(&d, "L").1, ["Not now", "Turn off", "Turn on"]);
+        assert_eq!(
+            d.terminals.lock().on_screen["L"].answer_for(2),
+            Some(TerminalMenuAnswer::Select { index: 2 })
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_retries_a_menu_check_after_missing_a_screen_confirmation() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (_, session, _) = report_run_menu(&d);
+        d.terminals.note_level("L", WRAPPER_LEVEL_MENU_RECHECK);
+        d.terminals.note_menu_activity(&session);
+        assert_eq!(
+            d.attach_terminal("L", false).await,
+            Some(TerminalAction::CheckMenu)
+        );
+        {
+            let mut g = d.terminals.lock();
+            let screen = g.on_screen.get_mut("L").unwrap();
+            screen.confirmed_at -= MENU_RECHECK_AFTER;
+            screen.checked_at = screen.checked_at.map(|at| at - MENU_RECHECK_AFTER);
+        }
+        let mut attached = d.terminals.attach("L");
+        d.terminals.note_menu_activity(&session);
+        assert_eq!(attached.try_recv().unwrap(), TerminalAction::CheckMenu);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_menu_resolution_releases_screen_and_pumps_the_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("test.sqlite");
+        let d = Daemon::open(crate::store::Store::open(&db).unwrap(), vec![]).unwrap();
+        let session = d
+            .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "cl"), true)
+            .unwrap();
+        d.terminals.link(&session, "L");
+        d.terminal_prompt("L", Some(menu("Unknown question\nEnter to select")), None)
+            .unwrap();
+        let (request, _) = shown(&d, "L");
+        d.terminals
+            .enqueue(&session, p("queued before storage failed"));
+        let mut attached = d.terminals.attach("L");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_menu_close BEFORE INSERT ON events
+            WHEN NEW.kind = 'permission_resolved'
+            BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+        )
+        .unwrap();
+
+        d.terminal_prompt("L", None, None).unwrap();
+        assert!(!d.terminals.menu_blocks(&session));
+        assert!(resolution_events(&d, &session, &request).is_empty());
+        assert_eq!(
+            attached.try_recv().unwrap(),
+            TerminalAction::Type("queued before storage failed".into())
+        );
+
+        conn.execute_batch("DROP TRIGGER reject_menu_close")
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            resolution_events(&d, &session, &request),
+            [PermissionOutcome::Cancelled]
+        );
+    }
+
+    #[test]
+    fn ambiguous_picker_blocks_delivery_without_raising_a_permission_card() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "picker");
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link(&session, "L");
+        d.terminal_prompt_report("L", None, None, true).unwrap();
+        assert!(d.session_view(&native).unwrap().open_requests.is_empty());
+        assert!(d.terminals.menu_blocks(&session));
+
+        d.terminals.enqueue(&session, p("queued in the picker"));
+        let mut attached = d.terminals.attach("L");
+        assert!(!d.pump_terminal(&session));
+        assert!(attached.try_recv().is_err());
+
+        d.terminal_prompt_report("L", None, None, false).unwrap();
+        assert!(!d.terminals.menu_blocks(&session));
+        assert_eq!(
+            attached.try_recv().unwrap(),
+            TerminalAction::Type("queued in the picker".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_wrapper_snapshot_closes_a_menu_after_activity() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (_, session, request) = report_run_menu(&d);
+        d.terminals.note_level("L", WRAPPER_LEVEL_MENU_OUTCOME);
+        d.terminals.note_menu_activity(&session);
+        assert_eq!(
+            d.attach_terminal("L", false).await,
+            Some(TerminalAction::WatchScreen)
+        );
+        assert!(d.request_open(&session, &request));
+        d.recheck_legacy_terminal_menu("L", "Working…\n");
+        assert!(!d.request_open(&session, &request));
+        assert!(!d.terminals.menu_blocks(&session));
     }
 
     /// The unreadable menu's text changes every report (a timer): one card, not a
@@ -2506,7 +2941,7 @@ mod tests {
         }
     }
 
-    fn report_run_menu(d: &Daemon) -> (NativeSessionRef, SessionId, RequestId) {
+    fn report_run_menu(d: &Arc<Daemon>) -> (NativeSessionRef, SessionId, RequestId) {
         let native = NativeSessionRef::new(AgentKind::Codex, "codex");
         let session = d.set_sharing(&native, true).unwrap();
         d.terminals.link(&session, "L");
@@ -2595,7 +3030,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            assert!(d.attach_terminal("L", false).await.is_none());
+            assert!(d.terminals.lock().menu_answers.is_empty());
             assert!(answer.await.is_err());
             assert!(!d.request_open(&session, &request));
             assert_eq!(
@@ -2619,7 +3054,7 @@ mod tests {
             d.set_sharing(&native, false).unwrap();
             d.terminal_prompt("L", Some(prompt.clone()), menu_id.clone())
                 .unwrap();
-            assert_eq!(shown(&d, "L").0, first);
+            assert!(!d.terminals.lock().on_screen.contains_key("L"));
             assert_eq!(
                 resolution_events(&d, &session, &first),
                 [PermissionOutcome::Cancelled]

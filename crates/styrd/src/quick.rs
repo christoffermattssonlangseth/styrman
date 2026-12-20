@@ -135,9 +135,10 @@ impl Daemon {
         let Some(s) = self.summary(session)?.filter(|s| s.shared) else {
             return Ok(None);
         };
-        let Some((tool, options)) = self.permission_record(session, request)? else {
+        let Some((tool, mut options)) = self.permission_record(session, request)? else {
             return Ok(None);
         };
+        options.retain(|option| !crate::terminals::is_fallback_key(&option.id));
         let text = if tool.kind == ToolKind::Execute {
             ["command", "CommandLine", "Command"]
                 .into_iter()

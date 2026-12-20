@@ -21,6 +21,8 @@ pub const PHONE_PROTOCOL: u32 = 1;
 pub const SESSION_ENRICHMENT_HEADER: &str = "styr-session-enrichment";
 /// A value of "1" opts into durable prompt status replies and live handoff updates.
 pub const PROMPT_RECEIPTS_HEADER: &str = "styr-prompt-receipts";
+/// The app can show a terminal keyboard alongside an unreadable menu.
+pub const TERMINAL_FALLBACK_KEYS_HEADER: &str = "styr-terminal-fallback-keys";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).
@@ -611,6 +613,13 @@ pub enum ClientMsg {
     WatchScreen {
         session: SessionId,
     },
+    /// Hand a waiting app prompt directly to the live terminal keyboard.
+    TypePromptNow {
+        session: SessionId,
+        id: String,
+        #[serde(default)]
+        confirmed_menu: bool,
+    },
     /// Send base64-encoded raw input to the live terminal.
     TerminalInput {
         session: SessionId,
@@ -1065,6 +1074,8 @@ pub enum ServerMsg {
         history_windows_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         prompt_recall_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        type_now_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         workload_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.

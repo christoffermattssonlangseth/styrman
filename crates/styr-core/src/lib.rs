@@ -30,6 +30,7 @@ pub mod size;
 pub mod status;
 pub mod tailscale;
 pub mod team;
+pub mod terminal_menu;
 pub mod usage;
 pub mod voice;
 pub mod workload;

@@ -40,6 +40,19 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Upper bound for the decoded bytes in a live terminal input message.
 pub const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
 
+/// How a phone prompt is typed: bracketed paste for multi-line text (so newlines
+/// don't submit early), then Enter. Codex gets every prompt as a paste: it takes a
+/// fast run of typed keys for a paste of its own, and an Enter in one for a new
+/// line, so a typed prompt stayed in its box unsent (and the next one joined it).
+pub fn prompt_keystrokes(text: &str, codex: bool) -> (Vec<u8>, Vec<u8>) {
+    let body = if codex || text.contains('\n') {
+        format!("\x1b[200~{text}\x1b[201~").into_bytes()
+    } else {
+        text.as_bytes().to_vec()
+    };
+    (body, b"\r".to_vec())
+}
+
 /// The terminal actions a wrapper understands, sent with every `AttachTerminal`.
 /// 1: stop a turn (`Response::Interrupt`) and show the screen (`Response::WatchScreen`).
 /// 2: restart with another model or effort (`Response::Restart`).
@@ -47,8 +60,11 @@ pub const MAX_TERMINAL_INPUT_BYTES: usize = 64 * 1024;
 /// 4: press keys the phone sends (`Response::PressKeys`).
 /// 5: a live terminal for the app (`Request::TerminalFrame`, `Response::TerminalInput`, `Response::TerminalResize`).
 /// 6: menu answers bound to a screen identity, with a delivery outcome.
-pub const WRAPPER_LEVEL: u32 = WRAPPER_LEVEL_MENU_OUTCOME;
+/// 7: recheck the current screen without opening a live terminal view.
+pub const WRAPPER_LEVEL: u32 = WRAPPER_LEVEL_MENU_RECHECK;
+pub const WRAPPER_LEVEL_MENU_RECHECK: u32 = 7;
 pub const WRAPPER_LEVEL_MENU_OUTCOME: u32 = 6;
+pub const WRAPPER_LEVEL_LIVE_TERMINAL: u32 = 5;
 /// Below this a wrapper lacks Stop or Terminal: the phone says to restart it.
 pub const WRAPPER_LEVEL_FULL: u32 = 2;
 
@@ -269,6 +285,9 @@ pub enum Request {
         /// Identifies this appearance of a menu, independently of its text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         menu_id: Option<RequestId>,
+        /// A picker is visible but its layout is too ambiguous for a card.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        blocked_without_card: bool,
     },
     /// What happened to one `AnswerTerminalMenu` action.
     TerminalMenuOutcome {
@@ -1076,6 +1095,7 @@ pub enum Response {
     },
     /// Send the screen for the next 20 s (a phone is watching).
     WatchScreen,
+    CheckTerminalMenu,
     /// Base64-encoded raw bytes to write to the PTY.
     TerminalInput {
         data: String,
@@ -1308,6 +1328,10 @@ pub struct SessionSummary {
     /// Runs inside `styr <agent>`'s terminal wrapper right now.
     #[serde(default)]
     pub in_terminal_wrapper: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_type_now: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal_menu_open: bool,
     /// Prompts from the phone can reach it (wrapper, or Claude's hook route).
     #[serde(default)]
     pub accepts_prompts: bool,

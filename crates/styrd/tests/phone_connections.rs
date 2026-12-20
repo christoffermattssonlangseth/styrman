@@ -104,6 +104,17 @@ impl Server {
     }
 
     async fn connect_device(&self, device: &str, enrichment: bool, prompt_receipts: bool) -> Phone {
+        self.connect_device_with_menu_keys(device, enrichment, prompt_receipts, false)
+            .await
+    }
+
+    async fn connect_device_with_menu_keys(
+        &self,
+        device: &str,
+        enrichment: bool,
+        prompt_receipts: bool,
+        menu_keys: bool,
+    ) -> Phone {
         // Small enough that large history pages wait for the fake phone to read.
         let (phone, server) = tokio::io::duplex(16 * 1024);
         self.connections.send(server).await.unwrap();
@@ -123,6 +134,12 @@ impl Server {
             request
                 .headers_mut()
                 .insert(PROMPT_RECEIPTS_HEADER, "1".parse().unwrap());
+        }
+        if menu_keys {
+            request.headers_mut().insert(
+                styr_core::phone::TERMINAL_FALLBACK_KEYS_HEADER,
+                "1".parse().unwrap(),
+            );
         }
         Phone(
             timeout(
@@ -2566,6 +2583,407 @@ async fn ended_terminal_prompt_is_reviewed_even_if_the_phone_missed_the_notice()
     server.stop().await;
 }
 
+const STALE_MENU_WRAPPER: &str = "fake-stale-menu-wrapper";
+
+async fn share_with_terminal_menu(
+    server: &Server,
+    cwd: &Path,
+) -> (ClaudeScript, SessionId, RequestId, RequestId) {
+    let (script, session) = share(server, "stale-terminal-menu", cwd).await;
+    let mut start = hook(script.start());
+    start.launch_id = Some(STALE_MENU_WRAPPER.into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+    let menu_id = RequestId::generate();
+    server
+        .daemon
+        .terminal_prompt(
+            STALE_MENU_WRAPPER,
+            Some(stale_menu_prompt()),
+            Some(menu_id.clone()),
+        )
+        .unwrap();
+    let request = server
+        .daemon
+        .session_view(&native("stale-terminal-menu"))
+        .unwrap()
+        .open_requests[0]
+        .clone();
+    (script, session, request, menu_id)
+}
+
+fn stale_menu_prompt() -> TerminalPrompt {
+    TerminalPrompt {
+        title: "Turn on computer use?".into(),
+        detail: "Turn on computer use?".into(),
+        options: vec!["Not now".into(), "Turn off".into(), "Turn on".into()],
+        selected: 0,
+        keys: vec![],
+    }
+}
+
+fn stale_menu_attach() -> Request {
+    Request::AttachTerminal {
+        launch_id: STALE_MENU_WRAPPER.into(),
+        agent: None,
+        cwd: None,
+        level: styr_core::ipc::WRAPPER_LEVEL,
+    }
+}
+
+#[tokio::test]
+async fn fallback_keys_are_only_on_the_wire_for_phones_that_request_them() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (_, session, _, _) = share_with_terminal_menu(&server, home.path()).await;
+    let mut old = server.connect().await;
+    let mut new = server
+        .connect_device_with_menu_keys(DEVICE, false, false, true)
+        .await;
+    for phone in [&mut old, &mut new] {
+        phone.hello().await;
+        phone.subscribe(&session, 0).await;
+        phone.backfill(&session).await;
+    }
+    let raw = "  Unknown dialog\n  Enter to select";
+    let daemon = server.daemon.clone();
+    let attach = daemon.handle(stale_menu_attach());
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    let mut fallback = stale_menu_prompt();
+    fallback.options.clear();
+    fallback.detail = raw.into();
+    server
+        .daemon
+        .terminal_prompt(
+            STALE_MENU_WRAPPER,
+            Some(fallback),
+            Some(RequestId::generate()),
+        )
+        .unwrap();
+    let mut request = None;
+    for (phone, supported) in [(&mut old, false), (&mut new, true)] {
+        loop {
+            if let ServerMsg::Event { event } = phone.recv().await
+                && let EventKind::PermissionRequested {
+                    request: id,
+                    tool,
+                    options,
+                    ..
+                } = event.kind
+                && tool.name == "terminal"
+            {
+                assert_eq!(tool.input["screen"].as_str(), Some(raw));
+                if supported {
+                    assert_eq!(
+                        options.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
+                        [
+                            "key-esc",
+                            "key-up",
+                            "key-down",
+                            "key-left",
+                            "key-right",
+                            "key-enter"
+                        ]
+                    );
+                } else {
+                    assert!(options.is_empty());
+                }
+                request = Some(id);
+                break;
+            }
+        }
+    }
+    let request = request.unwrap();
+    let stored = server
+        .daemon
+        .permission_details(&session, &request)
+        .unwrap()
+        .unwrap();
+    assert!(stored.options.is_empty());
+    assert!(
+        server
+            .daemon
+            .answer_permission(&session, &request, "key-enter", DEVICE.into())
+            .await
+            .is_err()
+    );
+    assert!(futures_util::poll!(&mut attach).is_pending());
+
+    new.send(json!({"type": "command", "session": session, "command": {
+        "type": "press_keys", "keys": ["esc"],
+    }}))
+    .await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), attach).await.unwrap(),
+        Response::PressKeys {
+            keys: vec!["esc".into()]
+        }
+    );
+
+    drop(old);
+    drop(new);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stopping_with_a_screen_menu_releases_the_prompt_queue() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (_, session, request, menu_id) = share_with_terminal_menu(&server, home.path()).await;
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    let daemon = server.daemon.clone();
+    let attached = daemon.handle(stale_menu_attach());
+    tokio::pin!(attached);
+    assert!(futures_util::poll!(&mut attached).is_pending());
+    prompt(&mut phone, &session).await;
+    assert!(
+        server
+            .daemon
+            .summary(&session)
+            .unwrap()
+            .unwrap()
+            .terminal_menu_open
+    );
+
+    phone
+        .send(json!({"type": "command", "session": session, "command": {"type": "interrupt"}}))
+        .await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), attached).await.unwrap(),
+        Response::Interrupt
+    );
+    assert!(!server.daemon.request_open(&session, &request));
+    // A real menu can remain open even after Cancel closes the old request.
+    server
+        .daemon
+        .terminal_prompt(STALE_MENU_WRAPPER, Some(stale_menu_prompt()), Some(menu_id))
+        .unwrap();
+    let reopened = daemon
+        .session_view(&native("stale-terminal-menu"))
+        .unwrap()
+        .open_requests;
+    assert_eq!(reopened.len(), 1);
+    assert_ne!(reopened[0], request);
+    assert!(
+        daemon
+            .summary(&session)
+            .unwrap()
+            .unwrap()
+            .terminal_menu_open
+    );
+    let attached = daemon.handle(stale_menu_attach());
+    tokio::pin!(attached);
+    assert!(futures_util::poll!(&mut attached).is_pending());
+    daemon
+        .terminal_prompt(STALE_MENU_WRAPPER, None, None)
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), attached).await.unwrap(),
+        Response::TypePrompt {
+            text: "fake phone prompt".into()
+        }
+    );
+    assert!(
+        !server
+            .daemon
+            .summary(&session)
+            .unwrap()
+            .unwrap()
+            .terminal_menu_open
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn activity_rechecks_a_missing_terminal_menu_and_releases_the_prompt_queue() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (script, session, request, _) = share_with_terminal_menu(&server, home.path()).await;
+    let mut phone = server.connect_with_features(false, true).await;
+    phone.hello().await;
+    let daemon = server.daemon.clone();
+    let attached = daemon.handle(stale_menu_attach());
+    tokio::pin!(attached);
+    assert!(futures_util::poll!(&mut attached).is_pending());
+    prompt(&mut phone, &session).await;
+
+    let mut tool = hook(script.pre_tool("tool-id", "Read", json!({"file_path": "/tmp/file"})));
+    tool.launch_id = Some(STALE_MENU_WRAPPER.into());
+    tool.launched_by_styr = true;
+    server.daemon.handle_hook(tool).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), attached).await.unwrap(),
+        Response::CheckTerminalMenu
+    );
+    assert!(server.daemon.request_open(&session, &request));
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::TerminalPrompt {
+                blocked_without_card: false,
+                launch_id: STALE_MENU_WRAPPER.into(),
+                prompt: None,
+                menu_id: None,
+            })
+            .await,
+        Response::Ok
+    );
+    assert!(!server.daemon.request_open(&session, &request));
+    assert_eq!(
+        timeout(
+            Duration::from_secs(2),
+            server.daemon.handle(stale_menu_attach())
+        )
+        .await
+        .unwrap(),
+        Response::TypePrompt {
+            text: "fake phone prompt".into()
+        }
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn type_now_requires_the_owner_and_confirmation_then_hands_off_once() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_, session, request, _) = share_with_terminal_menu(&server, home.path()).await;
+    let mut store = Store::open(&db).unwrap();
+    for (device, role) in [
+        (DEVICE, Role::Owner),
+        ("agent", Role::Member),
+        ("viewer", Role::Viewer),
+        ("approver", Role::Approver),
+    ] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        if device != DEVICE {
+            store
+                .insert_device(device, device, &auth::hash_secret(SECRET), now_ms())
+                .unwrap();
+        }
+        store.link_device_to_person(device, Some(device)).unwrap();
+    }
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::AddWorkspace {
+                path: home.path().to_path_buf(),
+                name: Some("review".into()),
+            })
+            .await,
+        Response::Ok
+    );
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::SetWorkspacePerson {
+                workspace: "review".into(),
+                person: "approver".into(),
+                approver: true,
+                remove: false,
+            })
+            .await,
+        Response::Ok
+    );
+
+    let mut owner = server.connect_with_features(false, true).await;
+    owner.hello().await;
+    let daemon = server.daemon.clone();
+    let Request::AttachTerminal {
+        launch_id,
+        agent,
+        cwd,
+        ..
+    } = stale_menu_attach()
+    else {
+        unreachable!()
+    };
+    let attached = daemon.handle(Request::AttachTerminal {
+        launch_id,
+        agent,
+        cwd,
+        level: styr_core::ipc::WRAPPER_LEVEL_MENU_OUTCOME,
+    });
+    tokio::pin!(attached);
+    assert!(futures_util::poll!(&mut attached).is_pending());
+    prompt(&mut owner, &session).await;
+    owner.send(json!({"type": "list_sessions"})).await;
+    loop {
+        if let ServerMsg::Sessions { sessions } = owner.recv().await {
+            let summary = sessions.iter().find(|row| row.id == session).unwrap();
+            assert!(summary.can_type_now);
+            assert!(!summary.behind);
+            break;
+        }
+    }
+    let type_now = |confirmed_menu| {
+        json!({
+            "type": "type_prompt_now", "session": session, "id": "retry-me", "confirmed_menu": confirmed_menu,
+        })
+    };
+    for device in ["agent", "viewer", "approver"] {
+        let mut phone = server.connect_device(device, false, true).await;
+        assert!(matches!(phone.recv().await, ServerMsg::Hello { .. }));
+        let ServerMsg::Sessions { sessions } = phone.recv().await else {
+            panic!("expected sessions")
+        };
+        assert!(sessions.iter().all(|row| !row.can_type_now));
+        phone.send(type_now(true)).await;
+        loop {
+            if let ServerMsg::Error { message, .. } = phone.recv().await {
+                assert!(message.contains("Not allowed"), "{message}");
+                break;
+            }
+        }
+        assert!(futures_util::poll!(&mut attached).is_pending());
+    }
+    owner.send(type_now(false)).await;
+    loop {
+        if let ServerMsg::Error { message, .. } = owner.recv().await {
+            assert_eq!(message, "A menu is open in the terminal. Type anyway?");
+            break;
+        }
+    }
+    assert!(futures_util::poll!(&mut attached).is_pending());
+    owner.send(type_now(true)).await;
+    assert_eq!(
+        timeout(Duration::from_secs(2), attached).await.unwrap(),
+        Response::TerminalInput {
+            data: STANDARD.encode(b"fake phone prompt\r")
+        }
+    );
+    loop {
+        if let ServerMsg::PromptStatus { status, .. } = owner.recv().await {
+            assert!(matches!(status, PromptStatus::Handed { .. }));
+            break;
+        }
+    }
+    assert!(server.daemon.request_open(&session, &request));
+    let again = daemon.handle(stale_menu_attach());
+    tokio::pin!(again);
+    assert!(futures_util::poll!(&mut again).is_pending());
+    owner.send(type_now(true)).await;
+    loop {
+        if let ServerMsg::Error { message, .. } = owner.recv().await {
+            assert_eq!(message, "That prompt is no longer waiting.");
+            break;
+        }
+    }
+    assert!(futures_util::poll!(&mut again).is_pending());
+    drop(owner);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn phone_can_answer_a_legacy_terminal_menu_and_sees_an_unconfirmed_resolution() {
     let home = tempfile::tempdir().unwrap();
@@ -2585,6 +3003,7 @@ async fn phone_can_answer_a_legacy_terminal_menu_and_sees_an_unconfirmed_resolut
         server
             .daemon
             .handle(Request::TerminalPrompt {
+                blocked_without_card: false,
                 launch_id: launch.into(),
                 menu_id: None,
                 prompt: Some(TerminalPrompt {

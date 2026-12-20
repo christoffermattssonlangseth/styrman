@@ -429,7 +429,7 @@ On the phone:
 - **Permission cards** offer *Allow once*, *Always allow* (Claude's own "don't ask again" rule) and *Deny*. Claude shows its own prompt in the terminal at the same time, and the first answer wins. Nothing is approved automatically unless you made a rule for it (see [Approvals that learn](#approvals-that-learn)). The phone can answer for 9 minutes (`STYR_PERMISSION_TIMEOUT` on `styrd`).
 - **While you were away:** when the iPhone, Mac Catalyst or native Mac app reconnects to a machine after at least two minutes, the Inbox shows what was answered elsewhere, which requests timed out or were cancelled, and which agents still need your approval or answer. Requests that moved to the terminal are marked there. Expand a count to see up to 20 items and tap an item to open its session. A **+** after a count means the gap had more resolutions than the daemon could scan. Tap **×** to dismiss the summary for that machine.
 - **The message box:** with the alias, your message is typed into the terminal and shows there as a normal prompt; Claude queues it if it's busy.
-  - It's never typed while a permission prompt is open, or while you're halfway through a line in the terminal.
+  - Automatic delivery waits while a permission prompt is open or while you're halfway through a line in the terminal.
   - Without the alias, an idle Claude still wakes up and answers, and busy sessions get it as soon as they finish.
   - Tap **+ → Photos and Videos** to attach a screen recording. Styrman compresses it to an MP4 and includes the path on the paired Mac in your prompt or prepared follow-up. If the compressed recording exceeds 25 MiB, trim it and try again. Through **Files**, the daemon accepts MP4 and MOV uploads up to 100 MiB, with a 25 MiB limit for other files.
 - **Notifications:**
@@ -446,6 +446,8 @@ On the phone:
 Prompts waiting on the Mac survive a daemon restart. If a prompt had already been handed off and the agent's pickup is still unconfirmed, it appears in the conversation for review. Check the agent's terminal before tapping **Retry**, since it may already have the prompt. **Dismiss** clears the prompt from review.
 
 Prompts sent from the iPhone or Mac app show when they were queued and when they were handed to the agent. On the device that sent the prompt, tap **Recall** while it is queued to put it back in the composer, on a new line after any existing draft. Recall requests survive reconnects. Once a prompt has been handed off, recall is too late. If recall is refused, you can still copy or dismiss the saved text. The conversation shows **Read** and the pickup time when the daemon can match the agent's message to the prompt's ID. The first message supplied when launching a session has no Recall button or Read receipt.
+
+Queued messages show whether they're waiting for a terminal menu or for the agent to finish. On the device that sent the message, the owner can tap **Type now** to send it directly to the live terminal. If a menu is open, Styrman asks for confirmation because the terminal can treat the message as menu input. The button uses the terminal's keyboard and submits with Enter.
 
 
 cmux normally only lets programs started inside cmux open tabs. `styr setup` asks to switch cmux's socket access to password mode with a random password that only cmux and Styrman know (`~/.styrman/cmux-password`, readable only by you). It backs up `~/.config/cmux/cmux.json` first; remove the `"automation"` block there to undo it. If you'd rather set it in cmux yourself, run `styr cmux-password <password>`.
