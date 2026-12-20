@@ -343,6 +343,7 @@ import UIKit
         prompt.queued = true
         #expect(prompt.waitingReason(menuOpen: false) == "Waiting for the agent to finish")
         #expect(prompt.waitingReason(menuOpen: true) == "Waiting: a menu is open in the terminal")
+        #expect(prompt.waitingReason(menuOpen: false, questionOpen: true) == "Waiting for an answer to the question")
         #expect(prompt.typeNowAction(allowed: false, menuOpen: true) == nil)
         #expect(prompt.typeNowAction(allowed: true, menuOpen: false) == .send)
         #expect(prompt.typeNowAction(allowed: true, menuOpen: true) == .confirmMenu)

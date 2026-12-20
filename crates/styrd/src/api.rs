@@ -4229,6 +4229,14 @@ impl Connection {
                     Err(anyhow::anyhow!(
                         "This prompt ID is reserved for goal deliveries."
                     ))
+                } else if self.daemon.answers_open_question_with_text(
+                    &session,
+                    &text,
+                    &self.device.as_str().into(),
+                ) {
+                    // A typed message answers an open question card (its "Other"
+                    // free text) instead of queueing behind it.
+                    Ok(crate::prompts::Delivery::Delivered)
                 } else if self.prompt_receipts {
                     self.daemon.send_app_prompt(
                         &session,

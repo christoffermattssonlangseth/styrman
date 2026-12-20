@@ -439,9 +439,10 @@ final class SessionTimeline {
             case confirmMenu
         }
 
-        func waitingReason(menuOpen: Bool) -> String? {
+        func waitingReason(menuOpen: Bool, questionOpen: Bool = false) -> String? {
             guard queued, !delivered, failed == nil, !outbox, !startup,
                   reviewBatch == nil, !recallRefused else { return nil }
+            if questionOpen { return "Waiting for an answer to the question" }
             return menuOpen ? "Waiting: a menu is open in the terminal" : "Waiting for the agent to finish"
         }
 

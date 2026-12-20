@@ -285,7 +285,135 @@ impl Daemon {
             .await
     }
 
+    /// The phone's SendPrompt path: true when the message was taken as the answer
+    /// of the open question. False leaves it to be queued as before.
+    pub(crate) fn answers_open_question_with_text(
+        self: &std::sync::Arc<Self>,
+        session: &SessionId,
+        text: &str,
+        device: &DeviceId,
+    ) -> bool {
+        let text = text.trim();
+        !text.is_empty()
+            && !crate::prompts::has_terminal_controls(text)
+            && matches!(
+                self.answer_open_question_with_text(session, text, device),
+                Ok(true)
+            )
+    }
+
+    /// A message typed while a question card (AskUserQuestion) is open answers it,
+    /// as Claude Code's own "Other" free-text answer does. Only a single question
+    /// can take one message. Returns `Ok(true)` once the answer is handed to the
+    /// waiting hook; `Ok(false)` when there is no such question (the message is
+    /// queued as usual); `Err(reason)` when a question is open but cannot take it.
+    pub(crate) fn answer_open_question_with_text(
+        self: &std::sync::Arc<Self>,
+        session: &SessionId,
+        text: &str,
+        device: &DeviceId,
+    ) -> Result<bool, String> {
+        let open = self.open_request_ids(session);
+        for request in open {
+            if !self.broker.is_pending(session, &request) {
+                continue;
+            }
+            let Ok(Some((tool, options))) = self.permission_record(session, &request) else {
+                continue;
+            };
+            if tool.name != "AskUserQuestion"
+                || !options
+                    .iter()
+                    .any(|o| o.id == styr_core::event::ANSWER_OPTION)
+            {
+                continue;
+            }
+            let questions = tool
+                .input
+                .get("questions")
+                .and_then(|q| q.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let [only] = questions.as_slice() else {
+                let reason = "Claude asked several questions at once: answer them on the question card, or in the terminal";
+                tracing::info!(%session, %request, "typed message not used as an answer: {reason}");
+                return Err(reason.into());
+            };
+            let Some(question) = only.get("question").and_then(|q| q.as_str()) else {
+                continue;
+            };
+            let option = format!(
+                "{}:{}",
+                styr_core::event::ANSWER_OPTION,
+                serde_json::json!({ question: text })
+            );
+            if let Err(error) = self.authorize_screen_answer(device, session, &tool) {
+                tracing::info!(%session, %request, "typed message not used as an answer: {error:#}");
+                return Ok(false);
+            }
+            let audit = crate::api::permission_audit_entry(
+                session,
+                &request,
+                &option,
+                Some(styr_core::event::OptionKind::Other),
+            );
+            let audit = self
+                .prepare_permission_audit(device.as_str(), false, session, &request, &option, Some(audit))
+                .map_err(|e| e.to_string())?;
+            match self
+                .broker
+                .resolve_with_receipt(session, &request, &option, device.clone(), audit)
+            {
+                Ok(receipt) => {
+                    tracing::info!(%session, %request, "question answered with a typed message from the phone");
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        let daemon = std::sync::Arc::downgrade(self);
+                        let (session, request) = (session.clone(), request.clone());
+                        runtime.spawn(async move {
+                            if matches!(receipt.await, Ok(CommitReceipt::Committed))
+                                && let Some(daemon) = daemon.upgrade()
+                            {
+                                daemon.note_permission_answer(&session, &request, &option);
+                            }
+                        });
+                    }
+                    return Ok(true);
+                }
+                Err(error) => {
+                    // Raced with another answer: the message queues as usual.
+                    tracing::info!(%session, %request, "typed message not used as an answer: {error}");
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     async fn answer_permission_as(
+        self: &std::sync::Arc<Self>,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+        device: DeviceId,
+        audit: Option<styr_core::audit::AuditEntry>,
+        local: bool,
+    ) -> Result<PermissionAnswer, String> {
+        let result = self
+            .answer_permission_checked(session, request, option, device.clone(), audit, local)
+            .await;
+        if let Err(reason) = &result {
+            // Every refused answer says why, here and (as an error) on the phone.
+            let kind = if styr_core::event::answers_of(option).is_some() {
+                "question answer"
+            } else {
+                "option"
+            };
+            tracing::warn!(%session, %request, device = %device.as_str(), kind, "permission answer rejected: {reason}");
+        }
+        result
+    }
+
+    async fn answer_permission_checked(
         self: &std::sync::Arc<Self>,
         session: &SessionId,
         request: &RequestId,
@@ -326,6 +454,11 @@ impl Daemon {
             .map_err(|e| match e {
                 crate::permissions::ResolveError::NotPending =>
                     "that request is no longer waiting for an answer from Styrman. Check the agent's terminal.".into(),
+                crate::permissions::ResolveError::BadOption(bad)
+                    if bad.starts_with(styr_core::event::ANSWER_OPTION) =>
+                {
+                    "that question answer was empty or malformed, pick an option or type an answer".into()
+                }
                 other => other.to_string(),
             })?;
         match tokio::time::timeout(COMMIT_RECEIPT_TIMEOUT, &mut receipt).await {

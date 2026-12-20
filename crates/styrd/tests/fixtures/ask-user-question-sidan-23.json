@@ -1,0 +1,23 @@
+{
+ "questions": [
+  {
+   "header": "Sidan 23",
+   "multiSelect": false,
+   "options": [
+    {
+     "description": "Ta bort sidan 23 och flytta labyrinten på sidan 22 (musen och osten) till efter sista bokstaven. Bokstavsuppslagen blir rätt, men boken får ett udda antal sidor (77).",
+     "label": "Flytta labyrinten (Rekommenderas)"
+    },
+    {
+     "description": "Ta bort både sidan 22 och 23. Uppslagen blir rätt och boken får 76 sidor, men en labyrint försvinner.",
+     "label": "Ta bort labyrinten också"
+    },
+    {
+     "description": "Byt sidan 23 mot en enklare uppgift, till exempel ett \"Dra streck\" till eller en bild att färglägga. Sidantalet blir oförändrat.",
+     "label": "Byt mot en enklare sida"
+    }
+   ],
+   "question": "Om bara sidan 23 (\"Hitta alla A\") tas bort hamnar G–Ö på fel sidor, så att varje bokstavs två sidor inte längre syns samtidigt när boken ligger uppslagen. Hur vill du göra?"
+  }
+ ]
+}

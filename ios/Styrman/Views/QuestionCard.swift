@@ -68,12 +68,15 @@ struct QuestionCard: View {
     /// "Other" answers typed in, per question.
     @State private var other: [Int: String] = [:]
     @State private var sending = false
+    /// Why the last answer was refused, shown on the card instead of nothing.
+    @State private var failure: String?
 
     private var questions: [AgentQuestion] { AgentQuestion.all(in: item.tool.input) }
 
-    private var canAnswer: Bool {
-        connection.state == .connected && connection.existingTimeline(for: sessionId)?.isLive == true
-    }
+    /// Connected is enough: after a reconnect the timeline is not live again until
+    /// the session is re-subscribed, which left the card disabled ("Checking…") with
+    /// no way to answer. The Mac checks the request is still open and says why if not.
+    private var canAnswer: Bool { connection.state == .connected }
 
     /// One question with one choice goes as soon as it's tapped, as in the terminal.
     private var oneTap: Bool { questions.count == 1 && !questions[0].multiSelect }
@@ -104,8 +107,11 @@ struct QuestionCard: View {
                     ScrollView { allQuestions }.frame(maxHeight: 420)
                 }
                 .frame(maxHeight: pinned ? 420 : nil)
+                if let failure {
+                    Text(failure).font(.footnote).foregroundStyle(Theme.attention)
+                }
                 if !canAnswer {
-                    Text(connection.state == .connected ? "Checking whether this question is still open…" : "Reconnect to answer from this phone.")
+                    Text("Reconnect to answer from this phone.")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else if !oneTap {
                     Button(action: send) {
@@ -218,8 +224,12 @@ struct QuestionCard: View {
 
     private func send() {
         guard let option = AgentQuestion.option(answers), !sending else { return }
+        failure = nil
         if connection.resolvePermission(session: sessionId, request: item.request, option: option,
-                                        failed: { sending = false }) {
+                                        failed: {
+                                            sending = false
+                                            failure = "Your answer wasn't accepted. Try again, or answer in the terminal."
+                                        }) {
             sending = true
             onAnswered?()
             Task {

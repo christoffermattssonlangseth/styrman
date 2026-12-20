@@ -1377,6 +1377,7 @@ struct ConversationRows: View, Equatable {
                                  } : nil,
                                  agent: agent,
                                  menuOpen: terminalMenuOpen,
+                                 questionOpen: timeline.openPermissions.contains { $0.isQuestion },
                                  typeNow: canType ? { confirmed in
                                      connection.typePromptNow(session: sessionId, id: p.id, confirmedMenu: confirmed)
                                  } : nil) {
@@ -3541,6 +3542,8 @@ struct PendingPromptRow: View {
     var recall: (() -> Void)? = nil
     var agent: AgentKind = .unknown
     var menuOpen = false
+    /// A question card is open, and this message could not answer it.
+    var questionOpen = false
     var typeNow: ((Bool) -> Void)? = nil
     @State private var confirmTypeNow = false
     let dismiss: () -> Void
@@ -3611,7 +3614,7 @@ struct PendingPromptRow: View {
                 } else if let reason = prompt.recallFailure {
                     Text(reason).font(.caption2).foregroundStyle(Theme.attention)
                 }
-                if let reason = prompt.waitingReason(menuOpen: menuOpen) {
+                if let reason = prompt.waitingReason(menuOpen: menuOpen, questionOpen: questionOpen) {
                     Text(reason).font(.caption2).foregroundStyle(.secondary)
                 }
                 if let typeNow, let action = prompt.typeNowAction(allowed: true, menuOpen: menuOpen) {

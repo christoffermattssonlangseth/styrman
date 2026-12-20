@@ -1180,6 +1180,14 @@ impl Daemon {
             .is_some_and(|t| t.open_requests().any(|r| r == request))
     }
 
+    pub(crate) fn open_request_ids(&self, session: &SessionId) -> Vec<styr_core::ids::RequestId> {
+        self.lock()
+            .trackers
+            .get(session)
+            .map(|t| t.open_requests().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn notification_request_open(
         &self,
         session: &SessionId,
