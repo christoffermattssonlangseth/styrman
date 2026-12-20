@@ -17,6 +17,8 @@ use styr_core::size::SizeChoice;
 
 /// The phone's first message waits at most this long for the agent to start.
 pub(crate) const START_GRACE: Duration = Duration::from_secs(90);
+pub(crate) type TerminalOpener = fn(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>;
+
 const MAX_ENTRIES: usize = 400;
 const MAX_RECENT: usize = 12;
 const MAX_FILES: usize = 200;
@@ -384,6 +386,12 @@ impl Daemon {
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
+        let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
+        let prompt = if is_lead {
+            Some(self.lead_prompt(prompt.as_deref())?)
+        } else {
+            prompt
+        };
         if let Some(area) = area {
             crate::daemon::context_packs::scope(&cwd, Some(area))?;
         }
@@ -411,7 +419,6 @@ impl Daemon {
             let _ = self.forget_session(&session);
             return Err(e);
         }
-        let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
         if is_lead && let Err(error) = self.mark_lead(&session) {
             let _ = self.forget_session(&session);
             return Err(error.context("saving Lead before launch"));

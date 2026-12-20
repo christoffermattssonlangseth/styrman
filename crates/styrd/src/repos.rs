@@ -1,7 +1,7 @@
 //! The Mac-local repo digest and the terminal session that reads it.
 
-use super::{Daemon, sizes::SizeRequest};
-use anyhow::{Result, ensure};
+use super::{Daemon, caller::Origin, policy::Mode, sizes::SizeRequest};
+use anyhow::{Context, Result, ensure};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,19 +11,30 @@ use styr_core::SessionStatus;
 use styr_core::checks::ChecksState;
 use styr_core::event::EventKind;
 use styr_core::ids::{AgentKind, SessionId};
-use styr_core::ipc::{RepoApprovals, RepoDigest, RepoSession, Response};
+use styr_core::ipc::{RepoApprovals, RepoDigest, RepoSession, Response, SessionRole};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_EXCERPT_CHARS: usize = 300;
+const MAX_DIGEST_BYTES: usize = 1024 * 1024;
+const PLAYBOOK: &str = include_str!("../../../docs/lead.md");
 
 impl Daemon {
     pub(super) async fn start_lead_request(
         self: &Arc<Self>,
         agent: AgentKind,
         cwd: PathBuf,
-        prompt: String,
+        peer_pid: Option<u32>,
         workspace: Option<String>,
         force: bool,
     ) -> Result<Response> {
+        ensure!(
+            self.lock().store.team_mode()? == Mode::Personal,
+            "styr lead is personal-mode only for now"
+        );
+        ensure!(
+            self.caller_is_owner(peer_pid),
+            "only the machine owner may start a Lead; run styr lead from your own terminal"
+        );
         ensure!(
             matches!(
                 agent,
@@ -34,7 +45,7 @@ impl Daemon {
         self.start_cli_request(
             agent,
             cwd,
-            Some(prompt),
+            None,
             None,
             workspace,
             false,
@@ -51,6 +62,92 @@ impl Daemon {
         .await
     }
 
+    pub(super) fn require_lead_owner(&self, id: &SessionId, peer_pid: Option<u32>) -> Result<()> {
+        if self
+            .lock()
+            .store
+            .session(id)?
+            .is_some_and(|s| s.role == Some(SessionRole::Lead))
+        {
+            ensure!(
+                self.caller_is_owner(peer_pid),
+                "only the machine owner may replace a Lead"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn use_lead_test_terminal(&self, opener: crate::launcher::TerminalOpener) {
+        assert!(self.lead_test_terminal.set(opener).is_ok());
+    }
+
+    pub(super) fn lead_start_folder(&self, cwd: &Path) -> Result<PathBuf> {
+        #[cfg(feature = "testkit")]
+        if self.lead_test_terminal.get().is_some() {
+            return Ok(cwd.canonicalize()?);
+        }
+        crate::launcher::inside_home(cwd)
+    }
+
+    pub(crate) fn lead_prompt(&self, continuation: Option<&str>) -> Result<String> {
+        let notes = self
+            .data_dir()
+            .context("no Styrman data folder")?
+            .join("lead/notes.md");
+        let playbook = format!(
+            "{}\n\nFor this Styrman instance, your notes file is `{}`.",
+            PLAYBOOK.trim_end(),
+            notes.display()
+        );
+        Ok(match continuation {
+            Some(text) => super::notes::with_background(&playbook, Some(text)),
+            None => playbook,
+        })
+    }
+
+    pub(super) fn authorize_repo_digest(&self, peer_pid: Option<u32>) -> Result<()> {
+        let allowed = match self.local_origin(peer_pid)? {
+            Origin::Human => true,
+            Origin::Agent(Some(binding)) => {
+                let sessions = self.terminals.sessions_of(&binding.launch);
+                let lead_pid = {
+                    let g = self.lock();
+                    let mut live = sessions.iter().filter(|id| {
+                        g.trackers
+                            .get(*id)
+                            .is_some_and(|t| t.status() != SessionStatus::Done)
+                    });
+                    match (live.next(), live.next()) {
+                        (Some(id), None) => g
+                            .store
+                            .session(id)?
+                            .filter(|s| {
+                                s.shared
+                                    && s.role == Some(SessionRole::Lead)
+                                    && s.launch_id.as_deref() == Some(binding.launch.as_str())
+                            })
+                            .and_then(|s| s.agent_pid),
+                        _ => None,
+                    }
+                };
+                if let Some(pid) = lead_pid {
+                    self.callers
+                        .is_session_process(peer_pid, &binding, pid, &self.agent_pids()?)
+                } else {
+                    false
+                }
+            }
+            Origin::Agent(None) => false,
+        };
+        ensure!(
+            allowed,
+            "only the machine owner and a live owner-started Lead may read the repo digest"
+        );
+        Ok(())
+    }
+
     pub(crate) fn mark_lead(&self, id: &SessionId) -> Result<()> {
         self.lock().store.mark_lead(id)
     }
@@ -58,18 +155,28 @@ impl Daemon {
     pub(crate) fn live_lead(&self) -> Result<Option<SessionId>> {
         let g = self.lock();
         Ok(g.store.lead_sessions()?.into_iter().find(|id| {
-            g.trackers
-                .get(id)
-                .is_some_and(|tracker| tracker.status() != SessionStatus::Done)
+            g.shared_sessions.contains_key(id)
+                && g.trackers
+                    .get(id)
+                    .is_some_and(|tracker| tracker.status() != SessionStatus::Done)
         }))
     }
 
-    pub(super) fn repo_digest(&self, since_ms: i64) -> Result<Vec<RepoDigest>> {
+    pub(super) fn repo_digest(&self, since_ms: i64) -> Result<Response> {
         let (summaries, _) = self.summary_list(false, false, false)?;
         let mut sessions = Vec::new();
         {
             let g = self.lock();
+            let records = g.store.sessions()?;
+            let folders: HashMap<_, _> = records
+                .into_iter()
+                .filter(|r| r.shared)
+                .map(|r| (r.id, r.current_cwd.or(r.cwd)))
+                .collect();
             for s in summaries {
+                let Some(cwd) = folders.get(&s.id) else {
+                    continue;
+                };
                 if s.status == SessionStatus::Done
                     && g.store
                         .session_ended_at(&s.id)?
@@ -107,7 +214,7 @@ impl Daemon {
                     role: s.role,
                     status: s.status,
                     updated_ms: s.updated_ms,
-                    cwd: s.cwd,
+                    cwd: cwd.clone(),
                     worktree: None,
                     branch: None,
                     helper_of: s.helper_of,
@@ -175,7 +282,8 @@ impl Daemon {
                 b.git,
             ))
         });
-        Ok(repos)
+        let truncated = cap_digest(&mut repos)?;
+        Ok(Response::Repos { repos, truncated })
     }
 }
 
@@ -223,5 +331,42 @@ fn first_line(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .map(str::to_owned)
+        .map(|line| line.chars().take(MAX_EXCERPT_CHARS).collect())
+}
+
+// Budget for the response envelope, then count each group's metadata and each
+// row as JSON, including separators. Keep the highest-priority prefix.
+fn cap_digest(repos: &mut Vec<RepoDigest>) -> Result<bool> {
+    let mut remaining = MAX_DIGEST_BYTES - 128;
+    let mut truncated = false;
+    let mut kept = 0;
+    for repo in repos.iter_mut() {
+        let mut sessions = std::mem::take(&mut repo.sessions);
+        let overhead = serde_json::to_vec(repo)?.len() + 1;
+        if overhead > remaining {
+            truncated = true;
+            break;
+        }
+        remaining -= overhead;
+        let mut rows = 0;
+        for session in &sessions {
+            let bytes = serde_json::to_vec(session)?.len() + 1;
+            if bytes > remaining {
+                truncated = true;
+                break;
+            }
+            remaining -= bytes;
+            rows += 1;
+        }
+        if rows > 0 {
+            sessions.truncate(rows);
+            repo.sessions = sessions;
+            kept += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    repos.truncate(kept);
+    Ok(truncated)
 }

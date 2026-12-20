@@ -206,6 +206,7 @@ pub enum Request {
     StartLead {
         agent: AgentKind,
         cwd: PathBuf,
+        /// Legacy field. The daemon constructs the Lead playbook.
         prompt: String,
         cmux_workspace: Option<String>,
         force: bool,
@@ -912,6 +913,8 @@ pub enum Response {
     },
     Repos {
         repos: Vec<RepoDigest>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
     },
     LeadAlreadyLive {
         session: SessionId,

@@ -395,7 +395,7 @@ impl Daemon {
         let pending = wait
             .and(from.as_ref())
             .map(|f| PendingAsk::new(self, &f.id, &target.id));
-        let follow_up = {
+        let (message, follow_up) = {
             // Sending a replacement and retiring the older follow-up must be
             // ordered together against delivery of that older reply.
             let mut late = self
@@ -403,9 +403,12 @@ impl Daemon {
                 .late_replies
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            self.deliver_peer_prompt(from.as_ref(), &target, &key, &message, device)?;
-            from.as_ref()
-                .and_then(|f| self.replace_follow_up_locked(&mut late, f, &target, wait.is_some()))
+            let (_, sent) =
+                self.deliver_peer_prompt(from.as_ref(), &target, &key, &message, device)?;
+            let follow_up = from
+                .as_ref()
+                .and_then(|f| self.replace_follow_up_locked(&mut late, f, &target, wait.is_some()));
+            (sent, follow_up)
         };
         if let Some(f) = &from {
             self.note(f, format!("Asked {}: {}", who(&target), text));
@@ -451,6 +454,7 @@ impl Daemon {
         let device = DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{}", from.id));
         anyhow::ensure!(!text.trim().is_empty(), "empty prompt");
         self.deliver_peer_prompt(Some(&from), &target, from.id.as_str(), text, device)
+            .map(|(delivery, _)| delivery)
     }
 
     fn deliver_peer_prompt(
@@ -460,16 +464,30 @@ impl Daemon {
         key: &str,
         text: &str,
         device: DeviceId,
-    ) -> Result<crate::prompts::Delivery> {
+    ) -> Result<(crate::prompts::Delivery, String)> {
         let admission = self.admit_peer_message(from, Some(target), "")?;
         self.count_send(key, false)?;
+        let message = if let Some(sender) = from
+            && target.role == Some(styr_core::ipc::SessionRole::Lead)
+        {
+            let prefix = format!("From peer {} ({}):", sender.id, agent_label(sender.agent));
+            if prefix.chars().count() + 2 + text.chars().count() > crate::prompts::MAX_PROMPT_CHARS
+            {
+                let path = self.save_upload(&target.id, "peer-message.md", text.as_bytes())?;
+                format!("{prefix}\n\nRead the peer's message in {}.", path.display())
+            } else {
+                format!("{prefix}\n\n{}", text.trim())
+            }
+        } else {
+            text.to_owned()
+        };
         let result = self
-            .send_prompt(&target.id, text, device, None)
+            .send_prompt(&target.id, &message, device, None)
             .with_context(|| format!("couldn't reach {}", who(target)))?;
         if let Some(admission) = admission {
             admission.commit();
         }
-        Ok(result)
+        Ok((result, message))
     }
 
     fn admit_peer_message(

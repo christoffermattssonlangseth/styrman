@@ -10,12 +10,15 @@ use styr_core::paths::Paths;
 
 pub(crate) fn run(since: &str, json: bool) -> Result<()> {
     let since_ms = since_ms(since, crate::now_ms())?;
-    let Response::Repos { repos } = Client::new(Paths::resolve().socket)
+    let Response::Repos { repos, truncated } = Client::new(Paths::resolve().socket)
         .with_timeout(Some(Duration::from_secs(60)))
         .call(&Request::ListRepos { since_ms })?
     else {
         bail!("unexpected repo digest response");
     };
+    if truncated {
+        eprintln!("Repo digest reached its size limit. Some sessions were omitted.");
+    }
     crate::write_stdout(format_args!("{}", render(&repos, json)?))?;
     Ok(())
 }

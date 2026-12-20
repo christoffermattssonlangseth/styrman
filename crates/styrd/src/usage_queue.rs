@@ -434,7 +434,11 @@ impl Daemon {
         wait_ok: bool,
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
-        let cwd = crate::launcher::inside_home(Path::new(&launch.cwd))?;
+        let cwd = if launch.role == Some(styr_core::ipc::SessionRole::Lead) {
+            self.lead_start_folder(Path::new(&launch.cwd))?
+        } else {
+            crate::launcher::inside_home(Path::new(&launch.cwd))?
+        };
         if launch.ladder_minutes.is_some() && launch.ladder_commit.is_none() {
             let spec = super::ladder::Standalone::resolve(
                 &cwd,
@@ -508,18 +512,35 @@ impl Daemon {
             launch,
             approved,
             |agent, launch, prompt, size, include_handoffs| {
-                ensure!(
-                    crate::launcher::launchable_agents().contains(&agent),
-                    "{agent} isn't set up on the machine (run `styr setup`)"
-                );
-                let open = if launch.detached {
-                    crate::launcher::open_detached
+                let is_lead = launch.role == Some(styr_core::ipc::SessionRole::Lead);
+                let test_opener: Option<crate::launcher::TerminalOpener> = None;
+                #[cfg(feature = "testkit")]
+                let test_opener = test_opener.or_else(|| {
+                    is_lead
+                        .then(|| self.lead_test_terminal.get().copied())
+                        .flatten()
+                });
+                let open = if let Some(open) = test_opener {
+                    open
                 } else {
-                    crate::launcher::open_terminal
+                    ensure!(
+                        crate::launcher::launchable_agents().contains(&agent),
+                        "{agent} isn't set up on the machine (run `styr setup`)"
+                    );
+                    if launch.detached {
+                        crate::launcher::open_detached
+                    } else {
+                        crate::launcher::open_terminal
+                    }
+                };
+                let cwd = if is_lead {
+                    self.lead_start_folder(Path::new(&launch.cwd))?
+                } else {
+                    crate::launcher::inside_home(Path::new(&launch.cwd))?
                 };
                 self.launch_at_with_role(
                     agent,
-                    crate::launcher::inside_home(Path::new(&launch.cwd))?,
+                    cwd,
                     prompt,
                     launch.device.clone(),
                     launch.workspace.as_deref(),

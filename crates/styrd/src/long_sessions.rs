@@ -937,8 +937,10 @@ impl Daemon {
     }
 
     pub(crate) async fn fresh_session(self: &Arc<Self>, id: &SessionId) -> Result<SessionId> {
-        self.fresh_with(id, None, false, crate::launcher::open_terminal)
-            .await
+        let open: crate::launcher::TerminalOpener = crate::launcher::open_terminal;
+        #[cfg(feature = "testkit")]
+        let open = self.lead_test_terminal.get().copied().unwrap_or(open);
+        self.fresh_with(id, None, false, open).await
     }
 
     /// Shared by the explicit CLI/app action and the idle-helper manager. The
@@ -1007,9 +1009,9 @@ impl Daemon {
         let _preparing = Preparing { daemon: self, id };
         self.notify_session_changed(id);
         let result = self.prepare_replacement(&old, open).await;
-        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
-        match result {
+        let err = match result {
             Ok((replacement, seq)) => {
+                let gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
                 let mut entries = self.entries();
                 let e = entries.entry(id.clone()).or_default();
                 e.state.preparing = false;
@@ -1019,30 +1021,58 @@ impl Daemon {
                 e.handoff_seq = Some(seq);
                 // Never auto-end a user session, even if it has been asked by another agent.
                 e.auto_attempted = automatic && self.can_auto_fresh(id);
-                self.save_pending(id, e)?;
-                drop(entries);
-                self.notify_session_changed(id);
-                Ok(replacement)
-            }
-            Err(err) => {
-                let (has_held, batch) = {
-                    let mut entries = self.entries();
-                    let e = entries.entry(id.clone()).or_default();
-                    e.state.preparing = false;
-                    let batch = e.prompt_batch.take();
-                    if batch.is_some() {
-                        e.state.cache = None;
+                match self.save_pending(id, e) {
+                    Ok(()) => {
+                        drop(entries);
+                        self.notify_session_changed(id);
+                        return Ok(replacement);
                     }
-                    e.state.error = Some(format!("Fresh start failed: {err:#}"));
-                    (!e.held.is_empty(), batch)
-                };
-                self.review_replacement_prompts(id, batch.as_deref());
-                if has_held {
-                    self.resume_cache_locked(id)?;
+                    Err(err) if old.role == Some(styr_core::ipc::SessionRole::Lead) => {
+                        e.state.preparing = true;
+                        e.state.replacement = None;
+                        e.handoff_seq = None;
+                        drop(entries);
+                        drop(gate);
+                        self.rollback_fresh_launch(id, &replacement, old.agent);
+                        err
+                    }
+                    Err(err) => return Err(err),
                 }
-                self.notify_session_changed(id);
-                Err(err)
             }
+            Err(err) => err,
+        };
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let (has_held, batch) = {
+            let mut entries = self.entries();
+            let e = entries.entry(id.clone()).or_default();
+            e.state.preparing = false;
+            let batch = e.prompt_batch.take();
+            if batch.is_some() {
+                e.state.cache = None;
+            }
+            e.state.error = Some(format!("Fresh start failed: {err:#}"));
+            (!e.held.is_empty(), batch)
+        };
+        self.review_replacement_prompts(id, batch.as_deref());
+        if has_held {
+            self.resume_cache_locked(id)?;
+        }
+        self.notify_session_changed(id);
+        Err(err)
+    }
+
+    fn rollback_fresh_launch(&self, old: &SessionId, new: &SessionId, agent: AgentKind) {
+        let parent = self.started_by_agent(old);
+        let _ = self
+            .lock()
+            .store
+            .delete_meta(&format!("fresh_successor.{old}"));
+        let _ = self.lock().store.delete_meta(&format!("auto_fresh.{new}"));
+        let _ = self.move_fresh_crew(new, old, agent, parent.as_ref());
+        if self.end_session(new).is_err()
+            && let Some(n) = self.summary(new).ok().flatten()
+        {
+            let _ = self.set_sharing(&NativeSessionRef::new(n.agent, n.native_id), false);
         }
     }
 
@@ -1055,7 +1085,15 @@ impl Daemon {
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str> + Send + 'static,
     {
         let cwd = old.cwd.clone().context("session has no folder")?;
-        let ask = notes::handoff_ask(old.fresh_state_folder.as_deref());
+        let role = old.role;
+        let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
+        let state_folder = old.fresh_state_folder.as_deref().filter(|_| !is_lead);
+        let ask = notes::handoff_ask(state_folder);
+        let playbook_chars = if is_lead {
+            self.lead_prompt(None)?.chars().count()
+        } else {
+            0
+        };
         let note = self.request_fresh_handoff(&old.id, &ask).await?;
         let s = self
             .summary(&old.id)?
@@ -1088,7 +1126,7 @@ impl Daemon {
             || "Read the handoff note and be ready to continue when asked.".to_owned(),
             |p| p.text,
         );
-        if let Some(dir) = old.fresh_state_folder.as_deref() {
+        if let Some(dir) = state_folder {
             text = format!(
                 "Read {} and {} first, and restart your background waits.\n\n{text}",
                 dir.join("HANDOFF.md").display(),
@@ -1098,7 +1136,7 @@ impl Daemon {
         // A cache decision can accumulate several long pastes. Keep the note
         // inline as the first background and use the existing long-message
         // upload path for an oversized combined task.
-        let text = if text.chars().count() + note.chars().count()
+        let text = if text.chars().count() + note.chars().count() + playbook_chars
             > crate::prompts::MAX_PROMPT_CHARS - 512
         {
             let path = self.save_upload(&old.id, "fresh-message.md", text.as_bytes())?;
@@ -1123,19 +1161,28 @@ impl Daemon {
             )
         });
 
-        let area = self.lock().store.session_area(&old.id)?;
+        let area = if is_lead {
+            None
+        } else {
+            self.lock().store.session_area(&old.id)?
+        };
         let d = self.clone();
         let old_id = old.id.clone();
         let agent = old.agent;
         let replacement = tokio::task::spawn_blocking(move || -> Result<SessionId> {
-            let new = d.launch_at(
+            let new = d.launch_at_with_role(
                 agent,
                 cwd,
                 Some(first),
                 "cli".into(),
                 None,
                 owner.as_deref(),
+                crate::launcher::random_hex(),
                 size,
+                None,
+                None,
+                false,
+                role,
                 open,
             )?;
             let setup = || -> Result<()> {
@@ -1156,18 +1203,7 @@ impl Daemon {
             };
             if let Err(err) = setup() {
                 // Never leave two live sessions with one note: undo and end the new one.
-                let parent = d.started_by_agent(&old_id);
-                let _ = d
-                    .lock()
-                    .store
-                    .delete_meta(&format!("fresh_successor.{old_id}"));
-                let _ = d.lock().store.delete_meta(&format!("auto_fresh.{new}"));
-                let _ = d.move_fresh_crew(&new, &old_id, agent, parent.as_ref());
-                if d.end_session(&new).is_err()
-                    && let Some(n) = d.summary(&new).ok().flatten()
-                {
-                    let _ = d.set_sharing(&NativeSessionRef::new(n.agent, n.native_id), false);
-                }
+                d.rollback_fresh_launch(&old_id, &new, agent);
                 return Err(err);
             }
             Ok(new)

@@ -478,19 +478,24 @@ branch. Other sessions are grouped by folder. Repos with open approvals or a
 question waiting in the terminal come first, followed by the most recently
 active repos. Each session includes its latest reply's first line and latest
 completed Done, checked result when available. Helpers stay in the repo
-where they work and link to their lead by session ID.
+where they work and link to their lead by session ID. Only the machine owner
+and an owner-started Lead can read the digest.
 
 `styr repos --json` prints an array of repo and folder groups for agents and
 scripts. The digest includes active sessions and sessions that ended in the
 last 24 hours. Use a duration such as `--since 2h` or `--since 7d` to change the
-lookback for ended sessions.
+lookback for ended sessions. The digest shows at most 300 characters per reply
+or approval excerpt. If the digest reaches its size limit, Styrman keeps the
+highest-priority groups and prints a warning to stderr.
 
 `styr lead [-C <dir>] [--agent claude|codex|agy]` starts a shared session named
-**Lead**. It uses Claude in your home directory by default. If a Lead is
+**Lead**. Only the machine owner can start it, and `styr lead` is personal-mode
+only for now. It uses Claude in your home directory by default. If a Lead is
 already live, the command prints its session ID. Use `styr lead --new` to
 start another. The Lead follows the [playbook](lead.md), gives you one short
 update per repo, and starts helpers only when you ask. Its notes live at
 `lead/notes.md` in the Styrman data directory so it can pick up after a restart.
+A fresh Lead receives its predecessor’s handoff privately.
 
 ### Messages between agents
 

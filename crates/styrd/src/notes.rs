@@ -535,18 +535,26 @@ impl Daemon {
                 summary.shared && summary.accepts_prompts,
                 "session is not accepting prompts"
             );
-            let saved_area = self.lock().store.session_area(session)?;
-            let resolved_scope = match saved_area {
-                Some(scope) => Some(scope),
-                None => {
-                    let cwd = summary
-                        .cwd
-                        .as_deref()
-                        .context("session has no repository folder")?;
-                    match scope(cwd, None) {
-                        Ok((repo, area, _)) => Some((repo, area)),
-                        Err(_) if allow_nonrepo => None,
-                        Err(err) => return Err(err),
+            let resolved_scope = if summary.role == Some(styr_core::ipc::SessionRole::Lead) {
+                ensure!(
+                    allow_nonrepo,
+                    "Lead handoffs are private to a fresh replacement; use styr fresh"
+                );
+                None
+            } else {
+                let saved_area = self.lock().store.session_area(session)?;
+                match saved_area {
+                    Some(scope) => Some(scope),
+                    None => {
+                        let cwd = summary
+                            .cwd
+                            .as_deref()
+                            .context("session has no repository folder")?;
+                        match scope(cwd, None) {
+                            Ok((repo, area, _)) => Some((repo, area)),
+                            Err(_) if allow_nonrepo => None,
+                            Err(err) => return Err(err),
+                        }
                     }
                 }
             };
