@@ -1667,7 +1667,7 @@ struct NightNotebookSection: View {
                     set: { if $0 { openLogs.insert(key) } else { openLogs.remove(key) } }
                 )
             ) {
-                MarkdownDocument(text: log)
+                DeferredMarkdownDocument(text: log)
                     .padding(.top, Theme.Spacing.sm)
             } label: {
                 Text("Attempt log")

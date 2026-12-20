@@ -416,7 +416,7 @@ struct FileBody: View {
         case .markdown:
             ScrollView {
                 LazyVStack(alignment: .leading) {
-                    MarkdownDocument(text: content.text)
+                    DeferredMarkdownDocument(text: content.text)
                     moreButton
                 }
                 .frame(maxWidth: Theme.readingWidth, alignment: .leading)

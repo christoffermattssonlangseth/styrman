@@ -4,10 +4,6 @@ import SwiftUI
 struct MarkdownDocument: View {
     private let documentBlocks: [Block]
 
-    init(text: String) {
-        self.init(blocks: Self.blocks(text))
-    }
-
     init(blocks: [Block]) {
         documentBlocks = blocks
     }
@@ -151,6 +147,31 @@ struct MarkdownDocument: View {
             .allSatisfy { cell in
                 cell.trimmingCharacters(in: .whitespaces).wholeMatch(of: #/:?-+:?/#) != nil
             } && line.contains("-")
+    }
+}
+
+/// Keeps the parsed blocks when surrounding controls update.
+struct DeferredMarkdownDocument: View {
+    let text: String
+    @State private var parsed: (text: String, blocks: [MarkdownDocument.Block])?
+
+    var body: some View {
+        Group {
+            if let parsed {
+                MarkdownDocument(blocks: parsed.blocks)
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: text) {
+            guard parsed?.text != text else { return }
+            let source = text
+            let blocks = await Task.detached {
+                MarkdownDocument.blocks(source)
+            }.value
+            guard !Task.isCancelled else { return }
+            parsed = (source, blocks)
+        }
     }
 }
 
