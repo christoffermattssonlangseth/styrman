@@ -233,6 +233,7 @@ targets:
         excludes:
           - LiveActivities.swift
           - WalkMode.swift
+          - InboxWalk.swift
           - Voice.swift
           - WebPreview.swift
       - path: Styrman/Resources/Assets.xcassets

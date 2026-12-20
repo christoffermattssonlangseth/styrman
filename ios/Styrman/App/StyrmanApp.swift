@@ -199,6 +199,7 @@ struct StyrmanApp: App {
                 }
             }
             .background { WaitingBadge(machines: machines) }
+            .background { InboxWalkHost(machines: machines) }
             .background { LiveActivityUpdates(connection: connection) }
             .onChange(of: connection.state, initial: true) { _, state in
                 // Whether the Mac has natural voices (and wake them up).

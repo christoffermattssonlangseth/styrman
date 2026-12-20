@@ -454,6 +454,8 @@ cmux normally only lets programs started inside cmux open tabs. `styr setup` ask
 
 **Approve by voice in Walk mode** is off by default in Settings › Voice. Turn it on to say `approve` (`allow`, `yes approve`, `godkänn`) or `deny` (`reject`, `neka`) for an eligible open request. Walk mode reads your choice back and gives you two seconds once listening starts to say `cancel`. Voice answers apply once. Answer agent questions, terminal waits, and requests that require an approver on screen.
 
+**Walk mode in the Inbox** (Inbox, or Settings › Voice; off by default) works through the cards that need you without the screen. With headphones in, it reads the next card aloud (agent, repo, what it asks, and a question's options in a few words), then listens: `approve` or `deny` for a one-time approval, `one`, `two`… (or `option 2`) for an agent's question, `next` to skip it (it stays in the Inbox), `repeat` to hear it again, and `stop walking` to end. After each answer it moves to the next card in Inbox order; cards that arrive while one is being read wait their turn. When nothing is left it says so and waits quietly; a new card gets a short sound and is read. It never answers on its own. Destructive commands (`rm`, force pushes, `reset --hard`, deletes), free-text questions, several-choice questions, long option lists and terminal waits are read aloud with “look at your phone” and cannot be decided by voice. It pauses on a call, when the headphones come out or the app leaves the front, and cues use system sounds, so the silent switch applies. The Inbox walk mode is its own opt-in: it does not need **Approve by voice in Walk mode**, and has no cancel window, so answers are final once spoken.
+
 From the Mac:
 
 ```sh

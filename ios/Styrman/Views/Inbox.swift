@@ -275,6 +275,7 @@ struct InboxView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: Theme.Spacing.md) {
+                        InboxWalkRow()
                         ForEach(catchUpInbox, id: \.key) { entry in
                             CatchUpCard(summary: entry.summary, connection: entry.connection,
                                         machine: machines.several ? entry.connection.host : nil) { id in

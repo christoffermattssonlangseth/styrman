@@ -2426,6 +2426,7 @@ struct AboutView: View {
 struct VoiceSettings: View {
     @State private var speaker = Speaker.shared
     @AppStorage(WalkMode.voiceApprovalKey) private var walkVoiceApproval = false
+    @AppStorage(InboxWalk.key) private var walkInbox = false
     @State private var choices: [AgentKind: String] = [:]
     @State private var voices = VoiceChoice.available()
     @State private var macOn = MacVoice.on
@@ -2442,6 +2443,13 @@ struct VoiceSettings: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Approve by voice in Walk mode")
                     Text("Approvals allow once. Walk mode reads your choice back. Say “cancel” to abort.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Toggle(isOn: $walkInbox) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Walk mode in the Inbox")
+                    Text("Reads the cards that need you aloud, one by one. Say approve, deny, a number, next, repeat or stop walking.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

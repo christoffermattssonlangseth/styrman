@@ -15,6 +15,7 @@ AppTheme.key = AppTheme.defaultValue
 ConversationStyle.key = ConversationStyle.defaultValue
 ConversationStyle.workbenchKey = false
 HiddenDecks.key = ""
+InboxWalk.key = false
 ProjectFilter.selectionKey = ""
 QuickPrompt.listKey = ""
 ReplyFont.key = ReplyFont.defaultValue
