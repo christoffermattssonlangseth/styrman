@@ -51,7 +51,7 @@ struct SessionDetailView: View {
     @State private var recallEditorID = UUID()
     @State private var composerFocusGeneration = 0
     @State private var renaming: SessionSummary?
-    /// A file a reply names, fetched from the Mac, open in Quick Look.
+    /// A file a reply names, fetched from the Mac for preview.
     @State private var mentioned: URL?
     @State private var webPreview: WebPreviewURL?
     /// The file being fetched for that (its name), while it loads.
@@ -177,7 +177,7 @@ struct SessionDetailView: View {
                         inlineCodeChoice = code
                         return .handled
                     }
-                    guard let path = FileMention.path(of: url) else { return .systemAction }
+                    guard let path = FilePreviewRoute.mentionedPath(for: url) else { return .systemAction }
                     openMentioned(path)
                     return .handled
                 })
@@ -189,7 +189,7 @@ struct SessionDetailView: View {
                         connection.codeRun = .init(session: sessionId, text: code)
                     }
                 }
-                .quickLookPreview($mentioned)
+                .modifier(DocumentFilePreview(file: $mentioned))
                 // Fetching it from the Mac takes a moment: say so.
                 .overlay(alignment: .top) {
                     if let opening {

@@ -415,7 +415,7 @@ struct FileBody: View {
         switch content.kind {
         case .markdown:
             ScrollView {
-                VStack(alignment: .leading) {
+                LazyVStack(alignment: .leading) {
                     MarkdownDocument(text: content.text)
                     moreButton
                 }

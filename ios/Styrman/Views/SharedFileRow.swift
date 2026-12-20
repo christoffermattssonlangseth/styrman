@@ -1,5 +1,5 @@
 // A file an agent showed you (`styr show`): images inline, other files (PDF, SVG)
-// as a card. Tap either to open it full screen with Quick Look (zoom, share, save).
+// as a card. Tap either to open the full-screen preview.
 
 import QuickLook
 import SwiftUI
@@ -44,7 +44,7 @@ struct SharedFileRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: file.file) { if file.isImage { await loadImage() } }
-        .quickLookPreview($preview)
+        .modifier(DocumentFilePreview(file: $preview))
     }
 
     private var card: some View {
