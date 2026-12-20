@@ -494,7 +494,36 @@ struct SessionListView: View {
 
     // Kept apart from `body`: in one expression it's too much for the type checker.
     private var list: some View {
+        // Two type-erased halves: the list's full generic type overflowed the
+        // iPhone's 1 MB main-thread stack at launch (2026-12-20). AnyView keeps
+        // each half's rows as separate list rows.
         List {
+            AnyView(listTopRows)
+            AnyView(listSessionRows)
+        }
+        .onAppear {
+            folded = machines.isDemo ? [] : SessionSection.migrateFolded(folded)
+        }
+        // The picked repo goes when the Lead ends or the repo has no line any more, and
+        // when a project is picked.
+        .onChange(of: machines.leadIndex) { _, index in
+            if let repo = leadRepo, index.row?.repos.contains(where: { $0.repo == repo }) != true { leadRepo = nil }
+        }
+        .onChange(of: selectedProjectKey) { _, _ in leadRepo = nil }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(HomeBackground())
+        // Only sessions moving (joining, leaving, changing section) animate.
+        .animation(.snappy, value: machines.layout)
+        .overlay { emptyListNotice }
+        // Only a connection that stays down gets a word; quick reconnects (coming
+        // back to the app) don't.
+        .overlay(alignment: .bottom) { connectionPillOverlay }
+        .animation(.snappy, value: machines.all.map(\.troubled))
+    }
+
+    @ViewBuilder
+    private var listTopRows: some View {
             #if targetEnvironment(macCatalyst)
             // Like Mail's mailboxes: the places that aren't a session, on top.
             if isMacSidebar {
@@ -539,6 +568,10 @@ struct SessionListView: View {
             )
             taskRows
             MachineNoticeRows(connections: machines.all, several: machines.several) { reauthMachine = $0 }
+    }
+
+    @ViewBuilder
+    private var listSessionRows: some View {
             if !machines.isDemo && order.mode == .fixed {
                 // One list in your order: nothing moves unless you move it.
                 let tops = orderedSessions
@@ -549,40 +582,26 @@ struct SessionListView: View {
                 cardsWithQuietSection(active)
                 group(SessionSection.done.title, done)
             }
-        }
-        .onAppear {
-            folded = machines.isDemo ? [] : SessionSection.migrateFolded(folded)
-        }
-        // The picked repo goes when the Lead ends or the repo has no line any more, and
-        // when a project is picked.
-        .onChange(of: machines.leadIndex) { _, index in
-            if let repo = leadRepo, index.row?.repos.contains(where: { $0.repo == repo }) != true { leadRepo = nil }
-        }
-        .onChange(of: selectedProjectKey) { _, _ in leadRepo = nil }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(HomeBackground())
-        // Only sessions moving (joining, leaving, changing section) animate.
-        .animation(.snappy, value: machines.layout)
-        .overlay {
-            if machines.sessions.isEmpty && selectedProject == nil && machines.all.contains(where: { $0.state == .connected && $0.sessionsLoaded }) {
-                ContentUnavailableView {
-                    Label { Text("No shared sessions") } icon: { WheelMark(size: 56) }
-                } description: {
-                    Text("Type **/styr** in Claude Code, Codex or agy on \(machines.several ? "your machines" : machines.current.host), or start one with **+**.")
-                }
-                .padding(.top, 120)
+    }
+
+    @ViewBuilder
+    private var emptyListNotice: some View {
+        if machines.sessions.isEmpty && selectedProject == nil && machines.all.contains(where: { $0.state == .connected && $0.sessionsLoaded }) {
+            ContentUnavailableView {
+                Label { Text("No shared sessions") } icon: { WheelMark(size: 56) }
+            } description: {
+                Text("Type **/styr** in Claude Code, Codex or agy on \(machines.several ? "your machines" : machines.current.host), or start one with **+**.")
             }
+            .padding(.top, 120)
         }
-        // Only a connection that stays down gets a word; quick reconnects (coming
-        // back to the app) don't.
-        .overlay(alignment: .bottom) {
-            if !machines.several, machines.current.troubled, machines.current.state != .unauthorized {
-                ConnectionPill().environment(machines.current).padding(.bottom, 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+    }
+
+    @ViewBuilder
+    private var connectionPillOverlay: some View {
+        if !machines.several, machines.current.troubled, machines.current.state != .unauthorized {
+            ConnectionPill().environment(machines.current).padding(.bottom, 12)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-        .animation(.snappy, value: machines.all.map(\.troubled))
     }
 
     /// Open tasks for people (not hidden), in queue order; several fold into one row.
