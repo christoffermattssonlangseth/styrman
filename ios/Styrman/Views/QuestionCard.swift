@@ -40,6 +40,24 @@ struct AgentQuestion: Hashable {
         return "answer:" + json
     }
 
+    /// The one open card a typed message answers: exactly one open question in the
+    /// conversation, and it asks one thing. Several questions (or several cards)
+    /// leave the message to queue; the bubble says why.
+    static func freeTextTarget(in permissions: [PermissionItem]) -> PermissionItem? {
+        let open = permissions.filter { $0.isQuestion && $0.isOpen }
+        guard open.count == 1, let card = open.first,
+              all(in: card.tool.input).count == 1 else { return nil }
+        return card
+    }
+
+    /// The card's free-text ("Other") answer: the same `answer:` option the card's
+    /// own text field sends.
+    static func freeTextOption(_ card: PermissionItem, text: String) -> String? {
+        let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, let question = all(in: card.tool.input).first else { return nil }
+        return option([question.question: typed])
+    }
+
     /// The answers in a sent option, for showing what was picked.
     static func answers(in option: String) -> [String: String]? {
         guard option.hasPrefix("answer:"),

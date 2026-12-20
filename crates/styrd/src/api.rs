@@ -3174,6 +3174,15 @@ impl Connection {
                 {
                     id.clone_from(prompt_id);
                 }
+                // A refused answer reaches the question/approval card's failure callback.
+                if let ClientMsg::Command {
+                    command: styr_core::Command::ResolvePermission { request, .. },
+                    ..
+                } = &msg
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(format!("permission-{request}"));
+                }
                 if let ClientMsg::ReviewSessionBranch { session, .. } = &msg
                     && let ServerMsg::Error { id, .. } = &mut reply
                 {
@@ -4229,14 +4238,6 @@ impl Connection {
                     Err(anyhow::anyhow!(
                         "This prompt ID is reserved for goal deliveries."
                     ))
-                } else if self.daemon.answers_open_question_with_text(
-                    &session,
-                    &text,
-                    &self.device.as_str().into(),
-                ) {
-                    // A typed message answers an open question card (its "Other"
-                    // free text) instead of queueing behind it.
-                    Ok(crate::prompts::Delivery::Delivered)
                 } else if self.prompt_receipts {
                     self.daemon.send_app_prompt(
                         &session,

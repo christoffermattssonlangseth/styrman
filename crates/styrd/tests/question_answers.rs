@@ -181,22 +181,50 @@ async fn the_real_question_is_answered_by_an_option_tap() {
     d.stop().await;
 }
 
+/// The app sends a typed message that answers a single-question card as that
+/// card's free-text answer, with the card's request id (no daemon guessing).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_typed_message_answers_the_open_question() {
+async fn a_free_text_answer_goes_through_the_answer_path() {
     let d = daemon().await;
     share(&d, "q-typed").await;
     let (mut ws, sid) = phone_on_session(&d, "q-typed").await;
     let input = fixture();
     let pending = ask(&d, "q-typed", input.clone()).await;
-    next_question(&mut ws).await;
+    let request = next_question(&mut ws).await;
 
-    send_prompt(&mut ws, &sid, "Ta bort labyrinten och byt sidan mot ett pussel").await;
+    let text = "Ta bort labyrinten och byt sidan mot ett pussel";
+    let option = format!("answer:{}", json!({ question_text(&input): text }));
+    resolve(&mut ws, &sid, &request, &option).await;
     assert!(matches!(next_resolved(&mut ws).await, PermissionOutcome::Selected { .. }));
-    let answers = answers_of_reply(pending).await;
-    assert_eq!(
-        answers[question_text(&input)],
-        "Ta bort labyrinten och byt sidan mot ett pussel"
-    );
+    assert_eq!(answers_of_reply(pending).await[question_text(&input)], text);
+    d.stop().await;
+}
+
+/// A SendPrompt is never taken for an answer: it queues as on any session, and the
+/// card stays open and answerable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_prompt_does_not_answer_the_question() {
+    let d = daemon().await;
+    share(&d, "q-prompt").await;
+    let (mut ws, sid) = phone_on_session(&d, "q-prompt").await;
+    let pending = ask(&d, "q-prompt", fixture()).await;
+    let request = next_question(&mut ws).await;
+
+    send_prompt(&mut ws, &sid, "an old draft").await;
+    loop {
+        match recv(&mut ws).await {
+            ServerMsg::PromptQueued { .. } | ServerMsg::Error { .. } => break,
+            ServerMsg::Event { event }
+                if matches!(event.kind, EventKind::PermissionResolved { .. }) =>
+            {
+                panic!("a prompt answered the question")
+            }
+            _ => {}
+        }
+    }
+    resolve(&mut ws, &sid, &request, r#"answer:{"a":"b"}"#).await;
+    assert!(matches!(next_resolved(&mut ws).await, PermissionOutcome::Selected { .. }));
+    answers_of_reply(pending).await;
     d.stop().await;
 }
 

@@ -1185,7 +1185,7 @@ final class DaemonConnection {
             if historyWindowsSupported { subscribeWanted() }
         case .events(let sid, let events):
             applyEvents(events, session: sid, frame: frame)
-        case .subscribed(let sid, let lastSeq):
+        case .subscribed(let sid, let lastSeq, let pending):
             if let requested = subscriptions.removeValue(forKey: sid), let tl = timelines[sid] {
                 if SessionEventCache.needsReset(requested: requested, reported: lastSeq) {
                     resetHistory(sid, timeline: tl)
@@ -1193,6 +1193,7 @@ final class DaemonConnection {
                     break
                 }
                 finishSubscription(sid, timeline: tl)
+                restoreMissingCards(pending, session: sid, timeline: tl)
             }
         case .historyWindow(let sid, let from, let head, let events, let complete):
             guard historyWindowsSupported, subscriptions[sid] == 0, let tl = timelines[sid] else { break }
@@ -2159,6 +2160,20 @@ final class DaemonConnection {
                 self.subscribeWanted()
             }
         }
+    }
+
+    /// Requests already re-pulled because the Mac listed them as open but the local
+    /// timeline had no card for them (once each, so a card it can't show doesn't loop).
+    @ObservationIgnored private var restoredCards: Set<String> = []
+
+    /// An open question or approval the Mac reports but this phone's timeline lacks
+    /// (cache gap, a reconnect): reload the session's history so the card reappears.
+    func restoreMissingCards(_ pending: [PendingCard], session sid: String, timeline tl: SessionTimeline) {
+        let missing = pending.filter { $0.session == sid && !tl.hasPermission($0.request) }
+        guard let first = missing.first, restoredCards.insert(first.request).inserted else { return }
+        resetHistory(sid, timeline: tl)
+        tl.isLive = false
+        subscribe(sid)
     }
 
     private func resetHistory(_ id: String, timeline: SessionTimeline) {

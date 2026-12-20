@@ -866,6 +866,14 @@ struct ChangesSinceReview: Decodable, Sendable {
     }
 }
 
+/// An open card the Mac reports with a subscription (`pending_requests`): its
+/// request and the seq of the event that opened it.
+struct PendingCard: Decodable, Equatable, Sendable {
+    let session: String
+    let request: String
+    let seq: UInt64
+}
+
 enum ServerMsg: Decodable, Sendable {
     case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false, workloadSupported: Bool = false, typeNowSupported: Bool = false)
     case sessions([SessionSummary])
@@ -877,7 +885,7 @@ enum ServerMsg: Decodable, Sendable {
     case checkoutPeers(id: String, peers: [CheckoutPeer])
     case sessionRemoved(id: String)
     case events(session: String, events: [Event])
-    case subscribed(session: String, lastSeq: UInt64)
+    case subscribed(session: String, lastSeq: UInt64, pending: [PendingCard] = [])
     case historyWindow(session: String, from: UInt64, head: UInt64, events: [Event], complete: Bool)
     case historyPage(session: String, before: UInt64, next: UInt64, events: [Event])
     case event(Event)
@@ -971,7 +979,7 @@ enum ServerMsg: Decodable, Sendable {
         case state, recallable
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
         case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
-        case review
+        case review, pendingRequests = "pending_requests"
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
         case starts, start
@@ -1027,7 +1035,10 @@ enum ServerMsg: Decodable, Sendable {
         case "checkout_peers": self = .checkoutPeers(id: try c.decode(String.self, forKey: .id), peers: try c.decode([CheckoutPeer].self, forKey: .peers))
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))
         case "events": self = .events(session: try c.decode(String.self, forKey: .session), events: try c.decode(Lossy<Event>.self, forKey: .events).values)
-        case "subscribed": self = .subscribed(session: try c.decode(String.self, forKey: .session), lastSeq: try c.decode(UInt64.self, forKey: .lastSeq))
+        case "subscribed":
+            self = .subscribed(session: try c.decode(String.self, forKey: .session),
+                               lastSeq: try c.decode(UInt64.self, forKey: .lastSeq),
+                               pending: try c.decodeIfPresent(Lossy<PendingCard>.self, forKey: .pendingRequests)?.values ?? [])
         case "history_window":
             self = .historyWindow(session: try c.decode(String.self, forKey: .session),
                                   from: try c.decode(UInt64.self, forKey: .windowFrom),

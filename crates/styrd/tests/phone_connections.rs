@@ -3872,6 +3872,47 @@ async fn activity_rechecks_a_missing_terminal_menu_and_releases_the_prompt_queue
     server.stop().await;
 }
 
+/// A team refusal of an answer is addressed to the card (`permission-<request>`), so
+/// its failure callback runs and the app shows an error instead of nothing.
+#[tokio::test]
+async fn a_refused_team_answer_reaches_the_cards_failure_callback() {
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_, session, request, _) = share_with_terminal_menu(&server, home.path()).await;
+    let mut store = Store::open(&db).unwrap();
+    for (device, role) in [(DEVICE, Role::Owner), ("viewer", Role::Viewer)] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        if device != DEVICE {
+            store
+                .insert_device(device, device, &auth::hash_secret(SECRET), now_ms())
+                .unwrap();
+        }
+        store.link_device_to_person(device, Some(device)).unwrap();
+    }
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+
+    let mut viewer = server.connect_device("viewer", false, true).await;
+    assert!(matches!(viewer.recv().await, ServerMsg::Hello { .. }));
+    viewer
+        .send(json!({"type": "command", "session": session, "command": {
+            "type": "resolve_permission", "request": request,
+            "option": r#"answer:{"Which?":"A"}"#}}))
+        .await;
+    loop {
+        if let ServerMsg::Error { message, id } = viewer.recv().await {
+            assert!(message.starts_with("Not allowed:"), "{message}");
+            assert_eq!(id, Some(format!("permission-{request}")));
+            break;
+        }
+    }
+    drop(viewer);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn type_now_requires_the_owner_and_confirmation_then_hands_off_once() {
     use base64::{Engine, engine::general_purpose::STANDARD};

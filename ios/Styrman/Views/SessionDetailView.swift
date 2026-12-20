@@ -2755,6 +2755,14 @@ struct Composer: View, Equatable {
 
     private var quote: String? { drafts.quote(for: sessionId) }
 
+    /// The open single-question card in this conversation, which a typed message
+    /// answers (attachments still send as a message).
+    private var answerCard: PermissionItem? {
+        guard attachments.isEmpty, connection.state == .connected,
+              let timeline = connection.existingTimeline(for: sessionId) else { return nil }
+        return AgentQuestion.freeTextTarget(in: timeline.openPermissions)
+    }
+
     private var canPrepareFollowUp: Bool {
         followUp == nil && (status == .working || status == .needsApproval)
             && !sending && !preparingAttachments
@@ -2844,6 +2852,16 @@ struct Composer: View, Equatable {
         let draftText = text
         let sentQuote = quote
         let message = QuoteReply.compose(excerpt: sentQuote, text: draftText)
+        // An open question takes the message as its free-text answer, through the
+        // card's own answer path (with its request id).
+        if let card = answerCard, let option = AgentQuestion.freeTextOption(card, text: message) {
+            if connection.resolvePermission(session: sessionId, request: card.request, option: option,
+                                            failed: { connection.lastError = "Your answer wasn't accepted. Try again, or answer in the terminal." }) {
+                drafts.clearSentQuote(sentQuote, for: sessionId)
+                drafts.clearText(ifUnchanged: draftText, for: sessionId)
+            }
+            return
+        }
         withUploadedAttachments { paths in
             guard connection.sendPrompt(session: sessionId, text: AttachedFiles.compose(message, paths: paths)) else { return false }
             drafts.clearSentQuote(sentQuote, for: sessionId)
@@ -3128,6 +3146,11 @@ struct Composer: View, Equatable {
                 // The text on top, full width, and the buttons in a row under it,
                 // always: switching layouts as you started typing made the box jump
                 // (and side by side the buttons squeezed the text into a column).
+                if answerCard != nil {
+                    Text("Your message answers the question")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, 12).padding(.top, 6)
+                }
                 HStack(alignment: .bottom, spacing: 4) {
                     // The Mac: Return sends; Shift-Return (or Option-Return) starts a new line.
                     if terminal && !Theme.selected.isCode {

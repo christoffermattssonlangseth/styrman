@@ -967,6 +967,9 @@ final class SessionTimeline {
         if textFirst { _ = textRows(working: working) } else { _ = conversationHistory }
     }
 
+    /// Whether a card for this request is in the timeline (open or answered).
+    func hasPermission(_ request: String) -> Bool { permissionIndex[request] != nil }
+
     var openPermissions: [PermissionItem] {
         _ = permissionsRevision
         guard !restoredOffline, !permissionIndex.isEmpty else { return [] }
