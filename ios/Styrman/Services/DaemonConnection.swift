@@ -251,6 +251,7 @@ final class DaemonConnection {
     private(set) var warnings: [String] = []
     /// Last error the daemon reported for something this phone asked (shown briefly).
     var lastError: String?
+    var startLeadError: String?
     /// Set when a session should open (one just started here): the list, over
     /// every machine, opens it.
     var requestedSession: String? {
@@ -1407,6 +1408,11 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            if id == "start-lead" {
+                startLeadError = message
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
+                break
+            }
             // A refused message says so on its own bubble, with Retry.
             if let id, let failed = timelines.first(where: { $0.value.markFailed(id: id, message) }) {
                 if TeamAPIError.isReauthMessage(message) { needsReauth = true }
@@ -1517,7 +1523,7 @@ final class DaemonConnection {
                 break
             }
             if message.contains("unknown variant `start_lead`") {
-                lastError = "Update Styrman on this Mac to start the Lead from the app."
+                startLeadError = "Update Styrman on this Mac to start the Lead from the app."
                 break
             }
             if message.contains("unknown variant `get_checkpoints`")
@@ -2699,11 +2705,11 @@ final class DaemonConnection {
 
     func startLead(name: String?) {
         guard state == .connected else {
-            lastError = "Not connected to your Mac."
+            startLeadError = "Not connected to your Mac."
             return
         }
         send(.startLead(name: name)) { [weak self] in
-            self?.lastError = "The Lead request didn't reach the Mac. Try again."
+            self?.startLeadError = "The Lead request didn't reach the Mac. Try again."
         }
     }
 

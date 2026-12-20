@@ -180,7 +180,7 @@ async fn phone_start_lead_names_and_shares_a_single_lead() {
         .daemon
         .use_lead_test_terminal(|title, cwd, _, _, workspace| {
             let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
-            assert_eq!(title, "Captain Nimbus");
+            assert_eq!(title, format!("Captain Nimbus {}", "x".repeat(25)));
             assert_eq!(cwd, home);
             assert!(workspace.is_none());
             Ok("fake Lead terminal")
@@ -188,6 +188,16 @@ async fn phone_start_lead_names_and_shares_a_single_lead() {
 
     let mut phone = server.connect().await;
     phone.hello().await;
+    phone
+        .send(json!({"type": "start_lead", "agent": "pty"}))
+        .await;
+    loop {
+        if let ServerMsg::Error { id, message } = phone.recv().await {
+            assert_eq!(id.as_deref(), Some("start-lead"));
+            assert!(message.contains("supports claude, codex or agy"));
+            break;
+        }
+    }
 
     async fn start(phone: &mut Phone, message: Value) -> SessionId {
         phone.send(message).await;
@@ -201,17 +211,15 @@ async fn phone_start_lead_names_and_shares_a_single_lead() {
         }
     }
 
-    let lead = start(
-        &mut phone,
-        json!({"type": "start_lead", "name": "Captain\nNimbus\u{001b}"}),
-    )
-    .await;
+    let long_name = format!("Captain\nNim\u{200b}bus\u{202e}\u{001b} {}", "x".repeat(51));
+    let lead = start(&mut phone, json!({"type": "start_lead", "name": long_name})).await;
     let sessions = server.daemon.summaries(false).unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, lead);
     assert_eq!(sessions[0].role, Some(SessionRole::Lead));
     assert_eq!(sessions[0].agent, AgentKind::Claude);
-    assert_eq!(sessions[0].name.as_deref(), Some("Captain Nimbus"));
+    let name = format!("Captain Nimbus {}", "x".repeat(25));
+    assert_eq!(sessions[0].name.as_deref(), Some(name.as_str()));
     assert_eq!(
         start(&mut phone, json!({"type": "start_lead", "agent": "codex"})).await,
         lead
@@ -224,9 +232,9 @@ async fn phone_start_lead_names_and_shares_a_single_lead() {
     let (session, queue, prompt) = &queued[0];
     assert_eq!(session, &lead);
     assert_eq!(queue, "terminal");
-    assert!(prompt.text.lines().any(|line| line ==
-        "Your name is \"Captain Nimbus\". Refer to yourself as \"Captain Nimbus\" in replies and digests."
-    ));
+    let identity =
+        format!("Your name is \"{name}\". Refer to yourself as \"{name}\" in replies and digests.");
+    assert!(prompt.text.lines().any(|line| line == identity));
 
     let audit = store.audit_entries(0, 20, None).unwrap();
     assert!(audit.iter().any(|entry| {
@@ -253,7 +261,8 @@ async fn phone_start_lead_refuses_a_member_without_launch_rights() {
     phone.send(json!({"type": "start_lead"})).await;
     loop {
         match phone.recv().await {
-            ServerMsg::Error { message, .. } => {
+            ServerMsg::Error { id, message } => {
+                assert_eq!(id.as_deref(), Some("start-lead"));
                 assert!(message.starts_with("Not allowed:"), "{message}");
                 break;
             }

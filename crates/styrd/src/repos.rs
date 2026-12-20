@@ -1,13 +1,19 @@
 //! The Mac-local repo digest and the terminal session that reads it.
 
-use super::{Daemon, caller::Origin, normalize_session_name, policy::Mode, sizes::SizeRequest};
+use super::{
+    Daemon,
+    caller::Origin,
+    policy::{Mode, Person},
+    sizes::SizeRequest,
+};
 use anyhow::{Context, Result, ensure};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use styr_core::SessionStatus;
+use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::checks::ChecksState;
 use styr_core::event::EventKind;
 use styr_core::ids::{AgentKind, DeviceId, SessionId};
@@ -17,6 +23,8 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_EXCERPT_CHARS: usize = 300;
 const MAX_DIGEST_BYTES: usize = 1024 * 1024;
 const PLAYBOOK: &str = include_str!("../../../docs/lead.md");
+static FORMAT_CHARACTERS: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\p{Cf}").expect("Unicode format category"));
 
 impl Daemon {
     pub(super) async fn start_lead_request(
@@ -57,8 +65,8 @@ impl Daemon {
             "Lead supports claude, codex or agy"
         );
         let name = name
-            .map(|name| normalize_session_name(&without_controls(&name)))
-            .transpose()?
+            .as_deref()
+            .map(normalize_lead_name)
             .filter(|name| !name.is_empty());
         self.start_cli_request(
             agent,
@@ -180,18 +188,22 @@ impl Daemon {
         self.lock().store.mark_lead(id, name)
     }
 
-    pub(crate) fn notify_lead_of_rename(&self, id: &SessionId, name: &str, device: DeviceId) {
-        let Ok(Some(session)) = self.summary(id) else {
-            return;
-        };
-        if !session.shared
-            || session.role != Some(SessionRole::Lead)
-            || session.status == SessionStatus::Done
-        {
-            return;
-        }
+    pub(crate) fn notify_lead_of_rename(
+        &self,
+        id: &SessionId,
+        name: &str,
+        device: DeviceId,
+        actor: Option<&Person>,
+    ) {
         let name = prompt_name(name);
         let text = format!("Your name is now {name}.");
+        let mut entry = AuditEntry::new(AuditKind::Prompt, &text)
+            .session(id.to_string())
+            .device(device.as_str());
+        if let Some(person) = actor {
+            entry = entry.person(person.id.as_str());
+        }
+        self.audit(entry);
         if let Err(error) = self.send_prompt(id, &text, device, None) {
             tracing::warn!(%id, %error, "couldn't tell the Lead about its rename");
         }
@@ -336,24 +348,32 @@ impl Daemon {
     }
 }
 
-pub(super) fn without_controls(name: &str) -> String {
-    name.chars()
+pub(super) fn normalize_lead_name(name: &str) -> String {
+    let clean: String = FORMAT_CHARACTERS
+        .replace_all(name, "")
+        .chars()
         .map(|ch| if ch.is_whitespace() { ' ' } else { ch })
         .filter(|ch| !ch.is_control())
-        .collect()
-}
-
-fn prompt_name(name: &str) -> String {
-    let clean: String = without_controls(name)
+        .collect();
+    let mut name: String = clean
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .take(40)
         .collect();
+    name.truncate(name.trim_end().len());
+    name
+}
+
+pub(super) fn lead_display_name(name: &str) -> &str {
+    if name.is_empty() { "Lead" } else { name }
+}
+
+fn prompt_name(name: &str) -> String {
+    let clean = normalize_lead_name(name);
     // Quote the name as a data value so it cannot change the structure of the line.
-    let name = if clean.is_empty() { "Lead" } else { &clean };
-    serde_json::Value::from(name).to_string()
+    serde_json::Value::from(lead_display_name(&clean)).to_string()
 }
 
 struct Checkout {

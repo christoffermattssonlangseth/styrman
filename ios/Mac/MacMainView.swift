@@ -179,15 +179,6 @@ struct MacMainView: View {
         }
         .renameProject($renamingProject)
         .projectErrors(on: machines.all)
-        .alert("Styrman", isPresented: Binding(
-            get: { launchErrorConnection != nil },
-            set: { if !$0 { launchErrorConnection?.lastError = nil } }
-        ), presenting: launchErrorConnection) { connection in
-            Button("OK") { connection.lastError = nil }
-        } message: { connection in
-            let message = connection.lastError ?? ""
-            Text(machines.several ? "\(connection.host): \(message)" : message)
-        }
         .waitingSheet(isPresented: $state.showUsage) {
             MacUsageSheet()
                 .environment(activeConnection ?? machines.current)
@@ -505,10 +496,6 @@ struct MacMainView: View {
     }
 
     // MARK: - Unified Toolbar
-
-    private var launchErrorConnection: DaemonConnection? {
-        machines.all.first { $0.lastError != nil }
-    }
 
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {

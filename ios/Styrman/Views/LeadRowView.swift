@@ -104,5 +104,13 @@ struct StartLeadMenu<Label: View>: View {
             }
             Button("Cancel", role: .cancel) {}
         }
+        .alert("Styrman", isPresented: Binding(
+            get: { !namingLead && connection.startLeadError != nil },
+            set: { if !$0 { connection.startLeadError = nil } }
+        ), presenting: connection.startLeadError) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { message in
+            Text(message)
+        }
     }
 }

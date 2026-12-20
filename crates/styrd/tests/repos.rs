@@ -647,6 +647,8 @@ async fn repos_refuses_every_caller_except_the_owner_and_its_live_lead() {
 
 #[tokio::test]
 async fn lead_only_gets_a_rename_note_from_the_owner() {
+    use styr_core::audit::AuditKind;
+
     let fixture = TestDaemon::stopped();
     let daemon = fake_daemon(&fixture);
     let lead = start_lead(&daemon, &fixture.paths.data_dir).await;
@@ -672,7 +674,8 @@ async fn lead_only_gets_a_rename_note_from_the_owner() {
             .await,
         Response::Ok
     );
-    let long_name = format!("Captain\nNimbus\u{001b} {}", "x".repeat(45));
+    let long_name = format!("Captain\nNim\u{200b}bus\u{202e}\u{001b} {}", "x".repeat(45));
+    let expected_name = format!("Captain Nimbus {}", "x".repeat(25));
     assert_eq!(
         daemon
             .handle_from_test_peer(rename(&long_name), OWNER_CLIENT)
@@ -681,11 +684,36 @@ async fn lead_only_gets_a_rename_note_from_the_owner() {
     );
     assert_eq!(
         typed(&daemon, &launch, LEAD_WRAPPER).await,
-        format!("Your name is now \"Captain Nimbus {}\".", "x".repeat(25))
+        format!("Your name is now \"{expected_name}\".")
     );
     assert_eq!(
         daemon.summary(&lead).unwrap().unwrap().role,
         Some(SessionRole::Lead)
+    );
+    assert_eq!(
+        daemon.name_of(&lead).as_deref(),
+        Some(expected_name.as_str())
+    );
+    let store = Store::open(&fixture.paths.db).unwrap();
+    let pending = store.queued_prompts().unwrap().len();
+    assert_eq!(
+        daemon
+            .handle_from_test_peer(rename(&long_name), OWNER_CLIENT)
+            .await,
+        Response::Ok
+    );
+    assert_eq!(store.queued_prompts().unwrap().len(), pending);
+    let audit = store.audit_entries(0, 20, None).unwrap();
+    let notes: Vec<_> = audit
+        .iter()
+        .filter(|entry| entry.kind == AuditKind::Prompt)
+        .collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].device_id.as_deref(), Some("cli"));
+    assert_eq!(notes[0].session.as_deref(), Some(lead.as_str()));
+    assert_eq!(
+        notes[0].detail,
+        format!("Your name is now \"{expected_name}\".")
     );
 }
 

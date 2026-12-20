@@ -36,6 +36,7 @@ use styr_core::workload::{Workload, WorkloadAction};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const PAGE: u32 = 500;
+const START_LEAD_ERROR: &str = "start-lead";
 /// The most history one message carries: the phone's WebSocket drops a message
 /// over 1 MiB (and with it the connection, again on every reconnect).
 const PAGE_BYTES: usize = 256 * 1024;
@@ -3160,6 +3161,11 @@ impl Connection {
                     return send(tx, &workload_error(format!("Not allowed: {denied}."))).await;
                 }
                 let mut reply = denial_message(&denied);
+                if matches!(msg, ClientMsg::StartLead { .. })
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(START_LEAD_ERROR.into());
+                }
                 if let ClientMsg::Command {
                     command: styr_core::Command::SendPrompt { id: prompt_id, .. },
                     ..
@@ -4147,7 +4153,11 @@ impl Connection {
                         }
                     }
                     .await;
-                    let _ = jobs.send(vec![or_error(result)]);
+                    let reply = result.unwrap_or_else(|error| ServerMsg::Error {
+                        message: format!("{error:#}"),
+                        id: Some(START_LEAD_ERROR.into()),
+                    });
+                    let _ = jobs.send(vec![reply]);
                 });
                 Ok(())
             }
@@ -4647,13 +4657,19 @@ impl Connection {
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::Rename { name },
-            } => match self.daemon.rename_shared(&session, &name) {
-                Ok(()) => {
-                    if actor.map_or(mode == crate::policy::Mode::Personal, |actor| {
-                        actor.role == crate::policy::Role::Owner
-                    }) {
-                        self.daemon
-                            .notify_lead_of_rename(&session, &name, self.device.as_str().into());
+            } => match self.daemon.rename_session(&session, &name, true) {
+                Ok(name) => {
+                    if let Some(name) = name
+                        && actor.map_or(mode == crate::policy::Mode::Personal, |actor| {
+                            actor.role == crate::policy::Role::Owner
+                        })
+                    {
+                        self.daemon.notify_lead_of_rename(
+                            &session,
+                            &name,
+                            self.device.as_str().into(),
+                            actor,
+                        );
                     }
                     Ok(())
                 }

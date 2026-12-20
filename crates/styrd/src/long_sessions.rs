@@ -1178,7 +1178,7 @@ impl Daemon {
         let d = self.clone();
         let old_id = old.id.clone();
         let agent = old.agent;
-        let lead_name = s.name.as_deref().map(super::repos::without_controls);
+        let lead_name = s.name.as_deref().map(super::repos::normalize_lead_name);
         let replacement = tokio::task::spawn_blocking(move || -> Result<SessionId> {
             let new = d.launch_at_with_role(
                 agent,

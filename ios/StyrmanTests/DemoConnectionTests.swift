@@ -4,6 +4,20 @@ import Testing
 
 @MainActor
 struct DemoConnectionTests {
+    @Test func startLeadErrorsStaySeparateFromSessionErrors() {
+        let connection = DemoConnection.machines().current
+        connection.receiveLocal(.error("New Session failed"))
+        #expect(connection.startLeadError == nil)
+
+        connection.receiveLocal(.error("Lead launch failed", id: "start-lead"))
+        #expect(connection.startLeadError == "Lead launch failed")
+        #expect(connection.lastError == "New Session failed")
+
+        connection.receiveLocal(.error("unknown variant `start_lead`"))
+        #expect(connection.startLeadError == "Update Styrman on this Mac to start the Lead from the app.")
+        #expect(connection.lastError == "New Session failed")
+    }
+
     @Test(arguments: ["allow-once", "deny"])
     func approvalResolves(option: String) throws {
         let demo = DemoConnection.machines()

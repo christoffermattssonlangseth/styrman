@@ -37,7 +37,6 @@ struct WorkbenchView: View {
         return owner(id).changes[id]?.files ?? []
     }
     private var waiting: [WaitingRequest] { WaitingRequest.all(in: machines) }
-    private var errorConnection: DaemonConnection? { machines.all.first { $0.lastError != nil } }
     private var rows: [WorkbenchTree.Row] {
         WorkbenchTree.rows(machines.all.map { c in
             var branches = Dictionary(c.sessionBranches.map { ($0.session, $0.branch) }, uniquingKeysWith: { a, _ in a })
@@ -76,15 +75,6 @@ struct WorkbenchView: View {
             if palette { paletteOverlay }
         }
         .background { shortcuts }
-        .alert("Styrman", isPresented: Binding(
-            get: { errorConnection != nil },
-            set: { if !$0 { errorConnection?.lastError = nil } }
-        ), presenting: errorConnection) { connection in
-            Button("OK") { connection.lastError = nil }
-        } message: { connection in
-            let message = connection.lastError ?? ""
-            Text(machines.several ? "\(connection.host): \(message)" : message)
-        }
         .waitingSheet(item: $sheet, onDismiss: { conversationFocusGeneration += 1 }) { item in sheetView(item) }
         .waitingSheet(item: $workloadMachine) { destination in
             WorkloadSheet(connection: destination.connection)
