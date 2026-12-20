@@ -10,7 +10,7 @@ use crate::terminals::{self, TerminalAction};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use styr_core::StatusTracker;
 use styr_core::adapter::{AgentAdapter, HookDecision, RawHook, SessionView, WaitFor};
@@ -199,6 +199,7 @@ pub struct Daemon {
     pub(crate) checks: checks::Checks,
     pub(crate) workload: Arc<crate::workload::Gate>,
     pub(crate) checkpoint_revert: Mutex<()>,
+    finished_turns: Mutex<VecDeque<FinishedTurnChanges>>,
     #[cfg(test)]
     pub(crate) turn_capture_gate: Mutex<Option<TurnCaptureGate>>,
     checkout_roots: checkouts::Roots,
@@ -299,6 +300,12 @@ struct TurnBaseline {
     cwd: std::path::PathBuf,
     at_ms: i64,
     label: String,
+}
+
+struct FinishedTurnChanges {
+    session: SessionId,
+    seq: u64,
+    stat: Arc<OnceLock<crate::checkpoints::TurnDiffStat>>,
 }
 
 #[cfg(test)]
@@ -539,6 +546,7 @@ impl Daemon {
             checks: Default::default(),
             workload: Default::default(),
             checkpoint_revert: Default::default(),
+            finished_turns: Default::default(),
             #[cfg(test)]
             turn_capture_gate: Default::default(),
             jobs: Default::default(),
@@ -1408,22 +1416,61 @@ impl Daemon {
         Ok(seq)
     }
 
+    fn compute_finished_turn_changes(
+        &self,
+        session: &SessionId,
+        seq: u64,
+        checkpoint: u64,
+        cwd: std::path::PathBuf,
+    ) {
+        let stat = Arc::new(OnceLock::new());
+        {
+            let mut turns = self
+                .finished_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if turns.len() == 256 {
+                turns.pop_front();
+            }
+            turns.push_back(FinishedTurnChanges {
+                session: session.clone(),
+                seq,
+                stat: stat.clone(),
+            });
+        }
+        let session = session.clone();
+        let _ = std::thread::Builder::new()
+            .name("styrd-turn-diff".into())
+            .spawn(move || {
+                if let Some(changes) =
+                    crate::checkpoints::turn_diff_stat(&cwd, &session, checkpoint)
+                {
+                    let _ = stat.set(changes);
+                }
+            });
+    }
+
     pub(crate) fn finished_turn_changes(
         &self,
         ev: &Event,
-        cwd: &std::path::Path,
     ) -> Option<crate::checkpoints::TurnDiffStat> {
-        let checkpoint = || {
-            self.lock()
-                .store
-                .finish_checkpoint_seq(&ev.session, ev.seq)
-                .ok()
-                .flatten()
-        };
-        let seq = checkpoint()?;
-        let stat = crate::checkpoints::turn_diff_stat(cwd, &ev.session, seq)?;
+        let stat = self
+            .finished_turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .rev()
+            .find(|turn| turn.session == ev.session && turn.seq == ev.seq)?
+            .stat
+            .get()
+            .copied()?;
         // A new turn may have started while Git was reading the checkout.
-        (checkpoint() == Some(seq)).then_some(stat)
+        self.lock()
+            .store
+            .finish_checkpoint_seq(&ev.session, ev.seq)
+            .ok()
+            .flatten()?;
+        Some(stat)
     }
 
     pub(crate) fn finished_turn_checks(
@@ -1971,6 +2018,22 @@ impl Daemon {
         {
             tracing::warn!(%error, session = %turn.session, seq = turn.seq, "could not record unavailable turn baseline");
         }
+        let finished_turn = rec.cwd.as_ref().and_then(|cwd| {
+            let end = published
+                .iter()
+                .rev()
+                .find(|ev| {
+                    matches!(ev.kind, EventKind::TurnEnded { reason, .. }
+                    if reason != styr_core::event::TurnEndReason::Interrupted)
+                })?
+                .seq;
+            let checkpoint = inner
+                .store
+                .finish_checkpoint_seq(&rec.id, end)
+                .ok()
+                .flatten()?;
+            Some((end, checkpoint, cwd.clone()))
+        });
         let publication = if published.is_empty() && matches!(change, IngestChange::Hidden) {
             None
         } else {
@@ -1990,6 +2053,9 @@ impl Daemon {
             self.refresh_waiting_on(&mut g);
         }
         drop(g);
+        if let Some((end, checkpoint, cwd)) = finished_turn {
+            self.compute_finished_turn_changes(&rec.id, end, checkpoint, cwd);
+        }
         if session_gone {
             self.clear_long_session(&rec.id);
             self.mail.end_session(&rec.id);

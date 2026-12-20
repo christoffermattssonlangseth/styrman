@@ -375,7 +375,7 @@ pub(crate) fn capture_turn_tree(root: &Path) -> Result<String> {
     snapshot_tree(root)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TurnDiffStat {
     pub(crate) files: usize,
     pub(crate) added: u64,
@@ -408,10 +408,18 @@ pub(crate) fn turn_diff_stat(dir: &Path, session: &SessionId, seq: u64) -> Optio
     let root = git_root(dir)?;
     let reference = format!("{}^{{tree}}", checkpoint_ref(session.as_str(), seq));
     let before = git_cmd(&root, &["rev-parse", "--verify", &reference], None, &[]).ok()?;
-    let after = capture_turn_tree(&root).ok()?;
-    if before.trim() == after {
-        return None;
-    }
+    let before = before.trim();
+    let index = TempIndex::new();
+    let index = Some(index.path.as_path());
+    // Compare the checkpoint with the working files. The temporary index marks
+    // new files as intent-to-add so diff sees them without staging their contents.
+    let base = if git_cmd(&root, &["rev-parse", "--verify", "-q", "HEAD"], None, &[]).is_ok() {
+        "HEAD"
+    } else {
+        "--empty"
+    };
+    git_cmd(&root, &["read-tree", base], index, &[]).ok()?;
+    git_cmd(&root, &["add", "--intent-to-add", "--", "."], index, &[]).ok()?;
     let output = git_bytes(
         &root,
         &[
@@ -421,11 +429,10 @@ pub(crate) fn turn_diff_stat(dir: &Path, session: &SessionId, seq: u64) -> Optio
             "--find-renames",
             "--no-ext-diff",
             "--no-textconv",
-            before.trim(),
-            &after,
+            before,
             "--",
         ],
-        None,
+        index,
         &[],
         MAX_DIFF_BYTES,
     )

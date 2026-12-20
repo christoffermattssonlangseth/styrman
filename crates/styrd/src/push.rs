@@ -608,7 +608,7 @@ fn notification_for_event(
                     .map(str::trim)
                     .find(|l| !l.is_empty())
                     .unwrap_or("Finished");
-                line.chars().take(140).collect()
+                utf16_prefix(line, 140).to_owned()
             } else {
                 "Finished, waiting for you".into()
             };
@@ -641,9 +641,8 @@ fn append_finish_summary(
             stat.files, stat.added, stat.removed
         ));
     }
-    if let Some((state, failed)) = checks {
+    if let Some((state, failed)) = checks.filter(|(state, _)| *state != ChecksState::Running) {
         parts.push(match state {
-            ChecksState::Running => "checks running".into(),
             ChecksState::Passed => "checks passed".into(),
             _ => failed.filter(|n| *n > 0).map_or_else(
                 || "checks failed".into(),
@@ -658,7 +657,11 @@ fn append_finish_summary(
         .min(FINISH_QUOTE_LIMIT);
     if let Some(reply) = reply
         && quote_budget >= 2
-        && let Some(quote) = finish_quote(reply, quote_budget)
+        && let Some(quote) = finish_quote(
+            reply,
+            n.body.lines().next().unwrap_or_default(),
+            quote_budget,
+        )
     {
         line.push_str(separator);
         line.push('\'');
@@ -671,7 +674,7 @@ fn append_finish_summary(
     }
 }
 
-fn finish_quote(reply: &str, budget: usize) -> Option<String> {
+fn finish_quote(reply: &str, first_line: &str, budget: usize) -> Option<String> {
     let reply = reply.trim();
     let sentence = reply
         .char_indices()
@@ -685,53 +688,44 @@ fn finish_quote(reply: &str, budget: usize) -> Option<String> {
         })
         .map_or(reply, |(i, c)| &reply[..i + c.len_utf8()]);
     let line = sentence.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.is_empty() {
+    let first_line = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated = line.encode_utf16().count() > budget;
+    let excerpt = if truncated {
+        utf16_prefix(&line, budget - 1).trim_end()
+    } else {
+        &line
+    };
+    if excerpt.is_empty() || first_line.starts_with(excerpt) {
         return None;
     }
-    let mut remaining = budget - 1;
-    if line.encode_utf16().count() <= budget {
-        return Some(line);
+    Some(if truncated {
+        format!("{excerpt}…")
+    } else {
+        line
+    })
+}
+
+fn utf16_prefix(text: &str, mut budget: usize) -> &str {
+    for (index, c) in text.char_indices() {
+        let Some(left) = budget.checked_sub(c.len_utf16()) else {
+            return &text[..index];
+        };
+        budget = left;
     }
-    let mut excerpt: String = line
-        .chars()
-        .take_while(|c| {
-            if let Some(left) = remaining.checked_sub(c.len_utf16()) {
-                remaining = left;
-                true
-            } else {
-                false
-            }
-        })
-        .collect();
-    excerpt.truncate(excerpt.trim_end().len());
-    excerpt.push('…');
-    Some(excerpt)
+    text
 }
 
 impl Daemon {
-    async fn summarize_finished_turn(
-        self: &Arc<Self>,
+    fn summarize_finished_turn(
+        &self,
         ev: &Event,
-        cwd: Option<&Path>,
         n: &mut Notification,
         detailed: Option<&mut Notification>,
     ) {
         let EventKind::TurnEnded { last_message, .. } = &ev.kind else {
             return;
         };
-        let changes = if let Some(cwd) = cwd {
-            let (daemon, turn, cwd) = (self.clone(), ev.clone(), cwd.to_owned());
-            let task =
-                tokio::task::spawn_blocking(move || daemon.finished_turn_changes(&turn, &cwd));
-            tokio::time::timeout(Duration::from_secs(2), task)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten()
-        } else {
-            None
-        };
-        // Read after Git so a run that just started can already report its state.
+        let changes = self.finished_turn_changes(ev);
         let checks = self.finished_turn_checks(ev);
         append_finish_summary(n, changes.as_ref(), checks, None);
         if let Some(detailed) = detailed {
@@ -1279,14 +1273,8 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             let notify_slack =
                 !quiet && (!notify_every_reply || took.is_some_and(|d| d >= MIN_TURN_FOR_PUSH));
             tokio::spawn(async move {
-                if n.category == Some("TURN") {
-                    d.summarize_finished_turn(
-                        &ev,
-                        summary.cwd.as_deref(),
-                        &mut n,
-                        detailed.as_mut(),
-                    )
-                    .await;
+                if matches!(n.category, Some("TURN" | "TURN_FAILED")) {
+                    d.summarize_finished_turn(&ev, &mut n, detailed.as_mut());
                 }
                 if notify_slack {
                     d.push_to_slack(&n, detailed.as_ref());
@@ -1687,7 +1675,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_summary_in_apns_and_fcm_payloads() {
+    async fn finish_summary_in_apns_and_fcm_payloads_without_head() {
         use styr_core::adapter::RawHook;
         use styr_core::checks::{ChecksBrief, ChecksRun};
         use styr_core::ids::{AgentKind, NativeSessionRef};
@@ -1781,12 +1769,20 @@ mod tests {
         let (mut private, mut detailed) = (notification(false), notification(true));
         private.request = Some(format!("turn-{}", ev.seq));
         detailed.request.clone_from(&private.request);
-        daemon
-            .summarize_finished_turn(ev, Some(root), &mut private, Some(&mut detailed))
-            .await;
+        // The worker is independent of notification delivery. Wait here only
+        // to test the payload when its result is already available.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while daemon.finished_turn_changes(ev).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        daemon.summarize_finished_turn(ev, &mut private, Some(&mut detailed));
 
         let private_body = "Finished, waiting for you\n2 files +3 −1 · checks failed (2)";
-        let detailed_body = "Fixed the login redirect. Added a test.\n2 files +3 −1 · checks failed (2) · 'Fixed the login redirect.'";
+        let detailed_body =
+            "Fixed the login redirect. Added a test.\n2 files +3 −1 · checks failed (2)";
         assert_eq!(private.payload()["aps"]["alert"]["body"], private_body);
         let relay = relay_request("token", "production", &private);
         assert_eq!(relay["title"], "Claude · repo");
@@ -1803,11 +1799,43 @@ mod tests {
         );
 
         hook(script.prompt("Next turn")).await;
-        assert!(daemon.finished_turn_changes(ev, root).is_none());
+        assert!(daemon.finished_turn_changes(ev).is_none());
+        std::fs::write(root.join("test"), "changed\n").unwrap();
+        let (_, payload) = script.stop("");
+        hook(("StopFailure".into(), payload)).await;
+        let failed = daemon
+            .events(&session, 0, 100)
+            .unwrap()
+            .into_iter()
+            .rfind(|ev| {
+                matches!(
+                    ev.kind,
+                    EventKind::TurnEnded {
+                        reason: TurnEndReason::Failed,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while daemon.finished_turn_changes(&failed).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut failure =
+            notification_for(&failed.kind, &session, "Claude", "repo", false, None).unwrap();
+        daemon.summarize_finished_turn(&failed, &mut failure, None);
+        assert_eq!(failure.payload()["aps"]["category"], "TURN_FAILED");
+        assert_eq!(
+            failure.payload()["aps"]["alert"]["body"],
+            "Stopped with an error\n1 file +1 −1"
+        );
     }
 
     #[test]
-    fn finish_summary_omits_empty_parts_and_bounds_unicode() {
+    fn finish_summary_omits_empty_parts_and_unfinished_checks() {
         let s = SessionId::from("S");
         let mut n = notification_for(
             &ended(TurnEndReason::EndTurn),
@@ -1821,15 +1849,53 @@ mod tests {
         append_finish_summary(&mut n, Some(&TurnDiffStat::default()), None, Some(" \n "));
         assert_eq!(n.body, "Finished, waiting for you");
         append_finish_summary(&mut n, None, Some((ChecksState::Running, None)), None);
-        assert!(n.body.ends_with("\nchecks running"));
-        n.body = "😀".repeat(90);
+        assert_eq!(n.body, "Finished, waiting for you");
+    }
+
+    #[test]
+    fn finish_summary_handles_a_non_git_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SessionId::from("S");
+        assert!(crate::checkpoints::turn_diff_stat(dir.path(), &s, 1).is_none());
+    }
+
+    #[test]
+    fn finish_summary_bounds_a_details_on_body() {
+        let s = SessionId::from("S");
+        let reply = format!("{}. Another sentence.", "😀".repeat(140));
+        let ev = EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: Some(reply.clone()),
+        };
+        let mut n =
+            notification_for(&ev, &s, "Claude", "repo", true, Some(MIN_TURN_FOR_PUSH)).unwrap();
+        assert_eq!(n.body.encode_utf16().count(), 140);
+        let stat = TurnDiffStat {
+            files: 1,
+            added: 2,
+            removed: 3,
+        };
         append_finish_summary(
             &mut n,
-            None,
+            Some(&stat),
             Some((ChecksState::Passed, None)),
-            Some(&"😀".repeat(200)),
+            Some(&reply),
         );
-        assert!(n.body.contains("\nchecks passed · '"));
+        assert_eq!(n.body.lines().nth(1), Some("1 file +2 −3 · checks passed"));
+        assert!(n.body.encode_utf16().count() <= RELAY_MAX_BODY);
+
+        let mut n = notification_for(
+            &ended(TurnEndReason::Failed),
+            &s,
+            "Claude",
+            "repo",
+            true,
+            None,
+        )
+        .unwrap();
+        append_finish_summary(&mut n, None, None, Some(&reply));
+        assert!(n.body.starts_with("Stopped with an error\n'😀"));
         assert!(n.body.ends_with("…'"));
         assert!(n.body.encode_utf16().count() <= RELAY_MAX_BODY);
     }
