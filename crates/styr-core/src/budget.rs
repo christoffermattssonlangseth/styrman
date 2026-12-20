@@ -228,6 +228,12 @@ impl AgentBudget {
         })
     }
 
+    /// Whether a window's reading counts at `now`: the rule `room` uses (a spent reading
+    /// that a recent successful probe contradicts is discarded).
+    fn counts(&self, w: &BudgetWindow, now: i64) -> bool {
+        w.used_fraction < 1.0 || !self.probe_confirms_availability(w, now)
+    }
+
     /// Room left (0..=1) at `now`: the tightest window; None when nothing is known.
     pub fn room(&self, now: i64) -> Option<f64> {
         if self.out.as_ref().is_some_and(|o| o.active(now)) {
@@ -235,7 +241,7 @@ impl AgentBudget {
         }
         self.windows
             .iter()
-            .filter(|w| w.used_fraction < 1.0 || !self.probe_confirms_availability(w, now))
+            .filter(|w| self.counts(w, now))
             .map(|w| 1.0 - Self::used(w, now))
             .reduce(f64::min)
             .map(|r| r.clamp(0.0, 1.0))
@@ -296,8 +302,10 @@ const DAY_MS: f64 = 86_400_000.0;
 pub struct WeeklyPace {
     /// Share of the week left, 0..=1.
     pub left: f64,
-    /// Days until the weekly reset, as scored.
+    /// Days until the weekly reset, as scored (at least half a day).
     pub days: f64,
+    /// Days until the weekly reset as it is, for display.
+    pub days_real: f64,
     /// Whether the reset time was known.
     pub reset_known: bool,
     /// `left / days`, as a share per day.
@@ -307,13 +315,18 @@ pub struct WeeklyPace {
 impl AgentBudget {
     /// The weekly figures at `now`; None when there is no weekly window.
     pub fn weekly_pace(&self, now: i64) -> Option<WeeklyPace> {
-        let w = self.windows.iter().find(|w| w.kind == "weekly")?;
+        let w = self
+            .windows
+            .iter()
+            .find(|w| w.kind == "weekly" && self.counts(w, now))?;
         let left = (1.0 - Self::used(w, now)).clamp(0.0, 1.0);
         let reset = w.resets_at_ms.filter(|r| *r > now);
-        let days = reset.map_or(7.0, |r| ((r - now) as f64 / DAY_MS).max(0.5));
+        let real = reset.map(|r| (r - now) as f64 / DAY_MS);
+        let days = real.map_or(7.0, |d| d.max(0.5));
         Some(WeeklyPace {
             left,
             days,
+            days_real: real.unwrap_or(7.0),
             reset_known: reset.is_some(),
             per_day: left / days,
         })
@@ -323,7 +336,7 @@ impl AgentBudget {
     pub fn five_hour_nearly_used(&self, now: i64) -> bool {
         self.windows
             .iter()
-            .any(|w| w.kind == "5h" && Self::used(w, now) >= 0.9)
+            .any(|w| w.kind == "5h" && self.counts(w, now) && Self::used(w, now) >= 0.9)
     }
 
     /// Share per day this agent can spend: weekly left over days to reset. Without a weekly
@@ -343,23 +356,30 @@ impl AgentBudget {
 /// is skipped unless nothing else is left. None when every candidate is out.
 pub fn pick(budget: &Budget, candidates: &[&str], now: i64) -> Option<(String, String)> {
     let find = |c: &str| budget.agents.iter().find(|a| a.agent == c);
-    let mut best: Option<(&str, bool, f64)> = None;
+    // Rank: measured with room and a free 5h window, then measured but 5h nearly used,
+    // then unknown (no usable reading), which stays usable when nothing else is left.
+    let tier = |a: Option<&AgentBudget>| match a {
+        Some(a) if a.room(now).is_some() => u8::from(a.five_hour_nearly_used(now)),
+        _ => 2,
+    };
+    let mut best: Option<(&str, u8, f64)> = None;
     for &c in candidates {
         let a = find(c);
         if a.and_then(|a| a.room(now)).is_some_and(|r| r <= 0.0) {
             continue;
         }
         let score = a.map_or(0.5 / 7.0, |a| a.per_day(now));
-        let busy = a.is_some_and(|a| a.five_hour_nearly_used(now));
+        let t = tier(a);
         let better = match best {
             None => true,
-            Some((_, b_busy, b_score)) => (!busy && b_busy) || (busy == b_busy && score > b_score),
+            Some((_, bt, b_score)) => t < bt || (t == bt && score > b_score),
         };
         if better {
-            best = Some((c, busy, score));
+            best = Some((c, t, score));
         }
     }
-    let (agent, busy, score) = best?;
+    let (agent, tier, score) = best?;
+    let busy = tier == 1;
     let pct = |x: f64| (x * 100.0).round();
     let others: Vec<String> = candidates
         .iter()
@@ -383,7 +403,11 @@ pub fn pick(budget: &Budget, candidates: &[&str], now: i64) -> Option<(String, S
     let mine = match find(agent).and_then(|a| a.weekly_pace(now)) {
         Some(p) => {
             let reset = if p.reset_known {
-                format!("resets in {:.1} days", p.days)
+                if p.days_real < 1.0 {
+                    format!("resets in {:.0} hours", (p.days_real * 24.0).max(0.0).round())
+                } else {
+                    format!("resets in {:.1} days", p.days_real)
+                }
             } else {
                 "reset unknown, counted as 7 days".into()
             };
@@ -945,6 +969,51 @@ mod tests {
             source: "session".into(),
         });
         assert_eq!(pick(&b, &["claude", "codex"], now()).unwrap().0, "claude");
+    }
+
+    #[test]
+    fn unknown_ranks_below_any_measured_agent_with_room() {
+        // A measured agent with a nearly spent week still beats one nobody has a reading for.
+        let b = budget_of(vec![
+            AgentBudget::new("agy"),
+            agent("codex", vec![win("5h", 0.1), wk(0.94, Some(6.0))]),
+        ]);
+        assert_eq!(pick(&b, &["agy", "codex"], now()).unwrap().0, "codex");
+        assert_eq!(pick(&b, &["agy", "gemini-unknown"], now()).unwrap().0, "agy");
+        // Even a measured agent whose 5h window is nearly used beats unknown.
+        let b = budget_of(vec![
+            AgentBudget::new("agy"),
+            agent("codex", vec![win("5h", 0.95), wk(0.5, Some(3.0))]),
+        ]);
+        assert_eq!(pick(&b, &["agy", "codex"], now()).unwrap().0, "codex");
+        // Unknown is still usable when nothing else is.
+        assert_eq!(pick(&b, &["agy"], now()).unwrap().0, "agy");
+    }
+
+    #[test]
+    fn a_stale_spent_reading_a_probe_contradicts_is_discarded_here_too() {
+        // Weekly says 100% used, but a probe succeeded after that reading: room() drops it.
+        let mut stale = wk(1.0, Some(3.0));
+        stale.source = "assumed".into();
+        stale.observed_at_ms = now() - 3 * 3_600_000;
+        let mut codex = agent("codex", vec![win("5h", 0.1), stale]);
+        codex.probe_ok_ms = Some(now() - 60_000);
+        assert!(codex.room(now()).is_some_and(|r| r > 0.0));
+        assert!(codex.weekly_pace(now()).is_none());
+        let claude = agent("claude", vec![win("5h", 0.1), wk(0.9, Some(6.0))]);
+        let b = budget_of(vec![claude, codex]);
+        // codex isn't ranked at zero: the 5h room over 7 days (12.9%/day) beats 1.7%/day.
+        assert_eq!(pick(&b, &["claude", "codex"], now()).unwrap().0, "codex");
+    }
+
+    #[test]
+    fn why_shows_the_real_time_to_reset_not_the_floor() {
+        let b = budget_of(vec![agent("claude", vec![win("5h", 0.1), wk(0.2, Some(0.125))])]);
+        let why = pick(&b, &["claude"], now()).unwrap().1;
+        assert!(why.contains("resets in 3 hours"), "{why}");
+        assert!(why.contains("(160%/day)"), "{why}");
+        let p = b.agents[0].weekly_pace(now()).unwrap();
+        assert_eq!((p.days, p.days_real), (0.5, 0.125));
     }
 
     #[test]
