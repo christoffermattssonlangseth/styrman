@@ -438,6 +438,7 @@ On the phone:
   - Ordinary request and turn notifications are suppressed while the app is open unless the session has opted into **Notify on every reply** for finished turns. A still-unanswered approval or question gets one review reminder after 3 minutes by default; change the interval in Settings.
   - The waiting bar shows the oldest connected request, its age and agent, plus a shortcut to the Inbox when more are waiting. Review opens the existing session review screen; the bar itself never decides a request. On the native Mac, the menu bar icon also shows the count.
   - Tapping a notification opens the session.
+  - Finished-turn notifications on iOS and Android add one line with the turn's changed-file and line counts and its Done-checked status when available. With notification details on, direct pushes can also include the first sentence of the reply. The relay receives the counts and status without the reply excerpt. Slack includes the line when finished notifications are enabled and includes the excerpt when Slack details are on.
   - Notifications say only "Claude · repo" (or agy, Codex) unless you run `styr push details on`.
 - **Agent colours:** Claude is orange, agy blue and Codex green, on the badge, the send button and the composer.
 

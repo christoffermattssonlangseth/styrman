@@ -1408,6 +1408,35 @@ impl Daemon {
         Ok(seq)
     }
 
+    pub(crate) fn finished_turn_changes(
+        &self,
+        ev: &Event,
+        cwd: &std::path::Path,
+    ) -> Option<crate::checkpoints::TurnDiffStat> {
+        let checkpoint = || {
+            self.lock()
+                .store
+                .finish_checkpoint_seq(&ev.session, ev.seq)
+                .ok()
+                .flatten()
+        };
+        let seq = checkpoint()?;
+        let stat = crate::checkpoints::turn_diff_stat(cwd, &ev.session, seq)?;
+        // A new turn may have started while Git was reading the checkout.
+        (checkpoint() == Some(seq)).then_some(stat)
+    }
+
+    pub(crate) fn finished_turn_checks(
+        &self,
+        ev: &Event,
+    ) -> Option<(styr_core::checks::ChecksState, Option<u32>)> {
+        self.lock()
+            .store
+            .checks_for_turn(&ev.session, ev.seq)
+            .ok()
+            .flatten()
+    }
+
     pub(crate) fn turn_baselines_for_checkout(
         &self,
         root: &std::path::Path,

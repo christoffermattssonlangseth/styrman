@@ -375,6 +375,64 @@ pub(crate) fn capture_turn_tree(root: &Path) -> Result<String> {
     snapshot_tree(root)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TurnDiffStat {
+    pub(crate) files: usize,
+    pub(crate) added: u64,
+    pub(crate) removed: u64,
+}
+
+impl TurnDiffStat {
+    pub(crate) fn from_numstat(output: &str) -> Option<Self> {
+        let mut stat = Self::default();
+        let mut records = output.split_terminator('\0');
+        while let Some(record) = records.next() {
+            let mut fields = record.splitn(3, '\t');
+            let (added, removed, path) = (fields.next()?, fields.next()?, fields.next()?);
+            if path.is_empty() {
+                // With -z a rename puts the old and new names in separate records.
+                records.next()?;
+                records.next()?;
+            }
+            if (added, removed) != ("-", "-") {
+                stat.added += added.parse::<u64>().ok()?;
+                stat.removed += removed.parse::<u64>().ok()?;
+            }
+            stat.files += 1;
+        }
+        Some(stat)
+    }
+}
+
+pub(crate) fn turn_diff_stat(dir: &Path, session: &SessionId, seq: u64) -> Option<TurnDiffStat> {
+    let root = git_root(dir)?;
+    let reference = format!("{}^{{tree}}", checkpoint_ref(session.as_str(), seq));
+    let before = git_cmd(&root, &["rev-parse", "--verify", &reference], None, &[]).ok()?;
+    let after = capture_turn_tree(&root).ok()?;
+    if before.trim() == after {
+        return None;
+    }
+    let output = git_bytes(
+        &root,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            before.trim(),
+            &after,
+            "--",
+        ],
+        None,
+        &[],
+        MAX_DIFF_BYTES,
+    )
+    .ok()?;
+    TurnDiffStat::from_numstat(&String::from_utf8_lossy(&output))
+}
+
 /// Publish an already captured tree, or return the existing ref's sequence
 /// when this turn can share an identical tree.
 pub(crate) fn store_turn_tree(

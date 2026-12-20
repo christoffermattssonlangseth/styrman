@@ -1478,6 +1478,35 @@ impl Store {
         Ok(rows)
     }
 
+    /// Resolve the first prompt's checkpoint for a finished turn while the
+    /// checkout can still represent that turn's end.
+    pub(crate) fn finish_checkpoint_seq(
+        &self,
+        session: &SessionId,
+        end: u64,
+    ) -> Result<Option<u64>> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(b.checkpoint_seq, p.seq)
+             FROM events p LEFT JOIN turn_baselines b
+               ON b.session_id = p.session_id AND b.seq = p.seq
+             WHERE p.session_id = ?1 AND p.kind = 'user_message' AND p.seq < ?2
+               AND p.seq > COALESCE((
+                 SELECT MAX(seq) FROM events
+                 WHERE session_id = ?1 AND seq < ?2
+                   AND kind IN ('session_started','session_ended','turn_started','turn_ended','user_message')
+                   AND (kind IN ('session_ended','turn_ended')
+                        OR (kind = 'session_started' AND json_extract(body, '$.start') != 'compact'))
+               ), 0)
+               AND NOT EXISTS (
+                 SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2
+                   AND kind IN ('session_started','turn_started','turn_ended','user_message')
+               )
+             ORDER BY p.seq LIMIT 1",
+            params![session.as_str(), end as i64],
+            |r| r.get::<_, i64>(0),
+        ).optional()?.map(|seq| seq as u64))
+    }
+
     /// Move persisted crew links and night starters together. An attempt linked
     /// during the handoff will either be moved here or read the new starter.
     pub(crate) fn save_fresh_successor(
