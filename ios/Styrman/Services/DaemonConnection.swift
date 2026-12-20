@@ -509,9 +509,6 @@ final class DaemonConnection {
             tl.pending.compactMap { prompt in
                 guard prompt.reviewBatch == nil && !prompt.queued && !prompt.delivered && !prompt.recallRefused else { return nil }
                 guard pendingRecalls[RecallKey(session: sid, id: prompt.id)] == nil else { return nil }
-                if let failure = prompt.failed, !failure.hasPrefix("Couldn't save the prompt. Try again.") {
-                    return nil
-                }
                 return Unsent(session: sid, id: prompt.id, text: prompt.text,
                               unconfirmed: !prompt.outbox, failed: prompt.failed)
             }
@@ -1395,6 +1392,13 @@ final class DaemonConnection {
             requestedSession = sid
             send(.listSessions)
         case .error(let message, let id):
+            // A refused message says so on its own bubble, with Retry.
+            if let id, let failed = timelines.first(where: { $0.value.markFailed(id: id, message) }) {
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
+                saveOutbox()
+                releaseSubscriptionIfIdle(failed.key)
+                break
+            }
             if id == "workload" {
                 if workload.isOpen { workload.error = message }
                 if TeamAPIError.isReauthMessage(message) { needsReauth = true }
@@ -1506,12 +1510,6 @@ final class DaemonConnection {
             }
             if TeamAPIError.isReauthMessage(message) {
                 needsReauth = true
-                break
-            }
-            // A refused message says so on its own bubble, with Retry.
-            if let id, let failed = timelines.first(where: { $0.value.markFailed(id: id, message) }) {
-                saveOutbox()
-                releaseSubscriptionIfIdle(failed.key)
                 break
             }
             lastError = message

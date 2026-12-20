@@ -3027,12 +3027,25 @@ async fn phone_pending_requests_follow_team_session_visibility() {
             )
             .unwrap();
     }
-    // Hide a session which already has a stored permission request.
+    // Unsharing closes the stored request. A later local request stays private.
     server.daemon.set_sharing(&native("hidden"), false).unwrap();
+    assert!(
+        !server
+            .daemon
+            .request_open(&hidden, &RequestId::from("hidden"))
+    );
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("hidden")),
+            EventSource::Hook,
+            vec![fake_request("local-only", "Bash")],
+        )
+        .unwrap();
     assert!(
         server
             .daemon
-            .request_open(&hidden, &RequestId::from("hidden"))
+            .request_open(&hidden, &RequestId::from("local-only"))
     );
 
     let mut phone = server.connect().await;
@@ -4554,5 +4567,290 @@ metrics:
             .join("checkouts")
             .exists()
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn events_failed_final_write_keeps_the_prefix_and_allows_the_stop_retry() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (script, session) = share(&server, "final-retry", home.path()).await;
+    let daemon = &server.daemon;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let cursor = daemon.summary(&session).unwrap().unwrap().last_seq;
+    phone.subscribe(&session, cursor).await;
+    phone.backfill(&session).await;
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_final BEFORE INSERT ON events
+         WHEN NEW.kind = 'assistant_message'
+         BEGIN SELECT RAISE(ABORT, 'final write failed'); END;",
+    )
+    .unwrap();
+    let text = "Final answer from the transcript";
+    let result = daemon.ingest(
+        &SessionUpdate::for_native(native("final-retry")),
+        EventSource::Transcript,
+        vec![
+            EventKind::Notice {
+                level: Level::Info,
+                text: "Committed prefix".into(),
+            },
+            EventKind::AssistantMessage {
+                message: "transcript-final".into(),
+                text: text.into(),
+                mode: styr_core::event::TextMode::Final,
+            },
+        ],
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("final write failed")
+    );
+
+    loop {
+        if let ServerMsg::Event { event } = phone.recv().await {
+            assert_eq!(event.session, session);
+            assert_eq!(event.seq, cursor + 1);
+            assert!(
+                matches!(event.kind, EventKind::Notice { text, .. } if text == "Committed prefix")
+            );
+            break;
+        }
+    }
+    assert!(
+        daemon
+            .summary(&session)
+            .unwrap()
+            .unwrap()
+            .activity
+            .is_none()
+    );
+    conn.execute_batch("DROP TRIGGER reject_final").unwrap();
+    daemon.handle_hook(hook(script.stop(text))).await;
+    let history = daemon.events(&session, cursor, 10).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        ["notice", "assistant_message", "turn_ended"],
+    );
+    assert!(
+        matches!(&history[1].kind, EventKind::AssistantMessage { text: reply, .. } if reply == text)
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn events_policy_refusal_correlates_to_the_phone_prompt() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    let (_, session) = review_wrapped_session(&server, &db, home.path(), "refused-prompt").await;
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for receipts in [false, true] {
+        let mut phone = server.connect_with_features(false, receipts).await;
+        phone.hello().await;
+
+        // Hold the fake socket open so the changed policy checks the in-flight
+        // prompt before the workspace edit's normal reconnect reaches the phone.
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM workspace_people WHERE person_id = 'member'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+        phone.send(json!({"type": "list_sessions"})).await;
+        loop {
+            if let ServerMsg::Sessions { sessions, .. } = phone.recv().await {
+                assert!(sessions.iter().any(|row| row.id == session));
+                break;
+            }
+        }
+        send_identified(&mut phone, &session, "denied-prompt", "Do this once").await;
+        loop {
+            match phone.recv().await {
+                ServerMsg::Error { message, id } => {
+                    assert!(message.starts_with("Not allowed:"), "{message}");
+                    assert_eq!(id.as_deref(), Some("denied-prompt"));
+                    break;
+                }
+                ServerMsg::PromptQueued { .. } | ServerMsg::PromptDelivered { .. } => {
+                    panic!("policy accepted the prompt after access was removed");
+                }
+                _ => {}
+            }
+        }
+        phone.disconnect().await;
+        assert_eq!(
+            server
+                .daemon
+                .handle(Request::SetWorkspacePerson {
+                    workspace: "review".into(),
+                    person: "member".into(),
+                    approver: false,
+                    remove: false,
+                })
+                .await,
+            Response::Ok
+        );
+        let mut reconnected = server.connect_with_features(false, receipts).await;
+        reconnected.hello().await;
+        assert!(
+            server
+                .daemon
+                .wait_for_prompt(&session, Duration::ZERO)
+                .await
+                .is_none()
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn events_unshare_cancels_the_card_and_releases_the_hook_before_reshare() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (script, session) = share(&server, "unshare-request", home.path()).await;
+    let daemon = &server.daemon;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let since = daemon.summary(&session).unwrap().unwrap().last_seq;
+    phone.subscribe(&session, since).await;
+    phone.backfill(&session).await;
+
+    let waiting = {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            daemon
+                .handle_hook(hook(script.permission("Bash", json!({"command": "pwd"}))))
+                .await
+        })
+    };
+    let request = loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionRequested { request, .. } = event.kind
+        {
+            break request;
+        }
+    };
+    assert!(!waiting.is_finished());
+    let native = native("unshare-request");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_unshare BEFORE INSERT ON events
+         WHEN NEW.kind = 'sharing_changed'
+         BEGIN SELECT RAISE(ABORT, 'sharing write failed'); END;",
+    )
+    .unwrap();
+    assert!(daemon.set_sharing(&native, false).is_err());
+    assert!(!waiting.is_finished());
+    assert!(daemon.request_open(&session, &request));
+    assert_eq!(daemon.events(&session, since, 10).unwrap().len(), 1);
+    conn.execute_batch("DROP TRIGGER reject_unshare").unwrap();
+
+    phone
+        .send(json!({"type": "command", "session": session, "command": {
+            "type": "set_sharing", "shared": false,
+        }}))
+        .await;
+    let reply = timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        reply.stdout.is_none(),
+        "Claude should continue in its terminal"
+    );
+    assert!(!daemon.request_open(&session, &request));
+
+    daemon.set_sharing(&native, true).unwrap();
+    drop(phone);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&session, since).await;
+    let (history, _, pending) = phone.backfill(&session).await;
+    assert!(pending.is_empty());
+    assert_eq!(history.len(), 4);
+    assert!(matches!(&history[1].kind, EventKind::PermissionResolved {
+        request: resolved,
+        outcome: PermissionOutcome::Cancelled,
+        by: Resolver::Daemon,
+    } if resolved == &request));
+    assert!(matches!(
+        history[2].kind,
+        EventKind::SharingChanged { shared: false }
+    ));
+    assert!(matches!(
+        history[3].kind,
+        EventKind::SharingChanged { shared: true }
+    ));
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_peer_wait_recovers_the_requested_turn_after_lag() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let daemon = &server.daemon;
+    let (mut helper, session) = share(&server, "lagging-helper", home.path()).await;
+    share(&server, "burst-source", home.path()).await;
+
+    {
+        let ask = daemon.handle_as_test_owner(Request::Ask {
+            launch_id: None,
+            to: session.to_string(),
+            text: "Answer my question".into(),
+            wait_secs: Some(5),
+            cmux_workspace: None,
+            size: None,
+            model: None,
+            effort: None,
+        });
+        tokio::pin!(ask);
+        assert!(futures_util::poll!(&mut ask).is_pending());
+
+        let mut wait = hook(helper.stop(""));
+        wait.event = "StopWait".into();
+        let exit = timeout(Duration::from_secs(2), daemon.handle_hook(wait))
+            .await
+            .unwrap()
+            .exit
+            .unwrap();
+        let pickup = helper.prompt(&ClaudeScript::rewake_prompt(&exit.stderr));
+        daemon.handle_hook(hook(pickup)).await;
+        assert!(futures_util::poll!(&mut ask).is_pending());
+
+        const ORIGINAL: &str = "The original answer";
+        daemon.handle_hook(hook(helper.stop(ORIGINAL))).await;
+        // The ask future is deliberately left unpolled through this burst.
+        append(daemon, "burst-source", 1100);
+        daemon
+            .handle_hook(hook(helper.prompt("A different turn")))
+            .await;
+        daemon
+            .handle_hook(hook(helper.stop("The unrelated answer")))
+            .await;
+        let response = ask.await;
+        assert_eq!(
+            response,
+            Response::AskReply {
+                timed_out: false,
+                reply: Some(ORIGINAL.into())
+            }
+        );
+    }
     server.stop().await;
 }

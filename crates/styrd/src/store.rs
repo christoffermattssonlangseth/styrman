@@ -1599,7 +1599,8 @@ impl Store {
         shared: bool,
         at_ms: TimestampMs,
         helper: Option<(&SessionId, Option<&str>)>,
-    ) -> Result<Event> {
+        cancelled: &[RequestId],
+    ) -> Result<(Vec<Event>, Event)> {
         let tx = self.conn.transaction()?;
         if let Some((lead, owner)) = helper {
             tx.execute(
@@ -1612,6 +1613,26 @@ impl Store {
             tx.execute(
                 "UPDATE sessions SET started_by = ?2 WHERE id = ?1",
                 params![session.as_str(), owner],
+            )?;
+        }
+        let mut resolutions = Vec::new();
+        for request in cancelled {
+            resolutions.push(Self::append_event(
+                &tx,
+                session,
+                EventSource::Daemon,
+                EventKind::PermissionResolved {
+                    request: request.clone(),
+                    outcome: styr_core::event::PermissionOutcome::Cancelled,
+                    by: styr_core::event::Resolver::Daemon,
+                },
+                at_ms,
+            )?);
+        }
+        if !resolutions.is_empty() {
+            tx.execute(
+                "DELETE FROM inbox_claims WHERE item_kind = 'session' AND item_id = ?1",
+                [session.as_str()],
             )?;
         }
         tx.execute(
@@ -1629,7 +1650,7 @@ impl Store {
             at_ms,
         )?;
         tx.commit()?;
-        Ok(event)
+        Ok((resolutions, event))
     }
 
     fn append_event(

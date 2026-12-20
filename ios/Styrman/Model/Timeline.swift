@@ -574,6 +574,7 @@ final class SessionTimeline {
         guard let i = pending.firstIndex(where: { $0.wireId == id && !$0.recallRefused }) else { return false }
         pending[i].failed = message
         pending[i].unconfirmed = false
+        pending[i].outbox = false
         return true
     }
 

@@ -1,6 +1,6 @@
 //! Bounded, repo/area-scoped context for Styrman launches.
 use super::{Daemon, worktrees::git};
-use crate::peers::{AskOutcome, wait_for_reply};
+use crate::peers::{AskOutcome, ReplyPrompt, wait_for_reply};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -389,9 +389,10 @@ impl Daemon {
             Err(start) => self.await_pack_start(start, deadline).await?,
         };
         let outcome = wait_for_reply(
+            self,
             &mut bus,
             &session,
-            &message,
+            (0, ReplyPrompt::StartupText(message)),
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             None,
         )

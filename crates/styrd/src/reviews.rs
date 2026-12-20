@@ -661,9 +661,10 @@ impl Daemon {
             Err(start) => self.await_detached_start(start, deadline, "review").await?,
         };
         let outcome = crate::peers::wait_for_reply(
+            self,
             &mut bus,
             &session,
-            &prompt,
+            (0, crate::peers::ReplyPrompt::StartupText(prompt)),
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             None,
         )

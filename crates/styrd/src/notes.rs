@@ -400,7 +400,7 @@ pub(crate) fn is_handoff_prompt(text: &str) -> bool {
 }
 
 use super::context_packs::{cap, scope};
-use crate::peers::{AskOutcome, wait_for_reply};
+use crate::peers::{AskOutcome, ReplyPrompt, wait_for_reply};
 use std::{sync::Arc, time::Duration};
 
 struct HandoffRequest<'a> {
@@ -519,7 +519,7 @@ impl Daemon {
             prompt_id: crate::launcher::random_hex(),
         };
         let mut bus = self.subscribe();
-        let (scope, agent) = {
+        let (scope, agent, cursor) = {
             let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
             let summary = self.summary(session)?.context("unknown session")?;
             ensure!(
@@ -558,9 +558,14 @@ impl Daemon {
                     Some(request.prompt_id.clone()),
                 ),
             )?;
-            (resolved_scope, summary.agent)
+            (resolved_scope, summary.agent, summary.last_seq)
         };
-        let outcome = wait_for_reply(&mut bus, session, ask, timeout, None).await;
+        let prompt = ReplyPrompt::Queued {
+            id: request.prompt_id.clone(),
+            device: "cli".into(),
+        };
+        let outcome =
+            wait_for_reply(self, &mut bus, session, (cursor, prompt), timeout, None).await;
         // HandoffRequest drops any still-queued prompt on timeout or disconnect.
         let text = match outcome {
             AskOutcome::Reply(text)

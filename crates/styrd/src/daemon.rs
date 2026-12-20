@@ -1074,6 +1074,33 @@ impl Daemon {
             .is_some_and(|t| t.open_requests().any(|r| r == request))
     }
 
+    pub(crate) fn notification_request_open(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> bool {
+        let g = self.lock();
+        g.shared_sessions.contains_key(session)
+            && g.trackers
+                .get(session)
+                .is_some_and(|t| t.open_requests().any(|r| r == request))
+    }
+
+    pub(crate) fn open_permission_events(&self) -> Result<Vec<Event>> {
+        let g = self.lock();
+        let mut events = Vec::new();
+        for session in g.shared_sessions.keys() {
+            if let Some(tracker) = g.trackers.get(session) {
+                for request in tracker.open_requests() {
+                    if let Some(seq) = g.store.permission_seq(session, request)? {
+                        events.extend(g.store.events_since(session, seq - 1, 1)?);
+                    }
+                }
+            }
+        }
+        Ok(events)
+    }
+
     pub(crate) fn save_menu_dispatch(
         &self,
         key: &str,
@@ -1473,220 +1500,268 @@ impl Daemon {
                     .map(move |kind| (kind, source))
             });
         let mut before_boundary = VecDeque::new();
-        while let Some((kind, source)) = before_boundary.pop_front().or_else(|| events.next()) {
-            if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
-                continue;
-            }
-            if matches!(
-                kind,
-                EventKind::TurnEnded { .. }
-                    | EventKind::SessionEnded { .. }
-                    | EventKind::SessionStarted { .. }
-            ) {
-                // Close the outstanding cards before the tracker moves to the next turn.
-                before_boundary.extend(tracker.open_requests().map(|request| {
-                    (
-                        EventKind::PermissionResolved {
-                            request: request.clone(),
-                            outcome: PermissionOutcome::Cancelled,
-                            by: Resolver::Daemon,
-                        },
-                        EventSource::Daemon,
-                    )
-                }));
-                if !before_boundary.is_empty() {
-                    before_boundary.push_back((kind, source));
+        // A later write can fail after earlier events committed. Finish publishing
+        // and processing that prefix before returning the write error.
+        let result = (|| -> Result<()> {
+            while let Some((kind, source)) = before_boundary.pop_front().or_else(|| events.next()) {
+                if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                     continue;
                 }
-            }
-            if let EventKind::PermissionRequested { request, .. } = &kind
-                && inner.store.permission_resolved(&rec.id, request)?
-            {
-                continue;
-            }
-            let closing = if let EventKind::PermissionResolved {
-                request, outcome, ..
-            } = &kind
-            {
-                let was_open = tracker.open_requests().any(|r| r == request);
-                let already_resolved =
-                    was_open && inner.store.permission_resolved(&rec.id, request)?;
-                let unshared_dispatch =
-                    !shared && matches!(outcome, PermissionOutcome::SentUnconfirmed { .. });
-                // A stale confirmation can still need its dispatch journal retired.
-                if !was_open || already_resolved || unshared_dispatch {
-                    if let Some(write) = resolution_write.as_ref()
-                        && let Some(key) = write.key
-                    {
-                        inner.store.finish_closed_menu_answer(key, write.audit)?;
+                if matches!(
+                    kind,
+                    EventKind::TurnEnded { .. }
+                        | EventKind::SessionEnded { .. }
+                        | EventKind::SessionStarted { .. }
+                ) {
+                    // Close the outstanding cards before the tracker moves to the next turn.
+                    before_boundary.extend(tracker.open_requests().map(|request| {
+                        (
+                            EventKind::PermissionResolved {
+                                request: request.clone(),
+                                outcome: PermissionOutcome::Cancelled,
+                                by: Resolver::Daemon,
+                            },
+                            EventSource::Daemon,
+                        )
+                    }));
+                    if !before_boundary.is_empty() {
+                        before_boundary.push_back((kind, source));
+                        continue;
                     }
-                    if already_resolved {
+                }
+                if let EventKind::PermissionRequested { request, .. } = &kind
+                    && inner.store.permission_resolved(&rec.id, request)?
+                {
+                    continue;
+                }
+                let closing = if let EventKind::PermissionResolved {
+                    request, outcome, ..
+                } = &kind
+                {
+                    let was_open = tracker.open_requests().any(|r| r == request);
+                    let already_resolved =
+                        was_open && inner.store.permission_resolved(&rec.id, request)?;
+                    let unshared_dispatch =
+                        !shared && matches!(outcome, PermissionOutcome::SentUnconfirmed { .. });
+                    // A stale confirmation can still need its dispatch journal retired.
+                    if !was_open || already_resolved || unshared_dispatch {
+                        if let Some(write) = resolution_write.as_ref()
+                            && let Some(key) = write.key
+                        {
+                            inner.store.finish_closed_menu_answer(key, write.audit)?;
+                        }
+                        if already_resolved {
+                            tracker.apply(&EventKind::PermissionResolved {
+                                request: request.clone(),
+                                outcome: PermissionOutcome::Cancelled,
+                                by: Resolver::Daemon,
+                            });
+                        }
+                        continue;
+                    }
+                    Some(request.clone())
+                } else {
+                    None
+                };
+                if let EventKind::AssistantMessage {
+                    text,
+                    mode: styr_core::event::TextMode::Final,
+                    ..
+                } = &kind
+                    && inner
+                        .said
+                        .get(&rec.id)
+                        .is_some_and(|said| said.contains(text.trim()))
+                {
+                    continue;
+                }
+                let mut local = None;
+                let event = if let Some(request) = closing {
+                    // A previously shared request still needs a durable outcome after unsharing.
+                    let event = if inner.store.permission_seq(&rec.id, &request)?.is_some() {
+                        let (audit, key) = resolution_write
+                            .as_ref()
+                            .map_or((None, None), |write| (write.audit, write.key));
+                        let event = inner
+                            .store
+                            .append_with_audit(&rec.id, source, kind, now, audit, key)?;
+                        if let Some(write) = resolution_write.as_mut() {
+                            write.committed = true;
+                        }
+                        Some(event)
+                    } else {
+                        local = Some(kind);
+                        None
+                    };
+                    self.broker.close(&rec.id, &request);
+                    event
+                } else if let EventKind::SharingChanged { shared: s } = kind {
+                    let mut open = Vec::new();
+                    let mut cancelled = Vec::new();
+                    if shared && !s {
+                        for request in tracker.open_requests() {
+                            open.push(request.clone());
+                            if inner.store.permission_seq(&rec.id, request)?.is_some()
+                                && !inner.store.permission_resolved(&rec.id, request)?
+                            {
+                                cancelled.push(request.clone());
+                            }
+                        }
+                    }
+                    let (resolutions, event) = inner.store.append_sharing(
+                        &rec.id,
+                        source,
+                        s,
+                        now,
+                        auto_helper,
+                        &cancelled,
+                    )?;
+                    for request in open {
                         tracker.apply(&EventKind::PermissionResolved {
                             request: request.clone(),
                             outcome: PermissionOutcome::Cancelled,
                             by: Resolver::Daemon,
                         });
+                        self.broker.close(&rec.id, &request);
                     }
-                    continue;
-                }
-                Some(request.clone())
-            } else {
-                None
-            };
-            urgent |= matches!(
-                kind,
-                EventKind::SessionStarted { .. }
-                    | EventKind::SessionEnded { .. }
-                    | EventKind::SharingChanged { .. }
-                    | EventKind::UserMessage { .. }
-                    | EventKind::TurnStarted { .. }
-                    | EventKind::TurnEnded { .. }
-                    | EventKind::PermissionRequested { .. }
-                    | EventKind::PermissionResolved { .. }
-            );
-            // Prompt attribution is settled here. A bus consumer can lag behind a
-            // peer send or miss this event altogether during a burst.
-            self.peer_state.runaway.observe(&rec.id, source, &kind);
-            match &kind {
-                EventKind::SessionStarted { model, start, .. } => {
-                    usage_started = true;
-                    started_model = model.clone();
-                    if *start == styr_core::event::StartKind::New
-                        && !rec.native.native_id.starts_with("launch:")
-                    {
-                        reported_model = model.clone();
+                    seqs.extend(resolutions.iter().map(|ev| ev.seq));
+                    published.extend(resolutions);
+                    if s {
+                        inner.shared_sessions.entry(rec.id.clone()).or_default();
+                    } else {
+                        inner.shared_sessions.remove(&rec.id);
+                        self.prompts.clear(&rec.id);
+                        self.terminals.clear_queue(&rec.id);
                     }
-                }
-                EventKind::SessionEnded { .. } => usage_ended = true,
-                _ => {}
-            }
-            match &kind {
-                EventKind::UserMessage { .. } => {
-                    inner.said.remove(&rec.id);
-                }
-                EventKind::AssistantMessage {
-                    text,
-                    mode: styr_core::event::TextMode::Final,
-                    ..
-                } if !text.trim().is_empty() => {
-                    let new = inner
-                        .said
-                        .entry(rec.id.clone())
-                        .or_default()
-                        .insert(text.trim().to_owned());
-                    if !new {
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-            if let EventKind::UserMessage { text, .. } = &kind
-                && rec.title.is_none()
-                && title.is_none()
-            {
-                title = Some(first_line_title(text));
-            }
-            let event = if let Some(request) = closing {
-                // A previously shared request still needs a durable outcome after unsharing.
-                let event = if inner.store.permission_seq(&rec.id, &request)?.is_some() {
-                    let (audit, key) = resolution_write
-                        .as_ref()
-                        .map_or((None, None), |write| (write.audit, write.key));
-                    let event = inner
-                        .store
-                        .append_with_audit(&rec.id, source, kind, now, audit, key)?;
-                    if let Some(write) = resolution_write.as_mut() {
-                        write.committed = true;
-                    }
+                    shared = s;
                     Some(event)
+                } else if shared || always_persisted(&kind) {
+                    Some(inner.store.append(&rec.id, source, kind, now)?)
                 } else {
-                    tracker.apply(&kind);
+                    local = Some(kind);
                     None
                 };
-                self.broker.close(&rec.id, &request);
-                event
-            } else if let EventKind::SharingChanged { shared: s } = kind {
-                let event = inner
-                    .store
-                    .append_sharing(&rec.id, source, s, now, auto_helper)?;
-                if s {
-                    inner.shared_sessions.entry(rec.id.clone()).or_default();
-                } else {
-                    inner.shared_sessions.remove(&rec.id);
-                }
-                shared = s;
-                Some(event)
-            } else if shared || always_persisted(&kind) {
-                Some(inner.store.append(&rec.id, source, kind, now)?)
-            } else {
-                tracker.apply(&kind);
-                None
-            };
-            if let Some(ev) = event {
-                tracker.apply(&ev.kind);
-                seqs.push(ev.seq);
-                if matches!(ev.kind, EventKind::SessionEnded { .. }) {
-                    self.prompts.clear(&rec.id);
-                    self.terminals.clear_queue(&rec.id);
-                }
-                if matches!(
-                    ev.kind,
-                    EventKind::UserMessage { .. } | EventKind::SessionEnded { .. }
-                ) {
-                    let _ = inner
-                        .store
-                        .clear_claim(styr_core::team::ClaimKind::Session, rec.id.as_str());
-                }
-                match &ev.kind {
-                    EventKind::UserMessage { text, .. } if shared => {
-                        if self.checks_turn_started(&rec.id, ev.seq) {
-                            checks_seq = Some(ev.seq);
-                        }
-                        baseline = rec.cwd.clone().map(|cwd| TurnBaseline {
-                            session: rec.id.clone(),
-                            seq: ev.seq,
-                            checks_seq,
-                            cwd,
-                            at_ms: ev.at_ms,
-                            label: first_line_title(text),
-                        });
-                    }
-                    EventKind::TurnEnded { reason, .. } => {
-                        if let Some(start) = self.checks_take_turn(&rec.id)
-                            && shared
-                            && *reason == styr_core::event::TurnEndReason::EndTurn
-                        {
-                            checks_turns.push((ev.seq, start));
-                        }
-                        baseline = None;
-                        checks_seq = None;
-                    }
-                    EventKind::SessionStarted {
-                        start: styr_core::event::StartKind::Compact,
-                        ..
-                    } => {}
+                let kind = event
+                    .as_ref()
+                    .map(|ev| &ev.kind)
+                    .or(local.as_ref())
+                    .expect("ingested event");
+                tracker.apply(kind);
+                urgent |= matches!(
+                    kind,
                     EventKind::SessionStarted { .. }
-                    | EventKind::SessionEnded { .. }
-                    | EventKind::SharingChanged { shared: false } => {
-                        self.checks_take_turn(&rec.id);
-                        baseline = None;
-                        checks_seq = None;
+                        | EventKind::SessionEnded { .. }
+                        | EventKind::SharingChanged { .. }
+                        | EventKind::UserMessage { .. }
+                        | EventKind::TurnStarted { .. }
+                        | EventKind::TurnEnded { .. }
+                        | EventKind::PermissionRequested { .. }
+                        | EventKind::PermissionResolved { .. }
+                );
+                // Prompt attribution is settled here. A bus consumer can lag behind a
+                // peer send or miss this event altogether during a burst.
+                self.peer_state.runaway.observe(&rec.id, source, kind);
+                match kind {
+                    EventKind::SessionStarted { model, start, .. } => {
+                        usage_started = true;
+                        started_model = model.clone();
+                        if *start == styr_core::event::StartKind::New
+                            && !rec.native.native_id.starts_with("launch:")
+                        {
+                            reported_model = model.clone();
+                        }
+                    }
+                    EventKind::SessionEnded { .. } => usage_ended = true,
+                    _ => {}
+                }
+                match kind {
+                    EventKind::UserMessage { text, .. } => {
+                        inner.said.remove(&rec.id);
+                        if rec.title.is_none() && title.is_none() {
+                            title = Some(first_line_title(text));
+                        }
+                    }
+                    EventKind::AssistantMessage {
+                        text,
+                        mode: styr_core::event::TextMode::Final,
+                        ..
+                    } if !text.trim().is_empty() => {
+                        inner
+                            .said
+                            .entry(rec.id.clone())
+                            .or_default()
+                            .insert(text.trim().to_owned());
                     }
                     _ => {}
                 }
-                if let Some(prompt) =
-                    pipeline::on_event(&mut inner.store, &rec.id, Some(ev.seq), &ev.kind)?
-                {
-                    discarded.push(prompt);
-                }
-                if shared {
-                    budget_events.push((ev.kind.clone(), ev.at_ms));
-                    published.push(ev);
+                if let Some(ev) = event {
+                    seqs.push(ev.seq);
+                    if matches!(ev.kind, EventKind::SessionEnded { .. }) {
+                        self.prompts.clear(&rec.id);
+                        self.terminals.clear_queue(&rec.id);
+                    }
+                    if matches!(
+                        ev.kind,
+                        EventKind::UserMessage { .. } | EventKind::SessionEnded { .. }
+                    ) {
+                        let _ = inner
+                            .store
+                            .clear_claim(styr_core::team::ClaimKind::Session, rec.id.as_str());
+                    }
+                    match &ev.kind {
+                        EventKind::UserMessage { text, .. } if shared => {
+                            if self.checks_turn_started(&rec.id, ev.seq) {
+                                checks_seq = Some(ev.seq);
+                            }
+                            baseline = rec.cwd.clone().map(|cwd| TurnBaseline {
+                                session: rec.id.clone(),
+                                seq: ev.seq,
+                                checks_seq,
+                                cwd,
+                                at_ms: ev.at_ms,
+                                label: first_line_title(text),
+                            });
+                        }
+                        EventKind::TurnEnded { reason, .. } => {
+                            if let Some(start) = self.checks_take_turn(&rec.id)
+                                && shared
+                                && *reason == styr_core::event::TurnEndReason::EndTurn
+                            {
+                                checks_turns.push((ev.seq, start));
+                            }
+                            baseline = None;
+                            checks_seq = None;
+                        }
+                        EventKind::SessionStarted {
+                            start: styr_core::event::StartKind::Compact,
+                            ..
+                        } => {}
+                        EventKind::SessionStarted { .. }
+                        | EventKind::SessionEnded { .. }
+                        | EventKind::SharingChanged { shared: false } => {
+                            self.checks_take_turn(&rec.id);
+                            baseline = None;
+                            checks_seq = None;
+                        }
+                        _ => {}
+                    }
+                    let pipeline =
+                        pipeline::on_event(&mut inner.store, &rec.id, Some(ev.seq), &ev.kind);
+                    if shared {
+                        budget_events.push((ev.kind.clone(), ev.at_ms));
+                        published.push(ev);
+                    }
+                    if let Some(prompt) = pipeline? {
+                        discarded.push(prompt);
+                    }
                 }
             }
-        }
-        if let Some(t) = title {
-            inner.store.set_title_if_empty(&rec.id, &t)?;
+            Ok(())
+        })();
+        if let Some(t) = title
+            && let Err(error) = inner.store.set_title_if_empty(&rec.id, &t)
+        {
+            tracing::warn!(%error, session = %rec.id, "could not record session title");
         }
         let session_gone = tracker.status() == styr_core::SessionStatus::Done;
         let wait_visibility_changed =
@@ -1696,18 +1771,21 @@ impl Daemon {
         let change = if let Some(visibility) = inner.shared_sessions.get_mut(&rec.id) {
             if urgent {
                 visibility.transition();
-                let record = inner
-                    .store
-                    .session(&rec.id)?
-                    .context("session vanished after ingest")?;
-                IngestChange::Immediate(
-                    visibility.visible.clone(),
-                    Box::new(session_updates::SessionSeed {
-                        record,
-                        status: tracker.status(),
-                        activity: tracker.activity(),
-                    }),
-                )
+                match inner.store.session(&rec.id) {
+                    Ok(Some(record)) => IngestChange::Immediate(
+                        visibility.visible.clone(),
+                        Box::new(session_updates::SessionSeed {
+                            record,
+                            status: tracker.status(),
+                            activity: tracker.activity(),
+                        }),
+                    ),
+                    Ok(None) => IngestChange::Refresh(visibility.visible.clone()),
+                    Err(error) => {
+                        tracing::warn!(%error, session = %rec.id, "could not read session summary after ingest");
+                        IngestChange::Refresh(visibility.visible.clone())
+                    }
+                }
             } else {
                 IngestChange::Ordinary(visibility.ordinary.clone())
             }
@@ -1790,6 +1868,7 @@ impl Daemon {
         }
         // The status may now allow typing a held phone prompt.
         self.pump_terminal(&rec.id);
+        result?;
         Ok((rec.id, seqs, baseline))
     }
 
@@ -1825,29 +1904,23 @@ impl Daemon {
     /// Turn sharing on/off for a native session (creating the record if needed).
     /// A no-op when the state is unchanged.
     pub fn set_sharing(&self, native: &NativeSessionRef, shared: bool) -> Result<SessionId> {
-        let current = self
-            .lock()
-            .store
-            .session_by_native(native)?
-            .map(|r| r.shared);
-        let update = SessionUpdate::for_native(native.clone());
-        if current == Some(shared) {
-            let rec = self
-                .lock()
-                .store
-                .session_by_native(native)?
-                .context("session vanished")?;
+        let g = self.lock();
+        if let Some(rec) = g.store.session_by_native(native)?
+            && rec.shared == shared
+        {
             return Ok(rec.id);
         }
-        let (id, _) = self.ingest(
-            &update,
+        let (id, _, _) = self.ingest_current(
+            g,
+            &SessionUpdate::for_native(native.clone()),
             EventSource::Daemon,
             vec![EventKind::SharingChanged { shared }],
+            None,
+            None,
+            None,
         )?;
         if !shared {
             self.clear_long_session(&id);
-            self.prompts.clear(&id);
-            self.terminals.clear_queue(&id);
         }
         Ok(id)
     }

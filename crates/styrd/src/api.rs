@@ -2953,6 +2953,14 @@ impl Connection {
                     return send(tx, &workload_error(format!("Not allowed: {denied}."))).await;
                 }
                 let mut reply = denial_message(&denied);
+                if let ClientMsg::Command {
+                    command: styr_core::Command::SendPrompt { id: prompt_id, .. },
+                    ..
+                } = &msg
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    id.clone_from(prompt_id);
+                }
                 if let ClientMsg::ReviewSessionBranch { session, .. } = &msg
                     && let ServerMsg::Error { id, .. } = &mut reply
                 {
