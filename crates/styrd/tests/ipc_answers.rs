@@ -60,6 +60,50 @@ async fn assert_refused(daemon: &Arc<Daemon>, request: &Request, expected: &str)
 }
 
 #[tokio::test]
+async fn workload_status_is_readable_by_agents_and_changes_require_owner() {
+    use styr_core::workload::WorkloadAction;
+
+    let (_dir, daemon, _) = open();
+    let request = |action| Request::Workload { action };
+    for action in [
+        WorkloadAction::Pause { paused: true },
+        WorkloadAction::Pause { paused: false },
+        WorkloadAction::Cancel {
+            id: "missing".into(),
+        },
+        WorkloadAction::MoveFirst {
+            id: "missing".into(),
+        },
+    ] {
+        assert_refused(
+            &daemon,
+            &request(action),
+            "only the machine owner may manage workload",
+        )
+        .await;
+    }
+
+    for paused in [true, false] {
+        let Response::Workload { workload: updated } = daemon
+            .handle_from_test_peer(request(WorkloadAction::Pause { paused }), OWNER_CLI)
+            .await
+        else {
+            panic!("expected owner to change workload pause state");
+        };
+        assert_eq!(updated.paused, paused);
+        for pid in [AGENT_CHILD, OWNER_CLI, UNKNOWN_ANCESTRY] {
+            assert!(
+                matches!(
+                    daemon.handle_from_test_peer(request(WorkloadAction::Show), pid).await,
+                    Response::Workload { workload } if workload == updated
+                ),
+                "peer {pid}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_the_owner_can_answer_a_local_bash_approval() {
     let (dir, daemon, native) = open();
     let hook = daemon.handle_from_test_peer(

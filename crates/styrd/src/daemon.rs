@@ -6454,6 +6454,11 @@ impl Daemon {
                     .map(|_| Response::Ok)
                     .map_err(|e| anyhow::anyhow!(e))
             }
+            Request::Workload {
+                action: styr_core::workload::WorkloadAction::Show,
+            } => Ok(Response::Workload {
+                workload: self.workload.snapshot(),
+            }),
             Request::Workload { action } => {
                 anyhow::ensure!(
                     self.caller_is_owner(peer_pid),
