@@ -138,31 +138,27 @@ struct InboxProjection {
     let openTaskEntries: [(task: TaskSummary, connection: DaemonConnection)]
     let hiddenTaskEntries: [(task: TaskSummary, connection: DaemonConnection)]
 
-    init(machines: Machines, cleared: InboxCleared, hiddenDeckIds: String, claimFilter: InboxClaimFilter) {
+    /// Just the session cards, for a saved view: no decks, tasks or jobs are read.
+    init(sessionsOf machines: Machines, cleared: InboxCleared, claimFilter: InboxClaimFilter) {
         let connected = machines.all.filter { $0.state == .connected }
         let anyTeamMode = connected.contains { $0.teamModeSupported }
         self.anyTeamMode = anyTeamMode
-
-        var permissions: [String: PermissionItem] = [:]
-        let sessions = InboxFilter.visible(connected.flatMap(\.sessions), cleared: cleared) { session in
-            let connection = machines.connection(for: session.id)
-            // A live request can arrive before the summary changes to Needs Approval.
-            guard let permission = connection.existingTimeline(for: session.id)?.openPermissions.last else {
-                return false
-            }
-            permissions[session.id] = permission
-            return true
-        }
-        openPermissions = permissions
-        let items = anyTeamMode ? sessions.filter { session in
-            let connection = machines.connection(for: session.id)
-            return claimFilter.matches(
-                claim: connection.claim(for: .session, itemId: session.id),
-                myPersonId: connection.currentTeamPerson?.id
-            )
-        } : sessions
+        let (items, permissions) = Self.sessionCards(machines, connected: connected, anyTeamMode: anyTeamMode,
+                                                     cleared: cleared, claimFilter: claimFilter)
         self.items = items
+        openPermissions = permissions
+        let checkGroups = Self.checkGroups(machines, items: items)
+        checkGroupsBySession = checkGroups.groups
+        checkGroupAnchors = checkGroups.anchors
+        openDeckEntries = []
+        hiddenDeckEntries = []
+        openTaskEntries = []
+        hiddenTaskEntries = []
+    }
 
+    /// Failed checks that share a cause on one Mac: the first session of each group is its anchor.
+    private static func checkGroups(_ machines: Machines, items: [SessionSummary])
+        -> (groups: [String: ChecksFailureGroup], anchors: Set<String>) {
         var groupsBySession: [String: ChecksFailureGroup] = [:]
         var shownByMachine: [ObjectIdentifier: Set<String>] = [:]
         var anchors: Set<String> = []
@@ -175,8 +171,44 @@ struct InboxProjection {
                 anchors.insert(session.id)
             }
         }
-        checkGroupsBySession = groupsBySession
-        checkGroupAnchors = anchors
+        return (groupsBySession, anchors)
+    }
+
+    private static func sessionCards(
+        _ machines: Machines, connected: [DaemonConnection], anyTeamMode: Bool,
+        cleared: InboxCleared, claimFilter: InboxClaimFilter
+    ) -> (items: [SessionSummary], permissions: [String: PermissionItem]) {
+        var permissions: [String: PermissionItem] = [:]
+        let sessions = InboxFilter.visible(connected.flatMap(\.sessions), cleared: cleared) { session in
+            let connection = machines.connection(for: session.id)
+            // A live request can arrive before the summary changes to Needs Approval.
+            guard let permission = connection.existingTimeline(for: session.id)?.openPermissions.last else {
+                return false
+            }
+            permissions[session.id] = permission
+            return true
+        }
+        let items = anyTeamMode ? sessions.filter { session in
+            let connection = machines.connection(for: session.id)
+            return claimFilter.matches(
+                claim: connection.claim(for: .session, itemId: session.id),
+                myPersonId: connection.currentTeamPerson?.id
+            )
+        } : sessions
+        return (items, permissions)
+    }
+
+    init(machines: Machines, cleared: InboxCleared, hiddenDeckIds: String, claimFilter: InboxClaimFilter) {
+        let connected = machines.all.filter { $0.state == .connected }
+        let anyTeamMode = connected.contains { $0.teamModeSupported }
+        self.anyTeamMode = anyTeamMode
+        let (items, permissions) = Self.sessionCards(machines, connected: connected, anyTeamMode: anyTeamMode,
+                                                     cleared: cleared, claimFilter: claimFilter)
+        self.items = items
+        openPermissions = permissions
+        let checkGroups = Self.checkGroups(machines, items: items)
+        checkGroupsBySession = checkGroups.groups
+        checkGroupAnchors = checkGroups.anchors
 
         let hidden = HiddenDecks.ids(hiddenDeckIds)
         let decks = machines.untaskedOpenDecks
@@ -224,6 +256,10 @@ struct InboxView: View {
     @State private var selectedBranch: SessionBranch?
     @State private var selectedBranchConnection: DaemonConnection?
     @State private var selectedJobConnection: DaemonConnection?
+    // Saved views (this device only). With none selected the Inbox is as it always was.
+    @State private var savedViews: [SavedInboxView] = []
+    @State private var selectedViewId: String?
+    @State private var editingView: SavedInboxView?
 
     private func pendingAdminEntries(anyTeamMode: Bool) -> [(request: AdminRequest, connection: DaemonConnection)] {
         machines.all
@@ -264,7 +300,8 @@ struct InboxView: View {
         machines.all.flatMap { c in c.allowSuggestions.reversed().map { (connection: c, pending: $0) } }
     }
 
-    var body: some View {
+    /// Everything that needs you, as the Inbox has always shown it.
+    private var allInbox: some View {
         let projection = InboxProjection(
             machines: machines, cleared: cleared, hiddenDeckIds: hiddenDeckIds, claimFilter: claimFilter
         )
@@ -286,7 +323,7 @@ struct InboxView: View {
         let hiddenTaskEntries = projection.hiddenTaskEntries
         let noTaskEntries = openTaskEntries.isEmpty && closedTaskEntries.isEmpty
 
-        Group {
+        return Group {
             if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
                 // The walk-mode switch stays here: walking with nothing left is still on.
@@ -575,8 +612,37 @@ struct InboxView: View {
                 }
             }
         }
+    }
+
+    var body: some View {
+        let activeView = savedViews.first { $0.id == selectedViewId }
+        Group {
+            if let activeView {
+                SavedViewList(view: activeView, cleared: $cleared, claimFilter: $claimFilter,
+                              activeClaimTarget: $activeClaimTarget, open: open)
+            } else {
+                allInbox
+            }
+        }
         .background(Theme.canvas)
-        .navigationTitle("Inbox")
+        .navigationTitle(activeView?.name ?? "Inbox")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { viewsMenu(active: activeView) }
+        }
+        .waitingSheet(item: $editingView) { view in
+            SavedInboxViewEditor(
+                initial: view,
+                repoOptions: repoOptions,
+                machineOptions: machines.all.map { InboxViewOption(id: $0.inboxMachineId, title: $0.host.isEmpty ? "This Mac" : $0.host) },
+                save: { saved in
+                    updateViews(SavedInboxViews.upserting(saved, in: savedViews))
+                    selectedViewId = saved.id
+                    editingView = nil
+                },
+                cancel: { editingView = nil }
+            )
+            .macSheet(width: 460, height: 560)
+        }
         .waitingSheet(item: $selectedBranch) { branch in
             if let connection = selectedBranchConnection {
                 NavigationStack {
@@ -613,6 +679,7 @@ struct InboxView: View {
         .onAppear {
             for connection in machines.all { connection.getSessionBranches() }
             if !machines.isDemo { cleared = InboxCleared.load() }
+            if !machines.isDemo { savedViews = SavedInboxViews.load() }
             claimFilter = initialClaimFilter
         }
         .onChange(of: claimFilter, initial: true) { _, filter in InboxWalk.shared.claimFilter = filter }
@@ -647,6 +714,43 @@ struct InboxView: View {
                 .environment(active.connection)
                 .macSheet(width: 460, height: 520)
         }
+    }
+
+    private var repoOptions: [InboxViewOption] {
+        let names = Set(machines.all.flatMap(\.sessions).filter(\.shared).map { InboxViewKeys.repo($0) })
+        return names.filter { !$0.isEmpty }.sorted().map { InboxViewOption(id: $0, title: $0) }
+    }
+
+    private func updateViews(_ views: [SavedInboxView]) {
+        savedViews = views
+        if !machines.isDemo { SavedInboxViews.save(views) }
+    }
+
+    /// In the navigation bar: All, a saved view, or save one.
+    private func viewsMenu(active: SavedInboxView?) -> some View {
+        Menu {
+            Button { selectedViewId = nil } label: {
+                if active == nil { Label("All", systemImage: "checkmark") } else { Text("All") }
+            }
+            ForEach(savedViews) { view in
+                Button { selectedViewId = view.id } label: {
+                    if view.id == active?.id { Label(view.name, systemImage: "checkmark") } else { Text(view.name) }
+                }
+            }
+            Divider()
+            Button("Save a view…", systemImage: "plus") { editingView = SavedInboxView(name: "") }
+            if let active {
+                Button("Edit “\(active.name)”…", systemImage: "pencil") { editingView = active }
+                Button("Delete “\(active.name)”", systemImage: "trash", role: .destructive) {
+                    selectedViewId = nil
+                    updateViews(SavedInboxViews.removing(id: active.id, from: savedViews))
+                }
+            }
+        } label: {
+            Image(systemName: active == nil ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+        }
+        .accessibilityLabel("Inbox view: \(active?.name ?? "All")")
+        .accessibilityIdentifier("inbox-views-menu")
     }
 
     private func digestSection(_ digestEntries: [(item: DigestItem, session: SessionSummary?)]) -> some View {
@@ -740,9 +844,15 @@ private struct InboxCard: View {
     let openWaitingSession: (String) -> Void
     let markDone: () -> Void
     let openClaim: () -> Void
+    /// Inside a saved view: go on to the next card (nil when there is none).
+    var next: (() -> Void)? = nil
+    /// Inside a saved view: a reply, next step, approval or answer went out from this card.
+    var answered: (() -> Void)? = nil
 
     @State private var reply = ""
     @State private var expanded = false
+    /// The open request that was approved or answered from this card.
+    @State private var answeredRequest: String?
     @State private var sent = false
     @State private var pickedStepsFor: String? = nil
 
@@ -767,6 +877,17 @@ private struct InboxCard: View {
             && !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func answeredFromCard(request: String) {
+        answeredRequest = request
+        answered?()
+    }
+
+    /// Something was sent from this card and it is not waiting on that request any more:
+    /// the confirmation (also for a session that went back to waiting) offers Next.
+    private var confirmed: Bool {
+        sent || (answeredRequest != nil && permission == nil)
+    }
+
     private func send() {
         let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         guard session.acceptsPrompts, !trimmed.isEmpty else { return }
@@ -788,7 +909,8 @@ private struct InboxCard: View {
                 Divider().overlay(Theme.hairline)
                 Group {
                     if p.isQuestion {
-                        QuestionCard(item: p, sessionId: session.id, pinned: true)
+                        QuestionCard(item: p, sessionId: session.id, pinned: true,
+                                     onAnswered: { answeredFromCard(request: p.request) })
                     } else if p.isTerminalWait {
                         TerminalWaitingCard(item: p, sessionId: session.id, agent: session.agent)
                     } else {
@@ -798,7 +920,8 @@ private struct InboxCard: View {
                             sessionId: session.id,
                             cwd: session.cwd,
                             pinned: true,
-                            embedded: true
+                            embedded: true,
+                            onAnswered: { answeredFromCard(request: p.request) }
                         )
                     }
                 }
@@ -814,6 +937,14 @@ private struct InboxCard: View {
                     .font(.footnote)
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if confirmed, let next {
+                Button("Next", systemImage: "arrow.down", action: next)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("inbox-next")
             }
 
             if connection.teamModeSupported {
@@ -832,6 +963,9 @@ private struct InboxCard: View {
                      codeTitle: InboxLabel.primary(session))
         .onChange(of: session.updatedMs) { _, _ in
             if sent { sent = false }
+        }
+        .onChange(of: sent) { _, now in
+            if now { answered?() }
         }
     }
 
@@ -977,6 +1111,149 @@ private struct InboxCard: View {
                 .accessibilityLabel("Send reply")
             }
         }
+    }
+}
+
+/// A saved view of the Inbox: its session cards only, in an order that holds while you
+/// look (new cards wait behind a chip), with Next after you answer one. It reads no decks,
+/// tasks or jobs, and is only built while a view is selected.
+private struct SavedViewList: View {
+    @Environment(Machines.self) private var machines
+    let view: SavedInboxView
+    @Binding var cleared: InboxCleared
+    @Binding var claimFilter: InboxClaimFilter
+    @Binding var activeClaimTarget: ClaimTarget?
+    let open: (String) -> Void
+
+    @State private var stableOrder = InboxStableOrder()
+    @State private var pending: PendingNext?
+
+    /// An answered card whose successor we move to once it leaves the list.
+    private struct PendingNext {
+        let answered: String
+        /// The shown order when it was answered.
+        let order: [String]
+        let at: Date
+        var expired: Bool { Date().timeIntervalSince(at) > 15 }
+    }
+
+    private func merge(_ ids: [String], _ scope: String) {
+        withAnimation(Theme.Motion.snappy) { stableOrder.merge(current: ids, scope: scope) }
+    }
+
+    private func refresh(_ ids: [String], _ scope: String) async {
+        merge(ids, scope)
+        await machines.refreshDecks()
+    }
+
+    var body: some View {
+        let projection = InboxProjection(sessionsOf: machines, cleared: cleared, claimFilter: claimFilter)
+        let matching = view.apply(projection.items, permissions: projection.openPermissions) { session in
+            machines.connection(for: session.id).inboxMachineId
+        }
+        let currentIds = matching.map(\.id)
+        // Editing the view or changing the filter starts from what it now matches.
+        let scope = "\(view.fingerprint)|\(claimFilter.rawValue)"
+        let layout = stableOrder.layout(current: currentIds, scope: scope)
+        let byId = Dictionary(matching.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let items = layout.ids.compactMap { byId[$0] }
+        let ids = layout.ids
+
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: Theme.Spacing.md) {
+                    InboxWalkRow()
+                    if projection.anyTeamMode {
+                        Picker("Filter", selection: $claimFilter) {
+                            ForEach(InboxClaimFilter.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    if items.isEmpty {
+                        ContentUnavailableView(
+                            "Nothing in “\(view.name)”",
+                            systemImage: "tray",
+                            description: Text("Choose All to see everything that needs you.")
+                        )
+                        .padding(.top, 48)
+                    }
+                    ForEach(items) { session in
+                        card(session, ids: ids, permission: projection.openPermissions[session.id], proxy: proxy)
+                    }
+                }
+                .padding(.horizontal, Theme.Spacing.lg)
+                .padding(.vertical, Theme.Spacing.md)
+                .frame(maxWidth: 720)
+                .frame(maxWidth: .infinity)
+            }
+            .refreshable { await refresh(currentIds, scope) }
+            .overlay(alignment: .top) {
+                if layout.newCount > 0 {
+                    InboxNewChip(count: layout.newCount) { merge(currentIds, scope) }
+                }
+            }
+            .onAppear { merge(currentIds, scope) }
+            .onDisappear { pending = nil }
+            .onChange(of: scope) { _, new in
+                pending = nil
+                stableOrder.merge(current: currentIds, scope: new)
+            }
+            .onChange(of: currentIds) { _, now in
+                var next = stableOrder
+                next.reconcile(current: now, scope: scope)
+                if next != stableOrder { stableOrder = next }
+            }
+            .onChange(of: ids) { _, now in
+                // The answered card left: go on to the first card after it that is still here.
+                guard let waiting = pending else { return }
+                if waiting.expired { pending = nil; return }
+                guard !now.contains(waiting.answered) else { return }
+                pending = nil
+                if let target = InboxNext.after(waiting.answered, in: waiting.order, live: now) {
+                    withAnimation(Theme.Motion.snappy) { proxy.scrollTo(target, anchor: .top) }
+                }
+            }
+        }
+    }
+
+    private func card(_ session: SessionSummary, ids: [String], permission: PermissionItem?,
+                      proxy: ScrollViewProxy) -> some View {
+        let connection = machines.connection(for: session.id)
+        let machineName = machines.several && !connection.host.isEmpty ? connection.host : nil
+        var next: (() -> Void)?
+        if let following = InboxNext.after(session.id, in: ids) {
+            next = {
+                pending = nil
+                withAnimation(Theme.Motion.snappy) { proxy.scrollTo(following, anchor: .top) }
+            }
+        }
+        return InboxCard(
+            session: session,
+            permission: permission,
+            machine: machineName,
+            checksGrouped: false,
+            open: { pending = nil; open(session.id) },
+            openWaitingSession: { id in pending = nil; open(id) },
+            markDone: {
+                withAnimation(Theme.Motion.snappy) {
+                    cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs,
+                                     saveTo: machines.isDemo ? nil : .standard)
+                }
+            },
+            openClaim: {
+                activeClaimTarget = ClaimTarget(
+                    kind: .session,
+                    itemId: session.id,
+                    title: InboxLabel.primary(session),
+                    connection: connection
+                )
+            },
+            next: next,
+            answered: { pending = PendingNext(answered: session.id, order: ids, at: Date()) }
+        )
+        .environment(connection)
     }
 }
 

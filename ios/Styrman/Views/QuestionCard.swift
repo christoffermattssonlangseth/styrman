@@ -60,6 +60,8 @@ struct QuestionCard: View {
     let item: PermissionItem
     let sessionId: String
     var pinned = false
+    /// The Inbox's saved views move on once the answer has gone out.
+    var onAnswered: (() -> Void)? = nil
 
     /// Picked option indexes, per question.
     @State private var picked: [Int: Set<Int>] = [:]
@@ -70,7 +72,7 @@ struct QuestionCard: View {
     private var questions: [AgentQuestion] { AgentQuestion.all(in: item.tool.input) }
 
     private var canAnswer: Bool {
-        connection.state == .connected && connection.timeline(for: sessionId).isLive
+        connection.state == .connected && connection.existingTimeline(for: sessionId)?.isLive == true
     }
 
     /// One question with one choice goes as soon as it's tapped, as in the terminal.
@@ -219,6 +221,7 @@ struct QuestionCard: View {
         if connection.resolvePermission(session: sessionId, request: item.request, option: option,
                                         failed: { sending = false }) {
             sending = true
+            onAnswered?()
             Task {
                 try? await Task.sleep(for: .seconds(10))
                 let open = connection.timeline(for: sessionId).openPermissions.contains { $0.request == item.request }

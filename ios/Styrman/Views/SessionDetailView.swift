@@ -1883,6 +1883,8 @@ struct PermissionCard: View {
     var pinned = false
     /// Inside another card (e.g. InboxCard): omit the outer card chrome to avoid double-framing.
     var embedded = false
+    /// The Inbox's saved views move on once an answer has gone out from here.
+    var onAnswered: (() -> Void)? = nil
     @State private var sent: String?
     @State private var showAll = false
     @State private var fullHeight: CGFloat = 0
@@ -2136,6 +2138,7 @@ struct PermissionCard: View {
                     if let allow = item.options.first(where: { $0.kind == .allowOnce }) ?? item.options.first(where: { $0.kind.isAllow }) {
                         if connection.resolvePermission(session: sessionId, request: item.request, option: allow.id, failed: { sent = nil }) {
                             sent = allow.id
+                            onAnswered?()
                         }
                     }
                     _ = try await connection.submitAdminRequest(.addWorkspaceRule(
@@ -2156,6 +2159,7 @@ struct PermissionCard: View {
         if connection.resolvePermission(session: sessionId, request: item.request, option: opt.id,
                                         failed: { sent = nil }) {
             sent = opt.id
+            onAnswered?()
             Task {
                 try? await Task.sleep(for: .seconds(10))
                 let open = connection.timeline(for: sessionId).openPermissions.contains { $0.request == item.request }
@@ -2232,6 +2236,7 @@ struct PermissionCard: View {
             if connection.resolvePermission(session: sessionId, request: item.request, option: opt.id,
                                             failed: { sent = nil }) {
                 sent = opt.id
+                onAnswered?()
                 // The card closes when the Mac reports the answer. If it hasn't after
                 // 10 s, unlock the buttons so you can try again.
                 Task {
