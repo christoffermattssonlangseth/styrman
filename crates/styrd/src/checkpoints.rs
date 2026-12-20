@@ -403,6 +403,71 @@ pub(crate) fn capture_turn_tree(root: &Path) -> Result<String> {
     snapshot_tree(root)
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TurnDiffStat {
+    pub(crate) files: usize,
+    pub(crate) added: u64,
+    pub(crate) removed: u64,
+}
+
+impl TurnDiffStat {
+    pub(crate) fn from_numstat(output: &str) -> Option<Self> {
+        let mut stat = Self::default();
+        let mut records = output.split_terminator('\0');
+        while let Some(record) = records.next() {
+            let mut fields = record.splitn(3, '\t');
+            let (added, removed, path) = (fields.next()?, fields.next()?, fields.next()?);
+            if path.is_empty() {
+                // With -z a rename puts the old and new names in separate records.
+                records.next()?;
+                records.next()?;
+            }
+            if (added, removed) != ("-", "-") {
+                stat.added += added.parse::<u64>().ok()?;
+                stat.removed += removed.parse::<u64>().ok()?;
+            }
+            stat.files += 1;
+        }
+        Some(stat)
+    }
+}
+
+pub(crate) fn turn_diff_stat(dir: &Path, session: &SessionId, seq: u64) -> Option<TurnDiffStat> {
+    let root = git_root(dir)?;
+    let reference = format!("{}^{{tree}}", checkpoint_ref(session.as_str(), seq));
+    let before = git_cmd(&root, &["rev-parse", "--verify", &reference], None, &[]).ok()?;
+    let before = before.trim();
+    let index = TempIndex::new();
+    let index = Some(index.path.as_path());
+    // Compare the checkpoint with the working files. The temporary index marks
+    // new files as intent-to-add so diff sees them without staging their contents.
+    let base = if git_cmd(&root, &["rev-parse", "--verify", "-q", "HEAD"], None, &[]).is_ok() {
+        "HEAD"
+    } else {
+        "--empty"
+    };
+    git_cmd(&root, &["read-tree", base], index, &[]).ok()?;
+    git_cmd(&root, &["add", "--intent-to-add", "--", "."], index, &[]).ok()?;
+    let output = git_bytes(
+        &root,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            before,
+            "--",
+        ],
+        index,
+        &[],
+        MAX_DIFF_BYTES,
+    )
+    .ok()?;
+    TurnDiffStat::from_numstat(&String::from_utf8_lossy(&output))
+}
+
 /// Publish an already captured tree, or return the existing ref's sequence
 /// when this turn can share an identical tree.
 pub(crate) fn store_turn_tree(

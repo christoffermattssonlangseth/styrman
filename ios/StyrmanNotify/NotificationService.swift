@@ -156,7 +156,12 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 // Still waiting for you: its reply's first line says what it finished,
                 // and you can answer it from here.
                 if let b, b.status == "waiting" {
-                    if unchanged.categoryIdentifier == "TURN", let line = b.line { content.body = line }
+                    if unchanged.categoryIdentifier == "TURN", let line = b.line {
+                        let summary = unchanged.body.firstIndex(of: "\n").map {
+                            String(unchanged.body[$0...])
+                        } ?? ""
+                        content.body = line + summary
+                    }
                     if b.acceptsPrompts == true {
                         content.userInfo["original_category"] = unchanged.categoryIdentifier
                         content.categoryIdentifier = "TURN_REPLY"

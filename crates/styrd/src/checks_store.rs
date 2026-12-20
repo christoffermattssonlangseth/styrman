@@ -165,6 +165,22 @@ impl Store {
             .map(|run| run.brief))
     }
 
+    pub(crate) fn checks_for_turn(
+        &self,
+        session: &SessionId,
+        seq: u64,
+    ) -> Result<Option<(ChecksState, Option<u32>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT state, failed FROM checks_runs WHERE session_id = ?1 AND turn_seq = ?2
+             ORDER BY started_ms DESC, rowid DESC LIMIT 1",
+                params![session.as_str(), seq as i64],
+                |row| Ok((ChecksState::parse(&row.get::<_, String>(0)?), row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// One indexed lookup per session in a single statement. Do not load the
     /// potentially large output/commands just to render a badge.
     pub(crate) fn latest_checks_of_sessions(
