@@ -894,6 +894,7 @@ pub enum Response {
     Rules {
         text: Option<String>,
     },
+    FreshQueued,
     FreshStarted {
         replacement: SessionId,
     },

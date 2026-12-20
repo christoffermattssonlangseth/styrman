@@ -1364,6 +1364,7 @@ fn main() -> Result<()> {
                     .with_timeout(Some(std::time::Duration::from_secs(150)))
                     .call(&Request::FreshSession { session: session.clone() })?;
                 match response {
+                    Response::FreshQueued => println!("Fresh restart queued. Finish this turn so the daemon can start the handoff."),
                     Response::FreshStarted { replacement } => println!("Started {replacement}. Once it has taken the handoff note, run styr fresh {session} --confirm {replacement} to end the original."),
                     Response::Error { message } => bail!("{message}"),
                     other => bail!("unexpected response: {other:?}"),

@@ -5841,11 +5841,16 @@ impl Daemon {
                 session,
                 enabled,
                 state_folder,
-            } => self
-                .set_auto_fresh(&session, enabled, state_folder)
-                .map(|_| Response::Ok),
-            Request::FreshSession { session } => {
+            } => {
                 self.require_lead_owner(&session, peer_pid)?;
+                self.set_auto_fresh(&session, enabled, state_folder)
+                    .map(|_| Response::Ok)
+            }
+            Request::FreshSession { session } => {
+                if self.lead_fresh_is_self(&session, peer_pid)? {
+                    self.queue_lead_fresh(session)?;
+                    return Ok(Response::FreshQueued);
+                }
                 self.fresh_session(&session)
                     .await
                     .map(|replacement| Response::FreshStarted { replacement })

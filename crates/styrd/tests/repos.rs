@@ -431,7 +431,7 @@ fn open_fake_terminal(
     _: &str,
     _: Option<&str>,
 ) -> anyhow::Result<&'static str> {
-    if title != "Lead" {
+    if title.contains(" · ") {
         assert!(command.contains("--permission-mode plan"), "{command}");
     }
     Ok("fake terminal")
@@ -1202,13 +1202,40 @@ async fn fresh_lead_handoff_stays_private_and_the_replacement_keeps_the_role() {
         Some("Ready"),
     )
     .await;
+    daemon
+        .share_launch(
+            "ordinary-fresh-test",
+            true,
+            Some(AgentKind::Codex),
+            Some(cwd.clone()),
+            None,
+        )
+        .unwrap();
+    let mut helper =
+        Box::pin(daemon.handle_from_test_peer(attach("ordinary-fresh-test"), HELPER_WRAPPER));
+    assert!(futures_util::poll!(&mut helper).is_pending());
+    for caller in [HELPER_CLIENT, NESTED_CLIENT, UNBOUND_CLIENT] {
+        assert_error(
+            daemon
+                .handle_from_test_peer(
+                    Request::FreshSession {
+                        session: lead.clone(),
+                    },
+                    caller,
+                )
+                .await,
+            "only the machine owner",
+        );
+    }
     assert_error(
         daemon
             .handle_from_test_peer(
-                Request::FreshSession {
+                Request::SetAutoFresh {
                     session: lead.clone(),
+                    enabled: true,
+                    state_folder: None,
                 },
-                LEAD_CLIENT,
+                HELPER_CLIENT,
             )
             .await,
         "only the machine owner",
@@ -1252,6 +1279,17 @@ async fn fresh_lead_handoff_stays_private_and_the_replacement_keeps_the_role() {
             .await,
         Response::Repos { .. },
     ));
+    assert_error(
+        daemon
+            .handle_from_test_peer(
+                Request::FreshSession {
+                    session: lead.clone(),
+                },
+                REPLACEMENT_CLIENT,
+            )
+            .await,
+        "only the machine owner",
+    );
     assert_eq!(
         ipc(
             &daemon,
@@ -1273,6 +1311,155 @@ async fn fresh_lead_handoff_stays_private_and_the_replacement_keeps_the_role() {
         ipc(&daemon, Request::ListHandoffs { cwd, area: None }).await,
         Response::ContextText { text } if text == "No handoff notes for this area."
     ));
+}
+
+#[tokio::test]
+async fn fresh_lead_can_queue_its_own_restart_mid_turn() {
+    use styr_core::{SessionStatus, event::Origin, size::TaskSize};
+
+    let fixture = TestDaemon::stopped();
+    let daemon = fake_daemon(&fixture);
+    let mut request = start_request(&fixture.paths.data_dir);
+    if let Request::StartLead { name, .. } = &mut request {
+        *name = Some("Harbor".into());
+    }
+    let Response::SessionStarting { session: lead, .. } =
+        daemon.handle_from_test_peer(request, OWNER_CLIENT).await
+    else {
+        panic!("Lead did not start");
+    };
+    let launch = launch_of(&fixture, &lead);
+    let first = typed(&daemon, &launch, LEAD_WRAPPER).await;
+    echo(
+        &daemon,
+        &fixture,
+        &lead,
+        LEAD_PROCESS,
+        &first,
+        Some("Ready"),
+    )
+    .await;
+
+    let old = daemon.summary(&lead).unwrap().unwrap();
+    let update = SessionUpdate::for_native(NativeSessionRef::new(old.agent, old.native_id));
+    let goal = "Take this goal: Ship the update for $12.50";
+    daemon
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: goal.into(),
+                origin: Origin::Terminal,
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+    let adopted = daemon
+        .handle_from_test_peer(
+            Request::AdoptGoal {
+                launch_id: launch.clone(),
+                size: TaskSize::Medium,
+                limit_cents: Some(1250),
+            },
+            LEAD_CLIENT,
+        )
+        .await;
+    let Response::GoalAdopted { revision, budget } = adopted else {
+        panic!("{adopted:?}");
+    };
+    assert_eq!(budget.limit_cents, Some(1250));
+
+    let restart = Request::FreshSession {
+        session: lead.clone(),
+    };
+    assert_eq!(
+        daemon.summary(&lead).unwrap().unwrap().status,
+        SessionStatus::Working
+    );
+    assert_eq!(
+        daemon
+            .handle_from_test_peer(restart.clone(), LEAD_CLIENT)
+            .await,
+        Response::FreshQueued
+    );
+    assert_error(
+        daemon.handle_from_test_peer(restart, LEAD_CLIENT).await,
+        "already in progress",
+    );
+    assert_eq!(daemon.summaries(false).unwrap().len(), 1);
+    daemon
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("Notes updated.".into()),
+            }],
+        )
+        .unwrap();
+
+    let handoff = typed(&daemon, &launch, LEAD_WRAPPER).await;
+    echo(
+        &daemon,
+        &fixture,
+        &lead,
+        LEAD_PROCESS,
+        &handoff,
+        Some("Read lead/notes.md."),
+    )
+    .await;
+    let replacement = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let old = daemon.summary(&lead).unwrap().unwrap();
+            if let Some(id) = old.long_session.and_then(|state| state.replacement) {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Lead replacement was not published");
+    let prompt = typed(
+        &daemon,
+        &launch_of(&fixture, &replacement),
+        REPLACEMENT_WRAPPER,
+    )
+    .await;
+    assert!(prompt.contains("lead/notes.md"));
+    let next = daemon.summary(&replacement).unwrap().unwrap();
+    assert_eq!(next.role, Some(SessionRole::Lead));
+    assert_eq!(next.name.as_deref(), Some("Harbor"));
+
+    let brief = Store::open(&fixture.paths.db)
+        .unwrap()
+        .briefs()
+        .unwrap()
+        .into_iter()
+        .find(|brief| brief.session == replacement)
+        .unwrap();
+    assert!(brief.text.contains("Ship the update"));
+    assert_eq!(brief.rev, revision);
+    assert_eq!(brief.size, Some(TaskSize::Medium));
+    assert_eq!(brief.goal_budget, Some(budget));
+    assert_eq!(brief.prior_leads, [lead.clone()]);
+
+    echo(
+        &daemon,
+        &fixture,
+        &replacement,
+        REPLACEMENT_PROCESS,
+        &prompt,
+        Some("Ready"),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while daemon.summary(&lead).unwrap().unwrap().shared {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("original Lead did not end after the replacement accepted the handoff");
 }
 
 #[tokio::test]

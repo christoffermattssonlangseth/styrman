@@ -147,35 +147,7 @@ impl Daemon {
     pub(super) fn authorize_repo_digest(&self, peer_pid: Option<u32>) -> Result<()> {
         let allowed = match self.local_origin(peer_pid)? {
             Origin::Human => true,
-            Origin::Agent(Some(binding)) => {
-                let sessions = self.terminals.sessions_of(&binding.launch);
-                let lead_pid = {
-                    let g = self.lock();
-                    let mut live = sessions.iter().filter(|id| {
-                        g.trackers
-                            .get(*id)
-                            .is_some_and(|t| t.status() != SessionStatus::Done)
-                    });
-                    match (live.next(), live.next()) {
-                        (Some(id), None) => g
-                            .store
-                            .session(id)?
-                            .filter(|s| {
-                                s.shared
-                                    && s.role == Some(SessionRole::Lead)
-                                    && s.launch_id.as_deref() == Some(binding.launch.as_str())
-                            })
-                            .and_then(|s| s.agent_pid),
-                        _ => None,
-                    }
-                };
-                if let Some(pid) = lead_pid {
-                    self.callers
-                        .is_session_process(peer_pid, &binding, pid, &self.agent_pids()?)
-                } else {
-                    false
-                }
-            }
+            Origin::Agent(Some(binding)) => self.calling_lead(peer_pid, &binding)?.is_some(),
             Origin::Agent(None) => false,
         };
         ensure!(
@@ -183,6 +155,62 @@ impl Daemon {
             "only the machine owner and a live owner-started Lead may read the repo digest"
         );
         Ok(())
+    }
+
+    pub(super) fn lead_fresh_is_self(&self, id: &SessionId, peer_pid: Option<u32>) -> Result<bool> {
+        if !self
+            .lock()
+            .store
+            .session(id)?
+            .is_some_and(|s| s.role == Some(SessionRole::Lead))
+        {
+            return Ok(false);
+        }
+        match self.local_origin(peer_pid)? {
+            Origin::Human => Ok(false),
+            Origin::Agent(Some(binding))
+                if self.calling_lead(peer_pid, &binding)?.as_ref() == Some(id) =>
+            {
+                Ok(true)
+            }
+            _ => anyhow::bail!("only the machine owner or the Lead itself may replace a Lead"),
+        }
+    }
+
+    fn calling_lead(
+        &self,
+        peer_pid: Option<u32>,
+        binding: &super::caller::Binding,
+    ) -> Result<Option<SessionId>> {
+        let sessions = self.terminals.sessions_of(&binding.launch);
+        let (id, pid) = {
+            let g = self.lock();
+            let mut live = sessions.into_iter().filter(|id| {
+                g.trackers
+                    .get(id)
+                    .is_some_and(|t| t.status() != SessionStatus::Done)
+            });
+            let (Some(id), None) = (live.next(), live.next()) else {
+                return Ok(None);
+            };
+            let Some(pid) = g
+                .store
+                .session(&id)?
+                .filter(|s| {
+                    s.shared
+                        && s.role == Some(SessionRole::Lead)
+                        && s.launch_id.as_deref() == Some(binding.launch.as_str())
+                })
+                .and_then(|s| s.agent_pid)
+            else {
+                return Ok(None);
+            };
+            (id, pid)
+        };
+        Ok(self
+            .callers
+            .is_session_process(peer_pid, binding, pid, &self.agent_pids()?)
+            .then_some(id))
     }
 
     pub(crate) fn mark_lead(&self, id: &SessionId, name: &str) -> Result<()> {

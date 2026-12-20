@@ -123,6 +123,7 @@ struct Entry {
     /// The old session must not have received another message since the note.
     handoff_seq: Option<u64>,
     auto_attempted: bool,
+    lead_fresh_queued: bool,
     /// The latest completed turn crossed the context-percent threshold. Cost
     /// alone may warn, but never triggers an automatic fresh start.
     auto_ok: bool,
@@ -945,6 +946,77 @@ impl Daemon {
         Ok(())
     }
 
+    pub(super) fn queue_lead_fresh(self: &Arc<Self>, id: SessionId) -> Result<()> {
+        {
+            let mut entries = self.entries();
+            let entry = entries.entry(id.clone()).or_default();
+            ensure!(
+                !entry.lead_fresh_queued
+                    && !entry.state.preparing
+                    && entry.state.replacement.is_none(),
+                "a fresh start is already in progress or awaiting confirmation"
+            );
+            entry.lead_fresh_queued = true;
+        }
+
+        // The command runs during an agent turn. Return before asking that
+        // same agent for the handoff, which requires an idle session.
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = daemon.run_queued_lead_fresh(&id).await {
+                tracing::warn!(%id, %err, "Lead restart did not complete");
+                if let Some(entry) = daemon.entries().get_mut(&id) {
+                    entry.lead_fresh_queued = false;
+                    entry.state.error = Some(format!("Fresh restart did not complete: {err:#}"));
+                }
+                daemon.notify_session_changed(&id);
+            }
+        });
+        Ok(())
+    }
+
+    async fn run_queued_lead_fresh(self: &Arc<Self>, id: &SessionId) -> Result<()> {
+        let mut bus = self.subscribe();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let old = self.summary(id)?.context("original session vanished")?;
+                ensure!(
+                    old.shared && old.status != SessionStatus::Done,
+                    "original session closed"
+                );
+                if old.status == SessionStatus::Waiting {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                receive_fresh_update(&mut bus, &[id]).await?;
+            }
+        })
+        .await
+        .context("waiting for the Lead to finish its turn")??;
+
+        let replacement = self.fresh_session(id).await?;
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let old = self.summary(id)?.context("original session vanished")?;
+                if !old.shared || old.status == SessionStatus::Done {
+                    return Ok(());
+                }
+                let new = self
+                    .summary(&replacement)?
+                    .context("replacement vanished")?;
+                ensure!(
+                    new.shared && new.status != SessionStatus::Done,
+                    "replacement closed"
+                );
+                if self.replacement_ready(id, &replacement)? {
+                    return self.confirm_fresh(id, &replacement);
+                }
+                receive_fresh_update(&mut bus, &[id, &replacement]).await?;
+            }
+        })
+        .await
+        .context("waiting for the replacement to take its first message")?
+    }
+
     pub(crate) async fn fresh_session(self: &Arc<Self>, id: &SessionId) -> Result<SessionId> {
         let open: crate::launcher::TerminalOpener = crate::launcher::open_terminal;
         #[cfg(feature = "testkit")]
@@ -1316,6 +1388,24 @@ impl Daemon {
                     .as_ref()
                     .is_some_and(|cwd| cwd == Path::new(&task.folder))
         }))
+    }
+}
+
+async fn receive_fresh_update(
+    bus: &mut tokio::sync::broadcast::Receiver<super::BusMsg>,
+    sessions: &[&SessionId],
+) -> Result<()> {
+    use super::BusMsg;
+    use tokio::sync::broadcast::error::RecvError;
+
+    loop {
+        match bus.recv().await {
+            Ok(BusMsg::SessionChanged(change)) if sessions.contains(&&change.id) => return Ok(()),
+            Ok(BusMsg::Event(event)) if sessions.contains(&&event.session) => return Ok(()),
+            Ok(_) => {}
+            Err(RecvError::Lagged(_)) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
     }
 }
 
