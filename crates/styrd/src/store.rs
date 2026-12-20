@@ -275,6 +275,12 @@ impl Store {
         conn.execute_batch(SCHEMA_V2)?;
         catch_up::migrate(&conn)?;
         conn.execute_batch(SCHEMA_AUDIT)?;
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('audit_log') WHERE name = 'covering_for'")?
+            .exists([])?
+        {
+            conn.execute("ALTER TABLE audit_log ADD COLUMN covering_for TEXT", [])?;
+        }
         conn.execute_batch(branch_store::SCHEMA)?;
         conn.execute_batch(size_store::SCHEMA)?;
         conn.execute_batch(usage_store::SCHEMA)?;
@@ -2927,8 +2933,8 @@ impl Store {
 
     fn write_audit(conn: &Connection, entry: &AuditEntry) -> Result<()> {
         conn.execute(
-            "INSERT INTO audit_log (at_ms, kind, device_id, person_id, session, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO audit_log (at_ms, kind, device_id, person_id, session, detail, covering_for)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 entry.at_ms,
                 enum_str(&entry.kind),
@@ -2936,6 +2942,7 @@ impl Store {
                 entry.person_id,
                 entry.session,
                 styr_core::audit::cap_detail(&entry.detail).as_ref(),
+                entry.covering_for,
             ],
         )?;
         Ok(())
@@ -2948,7 +2955,7 @@ impl Store {
         person: Option<&str>,
     ) -> Result<Vec<AuditEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT at_ms, kind, device_id, person_id, session, detail
+            "SELECT at_ms, kind, device_id, person_id, session, detail, covering_for
              FROM audit_log WHERE at_ms >= ?1 AND (?2 IS NULL OR person_id = ?2)
              ORDER BY at_ms DESC, id DESC LIMIT ?3",
         )?;
@@ -2963,6 +2970,7 @@ impl Store {
                 person_id: row.get(3)?,
                 session: row.get(4)?,
                 detail: row.get(5)?,
+                covering_for: row.get(6)?,
             });
         }
         Ok(entries)

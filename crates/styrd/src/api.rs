@@ -1038,14 +1038,21 @@ async fn claim_coverage_grant(
     };
     let daemon = st.daemon.clone();
     match tokio::task::spawn_blocking(move || daemon.grant_claim_coverage(&device, request)).await {
-        Ok(Ok((grant, claims))) => {
-            let cover = grant.cover_id.clone();
+        Ok(Ok(grant)) => {
+            let coverage = grant.coverage.clone();
             tokio::spawn(async move {
-                for claim in claims {
-                    st.daemon.push_claim_coverage(&claim, Some(&cover)).await;
+                if let Some(previous) = grant.previous_cover {
+                    st.daemon
+                        .notify_replaced_cover(&previous, &grant.coverage)
+                        .await;
+                }
+                for claim in grant.claims {
+                    st.daemon
+                        .push_claim_coverage(&claim, Some(&grant.coverage.cover_id))
+                        .await;
                 }
             });
-            Json(grant).into_response()
+            Json(coverage).into_response()
         }
         Ok(Err(crate::daemon::team::TeamError(status, message))) => error(status, &message),
         Err(_) => error(
@@ -1069,12 +1076,26 @@ async fn claim_coverage_end(
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not end coverage"))
 }
 
-async fn claims_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(serde::Deserialize)]
+struct ClaimListQuery {
+    #[serde(default)]
+    include_tasks: bool,
+}
+
+async fn claims_list(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ClaimListQuery>,
+) -> Response {
     let device = match authenticated_device(&st, &headers) {
         Ok(d) => d,
         Err(r) => return r,
     };
-    team_reply(st.daemon.list_claims(&device))
+    tokio::task::spawn_blocking(move || {
+        team_reply(st.daemon.list_claims(&device, query.include_tasks))
+    })
+    .await
+    .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not list claims"))
 }
 
 async fn claims_claim(
@@ -1690,7 +1711,15 @@ async fn permission_answer(
         person.as_ref(),
         permission_audit(&st.daemon, &session, &request, &body.option),
     );
-    match answer_phone_permission(&st.daemon, &session, &request, &body.option, &device, audit)
+    match st
+        .daemon
+        .answer_permission_with_audit(
+            &session,
+            &request,
+            &body.option,
+            device.as_str().into(),
+            Some(audit),
+        )
         .await
     {
         Ok(answer) => {
@@ -4090,7 +4119,14 @@ impl Connection {
                 let (daemon, device, jobs) =
                     (self.daemon.clone(), self.device.clone(), self.jobs.clone());
                 tokio::spawn(async move {
-                    let result = answer_phone_permission(&daemon, &session, &request, &option, &device, audit)
+                    let result = daemon
+                        .answer_permission_with_audit(
+                            &session,
+                            &request,
+                            &option,
+                            device.into(),
+                            Some(audit),
+                        )
                         .await;
                     let message = match result {
                         Ok(answer) => {
@@ -4903,35 +4939,11 @@ fn send_phone_reply(
     text: &str,
     send: impl FnOnce() -> anyhow::Result<crate::prompts::Delivery>,
 ) -> anyhow::Result<crate::prompts::Delivery> {
-    let entry = |detail: &str| AuditEntry::new(AuditKind::Prompt, detail).session(session.to_string());
-    if let Some(detail) = daemon.decision_coverage_audit(device, session, None)? {
-        let delivery = send()?;
-        audit_as(daemon, device, actor, entry(&format!("{detail}: {text}")));
-        Ok(delivery)
-    } else {
-        audit_as(daemon, device, actor, entry(text));
-        send()
-    }
-}
-
-async fn answer_phone_permission(
-    daemon: &Arc<Daemon>,
-    session: &SessionId,
-    request: &RequestId,
-    option: &str,
-    device: &str,
-    mut audit: AuditEntry,
-) -> Result<crate::quick::PermissionAnswer, String> {
-    if let Some(detail) = daemon
-        .decision_coverage_audit(device, session, Some(request))
-        .map_err(|error| error.to_string())?
-    {
-        audit.detail =
-            styr_core::audit::cap_detail(&format!("{detail}: {}", audit.detail)).into_owned();
-    }
-    daemon
-        .answer_permission_with_audit(session, request, option, device.into(), Some(audit))
-        .await
+    let mut entry = AuditEntry::new(AuditKind::Prompt, text).session(session.to_string());
+    let authorization = daemon.decision_coverage_audit(device, session, &mut entry);
+    audit_as(daemon, device, actor, entry);
+    authorization?;
+    send()
 }
 
 fn permission_audit(
@@ -4946,6 +4958,15 @@ fn permission_audit(
         .flatten()
         .and_then(|details| details.options.into_iter().find(|o| o.id == option))
         .map(|option| option.kind);
+    permission_audit_entry(session, request, option, kind)
+}
+
+pub(crate) fn permission_audit_entry(
+    session: &SessionId,
+    request: &RequestId,
+    option: &str,
+    kind: Option<OptionKind>,
+) -> AuditEntry {
     let kind = match kind {
         _ if styr_core::event::answers_of(option).is_some() => AuditKind::Answer,
         Some(OptionKind::RejectOnce | OptionKind::RejectAlways) => AuditKind::Deny,

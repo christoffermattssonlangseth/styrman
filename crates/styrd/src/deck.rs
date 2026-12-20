@@ -491,15 +491,16 @@ impl Daemon {
         person: Option<&crate::policy::Person>,
     ) -> Option<String> {
         let r = self.deck_record(id).ok()?;
+        let record = r.into_task_record();
         let g = self.lock();
         let claimer = person.and_then(|actor| {
-            let grant = Self::deck_coverage(&g, id).ok()??;
+            let grant = record.active_claim(&g.store).ok()??.coverage?;
             if grant.cover_id != actor.id {
                 return None;
             }
             g.store.person(&grant.claimer_id).ok().flatten()
         });
-        app_reviewer_by(&g.store, &r.reviewers, claimer.as_ref().or(person))
+        app_reviewer_by(&g.store, &record.reviewers, claimer.as_ref().or(person))
     }
 
     pub(crate) fn answer_phone_deck(
@@ -513,7 +514,8 @@ impl Daemon {
         let _operation = self.tasks.operation.lock().unwrap();
         let r = self
             .deck_record(id)
-            .map_err(|error| TeamError(StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+            .map_err(|error| TeamError(StatusCode::BAD_REQUEST, format!("{error:#}")))?
+            .into_task_record();
         let (reviewer, name, audit) = {
             let g = self.lock();
             let (actor, _) =
@@ -526,7 +528,7 @@ impl Daemon {
             {
                 return Err(denied("viewers cannot answer"));
             }
-            let grant = Self::deck_coverage(&g, id)?;
+            let grant = r.active_claim(&g.store)?.and_then(|claim| claim.coverage);
             let (claimer, audit) =
                 Self::covered_task_answer(&g.store, actor.as_ref(), grant.as_ref(), id, device)
                     .map_err(|error| denied(&error.to_string()))?;
@@ -551,20 +553,6 @@ impl Daemon {
         }
         self.tasks_queue_changed();
         Ok(progress)
-    }
-
-    fn deck_coverage(g: &super::Inner, id: &str) -> Result<Option<styr_core::team::ClaimCoverage>> {
-        use styr_core::team::ClaimKind;
-        if g.store.team_mode()? != crate::policy::Mode::Team {
-            return Ok(None);
-        }
-        let Some(claim) = g.store.get_claim(ClaimKind::Deck, id)? else {
-            return Ok(None);
-        };
-        let Some(grant) = g.store.claim_coverage(&claim.claimed_by, now_ms())? else {
-            return Ok(None);
-        };
-        Ok(Self::coverage_people(&g.store, &grant)?.map(|_| grant))
     }
 
     /// [`Daemon::deck_detail`], with only `by`'s own labels when given.

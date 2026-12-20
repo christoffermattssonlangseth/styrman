@@ -4858,21 +4858,16 @@ impl Daemon {
                         }
                         _ => None,
                     };
-                    if matches!(need, Need::Permission(_) | Need::Reply)
-                        && let Some(grant) = Self::session_coverage(g, session, action.as_ref())
-                            .map_err(|_| denied(Denied::new("couldn't check claim coverage")))?
-                    {
-                        if grant.cover_id != actor.id {
-                            return Err(denied(Denied::new(format!(
-                                "this card is assigned to {}",
-                                grant.cover_name
-                            ))));
-                        }
+                    if let Some(tool) = action {
+                        Self::authorize_permission_answer(g, actor, session, &tool)
+                            .map_err(|error| denied(Denied::new(error.to_string())))?;
                         continue;
                     }
-                    if let Some(tool) = action {
-                        Self::authorize_permission(&g.store, actor, session, &tool)
-                            .map_err(denied)?;
+                    if matches!(need, Need::Reply)
+                        && Self::session_coverage(g, session, None)
+                            .map_err(|_| denied(Denied::new("couldn't check claim coverage")))?
+                            .is_some_and(|grant| grant.cover_id == actor.id)
+                    {
                         continue;
                     }
                     if actor.role == policy::Role::Owner {
@@ -4975,15 +4970,7 @@ impl Daemon {
                 .store
                 .person_for_device(device.as_str())?
                 .context("this device isn't linked to an active person")?;
-            if let Some(grant) = Self::session_coverage(&g, session, Some(tool))? {
-                anyhow::ensure!(
-                    actor.id == grant.cover_id,
-                    "this card is assigned to {}",
-                    grant.cover_name
-                );
-            } else {
-                Self::authorize_permission(&g.store, &actor, session, tool)?;
-            }
+            Self::authorize_permission_answer(&g, &actor, session, tool)?;
         }
         Ok(())
     }
@@ -5258,6 +5245,7 @@ impl Daemon {
         session: Option<&SessionId>,
         request: Option<&str>,
         waiting_reply: bool,
+        question: bool,
     ) -> Result<bool> {
         let g = self.lock();
         let mode = g.store.team_mode()?;
@@ -5273,7 +5261,14 @@ impl Daemon {
         let Some(person) = person else {
             return Ok(false);
         };
-        Self::person_can_receive_notification(&g, &person, session, request, waiting_reply)
+        Self::person_can_receive_notification(
+            &g,
+            &person,
+            session,
+            request,
+            waiting_reply,
+            question,
+        )
     }
 
     fn person_can_receive_notification(
@@ -5282,16 +5277,17 @@ impl Daemon {
         session: Option<&SessionId>,
         request: Option<&str>,
         waiting_reply: bool,
+        question: bool,
     ) -> Result<bool> {
         let Some(session) = session else {
             return Ok(true);
         };
         let decision = if let Some(request) = request {
-            let Some((tool, _)) = Self::pending_permission(g, session, &RequestId::from(request))?
-            else {
+            let pending = Self::pending_permission(g, session, &RequestId::from(request))?;
+            if pending.is_none() && !question {
                 return Ok(false);
-            };
-            Some(tool)
+            }
+            pending.map(|(tool, _)| tool)
         } else {
             None
         };
@@ -5318,7 +5314,7 @@ impl Daemon {
         };
         let own_session = owner.as_deref() == Some(person.id.as_str()) && owner_active(&person.id)?;
         let steer = own_session || approver;
-        let Some(tool) = decision else {
+        let Some(tool) = decision.filter(|_| !question) else {
             return Ok(steer);
         };
         if tool.name == mail::APPROVAL_TOOL {
@@ -6333,7 +6329,7 @@ impl Daemon {
                         .is_some_and(|(tool, _)| tool.name == mail::APPROVAL_TOOL),
                     "mail access must be approved on the Mac owner's phone"
                 );
-                self.answer_permission(&session, &request, &option, "mac".into())
+                self.answer_permission_from_mac(&session, &request, &option)
                     .await
                     .map(|_| Response::Ok)
                     .map_err(|e| anyhow::anyhow!(e))
@@ -7319,7 +7315,7 @@ mod tests {
         }
         let receives = |device, request| {
             daemon
-                .can_receive_notification(device, Some(&session), request, false)
+                .can_receive_notification(device, Some(&session), request, false, false)
                 .unwrap()
         };
         assert!(receives("member", Some("listed")));

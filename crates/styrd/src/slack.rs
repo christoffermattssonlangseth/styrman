@@ -415,6 +415,7 @@ impl Daemon {
             n.session.as_ref(),
             n.decision_request(),
             n.category == Some("TURN"),
+            n.category == Some("QUESTION"),
         )
     }
 }

@@ -26,7 +26,9 @@ extension DaemonConnection {
     }
 
     func fetchClaims() async throws -> [InboxClaim] {
-        let (data, status) = try await httpCall("v1/claims", timeout: 12)
+        let (data, status) = try await httpCall(
+            "v1/claims", query: [URLQueryItem(name: "include_tasks", value: "true")], timeout: 12
+        )
         guard status == 200 else { throw TeamAPIError.parse(status: status, data: data) }
         return try ClaimsJSON.decoder.decode(InboxClaims.self, from: data).claims
     }

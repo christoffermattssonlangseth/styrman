@@ -551,11 +551,13 @@ private struct ClaimCoverageSheet: View {
                         }
                     }
                     if model.duration == .custom {
-                        DatePicker("End time", selection: $model.customExpiry, in: Date.now...)
+                        let now = Date.now
+                        DatePicker("End time", selection: $model.customExpiry,
+                                   in: now...now.addingTimeInterval(CoverageSheetModel.maximumDuration))
                     }
                     Button("Set coverage") {
                         guard let request = model.request(now: .now) else {
-                            errorMessage = "Choose an end time more than five minutes from now."
+                            errorMessage = "Choose an end time more than five minutes and at most seven days away."
                             return
                         }
                         Task { await save { try await connection.setClaimCoverage(request) } }

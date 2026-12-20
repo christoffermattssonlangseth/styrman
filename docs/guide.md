@@ -816,7 +816,7 @@ Most specific rule wins (longest command prefix; specific tool kind beats `any`)
 
 In team mode, teammates can claim an Inbox item (a session waiting for approval or an answer, an open card deck, or a pending admin request) so two people don't investigate the same question at once. Claims carry a short teammate-only notes thread (never sent to the agent) and can be handed off to another teammate.
 
-- `GET /v1/claims` returns `{"claims":[…]}` with each active claim (`item_kind`: `session` | `deck` | `admin_request`, `item_id`, `claimed_by`, `claimed_by_name`, `claimed_ms`, optional `handed_by`/`handed_by_name`, and `notes`).
+- `GET /v1/claims` returns `{"claims":[…]}` with each active claim (`item_kind`: `session` | `deck` | `admin_request`, `item_id`, `claimed_by`, `claimed_by_name`, `claimed_ms`, optional `handed_by`/`handed_by_name`, and `notes`). Pass `include_tasks=true` to include visible task claims.
 - `POST /v1/claims` `{"item_kind":"session","item_id":"…"}` claims an unclaimed item (`409` if already claimed by someone else).
 - `POST /v1/claims/unclaim` `{"item_kind":"…","item_id":"…"}` releases your own claim (approvers and owners may unclaim anyone's).
 - `POST /v1/claims/notes` `{"item_kind":"…","item_id":"…","text":"…"}` appends a teammate note.
@@ -826,11 +826,11 @@ Viewers can read claims but cannot claim, unclaim, add notes, or hand off. Admin
 
 #### Claim coverage
 
-In the team Inbox, open **Coverage** on the Mac that holds your claims. Choose a teammate and select **30 min**, **1 hour**, **2 hours**, **End of day**, or a custom date and time. End of day uses midnight on your device. The end time must be more than five minutes away. Team owners can also set coverage for another claimer.
+In the team Inbox, open **Coverage** on the Mac that holds your claims. Choose a teammate and select **30 min**, **1 hour**, **2 hours**, **End of day**, or a custom date and time. End of day uses midnight on your device. The end time must be more than five minutes and at most seven days away. Team owners can also set coverage for another claimer.
 
-The teammate receives decision pushes, sees covered cards under **Mine**, and answers with the claimer’s current permissions for those cards. Workspace visibility still applies, and admin requests can only be covered by another owner. Mail access approvals stay with the Mac owner. The audit log records both people on a covered answer.
+The teammate receives decision pushes, sees covered cards under **Mine**, and answers with the claimer’s current permissions for those cards. The claimer and workspace owners can still answer. Workspace visibility still applies, and admin requests can only be covered by another owner. Mail access approvals stay with the Mac owner. The audit log records both people on a covered answer. If you replace the teammate, the previous cover gets a push.
 
-Five minutes before the end time, still-unanswered covered cards become unclaimed and the eligible people get an Inbox push. **End coverage** gives control of any remaining claims back to the claimer immediately. Cards already returned to the pool stay unclaimed until someone claims them.
+Five minutes before the end time, still-unanswered covered cards become unclaimed and the eligible people get an Inbox push. **End coverage** ends the teammate’s access through coverage immediately. Cards already returned to the pool stay unclaimed until someone claims them.
 
 ## Usage monitoring
 

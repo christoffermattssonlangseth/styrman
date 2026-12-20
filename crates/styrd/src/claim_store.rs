@@ -79,6 +79,23 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn claim_coverage_until_expiry(
+        &self,
+        claimer: &str,
+        now: i64,
+    ) -> Result<Option<ClaimCoverage>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT c.claimer_id, c.cover_id, p.name, c.expires_ms
+             FROM claim_coverage c JOIN people p ON p.id = c.cover_id
+             WHERE c.claimer_id = ?1 AND c.expires_ms > ?2",
+                params![claimer, now],
+                read_coverage,
+            )
+            .optional()?)
+    }
+
     pub(crate) fn set_claim_coverage(&self, grant: &SetClaimCoverage) -> Result<()> {
         self.conn.execute(
             "INSERT INTO claim_coverage (claimer_id, cover_id, expires_ms) VALUES (?1, ?2, ?3)

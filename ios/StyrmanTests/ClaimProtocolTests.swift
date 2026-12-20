@@ -82,7 +82,7 @@ struct ClaimProtocolTests {
         covered.coverage = ClaimCoverage(claimerId: theirs.claimedBy, coverId: "p-me",
                                          coverName: "Alice", expiresMs: 2_000)
         #expect(InboxClaimFilter.mine.matches(claim: covered, myPersonId: "p-me"))
-        #expect(!InboxClaimFilter.mine.matches(claim: covered, myPersonId: theirs.claimedBy))
+        #expect(InboxClaimFilter.mine.matches(claim: covered, myPersonId: theirs.claimedBy))
     }
 }
 
@@ -109,6 +109,8 @@ extension ClaimProtocolTests {
 
         model.duration = .custom
         model.customExpiry = now.addingTimeInterval(300)
+        #expect(model.request(now: now) == nil)
+        model.customExpiry = now.addingTimeInterval(CoverageSheetModel.maximumDuration + 1)
         #expect(model.request(now: now) == nil)
         model.customExpiry = now.addingTimeInterval(900)
         #expect(model.request(now: now)?.expiresMs == Int64(model.customExpiry.timeIntervalSince1970 * 1000))

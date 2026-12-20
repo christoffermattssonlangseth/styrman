@@ -5,15 +5,23 @@ use super::{
 use crate::policy::{self, Mode, Person, Role, WorkspaceAction};
 use crate::push::Notification;
 use crate::store::claim_store::COVERAGE_RETURN_MS;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use styr_core::{
     audit::{AuditEntry, AuditKind},
     deck::DeckState,
     event::{ToolInfo, now_ms},
-    ids::SessionId,
+    ids::{RequestId, SessionId},
     team::{ClaimCoverage, ClaimKind, InboxClaim, SetClaimCoverage},
 };
+
+const MAX_COVERAGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+pub(crate) struct CoverageGrant {
+    pub coverage: ClaimCoverage,
+    pub claims: Vec<InboxClaim>,
+    pub previous_cover: Option<String>,
+}
 
 impl Daemon {
     pub(crate) fn list_claim_coverage(
@@ -33,13 +41,16 @@ impl Daemon {
         &self,
         device: &str,
         request: SetClaimCoverage,
-    ) -> Result<(ClaimCoverage, Vec<InboxClaim>), TeamError> {
+    ) -> Result<CoverageGrant, TeamError> {
         let _operation = self.tasks.operation.lock().unwrap();
         let mut g = self.lock();
         let actor = Self::coverage_manager(&g.store, device, &request.claimer_id)?;
         let now = now_ms();
         if request.expires_ms <= now + COVERAGE_RETURN_MS {
             return Err(invalid("coverage must end more than five minutes from now"));
+        }
+        if request.expires_ms > now + MAX_COVERAGE_MS {
+            return Err(invalid("coverage can last at most seven days"));
         }
         let claimer = g
             .store
@@ -63,23 +74,35 @@ impl Daemon {
             .into_iter()
             .filter(|claim| claim.claimed_by == claimer.id)
             .collect();
+        let replaced = g
+            .store
+            .claim_coverage_until_expiry(&claimer.id, now)?
+            .filter(|previous| previous.cover_id != grant.cover_id);
+        let detail = match &replaced {
+            Some(previous) => format!(
+                "{} replaced {} with {} covering for {} until {}",
+                actor.name, previous.cover_name, grant.cover_name, claimer.name, grant.expires_ms
+            ),
+            None => format!(
+                "{} assigned {} to cover {} until {}",
+                actor.name, grant.cover_name, claimer.name, grant.expires_ms
+            ),
+        };
         g.store.atomic_team(|store| {
             store.set_claim_coverage(&request)?;
             store.insert_audit(
-                &AuditEntry::new(
-                    AuditKind::PeopleChange,
-                    format!(
-                        "{} assigned {} to cover {} until {}",
-                        actor.name, grant.cover_name, claimer.name, grant.expires_ms
-                    ),
-                )
-                .device(device)
-                .person(&actor.id),
+                &AuditEntry::new(AuditKind::PeopleChange, detail)
+                    .device(device)
+                    .person(&actor.id),
             )
         })?;
         drop(g);
         self.publish_coverage_change();
-        Ok((grant, claims))
+        Ok(CoverageGrant {
+            coverage: grant,
+            claims,
+            previous_cover: replaced.map(|previous| previous.cover_id),
+        })
     }
 
     pub(crate) fn end_claim_coverage(&self, device: &str, claimer: &str) -> Result<(), TeamError> {
@@ -135,23 +158,22 @@ impl Daemon {
             .filter(|(claimer, cover)| claimer.role >= Role::Member && cover.role >= Role::Member))
     }
 
-    pub(super) fn coverage_answer(
+    pub(super) fn add_coverage_audit(
         store: &Store,
         actor: &Person,
         grant: &ClaimCoverage,
-    ) -> Result<String> {
-        ensure!(
-            actor.id == grant.cover_id,
-            "this card is assigned to {}",
-            grant.cover_name
-        );
+        entry: &mut AuditEntry,
+    ) -> Result<()> {
         let claimer = store
             .person(&grant.claimer_id)?
-            .ok_or_else(|| anyhow::anyhow!("claimer unavailable"))?;
-        Ok(format!(
-            "answered by {} covering for {}",
-            actor.name, claimer.name
+            .context("claimer unavailable")?;
+        entry.detail = styr_core::audit::cap_detail(&format!(
+            "answered by {} covering for {}: {}",
+            actor.name, claimer.name, entry.detail
         ))
+        .into_owned();
+        entry.covering_for = Some(claimer.id);
+        Ok(())
     }
 
     pub(super) fn covered_task_answer(
@@ -161,21 +183,17 @@ impl Daemon {
         id: &str,
         device: &str,
     ) -> Result<(Option<Person>, Option<AuditEntry>)> {
-        let Some(grant) = grant else {
+        let Some((actor, grant)) = actor
+            .zip(grant)
+            .filter(|(actor, grant)| actor.id == grant.cover_id)
+        else {
             return Ok((None, None));
         };
-        let actor =
-            actor.ok_or_else(|| anyhow::anyhow!("this device isn't linked to a teammate"))?;
-        let detail = Self::coverage_answer(store, actor, grant)?;
-        let claimer = store.person(&grant.claimer_id)?;
-        Ok((
-            claimer,
-            Some(
-                AuditEntry::new(AuditKind::Answer, format!("{detail}: card {id}"))
-                    .device(device)
-                    .person(&actor.id),
-            ),
-        ))
+        let mut entry = AuditEntry::new(AuditKind::Answer, format!("card {id}"))
+            .device(device)
+            .person(&actor.id);
+        Self::add_coverage_audit(store, actor, grant, &mut entry)?;
+        Ok((store.person(&grant.claimer_id)?, Some(entry)))
     }
 
     fn session_cover_scope(store: &Store, session: &SessionId, cover: &Person) -> Result<bool> {
@@ -240,31 +258,101 @@ impl Daemon {
         Ok(allowed.then_some(grant))
     }
 
+    /// Recheck the phone's reply authority when constructing the attempt record.
     pub(crate) fn decision_coverage_audit(
         &self,
         device: &str,
         session: &SessionId,
-        request: Option<&styr_core::ids::RequestId>,
-    ) -> Result<Option<String>> {
+        entry: &mut AuditEntry,
+    ) -> Result<()> {
         let g = self.lock();
         if g.store.team_mode()? != Mode::Team {
-            return Ok(None);
+            return Ok(());
         }
-        let need = request.map_or(crate::api::Need::Reply, crate::api::Need::Permission);
-        let (actor, _) = Self::check_phone_targets_in(&g, device, [(need, Some(session))], "")
-            .map_err(|(_, _, error)| error)?;
-        let actor = actor.expect("team policy requires a linked actor");
-        let tool = if let Some(request) = request {
-            Self::pending_permission(&g, session, request)?.map(|(tool, _)| tool)
-        } else {
-            None
+        let (actor, _) = Self::check_phone_targets_in(
+            &g,
+            device,
+            [(crate::api::Need::Reply, Some(session))],
+            "",
+        )
+        .map_err(|(_, _, error)| error)?;
+        let actor = actor.context("this device isn't linked to an active person")?;
+        if let Some(grant) = Self::session_coverage(&g, session, None)?
+            && grant.cover_id == actor.id
+        {
+            Self::add_coverage_audit(&g.store, &actor, &grant, entry)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize_permission_answer(
+        g: &Inner,
+        actor: &Person,
+        session: &SessionId,
+        tool: &ToolInfo,
+    ) -> Result<Option<ClaimCoverage>> {
+        let coverage = Self::session_coverage(g, session, Some(tool))?;
+        Self::authorize_permission_with_coverage(&g.store, actor, session, tool, coverage)
+    }
+
+    fn authorize_permission_with_coverage(
+        store: &Store,
+        actor: &Person,
+        session: &SessionId,
+        tool: &ToolInfo,
+        coverage: Option<ClaimCoverage>,
+    ) -> Result<Option<ClaimCoverage>> {
+        let coverage = coverage.filter(|grant| grant.cover_id == actor.id);
+        if coverage.is_none() {
+            Self::authorize_permission(store, actor, session, tool)?;
+        }
+        Ok(coverage)
+    }
+
+    pub(crate) fn prepare_permission_audit(
+        &self,
+        device: &str,
+        local: bool,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+        mut audit: Option<AuditEntry>,
+    ) -> Result<Option<AuditEntry>> {
+        let g = self.lock();
+        if g.store.team_mode()? != Mode::Team {
+            return Ok(audit);
+        }
+        let Some((tool, options)) = Self::pending_permission(&g, session, request)? else {
+            return Ok(audit);
         };
-        if request.is_some() && tool.is_none() {
-            return Ok(None);
+        let Some(grant) = Self::session_coverage(&g, session, Some(&tool))? else {
+            return Ok(audit);
+        };
+        let actor = if local {
+            Self::task_queue_owner(&g.store)?.context("no active local owner")?
+        } else {
+            team_actor(&g.store, device, false).map_err(|error| anyhow::anyhow!(error.1))?
+        };
+        let coverage = Self::authorize_permission_with_coverage(
+            &g.store,
+            &actor,
+            session,
+            &tool,
+            Some(grant),
+        )?;
+        let kind = options
+            .iter()
+            .find(|candidate| candidate.id == option)
+            .map(|option| option.kind);
+        let entry = audit.get_or_insert_with(|| {
+            crate::api::permission_audit_entry(session, request, option, kind)
+        });
+        entry.person_id = Some(actor.id.clone());
+        entry.device_id = Some(device.into());
+        if let Some(grant) = coverage {
+            Self::add_coverage_audit(&g.store, &actor, &grant, entry)?;
         }
-        Self::session_coverage(&g, session, tool.as_ref())?
-            .map(|grant| Self::coverage_answer(&g.store, &actor, &grant))
-            .transpose()
+        Ok(audit)
     }
 
     pub(super) fn admin_coverage(store: &Store, id: &str) -> Result<Option<ClaimCoverage>> {
@@ -292,6 +380,22 @@ impl Daemon {
             Ok(Self::admin_coverage(&g.store, id)?.is_none_or(|grant| grant.cover_id == person.id))
         };
         check().unwrap_or(false)
+    }
+
+    pub(crate) async fn notify_replaced_cover(
+        self: &Arc<Self>,
+        previous: &str,
+        grant: &ClaimCoverage,
+    ) {
+        let n = Notification {
+            title: "Styrman".into(),
+            body: format!("{} took over your claim coverage.", grant.cover_name),
+            session: None,
+            category: Some("HANDOFF"),
+            collapse_id: Some(format!("coverage-replaced-{}", grant.claimer_id)),
+            request: None,
+        };
+        self.push_to_person(previous, &n).await;
     }
 
     pub(super) fn active_item_coverage(
@@ -609,6 +713,37 @@ mod tests {
     use styr_core::team::{AdminChange, AdminRequest, AdminStatus};
 
     #[test]
+    fn coverage_caps_expiry_and_audits_replacing_the_previous_cover() {
+        let f = super::super::team::tests::fixture();
+        let grant = |cover_id: String, expires_ms| SetClaimCoverage {
+            claimer_id: f.sam.clone(),
+            cover_id,
+            expires_ms,
+        };
+        let invalid = grant(f.pat.clone(), now_ms() + MAX_COVERAGE_MS + 60_000);
+        assert!(f.d.grant_claim_coverage(&f.sam_dev, invalid).is_err());
+        let expiry = now_ms() + 1_800_000;
+        assert!(
+            f.d.grant_claim_coverage(&f.sam_dev, grant(f.pat.clone(), expiry))
+                .unwrap()
+                .previous_cover
+                .is_none()
+        );
+        let change =
+            f.d.grant_claim_coverage(&f.sam_dev, grant("p-ada".into(), expiry))
+                .unwrap();
+        assert_eq!(change.previous_cover.as_deref(), Some(f.pat.as_str()));
+        assert!(
+            f.d.lock()
+                .store
+                .audit_entries(0, 100, Some(&f.sam))
+                .unwrap()
+                .iter()
+                .any(|entry| entry.detail.contains("replaced Pat with Ada"))
+        );
+    }
+
+    #[test]
     fn coverage_returns_unanswered_claims_five_minutes_early() {
         let daemon = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         let now = now_ms();
@@ -645,7 +780,7 @@ mod tests {
                 .upsert_claim(ClaimKind::AdminRequest, "request", "a", "Anna", now, None)
                 .unwrap();
         }
-        let (_, claims) = daemon
+        let CoverageGrant { claims, .. } = daemon
             .grant_claim_coverage(
                 "a",
                 SetClaimCoverage {
@@ -673,7 +808,7 @@ mod tests {
         let (next, released) = daemon.scan_claim_coverage(returns).unwrap();
         assert_eq!(next, Some(expires));
         assert_eq!(released, claims);
-        assert!(daemon.list_claims("a").unwrap().claims.is_empty());
+        assert!(daemon.list_claims("a", false).unwrap().claims.is_empty());
         assert!(
             daemon
                 .can_receive_coverage_push("a", &released[0], None, None)
@@ -712,6 +847,6 @@ mod tests {
         assert_eq!(next, None);
         assert!(released.is_empty());
         assert!(daemon.list_claim_coverage("a").unwrap().is_empty());
-        assert_eq!(daemon.list_claims("a").unwrap().claims.len(), 1);
+        assert_eq!(daemon.list_claims("a", false).unwrap().claims.len(), 1);
     }
 }

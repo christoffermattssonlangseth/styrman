@@ -102,6 +102,8 @@ struct SetClaimCoverage: Encodable {
 }
 
 struct CoverageSheetModel {
+    static let maximumDuration: TimeInterval = 7 * 24 * 60 * 60
+
     enum Duration: String, CaseIterable {
         case halfHour = "30 min"
         case hour = "1 hour"
@@ -127,8 +129,9 @@ struct CoverageSheetModel {
 
     func request(now: Date, calendar: Calendar = .current) -> SetClaimCoverage? {
         let until = expiry(now: now, calendar: calendar)
+        let seconds = until.timeIntervalSince(now)
         guard !claimerId.isEmpty, !coverId.isEmpty, claimerId != coverId,
-              until.timeIntervalSince(now) > 5 * 60 else { return nil }
+              seconds > 5 * 60, seconds <= Self.maximumDuration else { return nil }
         return SetClaimCoverage(claimerId: claimerId, coverId: coverId,
                                 expiresMs: Int64(until.timeIntervalSince1970 * 1000))
     }
@@ -150,7 +153,7 @@ enum InboxClaimFilter: String, CaseIterable, Identifiable, Sendable {
             return claim == nil
         case .mine:
             guard let claim, let myPersonId else { return false }
-            return (claim.coverage?.coverId ?? claim.claimedBy) == myPersonId
+            return claim.claimedBy == myPersonId || claim.coverage?.coverId == myPersonId
         }
     }
 }

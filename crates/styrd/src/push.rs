@@ -87,9 +87,20 @@ impl Notification {
     }
 
     pub(crate) fn request_is_open(&self, daemon: &Daemon) -> bool {
+        if self.category == Some("QUESTION")
+            && let Some(session) = &self.session
+        {
+            // The question may no longer be in the pending index when its
+            // queued alert is sent. Keep the old routing while it is shared.
+            return daemon
+                .summary(session)
+                .ok()
+                .flatten()
+                .is_some_and(|summary| summary.shared);
+        }
         if matches!(
             self.category,
-            Some("PERMISSION" | "PERMISSION_REMINDER" | "QUESTION")
+            Some("PERMISSION" | "PERMISSION_REMINDER")
         ) && let (Some(session), Some(request)) = (&self.session, self.request.as_deref())
         {
             return daemon.notification_request_open(session, &request.into());
@@ -853,7 +864,7 @@ impl Daemon {
                 })
             } else {
                 self.can_receive_notification(
-                    &d.id, n.session.as_ref(), n.decision_request(), n.category == Some("TURN"),
+                    &d.id, n.session.as_ref(), n.decision_request(), n.category == Some("TURN"), n.category == Some("QUESTION"),
                 ).unwrap_or_else(|error| {
                     tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
                     false
@@ -1248,7 +1259,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                 tokio::time::sleep(PERMISSION_PUSH_DELAY).await;
                 // Still unanswered? Hook approvals (Claude) and menus read off the
                 // screen (Codex, agy) both show as an open request on the session.
-                if d.notification_request_open(&session, &request) {
+                if n.request_is_open(&d) {
                     d.push_to_devices_with_details(&n, detailed.as_ref(), false)
                         .await;
                 } else {
