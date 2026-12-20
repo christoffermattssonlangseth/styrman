@@ -712,6 +712,24 @@ private final class RecallTestDaemon: LocalDaemon {
         #expect(closed.isDenied)
         #expect(closed.decision?.displayText == "Denied by workspace rule ‘cargo test’ in styrman · change in Settings › Notes & rules › Approval rules (a team owner)")
         #expect(closed.decision?.destination == .workspaceRules)
+        let separatelyDecoded = try decode(PermissionDecision.self, resolvedRule)
+        let displayedDecision = try #require(closed.decision)
+        #expect(displayedDecision == separatelyDecoded)
+        #expect(Set([displayedDecision, separatelyDecoded]).count == 1)
+
+        let laterNotice = try decode(Event.self, event(4, #"{"type":"notice","level":"warning","text":"Denied by workspace rules"}"#))
+        timeline.apply([laterNotice])
+        #expect(timeline.items.count == 2)
+
+        let manual = SessionTimeline(sessionId: "S")
+        let manualResolution = try decode(Event.self, event(2, #"{"type":"permission_resolved","request":"r","outcome":{"outcome":"selected","option":"deny","kind":"reject_once"},"by":{"by":"terminal"}}"#))
+        manual.apply([full[0], manualResolution, full[2]])
+        guard case .permission(_, let manuallyClosed) = manual.items.first else {
+            Issue.record("Expected permission row")
+            return
+        }
+        #expect(manuallyClosed.decision == nil)
+        #expect(manual.items.count == 2)
     }
 
     @Test func windowAndOlderPagesProduceTheSameTimelineAsForwardReplay() async throws {

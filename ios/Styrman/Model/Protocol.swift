@@ -412,7 +412,8 @@ struct SharedFile: Sendable, Hashable {
     var isImage: Bool { mime.hasPrefix("image/") && mime != "image/svg+xml" }
 }
 
-struct PermissionDecision: Decodable, Sendable, Hashable {
+// Keep optional decision details out of the inline storage of every event and timeline item.
+final class PermissionDecision: Decodable, Sendable, Hashable {
     enum Destination: String {
         case alwaysAllow = "always_allow"
         case workspaceRules = "workspace_rules"
@@ -431,6 +432,24 @@ struct PermissionDecision: Decodable, Sendable, Hashable {
         case kind, text, scope
         case scopeName = "scope_name", workspaceID = "workspace_id"
         case changeAt = "change_at", changedBy = "changed_by", destinationKey = "destination"
+    }
+
+    static func == (a: PermissionDecision, b: PermissionDecision) -> Bool {
+        a === b || (a.kind == b.kind && a.text == b.text && a.scope == b.scope
+            && a.scopeName == b.scopeName && a.workspaceID == b.workspaceID
+            && a.changeAt == b.changeAt && a.changedBy == b.changedBy
+            && a.destinationKey == b.destinationKey)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(text)
+        hasher.combine(scope)
+        hasher.combine(scopeName)
+        hasher.combine(workspaceID)
+        hasher.combine(changeAt)
+        hasher.combine(changedBy)
+        hasher.combine(destinationKey)
     }
 
     var destination: Destination? { destinationKey.flatMap(Destination.init(rawValue:)) }

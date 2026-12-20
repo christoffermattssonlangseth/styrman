@@ -40,8 +40,7 @@ struct PermissionItem: Hashable, Sendable {
     var expiresAt: Date?
     var requestedAt: Date? = nil
     var resolution: (outcome: PermissionOutcome, by: Resolver)?
-    var requestDecision: PermissionDecision? = nil
-    var resolutionDecision: PermissionDecision? = nil
+    var decision: PermissionDecision? = nil
 
     static func == (a: Self, b: Self) -> Bool {
         a.request == b.request && a.isOpen == b.isOpen && a.decision == b.decision
@@ -49,7 +48,6 @@ struct PermissionItem: Hashable, Sendable {
     func hash(into h: inout Hasher) { h.combine(request) }
 
     var isOpen: Bool { resolution == nil }
-    var decision: PermissionDecision? { isOpen ? requestDecision : resolutionDecision }
     var isDenied: Bool {
         guard case .selected(_, let kind) = resolution?.outcome else { return false }
         return kind == .rejectOnce || kind == .rejectAlways
@@ -1232,6 +1230,12 @@ final class SessionTimeline {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let permissionNoticePrefixes = [
+        "Allowed by workspace rule", "Denied by workspace rule", "Allowed by your rule: ",
+        "Allowed by a learned approval", "Night: allowed `", "Night: refused `",
+        "Allowed by the night guard", "Denied by the night guard"
+    ]
+
     private func apply(_ e: Event, items: inout [TimelineItem], promotePreview: Bool,
                        status: inout WorkStatus?, reconcilePending: Bool) -> Bool {
         let key = "\(e.seq)"
@@ -1324,12 +1328,12 @@ final class SessionTimeline {
             permissionIndex[request] = items.count
             let exp = expires.map { Date(timeIntervalSince1970: Double($0) / 1000) }
             append(.permission(id: key, PermissionItem(request: request, tool: tool, reason: reason, options: options,
-                                                      expiresAt: exp, requestedAt: e.at, requestDecision: decision)), to: &items)
+                                                      expiresAt: exp, requestedAt: e.at, decision: decision)), to: &items)
             return true
         case .permissionResolved(let request, let outcome, let by, let decision):
             if let i = permissionIndex[request], case .permission(let iid, var p) = items[i] {
                 p.resolution = (outcome, by)
-                p.resolutionDecision = decision
+                p.decision = decision
                 items[i] = .permission(id: iid, p)
                 return true
             }
@@ -1347,10 +1351,8 @@ final class SessionTimeline {
             // Hook decisions append the request and resolution together, then
             // their notice. The native Mac still uses that notice for details.
             if e.source == "hook", e.seq > 2, case .permission(let id, let item) = items.last,
-               id == String(e.seq - 2), item.resolutionDecision != nil,
-               ["Allowed by workspace rule", "Denied by workspace rule", "Allowed by your rule: ",
-                "Allowed by a learned approval", "Night: allowed `", "Night: refused `",
-                "Allowed by the night guard", "Denied by the night guard"].contains(where: { text.hasPrefix($0) }) {
+               !item.isOpen, item.decision != nil, id == String(e.seq - 2),
+               Self.permissionNoticePrefixes.contains(where: { text.hasPrefix($0) }) {
                 return false
             }
             #endif

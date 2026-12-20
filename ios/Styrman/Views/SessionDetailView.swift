@@ -2282,48 +2282,81 @@ struct PermissionCard: View {
 }
 
 struct PermissionDecisionLine: View {
-    @Environment(DaemonConnection.self) private var connection
-    @State private var showRules = false
-    let decision: PermissionDecision
-    var warning = false
+    @Environment(\.restoreConversationFocus) private var restoreFocus
+    @State private var presentedSettings: PermissionRulesDestination?
+    private let text: String
+    private let warning: Bool
+    private let settings: PermissionRulesDestination?
+
+    init(decision: PermissionDecision, warning: Bool = false) {
+        text = decision.displayText
+        self.warning = warning
+        settings = switch decision.destination {
+        case .alwaysAllow: .alwaysAllow
+        case .workspaceRules: .workspaceRules(decision.workspaceID)
+        case nil: nil
+        }
+    }
 
     var body: some View {
         Group {
-            if let destination = decision.destination {
-                Button { showRules = true } label: {
+            if let settings {
+                Button { presentedSettings = settings } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(decision.displayText)
+                        Text(text)
                         Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
                     }
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens approval rule settings")
-                .conversationSheet(isPresented: $showRules) {
-                    NavigationStack {
-                        Group {
-                            switch destination {
-                            case .alwaysAllow:
-                                Form { AllowRulesSection(connection: connection) }
-                                    .navigationTitle("Always allow")
-                            case .workspaceRules:
-                                WorkspaceRulesView(connection: connection, workspaceID: decision.workspaceID)
-                                    .task { await connection.refreshTeamState() }
-                            }
-                        }
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Done") { showRules = false }
-                            }
-                        }
-                    }
-                    .macSheet(width: 560, height: 560)
+                .waitingSheet(item: $presentedSettings, onDismiss: { restoreFocus() }) { settings in
+                    PermissionRuleSettingsSheet(destination: settings)
                 }
             } else {
-                Text(decision.displayText)
+                Text(text)
             }
         }
         .font(.caption)
         .foregroundStyle(warning ? Color.orange : Theme.textSecondary)
+    }
+}
+
+private enum PermissionRulesDestination: Hashable, Identifiable {
+    case alwaysAllow
+    case workspaceRules(String?)
+
+    var id: Self { self }
+}
+
+private struct PermissionRuleSettingsSheet: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+    @State private var requestedWorkspaceRules = false
+    let destination: PermissionRulesDestination
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch destination {
+                case .alwaysAllow:
+                    Form { AllowRulesSection(connection: connection) }
+                        .navigationTitle("Always allow")
+                case .workspaceRules(let workspaceID):
+                    WorkspaceRulesView(connection: connection, workspaceID: workspaceID)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .macSheet(width: 560, height: 560)
+        .task {
+            guard case .workspaceRules = destination, !requestedWorkspaceRules else { return }
+            requestedWorkspaceRules = true
+            await connection.refreshTeamState()
+        }
     }
 }
 
