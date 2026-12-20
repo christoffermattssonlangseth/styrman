@@ -2221,6 +2221,9 @@ impl Daemon {
         session: &SessionId,
         tool: &ToolInfo,
     ) -> Result<Option<(NightSession, bool, String, PermissionDecision)>> {
+        if tool.name == crate::daemon::briefs::RESERVE_TOOL {
+            return Ok(None);
+        }
         let Some(s) = self.explore.session(session) else {
             return Ok(None);
         };

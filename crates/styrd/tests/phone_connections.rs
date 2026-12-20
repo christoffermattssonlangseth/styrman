@@ -2116,6 +2116,95 @@ async fn concurrent_goal_edits_queue_in_revision_order_and_retries_are_idempoten
 }
 
 #[tokio::test]
+async fn goal_budget_on_the_phone_defaults_persists_and_can_be_cleared() {
+    use styr_core::phone::GoalBudget;
+    use styrd::policy::{Mode, Role};
+
+    async fn budget(phone: &mut Phone, lead: &SessionId) -> GoalBudget {
+        loop {
+            match phone.recv().await {
+                ServerMsg::Briefs { briefs } => {
+                    if let Some(brief) = briefs.into_iter().find(|brief| &brief.session == lead) {
+                        assert_eq!(brief.text, "Ship it");
+                        assert_eq!(brief.rev, 1);
+                        return brief.goal_budget.unwrap();
+                    }
+                }
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_, lead) = share(&server, "goal-budget-lead", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone
+        .send(json!({"type":"set_brief", "session":lead, "text":"Ship it"}))
+        .await;
+    assert_eq!(budget(&mut phone, &lead).await.limit_cents, None);
+    phone
+        .send(json!({"type":"set_goal_budget", "session":lead, "limit_cents":500}))
+        .await;
+    assert_eq!(
+        budget(&mut phone, &lead).await,
+        GoalBudget {
+            limit_cents: Some(500),
+            reserve_percent: 20
+        }
+    );
+    phone.send(json!({"type":"set_goal_budget", "session":lead, "limit_cents":500, "reserve_percent":35})).await;
+    assert_eq!(budget(&mut phone, &lead).await.reserve_percent, 35);
+    drop(phone);
+    server.stop().await;
+
+    let server = Server::open(&db);
+    let mut store = Store::open(&db).unwrap();
+    for (device, role) in [(DEVICE, Role::Owner), ("budget-approver", Role::Approver)] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        if device != DEVICE {
+            store
+                .insert_device(device, device, &auth::hash_secret(SECRET), now_ms())
+                .unwrap();
+        }
+        store.link_device_to_person(device, Some(device)).unwrap();
+    }
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.send(json!({"type":"get_briefs"})).await;
+    assert_eq!(
+        budget(&mut phone, &lead).await,
+        GoalBudget {
+            limit_cents: Some(500),
+            reserve_percent: 35
+        }
+    );
+    let mut approver = server.connect_device("budget-approver", false, false).await;
+    approver.hello().await;
+    approver
+        .send(json!({"type":"set_goal_budget", "session":lead}))
+        .await;
+    loop {
+        if let ServerMsg::Error { message, .. } = approver.recv().await {
+            assert!(message.contains("only an owner"));
+            break;
+        }
+    }
+    drop(approver);
+    phone
+        .send(json!({"type":"set_goal_budget", "session":lead}))
+        .await;
+    assert_eq!(budget(&mut phone, &lead).await.limit_cents, None);
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() {
     use styr_core::phone::Brief;
     use styrd::terminals::TerminalAction;

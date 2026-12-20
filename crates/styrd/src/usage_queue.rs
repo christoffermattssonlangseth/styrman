@@ -602,6 +602,9 @@ impl Daemon {
                 |agent| !launch.read_only || matches!(agent, AgentKind::Claude | AgentKind::Codex),
             )?
         };
+        if let Some(parent) = &launch.parent {
+            self.check_goal_reserve(parent)?;
+        }
         let include_handoffs = launch.include_handoffs && approved.is_none();
         let first = launch
             .prompt

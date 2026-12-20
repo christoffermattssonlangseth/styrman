@@ -4,6 +4,88 @@ import SwiftUI
 // Both load on appear and read only their own machine's report/rules: no timelines, no session
 // list, so nothing here redraws while agents stream.
 
+struct GoalSpendRow: View {
+    let brief: Brief
+    let connection: DaemonConnection
+
+    var body: some View {
+        let members = BriefModel.members(lead: brief.session, in: connection.sessions, brief: brief)
+        Label(GoalSpend(lead: brief.session, members: members).line, systemImage: "dollarsign.circle")
+    }
+}
+
+struct GoalBudgetEditor: View {
+    @Environment(DaemonConnection.self) private var connection
+    let session: String
+    let budget: GoalBudget
+
+    @State private var editing = false
+    @State private var limit = ""
+    @State private var reserve = ""
+
+    private var canEdit: Bool {
+        connection.state == .connected && (!connection.teamModeSupported || connection.isTeamOwner)
+    }
+
+    private var localLimit: String {
+        limit.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var limitCents: Int64? {
+        let value = localLimit.replacingOccurrences(of: Locale.current.decimalSeparator ?? ".", with: ".")
+        guard value.range(of: #"^[0-9]+(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil,
+              let dollars = Decimal(string: value, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        let cents = dollars * 100
+        guard cents > 0, cents <= Decimal(Int64.max) else { return nil }
+        return NSDecimalNumber(decimal: cents).int64Value
+    }
+
+    private var reservePercent: Int? {
+        guard let value = Int(reserve.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (0...100).contains(value) else { return nil }
+        return value
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            HStack {
+                Text(budget.summary)
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                if canEdit && !editing {
+                    Button("Edit budget") {
+                        limit = budget.limitCents.map {
+                            (Decimal($0) / 100).formatted(.number.grouping(.never))
+                        } ?? ""
+                        reserve = String(budget.reservePercent)
+                        editing = true
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
+            if editing {
+                TextField("Goal limit in USD (blank for no limit)", text: $limit)
+                    .textFieldStyle(.roundedBorder)
+                if !localLimit.isEmpty {
+                    TextField("Review reserve (%)", text: $reserve)
+                        .textFieldStyle(.roundedBorder)
+                }
+                HStack {
+                    Button("Cancel") { editing = false }
+                    Button("Save budget") {
+                        guard localLimit.isEmpty || (limitCents != nil && reservePercent != nil) else { return }
+                        connection.setGoalBudget(session: session, limitCents: limitCents,
+                                                 reservePercent: reservePercent ?? budget.reservePercent)
+                        editing = false
+                    }
+                    .disabled(!canEdit || (!localLimit.isEmpty && (limitCents == nil || reservePercent == nil)))
+                }
+                .font(.footnote.weight(.semibold))
+            }
+        }
+    }
+}
+
 // MARK: - Usage
 
 /// Estimated spend: the last 14 days, per model, and the dearest sessions today and this week.

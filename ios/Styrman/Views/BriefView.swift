@@ -74,25 +74,7 @@ enum BriefRevState: Equatable, Sendable {
 }
 
 /// Pure helpers for Goal Brief membership, send targets, and revision staleness.
-enum BriefModel {
-    /// Lead session first (when present), followed by its helpers and the agents the
-    /// goal was sent to by hand, in creation order.
-    static func members(lead: String, in sessions: [SessionSummary], brief: Brief? = nil) -> [SessionSummary] {
-        var result: [SessionSummary] = []
-        if let leadSession = sessions.first(where: { $0.id == lead }) {
-            result.append(leadSession)
-        }
-        let added = Set(brief?.sent.keys.map { $0 } ?? [])
-        let helpers = sessions
-            .filter { ($0.helperOf == lead || added.contains($0.id)) && $0.id != lead }
-            .sorted { a, b in
-                if a.createdMs != b.createdMs { return a.createdMs < b.createdMs }
-                return a.id < b.id
-            }
-        result.append(contentsOf: helpers)
-        return result
-    }
-
+extension BriefModel {
     /// Running agents that could join the work: shared, taking messages, not already
     /// in it; the same repo first.
     static func candidates(lead: SessionSummary?, members: [SessionSummary], in sessions: [SessionSummary]) -> [SessionSummary] {
@@ -571,6 +553,17 @@ private struct BriefGoalCard: View {
                 displayBody(brief)
             } else {
                 editorBody
+            }
+            if let brief {
+                let spend = GoalSpend(lead: session, members: members)
+                Text(spend.line)
+                    .font(.subheadline.weight(.medium))
+                Text("\(CostFormat.tokens(spend.totalTokens)) tokens · estimated at API rates")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                if let budget = brief.goalBudget {
+                    GoalBudgetEditor(session: session, budget: budget)
+                }
             }
         }
         .padding(Theme.Spacing.lg)

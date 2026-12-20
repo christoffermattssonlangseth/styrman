@@ -71,7 +71,7 @@ pub mod audit;
 #[path = "auto_helpers.rs"]
 mod auto_helpers;
 #[path = "briefs.rs"]
-mod briefs;
+pub(crate) mod briefs;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -4975,6 +4975,11 @@ impl Daemon {
         {
             return Err(Denied::new("only the Mac owner can approve mail access"));
         }
+        if tool.name == briefs::RESERVE_TOOL && actor.role != Role::Owner {
+            return Err(Denied::new(
+                "only an owner can approve spending the goal's review reserve",
+            ));
+        }
         if actor.role == Role::Owner {
             return Ok(());
         }
@@ -5153,7 +5158,10 @@ impl Daemon {
     ) -> Result<Option<PermissionDecision>> {
         if store.team_mode()? != policy::Mode::Team
             || Self::permission_is_question(tool, options)
-            || tool.name == mail::APPROVAL_TOOL
+            || matches!(
+                tool.name.as_str(),
+                mail::APPROVAL_TOOL | briefs::RESERVE_TOOL
+            )
         {
             return Ok(None);
         }
@@ -5329,6 +5337,12 @@ impl Daemon {
         } else {
             None
         };
+        if decision
+            .as_ref()
+            .is_some_and(|tool| tool.name == briefs::RESERVE_TOOL)
+        {
+            return Ok(person.role == policy::Role::Owner);
+        }
         if (decision.is_some() || waiting_reply)
             && let Some(grant) = Self::session_coverage(g, session, decision.as_ref())?
         {

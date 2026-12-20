@@ -950,10 +950,15 @@ struct SessionDetailView: View {
                             Label(why, systemImage: "ruler")
                         }
                     }
-                    if let cost = summary.tokenUsage?.estimateLabel {
+                    if summary.tokenUsage?.estimateLabel != nil || connection.briefs[sessionId] != nil {
                         // Quiet, and said to be a guess: API rates, not a bill.
                         Section("Cost so far") {
-                            Label("\(cost) estimated", systemImage: "dollarsign.circle")
+                            if let cost = summary.tokenUsage?.estimateLabel {
+                                Label("\(cost) estimated", systemImage: "dollarsign.circle")
+                            }
+                            if let brief = connection.briefs[sessionId] {
+                                GoalSpendRow(brief: brief, connection: connection)
+                            }
                         }
                     }
                     if let escalation = summary.ladder?.label {
@@ -1994,11 +1999,11 @@ struct PermissionCard: View {
                             Text(text)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(Theme.textSecondary)
-                        } else if pinned {
+                        } else if pinned && !item.tool.isGoalReserveApproval {
                             Text("Answer in the terminal").font(.caption2).foregroundStyle(.tertiary)
                         }
                     }
-                } else if pinned {
+                } else if pinned && !item.tool.isGoalReserveApproval {
                     Text("or answer in the terminal").font(.caption2).foregroundStyle(.tertiary)
                 }
             }
@@ -2051,7 +2056,7 @@ struct PermissionCard: View {
                     }
                     #if targetEnvironment(macCatalyst)
                     let ws = connection.workspace(for: cwd)
-                    let canSaveRule = ws != nil && connection.canManageWorkspaceRules(for: cwd)
+                    let canSaveRule = !item.tool.isGoalReserveApproval && ws != nil && connection.canManageWorkspaceRules(for: cwd)
                         && item.options.contains(where: { $0.kind.isAllow })
                     let primaryOpt = item.options.first(where: { $0.kind == .allowOnce }) ?? item.options.first(where: { $0.kind.isAllow })
                     let denyOpt = item.options.first(where: { $0.kind == .rejectOnce || $0.kind == .rejectAlways })
@@ -2096,7 +2101,7 @@ struct PermissionCard: View {
                     #else
                     VStack(spacing: Theme.Spacing.sm) {
                         ForEach(item.options) { opt in option(opt) }
-                        if let ws = connection.workspace(for: cwd),
+                        if !item.tool.isGoalReserveApproval, let ws = connection.workspace(for: cwd),
                            connection.canManageWorkspaceRules(for: cwd),
                            item.options.contains(where: { $0.kind.isAllow }) {
                             Button {

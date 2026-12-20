@@ -735,7 +735,7 @@ struct MacApprovalCard: View {
         let reason = item.tool.kind == .execute ? item.tool.input["description"]?.string : nil
         let approverOnly = connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd)
         let ws = connection.workspace(for: cwd)
-        let canSaveRule = ws != nil && connection.canManageWorkspaceRules(for: cwd)
+        let canSaveRule = !item.tool.isGoalReserveApproval && ws != nil && connection.canManageWorkspaceRules(for: cwd)
             && item.options.contains(where: { $0.kind.isAllow })
         let primaryOpt = item.options.first(where: { $0.kind == .allowOnce }) ?? item.options.first(where: { $0.kind.isAllow })
         let denyOpt = item.options.first(where: { $0.kind == .rejectOnce || $0.kind == .rejectAlways })

@@ -2,6 +2,56 @@
 
 import Foundation
 
+extension ToolInfo {
+    var isGoalReserveApproval: Bool { name == "Goal review reserve" }
+}
+
+struct GoalBudget: Codable, Hashable, Sendable {
+    let limitCents: Int64?
+    let reservePercent: Int
+
+    enum CodingKeys: String, CodingKey {
+        case limitCents = "limit_cents"
+        case reservePercent = "reserve_percent"
+    }
+
+    var summary: String {
+        guard let limitCents else { return "No goal limit" }
+        let dollars = (Decimal(limitCents) / 100).formatted(.currency(code: "USD"))
+        return "Limit \(dollars) · \(reservePercent)% review reserve"
+    }
+}
+
+struct GoalSpend {
+    private let lead: TokenUsage?
+    private let helpers: [TokenUsage]
+    private let helperCount: Int
+
+    init(lead: String, members: [SessionSummary]) {
+        self.lead = members.first { $0.id == lead }?.tokenUsage
+        let helpers = members.filter { $0.id != lead }
+        self.helpers = helpers.compactMap(\.tokenUsage)
+        helperCount = helpers.count
+    }
+
+    var totalTokens: Int64 {
+        helpers.reduce(lead?.totalTokens ?? 0) { $0 + $1.totalTokens }
+    }
+
+    var line: String {
+        let leadUsage = lead.map { [$0] } ?? []
+        let count = helperCount == 1 ? "1 helper" : "\(helperCount) helpers"
+        return "Goal: \(amount(leadUsage + helpers)) · lead \(amount(leadUsage)) · \(count) \(amount(helpers))"
+    }
+
+    private func amount(_ usages: [TokenUsage]) -> String {
+        let priced = usages.compactMap(\.estimatedUsd)
+        let partial = usages.contains(where: \.hasUnpricedModels)
+        if priced.isEmpty && partial { return "unpriced" }
+        return CostFormat.dollars(priced.reduce(0, +)) + (partial ? "+" : "")
+    }
+}
+
 // MARK: - Model (styr_core::budget)
 
 /// Each agent's budget, from every source styrd can read: Karv's export, Codex's

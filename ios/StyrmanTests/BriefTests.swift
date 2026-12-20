@@ -53,6 +53,27 @@ import Testing
         #expect(BriefModel.sendTargets(for: [lead, h1, h2]) == ["lead", "h2"])
     }
 
+    @Test func goalSpendLineIncludesEndedAndAddedHelpers() throws {
+        var lead = try session("lead")
+        lead.tokenUsage = TokenUsage(input: 100, estimatedUsd: 1.10)
+        var ended = try session("ended", status: "done", helperOf: "lead")
+        ended.tokenUsage = TokenUsage(output: 50, estimatedUsd: 2.00)
+        var added = try session("added")
+        added.tokenUsage = TokenUsage(cacheRead: 25, cacheWrite: 10, estimatedUsd: 1.10)
+        var unrelated = try session("unrelated")
+        unrelated.tokenUsage = TokenUsage(output: 1_000, estimatedUsd: 50)
+        let brief = Brief(session: "lead", text: "Ship it", rev: 1, updatedMs: 1, sent: ["added": 1])
+        let members = BriefModel.members(lead: lead.id, in: [unrelated, added, ended, lead], brief: brief)
+        let spend = GoalSpend(lead: lead.id, members: members)
+        #expect(spend.line == "Goal: $4.20 · lead $1.10 · 2 helpers $3.10")
+        #expect(spend.totalTokens == 185)
+
+        added.tokenUsage = TokenUsage(cacheRead: 25, hasUnpricedModels: true)
+        let partial = GoalSpend(lead: lead.id, members: [lead, added])
+        #expect(partial.line == "Goal: $1.10+ · lead $1.10 · 1 helper unpriced")
+        #expect(partial.totalTokens == 125)
+    }
+
     @Test func revStateCoversNoBriefNotSentBehindWorkingAndCurrent() throws {
         let lead = try session("lead", status: "waiting")
         let working = try session("work", status: "working", helperOf: "lead")

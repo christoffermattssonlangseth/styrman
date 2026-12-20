@@ -3667,6 +3667,18 @@ impl Connection {
                 self.orchestration_reply(tx, self.daemon.briefs_message())
                     .await
             }
+            ClientMsg::SetGoalBudget {
+                session,
+                limit_cents,
+                reserve_percent,
+            } => {
+                action_reply(
+                    tx,
+                    self.daemon
+                        .set_goal_budget(&session, limit_cents, reserve_percent),
+                )
+                .await
+            }
             ClientMsg::GetDigest { since_ms } => {
                 let d = self.daemon.clone();
                 let device = self.device.to_string();
@@ -4882,6 +4894,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
         ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
         ClientMsg::ResendBrief { session } => (Need::Read, Some(session), ""),
+        ClientMsg::SetGoalBudget { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::SetNotifyReplies { session, .. }

@@ -749,7 +749,7 @@ impl Daemon {
         let Some((tool, options)) = self.permission_record(session, request)? else {
             return Ok(None);
         };
-        if crate::terminals::is_fallback_key(option) {
+        if tool.name == super::briefs::RESERVE_TOOL || crate::terminals::is_fallback_key(option) {
             return Ok(None);
         }
         let allowed = match options.iter().find(|o| o.id == option).map(|o| o.kind) {

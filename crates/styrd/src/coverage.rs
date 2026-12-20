@@ -226,8 +226,10 @@ impl Daemon {
         session: &SessionId,
         tool: &ToolInfo,
     ) -> bool {
-        !matches!(tool.name.as_str(), mail::APPROVAL_TOOL | "terminal")
-            && Self::authorize_permission(store, claimer, session, tool).is_ok()
+        !matches!(
+            tool.name.as_str(),
+            mail::APPROVAL_TOOL | super::briefs::RESERVE_TOOL | "terminal"
+        ) && Self::authorize_permission(store, claimer, session, tool).is_ok()
     }
 
     /// The claimer's current authority is checked for each specific decision.
@@ -325,6 +327,12 @@ impl Daemon {
         let Some((tool, options)) = Self::pending_permission(&g, session, request)? else {
             return Ok(audit);
         };
+        if tool.name == super::briefs::RESERVE_TOOL && !local {
+            let actor =
+                team_actor(&g.store, device, false).map_err(|error| anyhow::anyhow!(error.1))?;
+            Self::authorize_permission(&g.store, &actor, session, &tool)?;
+            return Ok(audit);
+        }
         let Some(grant) = Self::session_coverage(&g, session, Some(&tool))? else {
             return Ok(audit);
         };

@@ -200,6 +200,19 @@ pub struct Brief {
     pub sent: std::collections::BTreeMap<SessionId, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adoption: Option<BriefAdoption>,
+    /// Present on daemons that support goal budgets, even for an unlimited goal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_budget: Option<GoalBudget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalBudget {
+    pub limit_cents: Option<i64>,
+    pub reserve_percent: u8,
+}
+
+impl GoalBudget {
+    pub const DEFAULT_RESERVE_PERCENT: u8 = 20;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +503,13 @@ pub enum ClientMsg {
     /// Queue the current goal for its lagging members.
     ResendBrief {
         session: SessionId,
+    },
+    SetGoalBudget {
+        session: SessionId,
+        #[serde(default)]
+        limit_cents: Option<i64>,
+        #[serde(default)]
+        reserve_percent: Option<u8>,
     },
     /// What shared sessions did since `since_ms` (answered with `Digest`).
     GetDigest {

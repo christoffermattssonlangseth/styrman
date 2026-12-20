@@ -1568,6 +1568,12 @@ final class DaemonConnection {
         send(.resendBrief(session: session))
     }
 
+    func setGoalBudget(session: String, limitCents: Int64?, reservePercent: Int) {
+        guard state == .connected, briefs[session]?.goalBudget != nil,
+              !teamModeSupported || isTeamOwner else { return }
+        send(.setGoalBudget(session: session, limitCents: limitCents, reservePercent: reservePercent))
+    }
+
     /// Ask for the morning brief (since this phone last marked it seen).
     func requestMorningBrief() {
         guard state == .connected, morningBriefSupported else { return }
@@ -3184,6 +3190,9 @@ final class DaemonConnection {
 
     /// True when a workspace rule requires an approver/owner and the current user isn't one.
     func isApproverOnlyForCurrentUser(tool: ToolInfo, cwd: String?) -> Bool {
+        if tool.isGoalReserveApproval {
+            return teamModeSupported && !isTeamOwner
+        }
         guard teamModeSupported, let ws = workspace(for: cwd) else { return false }
         let cmd = ["command", "CommandLine", "Command"].compactMap { tool.input[$0]?.string }.first
         guard let matched = WorkspaceRuleHelper.matchingRule(

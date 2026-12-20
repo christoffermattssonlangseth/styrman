@@ -301,6 +301,23 @@ impl Daemon {
         options: Vec<PermissionOption>,
         timeout: Duration,
     ) -> impl Future<Output = PermissionOutcome> + use<> {
+        self.register_permission_wait(
+            session,
+            request,
+            options,
+            timeout,
+            PermissionOutcome::TimedOut,
+        )
+    }
+
+    pub(super) fn register_permission_wait(
+        self: &Arc<Self>,
+        session: SessionId,
+        request: RequestId,
+        options: Vec<PermissionOption>,
+        timeout: Duration,
+        on_timeout: PermissionOutcome,
+    ) -> impl Future<Output = PermissionOutcome> + use<> {
         let (tx, rx) = oneshot::channel();
         self.broker
             .lock()
@@ -338,10 +355,10 @@ impl Daemon {
                     PermissionOutcome::Cancelled
                 }
                 Err(_) => {
-                    if rec.record(PermissionOutcome::TimedOut, Resolver::Daemon, None, None)
+                    if rec.record(on_timeout.clone(), Resolver::Daemon, None, None)
                         == CommitReceipt::Committed
                     {
-                        PermissionOutcome::TimedOut
+                        on_timeout
                     } else {
                         PermissionOutcome::Cancelled
                     }

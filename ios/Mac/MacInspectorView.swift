@@ -19,6 +19,9 @@ struct MacInspectorView: View {
                     if let cost = s.tokenUsage?.estimateLabel {
                         LabeledContent("Cost", value: "\(cost) (estimated)")
                     }
+                    if let brief = connection.briefs[sessionId] {
+                        GoalSpendRow(brief: brief, connection: connection)
+                    }
                     if !connection.host.isEmpty {
                         LabeledContent("Machine", value: connection.host)
                     }
@@ -86,6 +89,9 @@ struct MacInspectorView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
+                    if let budget = brief.goalBudget {
+                        GoalBudgetEditor(session: briefLead, budget: budget)
+                    }
                 }
             }
         }

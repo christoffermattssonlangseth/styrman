@@ -1284,6 +1284,7 @@ enum ClientMsg: Encodable, Sendable {
     /// Sets the goal of the work `session` leads (a new revision) and sends it to `sendTo`.
     case setBrief(session: String, text: String, sendTo: [String], revision: Int? = nil)
     case resendBrief(session: String)
+    case setGoalBudget(session: String, limitCents: Int64?, reservePercent: Int)
     case getDigest(sinceMs: Int64)
     /// The morning brief; without `sinceMs`, since this phone last marked it seen.
     case getMorningBrief(sinceMs: Int64? = nil)
@@ -1329,6 +1330,7 @@ enum ClientMsg: Encodable, Sendable {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
+        case limitCents = "limit_cents", reservePercent = "reserve_percent"
         case confirmedMenu = "confirmed_menu"
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
@@ -1680,6 +1682,11 @@ enum ClientMsg: Encodable, Sendable {
         case .resendBrief(let session):
             try c.encode("resend_brief", forKey: .type)
             try c.encode(session, forKey: .session)
+        case .setGoalBudget(let session, let limitCents, let reservePercent):
+            try c.encode("set_goal_budget", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encodeIfPresent(limitCents, forKey: .limitCents)
+            try c.encode(reservePercent, forKey: .reservePercent)
         case .getDigest(let sinceMs):
             try c.encode("get_digest", forKey: .type)
             try c.encode(sinceMs, forKey: .sinceMs)
@@ -1753,14 +1760,17 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
     /// Session id → the revision last sent to it.
     let sent: [String: Int]
     let adoption: BriefAdoption?
+    let goalBudget: GoalBudget?
 
-    init(session: String, text: String, rev: Int, updatedMs: Int64, sent: [String: Int], adoption: BriefAdoption? = nil) {
+    init(session: String, text: String, rev: Int, updatedMs: Int64, sent: [String: Int], adoption: BriefAdoption? = nil,
+         goalBudget: GoalBudget? = nil) {
         self.session = session
         self.text = text
         self.rev = rev
         self.updatedMs = updatedMs
         self.sent = sent
         self.adoption = adoption
+        self.goalBudget = goalBudget
     }
 
     var id: String { session }
@@ -1768,6 +1778,27 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case session, text, rev, sent, adoption
         case updatedMs = "updated_ms"
+        case goalBudget = "goal_budget"
+    }
+}
+
+enum BriefModel {
+    /// Lead session first (when present), followed by its helpers and the agents the
+    /// goal was sent to by hand, in creation order.
+    static func members(lead: String, in sessions: [SessionSummary], brief: Brief? = nil) -> [SessionSummary] {
+        var result: [SessionSummary] = []
+        if let leadSession = sessions.first(where: { $0.id == lead }) {
+            result.append(leadSession)
+        }
+        let added = Set(brief?.sent.keys.map { $0 } ?? [])
+        let helpers = sessions
+            .filter { ($0.helperOf == lead || added.contains($0.id)) && $0.id != lead }
+            .sorted { a, b in
+                if a.createdMs != b.createdMs { return a.createdMs < b.createdMs }
+                return a.id < b.id
+            }
+        result.append(contentsOf: helpers)
+        return result
     }
 }
 

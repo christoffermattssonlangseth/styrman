@@ -5,11 +5,14 @@ use crate::policy::{Mode, Person, Role};
 use crate::prompts::QueuedPrompt;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 use styr_core::event::{Event, EventKind, EventSource, Level, TimestampMs};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
-use styr_core::phone::{Task, TaskState};
+use styr_core::phone::{GoalBudget, Task, TaskState};
 
 mod brief_adoption;
 pub(crate) mod catch_up;
@@ -683,6 +686,13 @@ impl Store {
         // Explore nights' attempts and unattended answers: new tables, created if missing.
         conn.execute_batch(night_explore_store::SCHEMA)?;
         brief_adoption::init(&conn)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS goal_budgets (
+                session TEXT PRIMARY KEY NOT NULL REFERENCES briefs(session) ON DELETE CASCADE,
+                limit_cents INTEGER NOT NULL CHECK (limit_cents > 0),
+                reserve_percent INTEGER NOT NULL CHECK (reserve_percent BETWEEN 0 AND 100)
+            );",
+        )?;
 
         let mut store = Self {
             committed_catch_up: catch_up::shared_cursor(&conn)?,
@@ -730,9 +740,10 @@ impl Store {
     }
 
     pub fn briefs(&self) -> Result<Vec<styr_core::phone::Brief>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT session, text, rev, updated_ms FROM briefs ORDER BY session")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT b.session, b.text, b.rev, b.updated_ms, g.limit_cents, g.reserve_percent
+             FROM briefs b LEFT JOIN goal_budgets g ON g.session = b.session ORDER BY b.session",
+        )?;
         let mut briefs: Vec<styr_core::phone::Brief> = stmt
             .query_map([], |row| {
                 Ok(styr_core::phone::Brief {
@@ -744,6 +755,12 @@ impl Store {
                     adoption: Some(styr_core::phone::BriefAdoption {
                         resend_supported: true,
                         ..Default::default()
+                    }),
+                    goal_budget: Some(GoalBudget {
+                        limit_cents: row.get(4)?,
+                        reserve_percent: row
+                            .get::<_, Option<u8>>(5)?
+                            .unwrap_or(GoalBudget::DEFAULT_RESERVE_PERCENT),
                     }),
                 })
             })?
@@ -785,6 +802,48 @@ impl Store {
             }
         }
         Ok(briefs)
+    }
+
+    pub(super) fn goal_budget(&self, lead: &SessionId) -> Result<Option<(i64, u8)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT limit_cents, reserve_percent FROM goal_budgets WHERE session = ?1",
+                [lead.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(super) fn write_goal_budget(&self, lead: &SessionId, budget: GoalBudget) -> Result<()> {
+        ensure!(
+            self.brief_revision(lead)?.is_some(),
+            "Save the goal before setting its budget."
+        );
+        if let Some(limit) = budget.limit_cents {
+            self.conn.execute(
+                "INSERT INTO goal_budgets (session, limit_cents, reserve_percent) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session) DO UPDATE SET limit_cents = excluded.limit_cents,
+                     reserve_percent = excluded.reserve_percent",
+                params![lead.as_str(), limit, budget.reserve_percent],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM goal_budgets WHERE session = ?1",
+                [lead.as_str()],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn goal_added_members(&self, lead: &SessionId) -> Result<HashSet<SessionId>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT member FROM brief_sent WHERE session = ?1")?;
+        let rows = stmt.query_map([lead.as_str()], |row| {
+            row.get::<_, String>(0).map(SessionId::new)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Stores `text` as the next revision of `session`'s brief; returns that revision
