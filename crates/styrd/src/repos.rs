@@ -58,6 +58,7 @@ impl Daemon {
             None,
             None,
             Some(force),
+            false,
         )
         .await
     }

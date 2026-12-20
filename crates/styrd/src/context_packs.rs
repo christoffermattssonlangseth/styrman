@@ -128,7 +128,7 @@ pub(super) fn pack_launch(
 }
 
 impl Daemon {
-    pub(super) fn record_pack_notice(&self, session: &SessionId, text: String) {
+    pub(super) fn record_launch_notice(&self, session: &SessionId, text: String) {
         use styr_core::event::{EventKind, EventSource, Level, now_ms};
         // Address the event by session ID: the launched agent may already have
         // replaced its placeholder native ID with its real one.
@@ -153,7 +153,7 @@ impl Daemon {
                 self.notify_session_changed(session);
             }
             Ok(None) => {}
-            Err(error) => tracing::warn!(%session, %error, "could not record context pack notice"),
+            Err(error) => tracing::warn!(%session, %error, "could not record launch notice"),
         }
     }
 

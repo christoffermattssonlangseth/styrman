@@ -410,12 +410,14 @@ const NESTED_CLIENT: u32 = 4_230_013;
 fn open_fake_terminal(
     title: &str,
     _: &Path,
-    _: &str,
+    command: &str,
     _: &str,
     _: Option<&str>,
 ) -> anyhow::Result<&'static str> {
-    assert_eq!(title, "Lead");
-    Ok("fake Lead terminal")
+    if title != "Lead" {
+        assert!(command.contains("--permission-mode plan"), "{command}");
+    }
+    Ok("fake terminal")
 }
 
 fn fake_daemon(fixture: &TestDaemon) -> Arc<Daemon> {
@@ -540,6 +542,240 @@ fn assert_error(response: Response, expected: &str) {
         matches!(&response, Response::Error { message } if message.contains(expected)),
         "{response:?}"
     );
+}
+
+#[tokio::test]
+async fn lead_goal_budget_sizes_explicit_limit_and_config_changes() {
+    use styr_core::event::Origin;
+    use styr_core::ipc::GoalBudgetEdit;
+    use styr_core::size::TaskSize;
+
+    let fixture = TestDaemon::stopped();
+    let daemon = fake_daemon(&fixture);
+    let cwd = &fixture.paths.data_dir;
+    let old = daemon
+        .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "old-goal"), true)
+        .unwrap();
+    Store::open(&fixture.paths.db)
+        .unwrap()
+        .set_brief(&old, "Old goal", now_ms())
+        .unwrap();
+
+    let mut existing = Vec::new();
+    for (size, explicit, expected, reserve) in [
+        (TaskSize::Small, None, 200, 25),
+        (TaskSize::Medium, None, 800, 25),
+        (TaskSize::Large, None, 2000, 25),
+        (TaskSize::Medium, Some(575), 575, 25),
+        (TaskSize::Medium, None, 1250, 35),
+    ] {
+        if reserve == 35 {
+            for edit in [
+                GoalBudgetEdit::Limit {
+                    size,
+                    cents: expected,
+                },
+                GoalBudgetEdit::Reserve(reserve),
+            ] {
+                assert!(matches!(
+                    ipc(&daemon, Request::GoalBudgetConfig { edit: Some(edit) }).await,
+                    Response::GoalBudgetConfig { .. }
+                ));
+            }
+        }
+        let Response::SessionStarting { session, .. } = daemon
+            .handle_from_test_peer(
+                Request::StartLead {
+                    agent: AgentKind::Codex,
+                    cwd: cwd.clone(),
+                    prompt: String::new(),
+                    cmux_workspace: None,
+                    force: true,
+                },
+                OWNER_CLIENT,
+            )
+            .await
+        else {
+            panic!("failed to start fake Lead")
+        };
+        let launch_id = launch_of(&fixture, &session);
+        let summary = daemon.summary(&session).unwrap().unwrap();
+        let update =
+            SessionUpdate::for_native(NativeSessionRef::new(summary.agent, summary.native_id));
+        let record = |origin| {
+            daemon
+                .ingest(
+                    &update,
+                    EventSource::Hook,
+                    vec![EventKind::UserMessage {
+                        text: "Take this goal: Ship it".into(),
+                        origin,
+                        prompt_id: None,
+                    }],
+                )
+                .unwrap()
+        };
+        let request = || Request::AdoptGoal {
+            launch_id: launch_id.clone(),
+            size,
+            limit_cents: explicit,
+        };
+        record(Origin::Remote("agent:fake-peer".into()));
+        assert_error(
+            ipc(&daemon, request()).await,
+            "latest prompt must be an owner message",
+        );
+        record(Origin::Terminal);
+        let Response::GoalAdopted { revision, budget } = ipc(&daemon, request()).await else {
+            panic!("failed to adopt owner goal");
+        };
+        assert_eq!(revision, 1);
+        assert_eq!(budget.limit_cents, Some(expected));
+        assert_eq!(budget.reserve_percent, reserve);
+        existing.push((session, size, expected, reserve));
+    }
+    let db = rusqlite::Connection::open(&fixture.paths.db).unwrap();
+    for (session, size, cents, reserve) in existing {
+        assert_eq!(
+            db.query_row(
+                "SELECT size, limit_cents, reserve_percent
+                 FROM goal_sizes JOIN goal_budgets USING (session) WHERE session = ?1",
+                [session.as_str()],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, u8>(2)?,
+                ))
+            )
+            .unwrap(),
+            (size.as_str().to_owned(), cents, reserve)
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM goal_budgets WHERE session = ?1",
+            [old.as_str()],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn lead_goal_helper_is_capped_through_ancestry_and_owner_start_is_exempt() {
+    use styr_core::event::Origin;
+    use styr_core::size::{SizeAsk, TaskSize};
+
+    let fixture = TestDaemon::stopped();
+    let daemon = fake_daemon(&fixture);
+    let lead = start_lead(&daemon, &fixture.paths.data_dir).await;
+    let launch = launch_of(&fixture, &lead);
+    let _ = typed(&daemon, &launch, LEAD_WRAPPER).await;
+    let summary = daemon.summary(&lead).unwrap().unwrap();
+    daemon
+        .ingest(
+            &SessionUpdate::for_native(NativeSessionRef::new(summary.agent, summary.native_id)),
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: "Take this goal: Ship it".into(),
+                origin: Origin::Terminal,
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+    let response = daemon
+        .handle_from_test_peer(
+            Request::AdoptGoal {
+                launch_id: launch.clone(),
+                size: TaskSize::Medium,
+                limit_cents: None,
+            },
+            LEAD_CLIENT,
+        )
+        .await;
+    assert!(
+        matches!(response, Response::GoalAdopted { .. }),
+        "{response:?}"
+    );
+
+    let start =
+        |size, model: Option<&str>, effort: Option<&str>, launch_id| Request::StartSession {
+            area: None,
+            read_only: true,
+            pack: false,
+            agent: AgentKind::Claude,
+            auto_agent: false,
+            cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            prompt: Some("review the diff".into()),
+            cmux_workspace: None,
+            launch_id,
+            size,
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            wait_ok: false,
+            terminal: false,
+        };
+    let response = daemon
+        .handle_from_test_peer(start(Some(SizeAsk::Large), None, None, None), LEAD_CLIENT)
+        .await;
+    let Response::SessionStarting {
+        session: helper,
+        substitution,
+        ..
+    } = response
+    else {
+        panic!("{response:?}");
+    };
+    assert_eq!(
+        substitution.as_deref(),
+        Some("Goal helper capped at medium.")
+    );
+    let choice = daemon.size_of(&helper).unwrap();
+    assert_eq!(choice.size, Some(TaskSize::Medium));
+    assert_eq!(choice.model.as_deref(), Some("sonnet"));
+    let helper_launch = launch_of(&fixture, &helper);
+    let mut helper_wrapper =
+        Box::pin(daemon.handle_from_test_peer(attach(&helper_launch), HELPER_WRAPPER));
+    let _ = futures_util::poll!(&mut helper_wrapper);
+    let response = daemon
+        .handle_from_test_peer(
+            start(
+                None,
+                Some("claude-opus-4-6"),
+                Some("high"),
+                Some(helper_launch),
+            ),
+            HELPER_CLIENT,
+        )
+        .await;
+    let Response::SessionStarting { session: child, .. } = response else {
+        panic!("{response:?}");
+    };
+    let child_summary = daemon.summary(&child).unwrap().unwrap();
+    assert_eq!(child_summary.helper_of.as_ref(), Some(&helper));
+    assert_eq!(
+        daemon.size_of(&child).unwrap().effort.as_deref(),
+        Some("medium")
+    );
+
+    let response = daemon
+        .handle_from_test_peer(
+            start(Some(SizeAsk::Large), None, None, Some(launch)),
+            OWNER_CLIENT,
+        )
+        .await;
+    let Response::SessionStarting {
+        session: direct,
+        substitution,
+        ..
+    } = response
+    else {
+        panic!("{response:?}");
+    };
+    assert_eq!(substitution, None);
+    assert_eq!(daemon.size_of(&direct).unwrap().size, Some(TaskSize::Large));
+    assert_eq!(daemon.summary(&direct).unwrap().unwrap().helper_of, None);
 }
 
 #[tokio::test]

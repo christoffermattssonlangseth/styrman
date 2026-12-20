@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use styr_core::SessionStatus;
 use styr_core::event::{
-    EventKind, EventSource, OptionKind, PermissionOption, PermissionOutcome, ToolInfo, ToolKind,
+    EventKind, EventSource, OptionKind, Origin, PermissionOption, PermissionOutcome, ToolInfo,
+    ToolKind,
 };
 use styr_core::ids::{DeviceId, RequestId, SessionId};
-use styr_core::ipc::SessionUpdate;
+use styr_core::ipc::{GoalBudgetDefaults, GoalBudgetEdit, SessionRole, SessionUpdate};
 use styr_core::phone::{BriefResendResult, BriefResendSkip, GoalBudget, ServerMsg};
+use styr_core::size::TaskSize;
 use styr_core::usage::TokenUsage;
 
 pub(crate) use styr_core::event::GOAL_RESERVE_TOOL as RESERVE_TOOL;
@@ -69,11 +71,130 @@ pub(crate) fn message_text(rev: u32, prompt: &str) -> Option<&str> {
         .strip_suffix(MESSAGE_END)
 }
 
+const GOAL_BUDGET_DEFAULTS: &str = "goal_budget_defaults";
+
+fn budget_defaults(store: &super::Store) -> Result<GoalBudgetDefaults> {
+    Ok(store
+        .meta(GOAL_BUDGET_DEFAULTS)?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+fn initial_budget(
+    store: &super::Store,
+    size: TaskSize,
+    limit_cents: Option<i64>,
+) -> Result<GoalBudget> {
+    let defaults = budget_defaults(store)?;
+    Ok(GoalBudget {
+        limit_cents: Some(limit_cents.unwrap_or_else(|| defaults.limit(size))),
+        reserve_percent: defaults.reserve_percent,
+    })
+}
+
 impl Daemon {
     pub(crate) fn briefs_message(&self) -> Result<ServerMsg> {
         Ok(ServerMsg::Briefs {
             briefs: self.lock().store.briefs()?,
         })
+    }
+
+    pub(super) fn configure_goal_budget(
+        &self,
+        edit: Option<GoalBudgetEdit>,
+    ) -> Result<GoalBudgetDefaults> {
+        let mut g = self.lock();
+        if edit == Some(GoalBudgetEdit::Reset) {
+            g.store.delete_meta(GOAL_BUDGET_DEFAULTS)?;
+            return Ok(GoalBudgetDefaults::default());
+        }
+        let mut defaults = budget_defaults(&g.store)?;
+        if let Some(edit) = edit {
+            match edit {
+                GoalBudgetEdit::Limit { size, cents } => {
+                    ensure!(cents > 0, "Enter a positive goal limit.");
+                    match size {
+                        TaskSize::Small => defaults.small_cents = cents,
+                        TaskSize::Medium => defaults.medium_cents = cents,
+                        TaskSize::Large => defaults.large_cents = cents,
+                    }
+                }
+                GoalBudgetEdit::Reserve(percent) => {
+                    ensure!(
+                        percent <= 100,
+                        "Enter a review reserve between 0 and 100 percent."
+                    );
+                    defaults.reserve_percent = percent;
+                }
+                GoalBudgetEdit::Reset => unreachable!(),
+            }
+            g.store
+                .set_meta(GOAL_BUDGET_DEFAULTS, &serde_json::to_string(&defaults)?)?;
+        }
+        Ok(defaults)
+    }
+
+    /// The Lead may adopt the latest owner instruction in its own session.
+    /// Read the recorded prompt so an agent cannot supply peer text as a goal.
+    pub(super) fn adopt_goal(
+        &self,
+        lead: &SessionId,
+        size: TaskSize,
+        limit_cents: Option<i64>,
+    ) -> Result<(u32, GoalBudget)> {
+        ensure!(
+            limit_cents.is_none_or(|limit| limit > 0),
+            "Enter a positive goal limit."
+        );
+        let gate = self.brief_gates.for_lead(lead);
+        let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        ensure!(
+            g.store
+                .session(lead)?
+                .is_some_and(|s| s.shared && s.role == Some(SessionRole::Lead)),
+            "run this inside a shared Lead session"
+        );
+        let missing =
+            "The latest prompt must be an owner message beginning with 'Take this goal:'.";
+        let seq = g.store.last_user_message_seq(lead)?.context(missing)?;
+        let event = g
+            .store
+            .events_since(lead, seq - 1, 1)?
+            .pop()
+            .context(missing)?;
+        let EventKind::UserMessage { text, origin, .. } = event.kind else {
+            anyhow::bail!("{missing}");
+        };
+        let owner = match origin {
+            Origin::Terminal => true,
+            Origin::Remote(device) if device.as_str() == "cli" => true,
+            Origin::Remote(device) => {
+                let device = device.as_str();
+                g.store.device(device)?.is_some_and(|d| !d.revoked)
+                    && (g.store.team_mode()? == super::policy::Mode::Personal
+                        || g.store
+                            .person_for_device(device)?
+                            .is_some_and(|p| p.role == super::policy::Role::Owner))
+            }
+        };
+        ensure!(owner, "{missing}");
+        let text = text
+            .trim()
+            .strip_prefix("Take this goal:")
+            .context(missing)?;
+        let budget = initial_budget(&g.store, size, limit_cents)?;
+        let revision = g
+            .store
+            .set_brief_with_budget(lead, text, now_ms(), Some((size, budget)))?;
+        let budget = g.store.goal_budget(lead)?.unwrap_or(GoalBudget {
+            limit_cents: None,
+            reserve_percent: GoalBudget::DEFAULT_RESERVE_PERCENT,
+        });
+        drop(g);
+        let _ = self.bus.send(BusMsg::BriefsChanged);
+        Ok((revision, budget))
     }
 
     pub(crate) fn set_goal_budget(
@@ -318,7 +439,10 @@ impl Daemon {
                     "The goal changed. Reload the brief before saving or adding an agent."
                 );
             }
-            g.store.set_brief(session, text, now_ms())?
+            let size = TaskSize::Medium;
+            let budget = initial_budget(&g.store, size, None)?;
+            g.store
+                .set_brief_with_budget(session, text, now_ms(), Some((size, budget)))?
         };
         let mut failed = Vec::new();
         for member in send_to {
@@ -434,6 +558,16 @@ impl Daemon {
         text: &str,
         members: &[SessionId],
     ) -> Result<()> {
+        self.brief_from_sized_start(lead, text, members, TaskSize::Medium)
+    }
+
+    pub(super) fn brief_from_sized_start(
+        &self,
+        lead: &SessionId,
+        text: &str,
+        members: &[SessionId],
+        size: TaskSize,
+    ) -> Result<()> {
         let gate = self.brief_gates.for_lead(lead);
         let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
@@ -441,7 +575,9 @@ impl Daemon {
             Some((current, 1)) if current == text.trim() => {}
             Some(_) => return Ok(()),
             None => {
-                g.store.set_brief(lead, text, now_ms())?;
+                let budget = initial_budget(&g.store, size, None)?;
+                g.store
+                    .set_brief_with_budget(lead, text, now_ms(), Some((size, budget)))?;
             }
         }
         for member in members {
@@ -532,6 +668,7 @@ mod tests {
             .find(|brief| brief.session == fresh)
             .unwrap();
         assert_eq!(brief.prior_leads, [lead.clone()]);
+        assert_eq!(brief.size, Some(TaskSize::Medium));
         assert_eq!(
             brief.goal_budget.unwrap(),
             GoalBudget {

@@ -31,6 +31,10 @@
 
 Your agents work for an hour, then stop for ten seconds of your attention: *"Allow `cargo test`?"* If you're not at the terminal, they sit there and wait. Styrman sends that question to your phone, so you can answer it from the sofa, the coffee queue or a walk.
 
+## Give the Lead a goal
+
+Run `styr lead` and send `Take this goal: …` in the Lead session. The Lead records the goal, delegates scoped work, gets a cross-family review, and runs checks. New goal limits default to $2, $8, or $20 by size with a 25% review reserve. [Lead goals in the guide](docs/guide.md#give-the-lead-a-goal)
+
 ## What you get
 
 - **🧭 Every agent, one list.** Claude Code, Codex and Antigravity side by side, across all your repos — and across several machines if you pair more than one, each session tagged with its machine. Where an agent last answered or asked you something goes on top, and each agent's helpers stay under it.

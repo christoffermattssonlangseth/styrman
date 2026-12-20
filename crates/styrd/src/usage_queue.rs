@@ -534,6 +534,13 @@ impl Daemon {
         self.submit_routed_session(launch, wait_ok, terminal, None)
     }
 
+    fn goal_helper(&self, launch: &SessionLaunch) -> Result<bool> {
+        Ok(match launch.parent.as_ref() {
+            Some(parent) => self.goal_lead_for(parent)?.is_some(),
+            _ => false,
+        })
+    }
+
     fn submit_routed_session(
         self: &Arc<Self>,
         mut launch: SessionLaunch,
@@ -544,10 +551,13 @@ impl Daemon {
         if !launch.size.auto_agent || launch.compare.is_some() {
             launch.size.pin_agent = true;
         }
-        let (picked, choice) = match launch.routed.clone() {
+        let (picked, mut choice) = match launch.routed.take() {
             Some(routed) => routed,
             None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
         };
+        if self.goal_helper(&launch)? {
+            sizes::cap_goal_helper(&self.size_table(), picked, &mut choice);
+        }
         let large = choice.size == Some(TaskSize::Large);
         launch.routed = Some((picked, choice));
         if large || launch.read_only {
@@ -588,13 +598,10 @@ impl Daemon {
             approved,
             |agent, launch, prompt, size, include_handoffs| {
                 let is_lead = launch.role == Some(styr_core::ipc::SessionRole::Lead);
+                #[cfg(not(feature = "testkit"))]
                 let test_opener: Option<crate::launcher::TerminalOpener> = None;
                 #[cfg(feature = "testkit")]
-                let test_opener = test_opener.or_else(|| {
-                    is_lead
-                        .then(|| self.lead_test_terminal.get().copied())
-                        .flatten()
-                });
+                let test_opener = self.lead_test_terminal.get().copied();
                 let open = if let Some(open) = test_opener {
                     open
                 } else {
@@ -651,13 +658,18 @@ impl Daemon {
             bool,
         ) -> Result<SessionId>,
     ) -> Result<SessionId> {
-        let (picked, mut choice) = match launch.routed.clone() {
+        let (picked, mut choice) = match launch.routed.take() {
             Some(routed) => routed,
             None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
         };
         // Older queued choices omitted provenance; the original request is still stored.
         choice.model_explicit |= launch.size.model.is_some() && launch.size.model == choice.model;
-        let (agent, size) = if let Some((actual, reason)) = approved {
+        let goal_helper = self.goal_helper(&launch)?;
+        if goal_helper {
+            sizes::cap_goal_helper(&self.size_table(), picked, &mut choice);
+        }
+        let named_model = launch.size.model.is_some() && (!goal_helper || choice.model_explicit);
+        let (agent, mut size) = if let Some((actual, reason)) = approved {
             (
                 actual,
                 Some(sizes::substitute_choice(
@@ -669,14 +681,23 @@ impl Daemon {
                 )),
             )
         } else {
-            self.balance_route_for(
-                picked,
-                choice,
-                launch.size.model.is_some(),
-                launch.is_helper(),
-                |agent| !launch.read_only || matches!(agent, AgentKind::Claude | AgentKind::Codex),
-            )?
+            self.balance_route_for(picked, choice, named_model, launch.is_helper(), |agent| {
+                !launch.read_only || matches!(agent, AgentKind::Claude | AgentKind::Codex)
+            })?
         };
+        if goal_helper && let Some(choice) = &mut size {
+            sizes::cap_goal_helper(&self.size_table(), agent, choice);
+        }
+        let goal_size = match launch.size.size {
+            Some(styr_core::size::SizeAsk::Auto) => size.as_ref().and_then(|choice| choice.size),
+            Some(asked) => asked.size(),
+            None => None,
+        }
+        .unwrap_or(TaskSize::Medium);
+        let capped = size
+            .as_ref()
+            .and_then(|choice| choice.substitution.as_deref())
+            .is_some_and(|notice| notice.contains(sizes::GOAL_HELPER_CAP_NOTICE));
         let include_handoffs = launch.include_handoffs && approved.is_none();
         let first = launch
             .prompt
@@ -714,6 +735,7 @@ impl Daemon {
                 device: launch.device.clone(),
                 owner: launch.owner.clone(),
                 workspace: launch.workspace.clone(),
+                goal_helper,
             };
             ensure!(
                 crate::launcher::launchable_agents().contains(&agent),
@@ -742,7 +764,11 @@ impl Daemon {
                 size,
                 include_handoffs,
             )?
-        } else if include_handoffs || launch.detached || launch.area.is_some() || launch.role.is_some()
+        } else if include_handoffs
+            || launch.detached
+            || launch.read_only
+            || launch.area.is_some()
+            || launch.role.is_some()
         {
             let prompt = if include_handoffs {
                 match launch.background.as_deref() {
@@ -776,10 +802,13 @@ impl Daemon {
             )?
         };
         if let Some(text) = launch.pack_notice {
-            self.record_pack_notice(&id, text);
+            self.record_launch_notice(&id, text);
         }
         if let Some(parent) = launch.parent {
             self.remember_helper(&parent, agent, &id);
+            if capped {
+                self.record_launch_notice(&parent, sizes::GOAL_HELPER_CAP_NOTICE.into());
+            }
         }
         let mut members = vec![id.clone()];
         if let Some(comparison) = comparison {
@@ -790,7 +819,7 @@ impl Daemon {
             }
         }
         if let Some(goal) = goal
-            && let Err(error) = self.brief_from_start(&id, &goal, &members)
+            && let Err(error) = self.brief_from_sized_start(&id, &goal, &members, goal_size)
         {
             tracing::warn!(%error, %id, "could not save goal for session");
         }
@@ -1510,7 +1539,7 @@ mod tests {
         };
         assert!(!blocked(None));
         assert!(!blocked(Some(600)));
-        assert!(!blocked(Some(525)));
+        assert!(!blocked(Some(560)));
         d.set_goal_budget(&lead, Some(500), None).unwrap();
         let approved = d
             .submit_usage_session(launch.clone(), false, false)
@@ -1689,6 +1718,7 @@ mod tests {
         let mut ids = vec![];
         for request in [
             Request::StartSession {
+                read_only: false,
                 area: None,
                 pack: false,
                 agent: AgentKind::Claude,
@@ -1748,6 +1778,7 @@ mod tests {
         ids.push(start.id);
         let Response::QueuedStart { start } = d
             .handle(Request::StartSession {
+                read_only: false,
                 area: None,
                 pack: false,
                 agent: AgentKind::Claude,
@@ -1831,6 +1862,7 @@ mod tests {
         .unwrap();
         let Response::QueuedStart { start } = d
             .handle(Request::StartSession {
+                read_only: false,
                 area: None,
                 pack: false,
                 agent: AgentKind::Codex,
@@ -1932,6 +1964,7 @@ mod tests {
             .unwrap()
             .insert((repo, area.clone()), flight);
         let request = |area: String, pack| Request::StartSession {
+            read_only: false,
             area: Some(area),
             pack,
             auto_agent: false,

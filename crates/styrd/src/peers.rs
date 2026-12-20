@@ -832,6 +832,7 @@ impl Daemon {
         background: Option<String>,
         pack_notice: Option<String>,
         lead_force: Option<bool>,
+        read_only: bool,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -875,7 +876,7 @@ impl Daemon {
                 background,
                 pack_notice,
                 detached: false,
-                read_only: false,
+                read_only,
                 role: lead_force.map(|_| styr_core::ipc::SessionRole::Lead),
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {

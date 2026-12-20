@@ -583,6 +583,27 @@ impl Daemon {
         Ok(self.callers.origin_from(pid, &self.agent_pids()?, &roots))
     }
 
+    pub(super) fn cli_start_launch(
+        &self,
+        peer_pid: Option<u32>,
+        hint: Option<String>,
+    ) -> Result<Option<String>> {
+        // In-process callers have no socket peer. Real IPC starts derive their
+        // origin from the process so deleting or changing the hint cannot
+        // turn a managed helper into an owner-direct start.
+        if peer_pid.is_none() {
+            return Ok(hint);
+        }
+        match self.local_origin(peer_pid)? {
+            Origin::Human => Ok(None),
+            Origin::Agent(Some(binding)) => Ok(Some(binding.launch)),
+            Origin::Agent(None) if hint.is_none() => Ok(None),
+            Origin::Agent(None) => {
+                anyhow::bail!("start the helper from your own shared Styrman agent session")
+            }
+        }
+    }
+
     pub(crate) fn local_caller<'a>(
         &self,
         pid: Option<u32>,

@@ -48,6 +48,7 @@ pub(crate) fn next_choice(
     table: &SizeTable,
     agent: AgentKind,
     choice: &SizeChoice,
+    goal_helper: bool,
 ) -> Option<SizeChoice> {
     use styr_core::routing::WorkKind;
     let rungs = [
@@ -89,7 +90,10 @@ pub(crate) fn next_choice(
     let (size, kind, entry) = rungs
         .into_iter()
         .skip(rank + 1)
-        .find(|(_, _, entry)| *entry != current)?;
+        .find(|(size, kind, entry)| {
+            *entry != current
+                && (!goal_helper || (*size == TaskSize::Medium && *kind == WorkKind::HandsOnCode))
+        })?;
     let mut next = choice.clone();
     next.size = Some(size);
     next.model = entry.model;
@@ -215,6 +219,15 @@ impl Daemon {
         session: &SessionId,
         failure: Option<&str>,
     ) -> Result<Option<Retry>> {
+        self.finish_ladder_step(session, failure, false)
+    }
+
+    fn finish_ladder_step(
+        &self,
+        session: &SessionId,
+        failure: Option<&str>,
+        goal_helper: bool,
+    ) -> Result<Option<Retry>> {
         self.refresh_tokens(session);
         let table = self.size_table();
         let permitted = self
@@ -242,7 +255,7 @@ impl Daemon {
         step.finished_ms = Some(now_ms());
         step.token_usage = cost;
         let next = failure.and_then(|reason| {
-            next_choice(&table, step.agent, &step.choice).map(|choice| Retry {
+            next_choice(&table, step.agent, &step.choice, goal_helper).map(|choice| Retry {
                 previous: session.clone(),
                 choice,
                 reason: reason.to_owned(),
@@ -625,6 +638,8 @@ pub(crate) struct Standalone {
     pub device: DeviceId,
     pub owner: Option<String>,
     pub workspace: Option<String>,
+    #[serde(default)]
+    pub goal_helper: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -662,6 +677,7 @@ impl Standalone {
             device,
             owner,
             workspace,
+            goal_helper: false,
         };
         spec.validate_location()?;
         Ok(spec)
@@ -807,6 +823,27 @@ impl Daemon {
         }
     }
 
+    fn standalone_goal_helper(
+        &self,
+        session: &SessionId,
+        spec: &Standalone,
+    ) -> Result<(bool, Option<SessionId>)> {
+        if !spec
+            .device
+            .as_str()
+            .starts_with(crate::peers::AGENT_DEVICE_PREFIX)
+        {
+            return Ok((false, None));
+        }
+        let parent = self.summary(session)?.and_then(|s| s.helper_of);
+        let capped = spec.goal_helper
+            || match parent.as_ref() {
+                Some(parent) => self.goal_lead_for(parent)?.is_some(),
+                None => false,
+            };
+        Ok((capped, parent))
+    }
+
     async fn standalone_ladder(
         self: &Arc<Self>,
         mut session: SessionId,
@@ -909,12 +946,19 @@ impl Daemon {
                 let retry = {
                     let s = session.clone();
                     let f = failure.clone();
-                    self.blocking(move |d| d.ladder_finish(&s, f.as_deref()))
+                    let goal_helper = self.standalone_goal_helper(&session, &spec)?.0;
+                    self.blocking(move |d| d.finish_ladder_step(&s, f.as_deref(), goal_helper))
                         .await??
                 };
                 let Some(retry) = retry else { return Ok(()) };
                 retry
             };
+            if self.standalone_goal_helper(&session, &spec)?.0
+                && super::sizes::exceeds_goal_helper_cap(&self.size_table(), agent, &retry.choice)
+            {
+                self.record_launch_notice(&session, super::sizes::GOAL_HELPER_CAP_NOTICE.into());
+                return Ok(());
+            }
             self.stop_ladder_session(&session)?;
             self.wait_ladder_stopped(&session).await?;
             let queue = loop {
@@ -978,6 +1022,16 @@ impl Daemon {
                 if let Some(submission) = &mut f {
                     submission.started_ms = now_ms();
                 }
+                let (goal_helper, parent) = d.standalone_goal_helper(&r.previous, &s)?;
+                ensure!(
+                    !goal_helper
+                        || !super::sizes::exceeds_goal_helper_cap(
+                            &d.size_table(),
+                            agent,
+                            &r.choice
+                        ),
+                    "Goal helper ladder cannot retry above medium."
+                );
                 let id = d.launch_worktree(
                     agent,
                     &s.repo,
@@ -995,6 +1049,9 @@ impl Daemon {
                         open(title, cwd, command, launch, workspace)
                     },
                 )?;
+                if goal_helper && let Some(parent) = parent {
+                    d.remember_helper(&parent, agent, &id);
+                }
                 d.record_ladder_step(&id, &r.choice, minutes, Some(&r))?;
                 if let Some(record) = d.session_branch_record(&id)? {
                     d.record_ladder_location(&id, &record.info.branch, Some(&record.tree))?;
@@ -1151,6 +1208,7 @@ mod tests {
             device: DeviceId::from("cli"),
             owner: None,
             workspace: None,
+            goal_helper: false,
         };
         let mut choice = SizeChoice::explicit(AgentKind::Claude, Some("haiku"), Some("low"));
         choice.size = Some(TaskSize::Small);
@@ -1283,6 +1341,7 @@ mod tests {
             device: DeviceId::from("cli"),
             owner: None,
             workspace: None,
+            goal_helper: false,
         };
         // The top rung has nothing stronger to escalate to.
         let mut choice = SizeChoice::explicit(AgentKind::Claude, Some("opus"), Some("high"));
@@ -1435,22 +1494,36 @@ mod tests {
     }
 
     #[test]
+    fn goal_helper_ladder_caps_retries_at_the_medium_mapping() {
+        let table = SizeTable::default();
+        for agent in [AgentKind::Claude, AgentKind::Codex] {
+            let small =
+                styr_core::size::resolve(&table, agent, TaskSize::Small, None, None, None, None);
+            let retry = next_choice(&table, agent, &small, true).unwrap();
+            assert_eq!(retry.size, Some(TaskSize::Medium));
+            assert_eq!(retry.model, table.entry(agent, TaskSize::Medium).model);
+            assert!(next_choice(&table, agent, &retry, true).is_none());
+            assert!(next_choice(&table, agent, &retry, false).is_some());
+        }
+    }
+
+    #[test]
     fn ladder_next_rung_uses_judgment_and_skips_identical_flags() {
         let t = SizeTable::default();
         let mut c = SizeChoice::explicit(AgentKind::Claude, Some("haiku"), Some("low"));
         c.size = Some(TaskSize::Small);
-        let c = next_choice(&t, AgentKind::Claude, &c).unwrap();
+        let c = next_choice(&t, AgentKind::Claude, &c, false).unwrap();
         assert_eq!(c.model.as_deref(), Some("sonnet"));
-        let c = next_choice(&t, AgentKind::Claude, &c).unwrap();
+        let c = next_choice(&t, AgentKind::Claude, &c, false).unwrap();
         assert_eq!(c.model.as_deref(), Some("opus"));
         assert_eq!(c.effort.as_deref(), Some("medium"));
-        let c = next_choice(&t, AgentKind::Claude, &c).unwrap();
+        let c = next_choice(&t, AgentKind::Claude, &c, false).unwrap();
         assert_eq!(c.effort.as_deref(), Some("high"));
-        assert!(next_choice(&t, AgentKind::Claude, &c).is_none());
+        assert!(next_choice(&t, AgentKind::Claude, &c, false).is_none());
         let mut c = SizeChoice::explicit(AgentKind::Codex, None, Some("medium"));
         c.size = Some(TaskSize::Medium);
         assert_eq!(
-            next_choice(&t, AgentKind::Codex, &c)
+            next_choice(&t, AgentKind::Codex, &c, false)
                 .unwrap()
                 .effort
                 .as_deref(),

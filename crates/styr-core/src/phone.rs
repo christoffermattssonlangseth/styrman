@@ -195,6 +195,9 @@ pub struct Brief {
     pub text: String,
     pub rev: u32,
     pub updated_ms: i64,
+    /// The size selected when this Goal Brief was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::size::TaskSize>,
     /// Session → the revision last sent to it.
     #[serde(default)]
     pub sent: std::collections::BTreeMap<SessionId, u32>,
