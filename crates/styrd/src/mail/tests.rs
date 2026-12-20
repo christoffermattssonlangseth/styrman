@@ -572,10 +572,12 @@ const UNREADABLE: u32 = 4_000_008;
 const LOOP: u32 = 4_000_009;
 const KNOWN_AGENT_CHILD: u32 = 4_000_010;
 const KNOWN_AGENT: u32 = 4_000_011;
+const LOGIN: u32 = 4_000_012;
 
 fn setup_peers(daemon: &Daemon) {
     let processes = [
-        (HUMAN, 1, "styr", false),
+        (HUMAN, LOGIN, "styr", false),
+        (LOGIN, 1, "login", false),
         (WRAPPER, 1, "styr", true),
         (AGENT, WRAPPER, "codex", false),
         (OTHER_WRAPPER, 1, "styr", true),
@@ -605,6 +607,7 @@ fn setup_peers(daemon: &Daemon) {
                                 parent,
                                 name: name.into(),
                                 agent_command,
+                                trusted_login: pid == LOGIN,
                             },
                         )
                     })
@@ -1185,6 +1188,7 @@ fn an_owner_terminal_from_the_app_counts_as_the_owner_unless_an_agent_runs_in_it
                             parent,
                             name: name.into(),
                             agent_command,
+                            trusted_login: false,
                         };
                         (pid, process)
                     })

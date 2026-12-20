@@ -33,7 +33,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 
 ## Give the Lead a goal
 
-Run `styr lead` and send `Take this goal: …` in the Lead session. The Lead records the goal, delegates scoped work, gets a cross-family review, and runs checks. New goal limits default to $2, $8, or $20 by size with a 25% review reserve. [Lead goals in the guide](docs/guide.md#give-the-lead-a-goal)
+Run `styr lead` and send `Take this goal: …` in the Lead session. The Lead records the goal, delegates scoped work, gets a cross-family review, and runs checks. Lead goal limits default to $2, $8, or $20 by size with a 25% review reserve. [Lead goals in the guide](docs/guide.md#give-the-lead-a-goal)
 
 ## What you get
 

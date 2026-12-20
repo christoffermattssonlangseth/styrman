@@ -847,8 +847,12 @@ impl Daemon {
             };
             let parent = launch
                 .as_deref()
-                .and_then(|l| d.session_of_launch(l))
-                .map(|s| s.id);
+                .map(|launch| {
+                    d.session_of_launch(launch)
+                        .map(|session| session.id)
+                        .context("share this agent session before starting a helper")
+                })
+                .transpose()?;
             let device = parent.as_ref().map_or_else(
                 || DeviceId::from("cli"),
                 |id| DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{id}").as_str()),

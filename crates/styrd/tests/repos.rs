@@ -406,6 +406,12 @@ const LEAD_PROCESS: u32 = 4_230_010;
 const REPLACEMENT_PROCESS: u32 = 4_230_011;
 const NESTED_AGENT: u32 = 4_230_012;
 const NESTED_CLIENT: u32 = 4_230_013;
+const OWNER_LOGIN: u32 = 4_230_014;
+const ORPHAN_CLIENT: u32 = 4_230_015;
+const ORPHAN_SHELL: u32 = 4_230_016;
+const DETACHED_CLIENT: u32 = 4_230_017;
+const UNKNOWN_CLIENT: u32 = 4_230_018;
+const UNBOUND_CLIENT: u32 = 4_230_019;
 
 fn open_fake_terminal(
     title: &str,
@@ -436,9 +442,15 @@ fn fake_daemon(fixture: &TestDaemon) -> Arc<Daemon> {
         (REPLACEMENT_WRAPPER, 1, "styr", true),
         (REPLACEMENT_CLIENT, REPLACEMENT_PROCESS, "styr", false),
         (REPLACEMENT_PROCESS, REPLACEMENT_WRAPPER, "codex", false),
-        (UNBOUND_AGENT, 1, "codex", false),
+        (UNBOUND_AGENT, OWNER_SHELL, "codex", false),
         (OWNER_CLIENT, OWNER_SHELL, "styr", false),
-        (OWNER_SHELL, 1, "zsh", false),
+        (OWNER_SHELL, OWNER_LOGIN, "zsh", false),
+        (OWNER_LOGIN, 1, "login", false),
+        (ORPHAN_CLIENT, ORPHAN_SHELL, "styr", false),
+        (ORPHAN_SHELL, 1, "zsh", false),
+        (DETACHED_CLIENT, 1, "styr", false),
+        (UNKNOWN_CLIENT, u32::MAX, "styr", false),
+        (UNBOUND_CLIENT, UNBOUND_AGENT, "styr", false),
     ]);
     daemon
 }
@@ -562,12 +574,26 @@ async fn lead_goal_budget_sizes_explicit_limit_and_config_changes() {
         .unwrap();
 
     let mut existing = Vec::new();
-    for (size, explicit, expected, reserve) in [
-        (TaskSize::Small, None, 200, 25),
-        (TaskSize::Medium, None, 800, 25),
-        (TaskSize::Large, None, 2000, 25),
-        (TaskSize::Medium, Some(575), 575, 25),
-        (TaskSize::Medium, None, 1250, 35),
+    for (size, prompt, explicit, expected, reserve) in [
+        (TaskSize::Small, "Ship it", None, 200, 25),
+        (TaskSize::Medium, "Ship it", None, 800, 25),
+        (TaskSize::Medium, "Ship version 5.75", Some(575), 800, 25),
+        (
+            TaskSize::Medium,
+            "Ship it with a $15.75 limit.",
+            Some(575),
+            800,
+            25,
+        ),
+        (TaskSize::Large, "Ship it", None, 2000, 25),
+        (
+            TaskSize::Medium,
+            "Ship it with a $5.75 limit.",
+            Some(575),
+            575,
+            25,
+        ),
+        (TaskSize::Medium, "Ship it", None, 1250, 35),
     ] {
         if reserve == 35 {
             for edit in [
@@ -608,7 +634,7 @@ async fn lead_goal_budget_sizes_explicit_limit_and_config_changes() {
                     &update,
                     EventSource::Hook,
                     vec![EventKind::UserMessage {
-                        text: "Take this goal: Ship it".into(),
+                        text: format!("Take this goal: {prompt}"),
                         origin,
                         prompt_id: None,
                     }],
@@ -660,6 +686,57 @@ async fn lead_goal_budget_sizes_explicit_limit_and_config_changes() {
         .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn lead_goal_rejects_starts_and_budget_edits_without_owner_ancestry() {
+    use styr_core::ipc::GoalBudgetEdit;
+    use styr_core::size::SizeAsk;
+
+    let fixture = TestDaemon::stopped();
+    let daemon = fake_daemon(&fixture);
+    let start = Request::StartSession {
+        area: None,
+        read_only: false,
+        pack: false,
+        agent: AgentKind::Claude,
+        auto_agent: false,
+        cwd: fixture.paths.data_dir.clone(),
+        prompt: None,
+        cmux_workspace: None,
+        launch_id: None,
+        size: Some(SizeAsk::Large),
+        model: None,
+        effort: None,
+        wait_ok: false,
+        terminal: false,
+    };
+    let edit = Request::GoalBudgetConfig {
+        edit: Some(GoalBudgetEdit::Reserve(55)),
+    };
+    for pid in [
+        ORPHAN_CLIENT,
+        DETACHED_CLIENT,
+        UNKNOWN_CLIENT,
+        UNBOUND_CLIENT,
+    ] {
+        assert_error(
+            daemon.handle_from_test_peer(start.clone(), pid).await,
+            "start from your own login terminal",
+        );
+        assert_error(
+            daemon.handle_from_test_peer(edit.clone(), pid).await,
+            "only the machine owner may change goal budget defaults",
+        );
+    }
+    assert_error(
+        daemon.handle(start).await,
+        "start from your own login terminal",
+    );
+    assert!(matches!(
+        daemon.handle_from_test_peer(edit, OWNER_CLIENT).await,
+        Response::GoalBudgetConfig { defaults } if defaults.reserve_percent == 55
+    ));
 }
 
 #[tokio::test]

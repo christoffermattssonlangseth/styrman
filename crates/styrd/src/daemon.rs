@@ -6186,14 +6186,14 @@ impl Daemon {
                 prompt,
                 base,
                 cmux_workspace,
-                launch_id,
+                launch_id: _,
                 size,
                 model,
                 effort,
                 wait_ok,
                 terminal,
             } => {
-                let launch_id = self.cli_start_launch(peer_pid, launch_id)?;
+                let launch_id = self.cli_start_launch(peer_pid)?;
                 self.start_cli_request(
                     agent,
                     cwd,
@@ -6230,14 +6230,14 @@ impl Daemon {
                 cwd,
                 prompt,
                 cmux_workspace,
-                launch_id,
+                launch_id: _,
                 size,
                 model,
                 effort,
                 wait_ok,
                 terminal,
             } => {
-                let launch_id = self.cli_start_launch(peer_pid, launch_id)?;
+                let launch_id = self.cli_start_launch(peer_pid)?;
                 anyhow::ensure!(
                     !read_only
                         || (!auto_agent && matches!(agent, AgentKind::Claude | AgentKind::Codex)),

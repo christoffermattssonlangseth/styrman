@@ -196,7 +196,7 @@ enum Cmd {
     /// `styr config review large-lines 800` changes the large-diff review threshold;
     /// `styr config tasks agents-to-people on|off` (allow agents to route tasks to
     /// people or teams); `styr config long-session` (context windows, turn-cost
-    /// thresholds and cache lifetimes); `styr config goal-budget` (defaults for new goals).
+    /// thresholds and cache lifetimes); `styr config goal-budget` (defaults for new Lead goals).
     Config {
         key: String,
         value: Option<String>,

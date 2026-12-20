@@ -688,12 +688,6 @@ impl Daemon {
         if goal_helper && let Some(choice) = &mut size {
             sizes::cap_goal_helper(&self.size_table(), agent, choice);
         }
-        let goal_size = match launch.size.size {
-            Some(styr_core::size::SizeAsk::Auto) => size.as_ref().and_then(|choice| choice.size),
-            Some(asked) => asked.size(),
-            None => None,
-        }
-        .unwrap_or(TaskSize::Medium);
         let capped = size
             .as_ref()
             .and_then(|choice| choice.substitution.as_deref())
@@ -819,7 +813,7 @@ impl Daemon {
             }
         }
         if let Some(goal) = goal
-            && let Err(error) = self.brief_from_sized_start(&id, &goal, &members, goal_size)
+            && let Err(error) = self.brief_from_start(&id, &goal, &members)
         {
             tracing::warn!(%error, %id, "could not save goal for session");
         }
@@ -1539,7 +1533,7 @@ mod tests {
         };
         assert!(!blocked(None));
         assert!(!blocked(Some(600)));
-        assert!(!blocked(Some(560)));
+        assert!(!blocked(Some(525)));
         d.set_goal_budget(&lead, Some(500), None).unwrap();
         let approved = d
             .submit_usage_session(launch.clone(), false, false)
@@ -1749,7 +1743,7 @@ mod tests {
                 terminal: false,
             },
         ] {
-            let Response::QueuedStart { start } = d.handle(request).await else {
+            let Response::QueuedStart { start } = d.handle_as_test_owner(request).await else {
                 panic!("CLI start must be queued before it launches");
             };
             assert_eq!(start.agent, AgentKind::Claude);
@@ -1777,7 +1771,7 @@ mod tests {
         assert_eq!(start.agent, AgentKind::Claude);
         ids.push(start.id);
         let Response::QueuedStart { start } = d
-            .handle(Request::StartSession {
+            .handle_as_test_owner(Request::StartSession {
                 read_only: false,
                 area: None,
                 pack: false,
@@ -1861,7 +1855,7 @@ mod tests {
         )
         .unwrap();
         let Response::QueuedStart { start } = d
-            .handle(Request::StartSession {
+            .handle_as_test_owner(Request::StartSession {
                 read_only: false,
                 area: None,
                 pack: false,
@@ -1979,7 +1973,7 @@ mod tests {
             wait_ok: true,
             terminal: true,
         };
-        let response = d.handle(request(area, true)).await;
+        let response = d.handle_as_test_owner(request(area, true)).await;
         let Response::QueuedStart { start } = response else {
             panic!("expected a queued start, got {response:?}");
         };
@@ -2050,10 +2044,12 @@ mod tests {
         // request still has its existing validation.
         let bad_area = "bad\narea".to_owned();
         assert!(matches!(
-            d.handle(request(bad_area.clone(), false)).await,
+            d.handle_as_test_owner(request(bad_area.clone(), false))
+                .await,
             Response::Error { .. }
         ));
-        let Response::QueuedStart { start } = d.handle(request(bad_area, true)).await else {
+        let Response::QueuedStart { start } = d.handle_as_test_owner(request(bad_area, true)).await
+        else {
             panic!("scope failure should fall back to an ordinary queued start");
         };
         let entry = d.starts().unwrap().remove(&start.id).unwrap();

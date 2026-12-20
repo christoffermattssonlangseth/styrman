@@ -285,7 +285,8 @@ pub(super) fn exceeds_goal_helper_cap(
             .iter()
             .position(|level| effort.eq_ignore_ascii_case(level))
     };
-    let allowed_effort = choice.effort == medium.effort
+    let allowed_effort = choice.effort.is_none()
+        || choice.effort == medium.effort
         || match (choice.effort.as_deref(), medium.effort.as_deref()) {
             (Some(effort), Some(ceiling)) => {
                 matches!((effort_rank(effort), effort_rank(ceiling)), (Some(e), Some(c)) if e <= c)
@@ -930,14 +931,21 @@ mod tests {
     fn goal_helper_cap_checks_model_and_effort_independently() {
         let table = SizeTable::default();
         for (agent, model, effort, capped) in [
-            (AgentKind::Claude, Some("claude-opus-4-6"), "medium", true),
-            (AgentKind::Claude, Some("sonnet"), "high", true),
-            (AgentKind::Claude, Some("haiku"), "low", false),
-            (AgentKind::Codex, Some("gpt-6.2-sol"), "medium", true),
-            (AgentKind::Codex, None, "xhigh", true),
-            (AgentKind::Codex, None, "low", false),
+            (
+                AgentKind::Claude,
+                Some("claude-opus-4-6"),
+                Some("medium"),
+                true,
+            ),
+            (AgentKind::Claude, Some("sonnet"), Some("high"), true),
+            (AgentKind::Claude, Some("haiku"), Some("low"), false),
+            (AgentKind::Codex, Some("gpt-6.2-sol"), Some("medium"), true),
+            (AgentKind::Codex, None, Some("xhigh"), true),
+            (AgentKind::Codex, None, Some("low"), false),
+            (AgentKind::Codex, None, None, false),
+            (AgentKind::Claude, Some("sonnet"), None, false),
         ] {
-            let mut choice = SizeChoice::explicit(agent, model, Some(effort));
+            let mut choice = SizeChoice::explicit(agent, model, effort);
             cap_goal_helper(&table, agent, &mut choice);
             assert_eq!(choice.substitution.is_some(), capped, "{choice:?}");
             if capped {

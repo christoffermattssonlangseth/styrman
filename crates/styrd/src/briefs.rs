@@ -81,15 +81,35 @@ fn budget_defaults(store: &super::Store) -> Result<GoalBudgetDefaults> {
         .unwrap_or_default())
 }
 
-fn initial_budget(
-    store: &super::Store,
-    size: TaskSize,
-    limit_cents: Option<i64>,
-) -> Result<GoalBudget> {
-    let defaults = budget_defaults(store)?;
-    Ok(GoalBudget {
-        limit_cents: Some(limit_cents.unwrap_or_else(|| defaults.limit(size))),
-        reserve_percent: defaults.reserve_percent,
+fn owner_named_limit(text: &str, cents: i64) -> bool {
+    text.match_indices('$').any(|(i, _)| {
+        if text[..i].ends_with(|c: char| c.is_alphanumeric() || c == '-') {
+            return false;
+        }
+        let amount = text[i + 1..].trim_start();
+        let end = amount
+            .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ',' | '_'))
+            .unwrap_or(amount.len());
+        if amount[end..].starts_with(char::is_alphanumeric) {
+            return false;
+        }
+        let token = amount[..end]
+            .strip_suffix(['.', ','])
+            .unwrap_or(&amount[..end]);
+        let (whole, fraction) = token.split_once('.').unwrap_or((token, ""));
+        let Ok(dollars) = (if whole.is_empty() { "0" } else { whole }).parse::<i64>() else {
+            return false;
+        };
+        let fractional_cents = match fraction.len() {
+            0 => Some(0),
+            1 => fraction.parse::<i64>().ok().map(|digit| digit * 10),
+            2 => fraction.parse::<i64>().ok(),
+            _ => None,
+        };
+        dollars
+            .checked_mul(100)
+            .and_then(|dollars| dollars.checked_add(fractional_cents?))
+            == Some(cents)
     })
 }
 
@@ -143,10 +163,6 @@ impl Daemon {
         size: TaskSize,
         limit_cents: Option<i64>,
     ) -> Result<(u32, GoalBudget)> {
-        ensure!(
-            limit_cents.is_none_or(|limit| limit > 0),
-            "Enter a positive goal limit."
-        );
         let gate = self.brief_gates.for_lead(lead);
         let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
@@ -184,7 +200,12 @@ impl Daemon {
             .trim()
             .strip_prefix("Take this goal:")
             .context(missing)?;
-        let budget = initial_budget(&g.store, size, limit_cents)?;
+        let limit_cents = limit_cents.filter(|&cents| cents > 0 && owner_named_limit(text, cents));
+        let defaults = budget_defaults(&g.store)?;
+        let budget = GoalBudget {
+            limit_cents: Some(limit_cents.unwrap_or_else(|| defaults.limit(size))),
+            reserve_percent: defaults.reserve_percent,
+        };
         let revision = g
             .store
             .set_brief_with_budget(lead, text, now_ms(), Some((size, budget)))?;
@@ -439,10 +460,7 @@ impl Daemon {
                     "The goal changed. Reload the brief before saving or adding an agent."
                 );
             }
-            let size = TaskSize::Medium;
-            let budget = initial_budget(&g.store, size, None)?;
-            g.store
-                .set_brief_with_budget(session, text, now_ms(), Some((size, budget)))?
+            g.store.set_brief(session, text, now_ms())?
         };
         let mut failed = Vec::new();
         for member in send_to {
@@ -558,16 +576,6 @@ impl Daemon {
         text: &str,
         members: &[SessionId],
     ) -> Result<()> {
-        self.brief_from_sized_start(lead, text, members, TaskSize::Medium)
-    }
-
-    pub(super) fn brief_from_sized_start(
-        &self,
-        lead: &SessionId,
-        text: &str,
-        members: &[SessionId],
-        size: TaskSize,
-    ) -> Result<()> {
         let gate = self.brief_gates.for_lead(lead);
         let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
         let mut g = self.lock();
@@ -575,9 +583,7 @@ impl Daemon {
             Some((current, 1)) if current == text.trim() => {}
             Some(_) => return Ok(()),
             None => {
-                let budget = initial_budget(&g.store, size, None)?;
-                g.store
-                    .set_brief_with_budget(lead, text, now_ms(), Some((size, budget)))?;
+                g.store.set_brief(lead, text, now_ms())?;
             }
         }
         for member in members {
@@ -668,7 +674,6 @@ mod tests {
             .find(|brief| brief.session == fresh)
             .unwrap();
         assert_eq!(brief.prior_leads, [lead.clone()]);
-        assert_eq!(brief.size, Some(TaskSize::Medium));
         assert_eq!(
             brief.goal_budget.unwrap(),
             GoalBudget {

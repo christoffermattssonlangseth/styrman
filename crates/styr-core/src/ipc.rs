@@ -1235,7 +1235,7 @@ pub struct PersonInfo {
     pub devices: Vec<String>,
 }
 
-/// Initial budget for newly created goal briefs.
+/// Initial budget for goals adopted in Lead goal mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalBudgetDefaults {
     pub small_cents: i64,
