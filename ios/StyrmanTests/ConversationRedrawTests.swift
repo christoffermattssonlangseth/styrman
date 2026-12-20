@@ -288,6 +288,26 @@ import UIKit
         #expect(box() != box(prefill: "Ask Codex: "))
     }
 
+    @Test func queuedBubbleShowsWhyItWaitsAndConfirmsTypingIntoAMenu() {
+        var prompt = SessionTimeline.PendingPrompt(text: "Keep going")
+        #expect(prompt.waitingReason(menuOpen: false) == nil)
+        #expect(prompt.typeNowAction(allowed: true, menuOpen: false) == nil)
+
+        prompt.queued = true
+        #expect(prompt.waitingReason(menuOpen: false) == "Waiting for the agent to finish")
+        #expect(prompt.waitingReason(menuOpen: true) == "Waiting: a menu is open in the terminal")
+        #expect(prompt.typeNowAction(allowed: false, menuOpen: true) == nil)
+        #expect(prompt.typeNowAction(allowed: true, menuOpen: false) == .send)
+        #expect(prompt.typeNowAction(allowed: true, menuOpen: true) == .confirmMenu)
+
+        prompt.recalling = true
+        #expect(prompt.typeNowAction(allowed: true, menuOpen: true) == nil)
+        prompt.recalling = false
+        prompt.delivered = true
+        #expect(prompt.waitingReason(menuOpen: true) == nil)
+        #expect(prompt.typeNowAction(allowed: true, menuOpen: true) == nil)
+    }
+
     @Test func conversationRowsIgnoreRedrawsThatChangeNothingTheyShow() {
         let t = SessionTimeline(sessionId: "S")
         func rows(status: SessionStatus = .working, shown: Int = 60) -> ConversationRows {

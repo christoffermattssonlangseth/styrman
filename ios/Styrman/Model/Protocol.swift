@@ -108,6 +108,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     let lastSeq: UInt64
     /// Running inside `styr <agent>`'s terminal wrapper (approvals + prompts work).
     var inTerminalWrapper: Bool = false
+    var canTypeNow: Bool = false
+    var terminalMenuOpen: Bool = false
     /// Messages from the phone can reach this session.
     var acceptsPrompts: Bool = false
     /// One line on what it's doing or last said (newer daemons).
@@ -158,6 +160,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case checkoutActivity = "checkout_activity"
         case nativeId = "native_id", createdMs = "created_ms", updatedMs = "updated_ms", lastSeq = "last_seq"
         case inTerminalWrapper = "in_terminal_wrapper", acceptsPrompts = "accepts_prompts"
+        case canTypeNow = "can_type_now", terminalMenuOpen = "terminal_menu_open"
         case activity, mode, outdated, effort, behind
         case agentUpdated = "agent_updated"
         case helperOf = "helper_of"
@@ -194,6 +197,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         updatedMs = try c.decode(Int64.self, forKey: .updatedMs)
         lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
         inTerminalWrapper = (try? c.decodeIfPresent(Bool.self, forKey: .inTerminalWrapper)) ?? false
+        canTypeNow = try c.decodeIfPresent(Bool.self, forKey: .canTypeNow) ?? false
+        terminalMenuOpen = try c.decodeIfPresent(Bool.self, forKey: .terminalMenuOpen) ?? false
         // Older daemons don't say; assume yes rather than hide the message box.
         acceptsPrompts = (try? c.decodeIfPresent(Bool.self, forKey: .acceptsPrompts)) ?? true
         activity = (try? c.decodeIfPresent(String.self, forKey: .activity)) ?? nil
@@ -665,7 +670,7 @@ struct PromptReview: Decodable, Sendable {
 }
 
 enum ServerMsg: Decodable, Sendable {
-    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false, workloadSupported: Bool = false)
+    case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false, workloadSupported: Bool = false, typeNowSupported: Bool = false)
     case sessions([SessionSummary])
     case sessionsCore([SessionSummary])
     case sessionsEnriched([SessionEnrichment], checkout: [String: CheckoutActivity]?)
@@ -762,7 +767,7 @@ enum ServerMsg: Decodable, Sendable {
         case checkoutPeersSupported = "checkout_peers_supported", peers, checkout
         case notifyRepliesSupported = "notify_replies_supported"
         case historyWindowsSupported = "history_windows_supported"
-        case workloadSupported = "workload_supported"
+        case workloadSupported = "workload_supported", typeNowSupported = "type_now_supported"
         case promptRecallSupported = "prompt_recall_supported", atMs = "at_ms", recalled, reason, retryable
         case state, recallable
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
@@ -806,7 +811,8 @@ enum ServerMsg: Decodable, Sendable {
                 notifyRepliesSupported: try c.decodeIfPresent(Bool.self, forKey: .notifyRepliesSupported) ?? false,
                 historyWindowsSupported: try c.decodeIfPresent(Bool.self, forKey: .historyWindowsSupported) ?? false,
                 promptRecallSupported: try c.decodeIfPresent(Bool.self, forKey: .promptRecallSupported) ?? false,
-                workloadSupported: try c.decodeIfPresent(Bool.self, forKey: .workloadSupported) ?? false)
+                workloadSupported: try c.decodeIfPresent(Bool.self, forKey: .workloadSupported) ?? false,
+                typeNowSupported: try c.decodeIfPresent(Bool.self, forKey: .typeNowSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
         case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
@@ -1094,6 +1100,7 @@ enum ClientMsg: Encodable, Sendable {
     case confirmFresh(session: String, replacement: String)
     case decideCache(session: String, offer: String, fresh: Bool)
     /// Typed in the live terminal: raw bytes (base64) for the agent's terminal.
+    case typePromptNow(session: String, id: String, confirmedMenu: Bool)
     case terminalInput(session: String, data: String)
     /// The live terminal's size; 0×0 gives the terminal back to the Mac's window.
     case terminalResize(session: String, cols: Int, rows: Int)
@@ -1115,6 +1122,7 @@ enum ClientMsg: Encodable, Sendable {
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
+        case confirmedMenu = "confirmed_menu"
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, worktrees, action
@@ -1206,6 +1214,11 @@ enum ClientMsg: Encodable, Sendable {
         case .handoff(let s, let to):
             try c.encode("handoff", forKey: .type); try c.encode(s, forKey: .session)
             try c.encodeIfPresent(to?.rawValue, forKey: .to)
+        case .typePromptNow(let session, let id, let confirmedMenu):
+            try c.encode("type_prompt_now", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(id, forKey: .id)
+            try c.encode(confirmedMenu, forKey: .confirmedMenu)
         case .terminalInput(let s, let data):
             try c.encode("terminal_input", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(data, forKey: .data)

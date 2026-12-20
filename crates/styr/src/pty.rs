@@ -353,18 +353,7 @@ impl LineState {
     }
 }
 
-/// How a phone prompt is typed: bracketed paste for multi-line text (so newlines
-/// don't submit early), then Enter. Codex gets every prompt as a paste: it takes a
-/// fast run of typed keys for a paste of its own, and an Enter in one for a new
-/// line, so a typed prompt stayed in its box unsent (and the next one joined it).
-pub fn keystrokes(text: &str, codex: bool) -> (Vec<u8>, Vec<u8>) {
-    let body = if codex || text.contains('\n') {
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
-        text.as_bytes().to_vec()
-    };
-    (body, b"\r".to_vec())
-}
+pub use styr_core::ipc::prompt_keystrokes as keystrokes;
 
 fn is_tty(fd: RawFd) -> bool {
     // SAFETY: isatty only inspects the descriptor.
@@ -1434,28 +1423,20 @@ pub fn claude_mode(contents: &str) -> Option<&'static str> {
         .then_some("default")
 }
 
-/// Claude's "trust this folder?" question, the one menu of Claude's that comes before
-/// any hook can ask the phone (its other questions do come through hooks):
-/// ` Accessing workspace:` / the folder / `❯ No, exit` / `  Yes, I trust this folder` /
-/// `Enter to confirm · Esc to cancel`, or the older `Do you trust the files in this
-/// folder?` / `❯ 1. Yes, proceed` / `  2. No, exit`.
+/// Claude's own menus, including workspace trust and settings prompts.
 pub fn detect_claude_prompt(screen: &str) -> Option<TerminalPrompt> {
     let lines: Vec<&str> = screen.lines().collect();
-    let footer = lines.iter().rposition(|l| !l.trim().is_empty())?;
-    let foot = lines[footer].to_lowercase();
-    if !foot.contains("enter to confirm") {
-        return None;
-    }
-    let mut end = footer;
-    while end > 0 && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
+    let rows = claude_confirm_rows(&lines)?;
+    claude_session_paused(rows)
+        .or_else(|| claude_trust_prompt(rows))
+        .or_else(|| claude_arrow_prompt(rows))
+}
+
+fn claude_trust_prompt(lines: &[&str]) -> Option<TerminalPrompt> {
+    let end = lines.len();
     let mut first = end;
     while first > 0 && !lines[first - 1].trim().is_empty() {
         first -= 1;
-    }
-    if let Some(paused) = claude_session_paused(&lines[..end]) {
-        return Some(paused);
     }
     let mut options = Vec::new();
     let mut selected = None;
@@ -1571,6 +1552,8 @@ fn claude_session_paused(lines: &[&str]) -> Option<TerminalPrompt> {
 pub use styr_core::agy_menu::detect_agy_prompt;
 use styr_core::agy_menu::numbered;
 pub use styr_core::codex_menu::detect_codex_prompt;
+pub use styr_core::terminal_menu::waiting_dialog;
+use styr_core::terminal_menu::{claude_arrow_prompt, claude_confirm_rows};
 
 pub fn run(
     bin: &Path,
@@ -1644,6 +1627,7 @@ pub fn run(
     let menu_identity = Arc::new(Mutex::new(MenuIdentity::default()));
     // Send an answer's outcome before a report that its keys dismissed the menu.
     let menu_reports = Arc::new(Mutex::new(()));
+    let recheck_menu = Arc::new(AtomicBool::new(false));
     // Codex says when it waits for an approval (OSC 7501 state=blocked); used to
     // notice a menu we failed to read.
     let blocked = Arc::new(AtomicBool::new(false));
@@ -1765,6 +1749,7 @@ pub fn run(
         let (menu_identity, menu_reports) = (menu_identity.clone(), menu_reports.clone());
         let launch_id = launch_id.to_owned();
         let version = crate::unread_menus::version_of_bin(bin);
+        let recheck_menu = recheck_menu.clone();
         std::thread::spawn(move || {
             let client =
                 Client::new(Paths::resolve().socket).with_timeout(Some(Duration::from_secs(2)));
@@ -1776,6 +1761,7 @@ pub fn run(
             let mut blocked_since: Option<std::time::Instant> = None;
             while !done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(150));
+                let recheck = recheck_menu.swap(false, Ordering::Relaxed);
                 let (contents, known, menu_id) = {
                     let screen = lock(&screen);
                     let contents = screen.screen().contents();
@@ -1789,7 +1775,7 @@ pub fn run(
                         waiting = Waiting::default();
                         Some(p)
                     }
-                    None => waiting.check(&contents, at),
+                    None => waiting.check(&contents, at, recheck),
                 };
                 // Identify reports before the first attach too. An unreadable
                 // menu has an ID for the daemon but is never eligible for a write.
@@ -1825,7 +1811,7 @@ pub fn run(
                 line.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .menu(now.is_some());
-                if menu_id != announced_id || announcer.due(&now, at, MENU_REANNOUNCE) {
+                if recheck || menu_id != announced_id || announcer.due(&now, at, MENU_REANNOUNCE) {
                     let _report = lock(&menu_reports);
                     let sent = client.call(&Request::TerminalPrompt {
                         launch_id: launch_id.clone(),
@@ -1836,6 +1822,8 @@ pub fn run(
                         *reported.lock().unwrap_or_else(|p| p.into_inner()) = now.clone();
                         announced_id = menu_id;
                         announcer.sent(now, at);
+                    } else if recheck {
+                        recheck_menu.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -2034,6 +2022,7 @@ pub fn run(
             reported: reported.clone(),
             menu_identity,
             menu_reports,
+            recheck_menu,
             screen: screen.clone(),
             detector,
             codex: agent == Some(styr_core::ids::AgentKind::Codex),
@@ -2077,57 +2066,6 @@ pub fn codex_ready(screen: &str) -> bool {
 
 /// Something on screen waits for an answer: a dialog's footer ("Enter to select",
 /// "esc to cancel", "(y/n)", …) at the bottom, and no input box with text room.
-/// Returns its lines (the bottom of the screen) for the phone. This is the safety
-/// net under the menus Styrman reads: a question no one taught it still reaches
-/// the phone, where the terminal view's keys answer it.
-pub fn waiting_dialog(screen: &str) -> Option<String> {
-    const FOOTERS: [&str; 13] = [
-        "enter to select",
-        "enter to confirm",
-        "enter confirm",
-        "enter continue",
-        "press enter",
-        "esc to cancel",
-        "esc to go back",
-        "esc back",
-        "↑/↓",
-        "tab/arrow keys",
-        "(y/n)",
-        "[y/n]",
-        "to navigate",
-    ];
-    // A status line at work, such as a spinner's "(esc to cancel)", is no dialog.
-    const AT_WORK: [&str; 4] = [
-        "continuing automatically",
-        "continuing shortly",
-        "thinking",
-        "…",
-    ];
-    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
-    let bottom = &lines[lines.len().saturating_sub(16)..];
-    let tail = &bottom[bottom.len().saturating_sub(4)..];
-    // The agent's own input box is showing: anything typed there is no dialog.
-    if tail.iter().any(|l| {
-        let l = l.to_lowercase();
-        ["for shortcuts", "shift+tab to cycle", "esc to interrupt"]
-            .iter()
-            .any(|w| l.contains(w))
-    }) {
-        return None;
-    }
-    let footer = tail.iter().any(|l| {
-        let l = l.to_lowercase();
-        FOOTERS.iter().any(|f| l.contains(f)) && !AT_WORK.iter().any(|w| l.contains(w))
-    });
-    footer.then(|| {
-        bottom
-            .iter()
-            .map(|l| l.trim_end())
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
-}
-
 /// Reports a waiting dialog only once the screen has held still a few seconds (not
 /// a menu flashing past), and keeps reporting the same one while it stays, though
 /// the highlight moves.
@@ -2154,7 +2092,12 @@ fn same_text(a: &str, b: &str) -> bool {
 const WAITING_AFTER: Duration = Duration::from_secs(5);
 
 impl Waiting {
-    fn check(&mut self, screen: &str, at: std::time::Instant) -> Option<TerminalPrompt> {
+    fn check(
+        &mut self,
+        screen: &str,
+        at: std::time::Instant,
+        recheck: bool,
+    ) -> Option<TerminalPrompt> {
         let Some(detail) = waiting_dialog(screen) else {
             *self = Self::default();
             return None;
@@ -2172,11 +2115,11 @@ impl Waiting {
         if screen != self.last {
             self.last = screen.to_owned();
             self.since = Some(at);
-            return None;
         }
-        if self
-            .since
-            .is_some_and(|s| at.saturating_duration_since(s) >= WAITING_AFTER)
+        if recheck
+            || self
+                .since
+                .is_some_and(|s| at.saturating_duration_since(s) >= WAITING_AFTER)
         {
             self.shown = Some(TerminalPrompt {
                 title: styr_core::ipc::WAITING_IN_TERMINAL.into(),
@@ -2376,6 +2319,7 @@ struct Ctx<W> {
     reported: Arc<Mutex<Option<TerminalPrompt>>>,
     menu_identity: Arc<Mutex<MenuIdentity>>,
     menu_reports: Arc<Mutex<()>>,
+    recheck_menu: Arc<AtomicBool>,
     screen: Arc<Mutex<vt100::Parser>>,
     detector: Option<PromptDetector>,
     codex: bool,
@@ -2394,6 +2338,7 @@ impl<W> Clone for Ctx<W> {
             reported: self.reported.clone(),
             menu_identity: self.menu_identity.clone(),
             menu_reports: self.menu_reports.clone(),
+            recheck_menu: self.recheck_menu.clone(),
             screen: self.screen.clone(),
             detector: self.detector,
             codex: self.codex,
@@ -2733,6 +2678,9 @@ fn inject_loop(
                     last_sent = Some((menu_id, attempt.clone()));
                 }
                 report_outcome(attempt, outcome);
+            }
+            Ok(Response::CheckTerminalMenu) => {
+                ctx.recheck_menu.store(true, Ordering::Relaxed);
             }
             Ok(Response::WatchScreen) => {
                 let mut state = live_terminal
@@ -3703,20 +3651,24 @@ mod tests {
         let s = "Pick one\n❯ 1. A\n  2. B\nEnter to select · Esc to cancel\n";
         let t0 = std::time::Instant::now();
         let mut w = Waiting::default();
-        assert!(w.check(s, t0).is_none(), "just appeared");
-        assert!(w.check(s, t0 + Duration::from_secs(2)).is_none());
+        assert!(w.check(s, t0, false).is_none(), "just appeared");
+        assert!(w.check(s, t0 + Duration::from_secs(2), false).is_none());
         let p = w
-            .check(s, t0 + WAITING_AFTER)
+            .check(s, t0 + WAITING_AFTER, false)
             .expect("held still long enough");
         assert!(p.options.is_empty() && p.detail.contains("Pick one"));
         // The highlight moves: still the same report, not a new card.
         let moved = s.replace("❯ 1. A\n  2. B", "  1. A\n❯ 2. B");
-        assert_eq!(w.check(&moved, t0 + WAITING_AFTER), Some(p));
+        assert_eq!(w.check(&moved, t0 + WAITING_AFTER, false), Some(p));
         assert!(
-            w.check("❯ \n? for shortcuts\n", t0 + WAITING_AFTER)
+            w.check("❯ \n? for shortcuts\n", t0 + WAITING_AFTER, false)
                 .is_none(),
             "gone"
         );
+        let checked = w
+            .check(s, t0, true)
+            .expect("a recheck sees a settling dialog");
+        assert_eq!(w.check(s, t0, false), Some(checked));
     }
 
     #[test]
@@ -3725,14 +3677,19 @@ mod tests {
         let second = first.replace("a.md", "b.rs");
         let t0 = std::time::Instant::now();
         let mut w = Waiting::default();
-        w.check(first, t0);
-        let p = w.check(first, t0 + WAITING_AFTER).expect("first reported");
+        w.check(first, t0, false);
+        let p = w
+            .check(first, t0 + WAITING_AFTER, false)
+            .expect("first reported");
         assert!(p.detail.contains("a.md"));
         // Answered; agy shows its next approval with no screen in between.
         let t1 = t0 + WAITING_AFTER + Duration::from_secs(1);
-        assert!(w.check(&second, t1).is_none(), "not the answered one again");
+        assert!(
+            w.check(&second, t1, false).is_none(),
+            "not the answered one again"
+        );
         let p = w
-            .check(&second, t1 + WAITING_AFTER)
+            .check(&second, t1 + WAITING_AFTER, false)
             .expect("second reported");
         assert!(p.detail.contains("b.rs"), "{}", p.detail);
     }
@@ -3758,6 +3715,17 @@ mod tests {
         let q = " Which new tests should I add?\n\n ❯ 1. Unit\n   2. Both\n\n Enter to select · ↑/↓ to navigate · Esc to cancel\n";
         assert!(detect_claude_prompt(q).is_none());
         assert!(detect_claude_prompt("❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n").is_none());
+    }
+
+    #[test]
+    fn claude_computer_use_menu_is_read_with_arrow_navigation() {
+        let screen = include_str!("../../styrd/tests/fixtures/claude-computer-use-menu.txt");
+        let prompt = detect_claude_prompt(screen).unwrap();
+        assert_eq!(prompt.options, ["Not now", "Turn off", "Turn on"]);
+        assert_eq!(
+            menu_keys(prompt.selected, 2),
+            [b"\x1b[B".to_vec(), b"\x1b[B".to_vec(), b"\r".to_vec()]
+        );
     }
 
     /// Opus 5.5's safeguards pause a turn with a menu of their own (recorded screen,
@@ -4320,6 +4288,7 @@ mod wrapper_tests {
             reported: Arc::default(),
             menu_identity: Arc::default(),
             menu_reports: Arc::default(),
+            recheck_menu: Arc::default(),
             screen: Arc::new(Mutex::new(parser(screen))),
             detector: Some(detect_codex_prompt),
             codex: true,

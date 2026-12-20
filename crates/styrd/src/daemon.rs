@@ -1661,6 +1661,8 @@ impl Daemon {
                         tracker.apply(&kind);
                         tracker.apply(&resolution);
                     }
+                    self.terminals
+                        .release_screen_request(&rec.id, &auto.request, true);
                     auto.committed = true;
                     urgent = true;
                     continue;
@@ -1680,6 +1682,10 @@ impl Daemon {
                             && let Some(key) = write.key
                         {
                             inner.store.finish_closed_menu_answer(key, write.audit)?;
+                        }
+                        if !was_open || already_resolved {
+                            self.terminals
+                                .release_screen_request(&rec.id, request, shared);
                         }
                         if already_resolved {
                             tracker.apply(&EventKind::PermissionResolved {
@@ -1708,6 +1714,14 @@ impl Daemon {
                 }
                 let mut local = None;
                 let event = if let Some(request) = closing {
+                    let suppress_redraw = shared
+                        && !matches!(
+                            &kind,
+                            EventKind::PermissionResolved {
+                                by: Resolver::Terminal,
+                                ..
+                            }
+                        );
                     // A previously shared request still needs a durable outcome after unsharing.
                     let event = if inner.store.permission_seq(&rec.id, &request)?.is_some() {
                         let (audit, key) = resolution_write
@@ -1724,6 +1738,8 @@ impl Daemon {
                         local = Some(kind);
                         None
                     };
+                    self.terminals
+                        .release_screen_request(&rec.id, &request, suppress_redraw);
                     self.broker.close(&rec.id, &request);
                     event
                 } else if let EventKind::SharingChanged { shared: s } = kind {
@@ -1748,7 +1764,8 @@ impl Daemon {
                         &cancelled,
                     )?;
                     for request in open {
-                        self.terminals.renew_screen_request(&rec.id, &request);
+                        self.terminals
+                            .release_screen_request(&rec.id, &request, false);
                         tracker.apply(&EventKind::PermissionResolved {
                             request: request.clone(),
                             outcome: PermissionOutcome::Cancelled,
@@ -1764,6 +1781,7 @@ impl Daemon {
                         inner.shared_sessions.remove(&rec.id);
                         self.prompts.clear(&rec.id);
                         self.terminals.clear_queue(&rec.id);
+                        self.terminals.dialog_closed(&rec.id);
                     }
                     shared = s;
                     Some(event)
@@ -1778,6 +1796,18 @@ impl Daemon {
                     .map(|ev| &ev.kind)
                     .or(local.as_ref())
                     .expect("ingested event");
+                if matches!(
+                    kind,
+                    EventKind::ToolCall { .. } | EventKind::AssistantMessage { .. }
+                ) {
+                    self.terminals.note_menu_activity(&rec.id);
+                }
+                if matches!(
+                    kind,
+                    EventKind::TurnEnded { .. } | EventKind::SessionEnded { .. }
+                ) {
+                    self.terminals.dialog_closed(&rec.id);
+                }
                 tracker.apply(kind);
                 urgent |= matches!(
                     kind,
@@ -2124,6 +2154,8 @@ impl Daemon {
             // Never answered yet: listed from when it started.
             spoke_ms: rec.spoke_ms.or(Some(rec.created_ms)),
             in_terminal_wrapper: false,
+            can_type_now: false,
+            terminal_menu_open: false,
             accepts_prompts: false,
             activity,
             mode: None,
@@ -2169,6 +2201,8 @@ impl Daemon {
             }
             s.effort = effort;
             let level = self.terminals.level_of(&launch);
+            s.can_type_now = level >= styr_core::ipc::WRAPPER_LEVEL_LIVE_TERMINAL;
+            s.terminal_menu_open = self.terminals.menu_blocks(&s.id);
             s.outdated = level < styr_core::ipc::WRAPPER_LEVEL_FULL;
             s.behind = level < styr_core::ipc::WRAPPER_LEVEL;
         }
@@ -3870,6 +3904,53 @@ impl Daemon {
         );
         self.terminals
             .live_action(&launch, TerminalAction::TerminalInput(data))
+    }
+
+    pub(crate) fn type_queued_prompt_now(
+        &self,
+        session: &SessionId,
+        id: &str,
+        device: &str,
+        confirmed_menu: bool,
+    ) -> Result<()> {
+        use crate::api::Need;
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _delivery = self
+            .terminals
+            .delivery_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        Self::check_phone_targets_in(
+            &g,
+            device,
+            [(Need::Manage, None), (Need::ControlTerminal, Some(session))],
+            "",
+        )
+        .map_err(|(_, _, reason)| reason)?;
+        let rec = g
+            .store
+            .session(session)?
+            .filter(|s| s.shared)
+            .context("unknown session")?;
+        let prompt = g
+            .store
+            .waiting_app_prompt(session, id, device)?
+            .context("That prompt is no longer waiting.")?;
+        let prompt = self.terminals.type_queued_prompt_now(
+            session,
+            prompt,
+            confirmed_menu,
+            rec.native.agent,
+            &mut g.store,
+        )?;
+        self.terminals.remove_prompt(session, id);
+        self.prompts.remove_prompt(session, id);
+        drop(g);
+        self.remove_recalled_cache_prompt(session, id);
+        self.publish_prompt_handoff(session, &prompt);
+        self.schedule_prompt_review(session);
+        Ok(())
     }
 
     pub fn terminal_resize(&self, session: &SessionId, cols: u16, rows: u16) -> Result<()> {
@@ -6245,6 +6326,7 @@ impl Daemon {
                     Some(crate::terminals::TerminalAction::WatchScreen) => {
                         Ok(Response::WatchScreen)
                     }
+                    Some(TerminalAction::CheckMenu) => Ok(Response::CheckTerminalMenu),
                     Some(TerminalAction::TerminalInput(data)) => {
                         Ok(Response::TerminalInput { data })
                     }
@@ -6285,6 +6367,7 @@ impl Daemon {
                 text,
                 cols,
             } => {
+                self.recheck_legacy_terminal_menu(&launch_id, &text);
                 for id in self.terminals.sessions_of(&launch_id) {
                     if self.summary(&id).ok().flatten().is_some_and(|s| s.shared) {
                         let _ = self.bus.send(BusMsg::Screen(id, text.clone(), cols));

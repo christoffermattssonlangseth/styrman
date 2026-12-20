@@ -2160,6 +2160,7 @@ impl Connection {
                 notify_replies_supported: true,
                 history_windows_supported: true,
                 prompt_recall_supported: true,
+                type_now_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 catch_up_since_ms,
                 pending_requests,
@@ -2974,7 +2975,9 @@ impl Connection {
             return Ok(());
         }
         let (need, session, cwd) = need(&msg);
-        let checks = [(need, session)];
+        let checks = [(need, session)]
+            .into_iter()
+            .chain(matches!(msg, ClientMsg::TypePromptNow { .. }).then_some((Need::Manage, None)));
         let (person, mode) = match self.daemon.check_phone_targets(&device, checks, cwd) {
             Ok(identity) => identity,
             Err((need, session, denied)) => {
@@ -4265,6 +4268,30 @@ impl Connection {
                 });
                 Ok(())
             }
+            ClientMsg::TypePromptNow {
+                session,
+                id,
+                confirmed_menu,
+            } => {
+                match self.daemon.type_queued_prompt_now(
+                    &session,
+                    &id,
+                    &self.device,
+                    confirmed_menu,
+                ) {
+                    Ok(()) => self.send_app_prompt_status(tx, &session, &id).await,
+                    Err(error) => {
+                        send(
+                            tx,
+                            &ServerMsg::Error {
+                                message: format!("{error:#}"),
+                                id: Some(format!("type-now-{id}")),
+                            },
+                        )
+                        .await
+                    }
+                }
+            }
             ClientMsg::TerminalInput { session, data } => {
                 action_reply(tx, self.daemon.terminal_input(&session, data)).await
             }
@@ -4641,7 +4668,9 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::Handoff { session, .. }
         | ClientMsg::RecallPrompt { session, .. }
         | ClientMsg::TerminalResize { session, .. } => (Need::Prompt, Some(session), ""),
-        ClientMsg::TerminalInput { session, .. } => (Need::ControlTerminal, Some(session), ""),
+        ClientMsg::TerminalInput { session, .. } | ClientMsg::TypePromptNow { session, .. } => {
+            (Need::ControlTerminal, Some(session), "")
+        }
         ClientMsg::Commit { session, .. } | ClientMsg::RevertTurn { session, .. } => {
             (Need::Commit, Some(session), "")
         }
@@ -4731,6 +4760,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         return Some(AuditEntry::new(AuditKind::Workload, detail));
     }
     let (kind, detail, session) = match msg {
+        ClientMsg::TypePromptNow { session, id, .. } => (
+            AuditKind::Prompt,
+            format!("type queued prompt {id} now"),
+            Some(session),
+        ),
         ClientMsg::RecallPrompt { session, id } => (
             AuditKind::Prompt,
             format!("recall prompt {id}"),

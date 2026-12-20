@@ -377,6 +377,22 @@ final class SessionTimeline {
                 && recallFailure != "Already handed to the agent"
         }
 
+        enum TypeNowAction: Equatable {
+            case send
+            case confirmMenu
+        }
+
+        func waitingReason(menuOpen: Bool) -> String? {
+            guard queued, !delivered, failed == nil, !outbox, !startup,
+                  reviewBatch == nil, !recallRefused else { return nil }
+            return menuOpen ? "Waiting: a menu is open in the terminal" : "Waiting for the agent to finish"
+        }
+
+        func typeNowAction(allowed: Bool, menuOpen: Bool) -> TypeNowAction? {
+            guard allowed, canRecall, !recalling else { return nil }
+            return menuOpen ? .confirmMenu : .send
+        }
+
         var statusLabel: String {
             if reviewBatch != nil { return "The agent may already have this prompt. Check before retrying." }
             if recallRefused { return recallFailure ?? "Couldn't recall the prompt." }

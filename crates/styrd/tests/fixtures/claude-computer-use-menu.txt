@@ -1,0 +1,16 @@
+     of "approve"|"block" (top-level decision is the legacy approve|block
+     field; for "allow" use hookSpecificOutput.permissionDec…
+  Skill(computer-use)
+  ⎿  Initializing…
+────────────────────────────────────────────────────────────────────────────────
+  Turn on computer use?
+  Claude takes screenshots as it works, even if your device is locked, and
+  saves them with your conversation. Close anything sensitive.
+  Claude can do anything the apps you allow can do, including changing or
+  deleting files anywhere on your computer. Some actions can’t be undone.
+  It can make mistakes or be tricked by websites and docs.
+  Learn more: https://code.claude.com/docs/en/computer-use
+  ❯ Not now
+    Turn off
+    Turn on
+  enter to confirm · esc to cancel

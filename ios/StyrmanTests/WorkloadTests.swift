@@ -16,7 +16,7 @@ struct WorkloadTests {
     @Test func wireShapeAndOrder() throws {
         let decoder = JSONDecoder()
         let old = try decoder.decode(ServerMsg.self, from: Data(hello.utf8))
-        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, _, let supported) = old,
+        guard case .hello(_, _, _, _, _, _, _, _, _, _, _, _, _, _, let supported, _) = old,
               case .workload(let snapshot) = try decoder.decode(ServerMsg.self, from: Data(queue.utf8)) else {
             Issue.record("Expected hello and workload")
             return

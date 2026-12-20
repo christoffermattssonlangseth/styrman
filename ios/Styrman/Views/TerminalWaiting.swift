@@ -6,7 +6,7 @@ import SwiftUI
 
 extension PermissionItem {
     /// A "waiting for you in the terminal" report rather than a menu with options.
-    var isTerminalWait: Bool { tool.name == "terminal" && options.isEmpty }
+    var isTerminalWait: Bool { tool.name == "terminal" }
 }
 
 struct TerminalWaitingCard: View {
@@ -31,15 +31,21 @@ struct TerminalWaitingCard: View {
                 }
             }
             if item.isOpen {
-                // The bottom of the screen, where the question is; short, so the
-                // message box below keeps its room with the keyboard up.
-                Text(screen.split(separator: "\n", omittingEmptySubsequences: true).suffix(6).joined(separator: "\n"))
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
+                if !screen.isEmpty {
+                    ScrollView {
+                        Text(screen)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(Theme.textSecondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                    }
+                    .frame(maxHeight: 140)
                     .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: 10))
+                }
+                TerminalKeys(sessionId: sessionId, menuOnly: true)
+                Text("You can also type in the terminal.")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Button { open = true } label: {
                     Label("Open terminal to answer", systemImage: "keyboard")
                         .font(.callout.weight(.semibold))
@@ -73,6 +79,8 @@ struct TerminalKeys: View {
     @Environment(DaemonConnection.self) private var connection
     let sessionId: String
 
+    var menuOnly = false
+
     private static let rows: [[(String, String)]] = [
         [("esc", "Esc"), ("tab", "Tab"), ("up", "↑"), ("down", "↓"), ("left", "←"), ("right", "→"), ("enter", "Enter")],
         [("1", "1"), ("2", "2"), ("3", "3"), ("4", "4"), ("5", "5"), ("space", "Space"), ("y", "y"), ("n", "n"), ("t", "t")],
@@ -80,8 +88,9 @@ struct TerminalKeys: View {
     ]
 
     var body: some View {
+        let rows = menuOnly ? [Self.rows[0].filter { $0.0 != "tab" }] : Self.rows
         VStack(spacing: 8) {
-            ForEach(Array(Self.rows.enumerated()), id: \.offset) { _, row in
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 HStack(spacing: 6) {
                     ForEach(row, id: \.0) { key, label in
                         Button { connection.pressKeys(sessionId, [key]) } label: {

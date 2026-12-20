@@ -673,6 +673,8 @@ mod tests {
             last_seq: 0,
             spoke_ms: None,
             in_terminal_wrapper: false,
+            can_type_now: false,
+            terminal_menu_open: false,
             accepts_prompts: false,
             activity: None,
             mode: None,

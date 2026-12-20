@@ -604,6 +604,13 @@ pub enum ClientMsg {
     WatchScreen {
         session: SessionId,
     },
+    /// Hand a waiting app prompt directly to the live terminal keyboard.
+    TypePromptNow {
+        session: SessionId,
+        id: String,
+        #[serde(default)]
+        confirmed_menu: bool,
+    },
     /// Send base64-encoded raw input to the live terminal.
     TerminalInput {
         session: SessionId,
@@ -1056,6 +1063,8 @@ pub enum ServerMsg {
         history_windows_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         prompt_recall_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        type_now_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         workload_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.

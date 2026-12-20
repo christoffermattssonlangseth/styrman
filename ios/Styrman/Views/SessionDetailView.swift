@@ -640,7 +640,9 @@ struct SessionDetailView: View {
                          terminalLook: terminalLook, shown: shown,
                          quoteDrafts: summary?.acceptsPrompts == true && summary?.status != .done ? drafts : nil,
                          recallEditorID: recallEditorID,
-                         followUpReplyId: followUpReplyId) { keep in
+                         followUpReplyId: followUpReplyId,
+                         terminalMenuOpen: summary?.terminalMenuOpen == true,
+                         terminalCanTypeNow: summary?.canTypeNow == true) { keep in
             let count = ConversationRows.rowCount(timeline, textFirst: textFirst, status: summary?.status)
             if count <= shown, connection.requestEarlierHistory(sessionId) {
                 atBottom = false
@@ -1292,6 +1294,8 @@ struct ConversationRows: View, Equatable {
     var quoteDrafts: ComposerDrafts? = nil
     var recallEditorID: UUID? = nil
     var followUpReplyId: String? = nil
+    var terminalMenuOpen = false
+    var terminalCanTypeNow = false
     /// "Show earlier": the row on top now, to keep in place.
     let showEarlier: (String?) -> Void
 
@@ -1338,6 +1342,7 @@ struct ConversationRows: View, Equatable {
             && a.cwd == b.cwd && a.latestReplyId == b.latestReplyId && a.textFirst == b.textFirst
             && a.terminalLook == b.terminalLook && a.shown == b.shown && a.quoteDrafts === b.quoteDrafts
             && a.followUpReplyId == b.followUpReplyId && a.recallEditorID == b.recallEditorID
+            && a.terminalMenuOpen == b.terminalMenuOpen && a.terminalCanTypeNow == b.terminalCanTypeNow
     }
 
     var body: some View {
@@ -1355,13 +1360,19 @@ struct ConversationRows: View, Equatable {
                     .fixedSize(horizontal: false, vertical: true)
             }
             ForEach(timeline.pending) { p in
+                let canType = connection.state == .connected && connection.typeNowSupported
+                    && terminalCanTypeNow && timeline.isLive
                 PendingPromptRow(prompt: p, retry: connection.state == .connected
                                  ? { connection.retryPrompt(session: sessionId, p.id) } : nil,
                                  recall: connection.state == .connected && connection.promptRecallSupported && timeline.isLive && p.canRecall
                                  ? recallEditorID.map { editor in
                                      { connection.recallPrompt(session: sessionId, p.id, editorID: editor) }
                                  } : nil,
-                                 agent: agent) {
+                                 agent: agent,
+                                 menuOpen: terminalMenuOpen,
+                                 typeNow: canType ? { confirmed in
+                                     connection.typePromptNow(session: sessionId, id: p.id, confirmedMenu: confirmed)
+                                 } : nil) {
                     connection.dismissPending(session: sessionId, p.id)
                 }
             }
@@ -3416,20 +3427,33 @@ struct PendingPromptRow: View {
     var retry: (() -> Void)?
     var recall: (() -> Void)? = nil
     var agent: AgentKind = .unknown
+    var menuOpen = false
+    var typeNow: ((Bool) -> Void)? = nil
+    @State private var confirmTypeNow = false
     let dismiss: () -> Void
     @Environment(\.terminalLook) private var terminal
 
     var body: some View {
-        if terminal {
-            // As it will show once the agent has it, dimmed, with its status under it.
-            VStack(alignment: .leading, spacing: 4) {
-                TerminalUserRow(text: AttachedFiles.split(prompt.text)?.text ?? prompt.text,
-                                files: AttachedFiles.split(prompt.text)?.files, fromPhone: true, agent: agent)
-                    .opacity(0.7)
-                status(alignment: .leading)
+        Group {
+            if terminal {
+                terminalBubble
+            } else {
+                bubble
             }
-        } else {
-            bubble
+        }
+        .alert("A menu is open in the terminal. Type anyway?", isPresented: $confirmTypeNow) {
+            Button("Cancel", role: .cancel) {}
+            Button("Type now") { typeNow?(true) }
+        }
+    }
+
+    private var terminalBubble: some View {
+        // As it will show once the agent has it, dimmed, with its status under it.
+        VStack(alignment: .leading, spacing: 4) {
+            TerminalUserRow(text: AttachedFiles.split(prompt.text)?.text ?? prompt.text,
+                            files: AttachedFiles.split(prompt.text)?.files, fromPhone: true, agent: agent)
+                .opacity(0.7)
+            status(alignment: .leading)
         }
     }
 
@@ -3473,6 +3497,18 @@ struct PendingPromptRow: View {
                     RecallCopyActions(text: prompt.text, dismiss: dismiss)
                 } else if let reason = prompt.recallFailure {
                     Text(reason).font(.caption2).foregroundStyle(Theme.attention)
+                }
+                if let reason = prompt.waitingReason(menuOpen: menuOpen) {
+                    Text(reason).font(.caption2).foregroundStyle(.secondary)
+                }
+                if let typeNow, let action = prompt.typeNowAction(allowed: true, menuOpen: menuOpen) {
+                    Button("Type now") {
+                        switch action {
+                        case .send: typeNow(false)
+                        case .confirmMenu: confirmTypeNow = true
+                        }
+                    }
+                    .font(.footnote)
                 }
                 if let recall {
                     Button("Recall", action: recall)
