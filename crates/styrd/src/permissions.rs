@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use styr_core::audit::AuditEntry;
-use styr_core::event::{OptionKind, PermissionOption, PermissionOutcome, Resolver};
+use styr_core::event::{
+    OptionKind, PermissionDecision, PermissionOption, PermissionOutcome, Resolver,
+};
 use styr_core::ids::{DeviceId, RequestId, SessionId};
 use tokio::sync::oneshot;
 
@@ -24,9 +26,14 @@ pub(crate) const COMMIT_RECEIPT_TIMEOUT: Duration = Duration::from_millis(500);
 struct Answer {
     option: String,
     kind: OptionKind,
-    device: DeviceId,
+    by: AnswerBy,
     audit: Option<AuditEntry>,
     committed: oneshot::Sender<CommitReceipt>,
+}
+
+enum AnswerBy {
+    Phone(DeviceId),
+    Automatic(DeviceId, PermissionDecision),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -86,7 +93,33 @@ impl Broker {
         device: DeviceId,
         audit: Option<AuditEntry>,
     ) -> Result<oneshot::Receiver<CommitReceipt>, ResolveError> {
-        self.resolve_option(session, request, option, device, None, audit)
+        self.resolve_option(
+            session,
+            request,
+            option,
+            AnswerBy::Phone(device),
+            None,
+            audit,
+        )
+    }
+
+    pub(crate) fn resolve_automatic(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+        device: DeviceId,
+        decided_by: PermissionDecision,
+    ) -> Result<(), ResolveError> {
+        self.resolve_option(
+            session,
+            request,
+            option,
+            AnswerBy::Automatic(device, decided_by),
+            None,
+            None,
+        )
+        .map(drop)
     }
 
     /// Slack may only select a one-time option, checked against the live waiter.
@@ -105,7 +138,7 @@ impl Broker {
             session,
             request,
             &option.id,
-            device,
+            AnswerBy::Phone(device),
             Some(option.kind),
             Some(audit),
         )
@@ -116,7 +149,7 @@ impl Broker {
         session: &SessionId,
         request: &RequestId,
         option: &str,
-        device: DeviceId,
+        by: AnswerBy,
         expected_kind: Option<OptionKind>,
         audit: Option<AuditEntry>,
     ) -> Result<oneshot::Receiver<CommitReceipt>, ResolveError> {
@@ -145,7 +178,7 @@ impl Broker {
         p.tx.send(Answer {
             option: option.to_owned(),
             kind,
-            device,
+            by,
             audit,
             committed,
         })
@@ -182,6 +215,7 @@ impl Recorder {
         outcome: PermissionOutcome,
         by: Resolver,
         mut audit: Option<AuditEntry>,
+        decided_by: Option<PermissionDecision>,
     ) -> CommitReceipt {
         if std::mem::replace(&mut self.done, true) {
             return CommitReceipt::Closed;
@@ -195,6 +229,7 @@ impl Recorder {
             outcome,
             by,
             audit.as_ref(),
+            decided_by,
         );
         self.daemon.broker.close(&self.session, &self.request);
         match result {
@@ -215,6 +250,7 @@ impl Recorder {
                 request,
                 PermissionOutcome::Cancelled,
                 Resolver::Daemon,
+                None,
                 None,
             )
         };
@@ -250,7 +286,7 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         // The hook went away before an answer: the user dealt with it in the terminal.
         if !self.daemon.broker.stopping.load(Ordering::Acquire) {
-            self.record(PermissionOutcome::Cancelled, Resolver::Terminal, None);
+            self.record(PermissionOutcome::Cancelled, Resolver::Terminal, None, None);
         }
     }
 }
@@ -283,7 +319,13 @@ impl Daemon {
                         option: a.option,
                         kind: a.kind,
                     };
-                    let committed = rec.record(outcome.clone(), Resolver::Phone(a.device), a.audit);
+                    let (by, decided_by) = match a.by {
+                        AnswerBy::Phone(device) => (Resolver::Phone(device), None),
+                        AnswerBy::Automatic(device, explanation) => {
+                            (Resolver::Phone(device), Some(explanation))
+                        }
+                    };
+                    let committed = rec.record(outcome.clone(), by, a.audit, decided_by);
                     let _ = a.committed.send(committed);
                     if committed == CommitReceipt::Committed {
                         outcome
@@ -292,11 +334,11 @@ impl Daemon {
                     }
                 }
                 Ok(Err(_)) => {
-                    rec.record(PermissionOutcome::Cancelled, Resolver::Daemon, None);
+                    rec.record(PermissionOutcome::Cancelled, Resolver::Daemon, None, None);
                     PermissionOutcome::Cancelled
                 }
                 Err(_) => {
-                    if rec.record(PermissionOutcome::TimedOut, Resolver::Daemon, None)
+                    if rec.record(PermissionOutcome::TimedOut, Resolver::Daemon, None, None)
                         == CommitReceipt::Committed
                     {
                         PermissionOutcome::TimedOut
@@ -355,6 +397,7 @@ mod tests {
                         input: serde_json::Value::Null,
                         locations: vec![],
                     },
+                    decided_by: None,
                 }],
             )
             .unwrap();

@@ -902,6 +902,7 @@ impl Daemon {
                 reason: None,
                 options,
                 expires_at_ms: Some(super::now_ms() + APPROVAL_WAIT.as_millis() as i64),
+                decided_by: None,
             }],
         )?;
         match wait.await {
@@ -917,7 +918,7 @@ impl Daemon {
         }
         let mut cursor = *seqs.last().context("mail approval was not recorded")?;
         loop {
-            let events = self.events(session, cursor, 128)?;
+            let events = self.events_without_permission_details(session, cursor, 128)?;
             for event in &events {
                 if let EventKind::PermissionResolved {
                     request: resolved,

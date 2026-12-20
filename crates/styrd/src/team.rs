@@ -1794,6 +1794,7 @@ pub(crate) mod tests {
                     input: serde_json::json!({"command": "git commit -m wip"}),
                     locations: vec![],
                 },
+                decided_by: None,
             }],
         )
         .unwrap();
@@ -2040,6 +2041,7 @@ pub(crate) mod tests {
             request: request.clone(),
             outcome: PermissionOutcome::Cancelled,
             by: styr_core::event::Resolver::Terminal,
+            decided_by: None,
         };
         d.ingest(
             &update,
@@ -2058,6 +2060,7 @@ pub(crate) mod tests {
                     reason: None,
                     options: vec![],
                     expires_at_ms: None,
+                    decided_by: None,
                 },
                 resolution.clone(),
             ],
@@ -2277,6 +2280,7 @@ pub(crate) mod tests {
                     input: serde_json::json!({"command": command}),
                     locations: vec![],
                 },
+                decided_by: None,
             }],
         )
         .unwrap();

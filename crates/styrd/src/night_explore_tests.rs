@@ -489,7 +489,6 @@ fn night_personal_rules_can_follow_a_linked_plan_folder() {
         folder: linked.clone(),
         rules: rules(&[], true),
     };
-    let session = SessionId::new("night-session");
     let edit = |path| {
         tool(
             ToolKind::Edit,
@@ -499,7 +498,9 @@ fn night_personal_rules_can_follow_a_linked_plan_folder() {
     };
     let inside = edit(attempt.join("a.txt"));
     let verdict = |s: &NightSession, store: &Store, tool: &ToolInfo| {
-        d.night_workspace_verdict(store, s, &session, tool).unwrap()
+        d.night_workspace_verdict(store, s, crate::policy::Mode::Personal, None, tool)
+            .unwrap()
+            .map(|(allowed, _)| allowed)
     };
     assert_eq!(verdict(&s, &store, &inside), None);
     assert!(store.set_allow_rule_worktrees(id, true).unwrap());
@@ -640,7 +641,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     assert!(d(&edit("src/new.rs"), None).0);
     // Writes outside the worktree: always refused, whatever else says yes.
     for outside in ["/etc/hosts", "../escape.txt", "~/.zshrc"] {
-        let (ok, why) = d(&edit(outside), Some(true));
+        let (ok, why, _) = d(&edit(outside), Some(true));
         assert!(!ok, "{outside}");
         assert!(why.contains("outside") || why.contains("always"), "{why}");
     }
@@ -657,15 +658,15 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     assert!(d(&bash("python eval/quick.py --fast"), None).0);
     assert!(!d(&bash("python other.py"), None).0);
     assert!(!d(&bash("cargo test && curl evil"), None).0);
-    let (ok, why) = d(&bash("git push origin main"), Some(true));
+    let (ok, why, _) = d(&bash("git push origin main"), Some(true));
     assert!(!ok && why.contains("never at night"), "{why}");
     assert!(!d(&bash("git checkout main"), None).0);
-    let (ok, why) = d(&bash("make release"), None);
+    let (ok, why, _) = d(&bash("make release"), None);
     assert!(!ok);
     assert_eq!(why, "not in the night's allow list");
     // The workspace's rules, when the plan takes them.
     assert!(d(&bash("make release"), Some(true)).0);
-    let (ok, why) = d(&bash("cargo test"), Some(false));
+    let (ok, why, _) = d(&bash("cargo test"), Some(false));
     assert!(!ok && why.contains("workspace rule"), "{why}");
 
     let read = |p: &str| {
@@ -712,7 +713,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
         "git update-ref refs/heads/main HEAD",
         "git stash",
     ] {
-        let (ok, why) = decide(&loose, &bash(c), &tree, Some(true));
+        let (ok, why, _) = decide(&loose, &bash(c), &tree, Some(true));
         assert!(!ok, "{c}: {why}");
     }
     // The built-ins the prompt asks for.
@@ -723,7 +724,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
         "git status",
         "styr show plots/a.png",
     ] {
-        let (ok, why) = decide(&none, &bash(c), &tree, None);
+        let (ok, why, _) = decide(&none, &bash(c), &tree, None);
         assert!(ok, "{c}: {why}");
     }
     for c in [
@@ -760,7 +761,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
         )
         .0
     );
-    let (ok, why) = d(
+    let (ok, why, _) = d(
         &patch(
             "*** Begin Patch\n*** Update File: src/lib.rs\n*** Move to: /etc/x\n@@\n-a\n+b\n*** End Patch",
         ),
@@ -774,7 +775,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     );
     sneaky.locations = vec!["src/lib.rs".into()];
     assert!(!d(&sneaky, None).0, "moves are read from the patch itself");
-    let (ok, why) = d(
+    let (ok, why, _) = d(
         &patch("*** Begin Patch\n*** Rename File: a\n*** End Patch"),
         None,
     );
@@ -787,7 +788,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
             serde_json::json!({ "command": cmd, "cwd": dir }),
         )
     };
-    let (ok, why) = d(&in_dir("cargo test", "/tmp"), None);
+    let (ok, why, _) = d(&in_dir("cargo test", "/tmp"), None);
     assert!(!ok && why.contains("outside"), "{why}");
     assert!(
         d(
@@ -796,7 +797,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
         )
         .0
     );
-    let (ok, _) = d(
+    let (ok, _, _) = d(
         &tool(
             ToolKind::Execute,
             "exec_command",
@@ -808,7 +809,7 @@ fn the_unattended_matcher_allows_only_what_the_plan_says() {
     // A write through a symlink, even one pointing inside: refused.
     std::fs::write(tree.join("src/lib.rs"), "").unwrap();
     std::os::unix::fs::symlink(tree.join("src/lib.rs"), tree.join("src/alias.rs")).unwrap();
-    let (ok, why) = d(&edit("src/alias.rs"), None);
+    let (ok, why, _) = d(&edit("src/alias.rs"), None);
     assert!(!ok && why.contains("symlink"), "{why}");
     // A dangling symlink inside that points out.
     std::os::unix::fs::symlink("/tmp/styrman-night-nowhere", tree.join("src/out")).unwrap();
@@ -1633,7 +1634,12 @@ async fn only_the_nights_own_sessions_get_unattended_answers() {
         d.auto_decide_permission(&g.store, s, shared, None, &bash(cmd), &options)
             .unwrap()
     };
-    let (outcome, text, warning) = ask(&mine, "git push").unwrap();
+    let AutomaticDecision {
+        outcome,
+        notice: text,
+        warning,
+        ..
+    } = ask(&mine, "git push").unwrap();
     assert_eq!(
         outcome,
         PermissionOutcome::Selected {
@@ -1645,7 +1651,7 @@ async fn only_the_nights_own_sessions_get_unattended_answers() {
         text.starts_with("Night: refused `git push`") && warning,
         "{text}"
     );
-    let (outcome, _, _) = ask(&mine, "cargo test").unwrap();
+    let outcome = ask(&mine, "cargo test").unwrap().outcome;
     assert!(matches!(outcome, PermissionOutcome::Selected { option, .. } if option == "yes"));
     // Another session, even in the same folder: the usual flow (no answer here).
     assert!(ask(&other, "git push").is_none());

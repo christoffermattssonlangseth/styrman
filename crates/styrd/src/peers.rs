@@ -1246,7 +1246,7 @@ impl ReplyWait {
             .context("The peer session is no longer shared.")?;
         while self.cursor < head {
             let events = daemon
-                .phone_events(target, self.cursor, 256)?
+                .phone_events(None, target, self.cursor, 256)?
                 .context("The peer session is no longer shared.")?;
             anyhow::ensure!(
                 !events.is_empty(),
@@ -1306,7 +1306,7 @@ impl ReplyWait {
                 }
                 result = bus.recv() => result
             };
-            let ev = match msg {
+            let mut ev = match msg {
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     if let Some(outcome) = self.recover(target) {
                         break outcome;
@@ -1347,6 +1347,7 @@ impl ReplyWait {
                         "Could not identify the requested turn.".into(),
                     ));
                 }
+                Daemon::redact_unscoped_permission_explanations(std::slice::from_mut(&mut ev));
                 if let Some(outcome) = self.observe(ev) {
                     break outcome;
                 }

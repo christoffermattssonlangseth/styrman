@@ -66,6 +66,7 @@ fn permission(id: &str, name: &str, title: &str, input: Value) -> EventKind {
         reason: None,
         options: vec![],
         expires_at_ms: None,
+        decided_by: None,
     }
 }
 

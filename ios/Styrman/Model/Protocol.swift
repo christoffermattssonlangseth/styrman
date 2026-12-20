@@ -417,6 +417,55 @@ struct SharedFile: Sendable, Hashable {
     var isImage: Bool { mime.hasPrefix("image/") && mime != "image/svg+xml" }
 }
 
+// Keep optional decision details out of the inline storage of every event and timeline item.
+final class PermissionDecision: Decodable, Sendable, Hashable {
+    enum Destination: String {
+        case alwaysAllow = "always_allow"
+        case workspaceRules = "workspace_rules"
+    }
+
+    let kind: String
+    let text: String
+    let scope: String
+    let scopeName: String
+    let workspaceID: String?
+    let changeAt: String
+    let changedBy: String
+    private let destinationKey: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, text, scope
+        case scopeName = "scope_name", workspaceID = "workspace_id"
+        case changeAt = "change_at", changedBy = "changed_by", destinationKey = "destination"
+    }
+
+    static func == (a: PermissionDecision, b: PermissionDecision) -> Bool {
+        a === b || (a.kind == b.kind && a.text == b.text && a.scope == b.scope
+            && a.scopeName == b.scopeName && a.workspaceID == b.workspaceID
+            && a.changeAt == b.changeAt && a.changedBy == b.changedBy
+            && a.destinationKey == b.destinationKey)
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(text)
+        hasher.combine(scope)
+        hasher.combine(scopeName)
+        hasher.combine(workspaceID)
+        hasher.combine(changeAt)
+        hasher.combine(changedBy)
+        hasher.combine(destinationKey)
+    }
+
+    var destination: Destination? { destinationKey.flatMap(Destination.init(rawValue:)) }
+
+    var displayText: String {
+        let location = scope == "team" ? "" : " in \(scopeName)"
+        let change = changeAt.hasPrefix("styr ") ? "change with" : "change in"
+        return "\(text)\(location) · \(change) \(changeAt) (\(changedBy))"
+    }
+}
+
 enum EventKind: Sendable, Hashable {
     case sessionStarted(cwd: String?, model: String?, start: String)
     case sessionEnded(reason: String?)
@@ -428,8 +477,8 @@ enum EventKind: Sendable, Hashable {
     case reasoning(id: String, text: String, delta: Bool)
     case plan([PlanEntry])
     case toolCall(call: String, tool: ToolInfo, status: ToolStatus, output: ToolOutput?)
-    case permissionRequested(request: String, tool: ToolInfo, reason: String?, options: [PermissionOption], expiresAtMs: Int64?)
-    case permissionResolved(request: String, outcome: PermissionOutcome, by: Resolver)
+    case permissionRequested(request: String, tool: ToolInfo, reason: String?, options: [PermissionOption], expiresAtMs: Int64?, decidedBy: PermissionDecision? = nil)
+    case permissionResolved(request: String, outcome: PermissionOutcome, by: Resolver, decidedBy: PermissionDecision? = nil)
     case turnEnded(reason: String, lastMessage: String?)
     case notice(text: String, warning: Bool)
     /// A tool call left running in the background finished.
@@ -448,6 +497,7 @@ extension EventKind: Decodable {
         case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary
         case file, name, mime, bytes, caption
         case expiresAtMs = "expires_at_ms", lastMessage = "last_message", promptId = "prompt_id"
+        case decidedBy = "decided_by"
     }
 
     init(from decoder: Decoder) throws {
@@ -487,7 +537,8 @@ extension EventKind: Decodable {
                 tool: try c.decode(ToolInfo.self, forKey: .tool),
                 reason: s(.reason),
                 options: try c.decode([PermissionOption].self, forKey: .options),
-                expiresAtMs: try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs))
+                expiresAtMs: try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs),
+                decidedBy: try? c.decodeIfPresent(PermissionDecision.self, forKey: .decidedBy))
         case "permission_resolved":
             let o = try c.nestedContainer(keyedBy: K.self, forKey: .outcome)
             let outcome: PermissionOutcome
@@ -507,7 +558,8 @@ extension EventKind: Decodable {
             case "other_client": by = .otherClient
             default: by = .daemon
             }
-            self = .permissionResolved(request: try c.decode(String.self, forKey: .request), outcome: outcome, by: by)
+            self = .permissionResolved(request: try c.decode(String.self, forKey: .request), outcome: outcome, by: by,
+                                       decidedBy: try? c.decodeIfPresent(PermissionDecision.self, forKey: .decidedBy))
         case "turn_ended":
             self = .turnEnded(reason: s(.reason) ?? "end_turn", lastMessage: s(.lastMessage))
         case "notice":

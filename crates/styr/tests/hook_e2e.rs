@@ -128,6 +128,7 @@ fn styr_shares_then_mirrors_the_session() {
             },
             outcome: styr_core::event::PermissionOutcome::Cancelled,
             by: styr_core::event::Resolver::Terminal,
+            decided_by: None,
         }
     );
 

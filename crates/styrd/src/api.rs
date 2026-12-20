@@ -2227,6 +2227,7 @@ impl Connection {
                                 let session = ev.session.clone();
                                 let seq = ev.seq;
                                 self.phone_menu_options(std::slice::from_mut(&mut ev));
+                                self.daemon.redact_permission_explanations(&self.device, std::slice::from_mut(&mut ev));
                                 send(tx, &ServerMsg::Event { event: ev }).await?;
                                 self.subs.insert(session, seq);
                             } else {
@@ -2753,7 +2754,10 @@ impl Connection {
     ) -> anyhow::Result<()> {
         let mut last = self.subs[session];
         while last < through {
-            let Some(mut events) = self.daemon.phone_events(session, last, PAGE)? else {
+            let Some(mut events) = self
+                .daemon
+                .phone_events(Some(&self.device), session, last, PAGE)?
+            else {
                 self.subs.remove(session);
                 return Ok(());
             };
@@ -2814,13 +2818,19 @@ impl Connection {
             let through = frontier.min(last + u64::from(HISTORY_PAGE));
             let Some(events) = self
                 .daemon
-                .phone_events_between(session, last + 1, through)?
+                .phone_events_between(&self.device, session, last + 1, through)?
             else {
                 self.subs.remove(session);
                 return Ok(());
             };
             let (mut events, next, window) = if let Some((from, requests)) = window {
                 let sparse = requests.len().min(HISTORY_PAGE as usize);
+                // Sparse requests were read at subscription time. Recheck
+                // membership before sending a page buffered across ticks.
+                self.daemon.redact_permission_explanations(
+                    &self.device,
+                    &mut requests.make_contiguous()[..sparse],
+                );
                 let len = history_frame_len(requests.iter().take(sparse).chain(events.iter()));
                 let kept_sparse = len.min(sparse);
                 let kept_tail = len - kept_sparse;
@@ -2896,7 +2906,7 @@ impl Connection {
             let from = before_seq.saturating_sub(u64::from(limit)).max(1);
             let Some(mut events) =
                 self.daemon
-                    .phone_events_between(session, from, before_seq - 1)?
+                    .phone_events_between(&self.device, session, from, before_seq - 1)?
             else {
                 self.subs.remove(session);
                 return Ok(());
@@ -3724,7 +3734,7 @@ impl Connection {
                 self.send_prompt_reviews(tx, &session, false).await?;
                 if let Some(tail) = tail.filter(|tail| *tail > 0 && since_seq == 0)
                     && let Some((head, from, older_requests)) =
-                        self.daemon.phone_window(&session, tail.min(HISTORY_PAGE))?
+                        self.daemon.phone_window(&self.device, &session, tail.min(HISTORY_PAGE))?
                 {
                     self.subs.insert(session.clone(), from - 1);
                     self.paged.insert(

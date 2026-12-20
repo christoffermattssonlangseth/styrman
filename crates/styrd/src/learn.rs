@@ -10,14 +10,17 @@
 //! chained or substituted shell, and risky commands (`rm`, `git push`, `sudo`, …)
 //! are never offered and never answered by a rule.
 
-use super::Daemon;
 use super::audit::{AuditEntry, AuditKind};
+use super::{AutomaticDecision, Daemon};
 use crate::policy;
 use crate::store::Store;
 use crate::store::learn_store::DecisionCounts;
 use anyhow::{Result, bail, ensure};
 use std::path::{Component, Path, PathBuf};
-use styr_core::event::{OptionKind, PermissionOption, PermissionOutcome, ToolInfo, ToolKind};
+use styr_core::event::{
+    OptionKind, PermissionDecision, PermissionDecisionDestination, PermissionDecisionKind,
+    PermissionDecisionScope, PermissionOption, PermissionOutcome, ToolInfo, ToolKind,
+};
 use styr_core::ids::{RequestId, SessionId};
 use styr_core::phone::{AllowRule, AllowSuggestion, ServerMsg};
 
@@ -655,6 +658,26 @@ pub(crate) fn label(kind: &str, key: &str, repo_name: &str) -> String {
     }
 }
 
+pub(crate) fn learned_explanation(
+    kind: &str,
+    key: &str,
+    repo: &str,
+    scope: String,
+) -> PermissionDecision {
+    let rule = label(kind, key, repo);
+    let rule = rule.trim_matches('`');
+    PermissionDecision {
+        kind: PermissionDecisionKind::LearnedApproval,
+        text: format!("Allowed by your rule ‘{rule}’"),
+        scope: PermissionDecisionScope::Repo,
+        scope_name: scope,
+        workspace_id: None,
+        change_at: "Settings › Notes & rules › Always allow".into(),
+        changed_by: "the Mac owner".into(),
+        destination: Some(PermissionDecisionDestination::AlwaysAllow),
+    }
+}
+
 /// Whether these answers earn an offer.
 pub(crate) fn earns_suggestion(counts: DecisionCounts) -> bool {
     counts.denies == 0
@@ -777,7 +800,7 @@ impl Daemon {
         cwd: Option<&Path>,
         tool: &ToolInfo,
         options: &[PermissionOption],
-    ) -> Result<Option<(PermissionOutcome, String, bool)>> {
+    ) -> Result<Option<AutomaticDecision>> {
         if !enabled(store)? {
             return Ok(None);
         }
@@ -819,7 +842,7 @@ impl Daemon {
         let label = label(&rule.kind, &rule.key, &name);
         let scope = match worktree {
             Some(worktree) => format!("{name} (worktree {worktree})"),
-            None => name,
+            None => name.clone(),
         };
         store.insert_audit(
             &AuditEntry::new(
@@ -831,11 +854,12 @@ impl Daemon {
             )
             .session(session.as_str()),
         )?;
-        Ok(Some((
+        Ok(Some(AutomaticDecision {
             outcome,
-            format!("Allowed by your rule: {label} in {scope}"),
-            false,
-        )))
+            notice: format!("Allowed by your rule: {label} in {scope}"),
+            warning: false,
+            decided_by: learned_explanation(&rule.kind, &rule.key, &name, scope),
+        }))
     }
 
     pub(crate) fn allow_rules(&self) -> Result<(Vec<AllowRule>, bool)> {
@@ -1156,7 +1180,9 @@ mod tests {
             (&external, "external"),
             (&symlink, "external"),
         ] {
-            let (outcome, notice, _) = decide(&store, checkout, &build).expect("worktree rule");
+            let AutomaticDecision {
+                outcome, notice, ..
+            } = decide(&store, checkout, &build).expect("worktree rule");
             assert_eq!(
                 outcome,
                 PermissionOutcome::Selected {
@@ -1197,7 +1223,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        let (_, notice, _) = decide(&store, &internal, &build).unwrap();
+        let notice = decide(&store, &internal, &build).unwrap().notice;
         assert_eq!(notice, "Allowed by your rule: `cargo test` in internal");
         assert!(store.set_allow_rule_worktrees(root_rule, false).unwrap());
         assert!(decide(&store, &external, &build).is_none());

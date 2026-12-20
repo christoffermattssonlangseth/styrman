@@ -351,6 +351,94 @@ fn tool_call_shape() {
 }
 
 #[test]
+fn permission_decision_shapes() {
+    let decision = PermissionDecision {
+        kind: PermissionDecisionKind::WorkspaceRule,
+        text: "Requires an approver under workspace rule ‘cargo test’".into(),
+        scope: PermissionDecisionScope::Workspace,
+        scope_name: "styrman".into(),
+        workspace_id: Some("W1".into()),
+        change_at: "Settings › Notes & rules › Approval rules".into(),
+        changed_by: "a team owner".into(),
+        destination: Some(PermissionDecisionDestination::WorkspaceRules),
+    };
+    let decision_json = json!({
+        "kind": "workspace_rule", "text": decision.text, "scope": "workspace",
+        "scope_name": "styrman", "workspace_id": "W1",
+        "change_at": "Settings › Notes & rules › Approval rules",
+        "changed_by": "a team owner", "destination": "workspace_rules"
+    });
+    roundtrip(
+        &EventKind::PermissionRequested {
+            request: "r1".into(),
+            call: None,
+            tool: bash_tool(),
+            reason: None,
+            options: vec![],
+            expires_at_ms: None,
+            decided_by: Some(decision.clone()),
+        },
+        json!({
+            "type": "permission_requested", "request": "r1", "call": null,
+            "tool": bash_tool(), "reason": null, "options": [], "expires_at_ms": null,
+            "decided_by": decision_json
+        }),
+    );
+    roundtrip(
+        &EventKind::PermissionResolved {
+            request: "r2".into(),
+            outcome: PermissionOutcome::Selected {
+                option: "allow".into(),
+                kind: OptionKind::AllowOnce,
+            },
+            by: Resolver::Daemon,
+            decided_by: Some(PermissionDecision {
+                text: "Allowed by workspace rule ‘cargo test’".into(),
+                ..decision
+            }),
+        },
+        json!({
+            "type": "permission_resolved", "request": "r2",
+            "outcome": {"outcome": "selected", "option": "allow", "kind": "allow_once"},
+            "by": {"by": "daemon"},
+            "decided_by": {
+                "kind": "workspace_rule", "text": "Allowed by workspace rule ‘cargo test’",
+                "scope": "workspace", "scope_name": "styrman", "workspace_id": "W1",
+                "change_at": "Settings › Notes & rules › Approval rules",
+                "changed_by": "a team owner", "destination": "workspace_rules"
+            }
+        }),
+    );
+}
+
+#[test]
+fn permission_decision_accepts_future_enum_values() {
+    let event: EventKind = serde_json::from_value(json!({
+        "type": "permission_resolved", "request": "r1",
+        "outcome": {"outcome": "selected", "option": "allow", "kind": "allow_once"},
+        "by": {"by": "daemon"},
+        "decided_by": {
+            "kind": "a_future_rule", "text": "Allowed", "scope": "a_future_scope",
+            "scope_name": "styrman", "change_at": "Settings", "changed_by": "a team owner",
+            "destination": "a_future_destination"
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        event,
+        EventKind::PermissionResolved {
+            decided_by: Some(PermissionDecision {
+                kind: PermissionDecisionKind::Unknown,
+                scope: PermissionDecisionScope::Unknown,
+                destination: Some(PermissionDecisionDestination::Unknown),
+                ..
+            }),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn permission_shapes() {
     roundtrip(
         &EventKind::PermissionRequested {
@@ -371,6 +459,7 @@ fn permission_shapes() {
                 },
             ],
             expires_at_ms: Some(1000),
+            decided_by: None,
         },
         json!({
             "type": "permission_requested", "request": "r1", "call": "toolu_1",
@@ -392,6 +481,7 @@ fn permission_shapes() {
                 kind: OptionKind::AllowOnce,
             },
             by: Resolver::Phone("iphone".into()),
+            decided_by: None,
         },
         json!({
             "type": "permission_resolved", "request": "r1",
@@ -406,6 +496,7 @@ fn permission_shapes() {
                 option: "allow".into(),
             },
             by: Resolver::Phone("iphone".into()),
+            decided_by: None,
         },
         json!({
             "type": "permission_resolved", "request": "r1",
@@ -418,6 +509,7 @@ fn permission_shapes() {
             request: "r1".into(),
             outcome: PermissionOutcome::Cancelled,
             by: Resolver::Terminal,
+            decided_by: None,
         },
         json!({
             "type": "permission_resolved", "request": "r1",

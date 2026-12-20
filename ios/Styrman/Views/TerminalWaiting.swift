@@ -54,6 +54,11 @@ struct TerminalWaitingCard: View {
                         .frame(maxWidth: .infinity).padding(.vertical, 10)
                 }
                 .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                if let decision = item.decision {
+                    PermissionDecisionLine(decision: decision)
+                }
+            } else if let decision = item.decision {
+                PermissionDecisionLine(decision: decision, warning: item.isDenied)
             } else if let text = item.resolutionText {
                 Text(text).font(.footnote).foregroundStyle(.secondary)
             }

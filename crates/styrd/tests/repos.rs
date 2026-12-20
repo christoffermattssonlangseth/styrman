@@ -102,6 +102,7 @@ fn approval(id: &str, title: &str) -> EventKind {
         reason: None,
         options: vec![],
         expires_at_ms: None,
+        decided_by: None,
     }
 }
 
@@ -243,6 +244,7 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
                     request: RequestId::from("third"),
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 },
             ],
         },

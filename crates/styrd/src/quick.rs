@@ -289,6 +289,7 @@ impl Daemon {
                 device.clone(),
                 true,
                 audit.clone(),
+                None,
             )
             .await
         {

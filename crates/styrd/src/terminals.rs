@@ -12,7 +12,7 @@
 //! and only selects an option if the same menu is still on screen.
 
 use styr_core::audit::AuditEntry;
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, ResolutionWrite};
 use crate::prompts::QueuedPrompt;
 use crate::quick::PermissionAnswer;
 use std::collections::{HashMap, VecDeque};
@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use styr_core::SessionStatus;
 use styr_core::event::{
-    EventKind, OptionKind, PermissionOption, PermissionOutcome, Resolver, ToolInfo, ToolKind,
+    EventKind, OptionKind, PermissionDecision, PermissionOption, PermissionOutcome, Resolver,
+    ToolInfo, ToolKind,
 };
 use styr_core::ids::AgentKind;
 use styr_core::ids::{DeviceId, NativeSessionRef, RequestId, SessionId};
@@ -150,6 +151,8 @@ pub(crate) struct SavedMenuAnswer {
     option: PermissionOption,
     device: DeviceId,
     audit: Option<AuditEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decided_by: Option<PermissionDecision>,
     pub(crate) confirmed: bool,
     #[serde(default)]
     interactive: bool,
@@ -873,6 +876,7 @@ impl Terminals {
                 request: request.clone(),
                 outcome: PermissionOutcome::Cancelled,
                 by: Resolver::Daemon,
+                decided_by: None,
             });
         }
         tracker.status()
@@ -1415,8 +1419,7 @@ impl Daemon {
                         option: saved.option.id,
                     },
                     Resolver::Phone(saved.device),
-                    None,
-                    None,
+                    ResolutionWrite::default(),
                 );
                 match result {
                     Ok(true) => {
@@ -1677,6 +1680,7 @@ impl Daemon {
                         reason: (!p.options.is_empty()).then(|| p.title.clone()),
                         options,
                         expires_at_ms: None,
+                        decided_by: None,
                     },
                 );
                 if !matches!(recorded, Ok(true)) {
@@ -1822,8 +1826,7 @@ impl Daemon {
             &p.request,
             PermissionOutcome::Cancelled,
             by,
-            None,
-            None,
+            ResolutionWrite::default(),
         )?;
         Ok(())
     }
@@ -1838,6 +1841,7 @@ impl Daemon {
         device: DeviceId,
         interactive: bool,
         audit: Option<AuditEntry>,
+        decided_by: Option<PermissionDecision>,
     ) -> Option<anyhow::Result<PermissionAnswer>> {
         if is_fallback_key(option) {
             return Some(Err(anyhow::anyhow!(
@@ -1910,6 +1914,7 @@ impl Daemon {
                         option,
                         device,
                         audit,
+                        decided_by,
                         confirmed: false,
                         interactive,
                         menu_id: menu_id.clone(),
@@ -2055,8 +2060,7 @@ impl Daemon {
             &saved.request,
             saved.outcome(),
             Resolver::Phone(saved.device),
-            saved.audit.as_ref(),
-            Some(&key),
+            ResolutionWrite::menu(saved.audit.as_ref(), &key, saved.decided_by),
         ) {
             Ok(recorded) => recorded,
             Err(error) => {
@@ -2632,7 +2636,7 @@ mod tests {
         let (request, labels) = shown(&d, "L");
         assert!(labels.is_empty());
         let r = d
-            .resolve_screen_permission(&sid, &request, "opt-1", "phone".into(), false, None)
+            .resolve_screen_permission(&sid, &request, "opt-1", "phone".into(), false, None, None)
             .await;
         assert!(
             r.unwrap()
@@ -2919,6 +2923,7 @@ mod tests {
                         request: id,
                         outcome,
                         by,
+                        ..
                     } if id == request => Some((outcome, by)),
                     _ => None,
                 })

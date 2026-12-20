@@ -212,6 +212,109 @@ impl WorkspaceAccess {
     }
 }
 
+pub(crate) fn workspace_visible(
+    workspace: &styr_core::ipc::WorkspaceInfo,
+    person: &Person,
+) -> bool {
+    person.role == Role::Owner || WorkspaceAccess::for_person(Some(workspace), person).member
+}
+
+pub(crate) fn workspace_rule_decision(
+    workspace: &styr_core::ipc::WorkspaceInfo,
+    text: String,
+) -> styr_core::event::PermissionDecision {
+    use styr_core::event::{
+        PermissionDecision, PermissionDecisionDestination, PermissionDecisionKind,
+        PermissionDecisionScope,
+    };
+    PermissionDecision {
+        kind: PermissionDecisionKind::WorkspaceRule,
+        text,
+        scope: PermissionDecisionScope::Workspace,
+        scope_name: workspace.name.clone(),
+        workspace_id: Some(workspace.id.clone()),
+        change_at: "Settings › Notes & rules › Approval rules".into(),
+        changed_by: "a team owner".into(),
+        destination: Some(PermissionDecisionDestination::WorkspaceRules),
+    }
+}
+
+/// The workspace rule that governs whether members may approve their own request.
+pub(crate) enum WorkspaceMemberGate<'a> {
+    Default,
+    Rule(
+        &'a styr_core::ipc::WorkspaceInfo,
+        &'a styr_core::team::WorkspaceApprovalRule,
+    ),
+    AllowList(&'a styr_core::ipc::WorkspaceInfo, &'a str),
+}
+
+impl<'a> WorkspaceMemberGate<'a> {
+    pub(crate) fn evaluate(
+        workspaces: &'a [styr_core::ipc::WorkspaceInfo],
+        tool: &styr_core::event::ToolInfo,
+    ) -> Self {
+        if matches!(tool.name.as_str(), "permission" | "terminal") {
+            return Self::Default;
+        }
+        let mut grant = None;
+        let mut restriction = None;
+        for workspace in workspaces {
+            let gate = if let Some(rule) = evaluate_workspace_rules(&workspace.rules, tool) {
+                Self::Rule(workspace, rule)
+            } else if let Some(prefix) = matching_permission_prefix(&workspace.allow, tool) {
+                Self::AllowList(workspace, prefix)
+            } else {
+                // This workspace requires an approver by default. A match in a
+                // different workspace cannot change that requirement.
+                return Self::Default;
+            };
+            if gate.allows_member() {
+                grant.get_or_insert(gate);
+            } else {
+                restriction.get_or_insert(gate);
+            }
+        }
+        restriction.or(grant).unwrap_or(Self::Default)
+    }
+
+    pub(crate) fn allows_member(&self) -> bool {
+        use styr_core::team::ApprovalLevel;
+        match self {
+            Self::Default => false,
+            Self::Rule(_, rule) => {
+                matches!(rule.level, ApprovalLevel::Member | ApprovalLevel::AutoAllow)
+            }
+            Self::AllowList(..) => true,
+        }
+    }
+
+    pub(crate) fn explanation(self) -> Option<styr_core::event::PermissionDecision> {
+        let required = if self.allows_member() {
+            "Members can approve their own sessions"
+        } else {
+            "Requires an approver or team owner"
+        };
+        match self {
+            Self::Default => None,
+            Self::Rule(workspace, rule) => Some(workspace_rule_decision(
+                workspace,
+                format!("{required} under workspace rule ‘{}’", rule.pattern_label()),
+            )),
+            Self::AllowList(workspace, prefix) => {
+                let mut explanation = workspace_rule_decision(
+                    workspace,
+                    format!("{required} under workspace allow list entry ‘{prefix}’"),
+                );
+                explanation.change_at =
+                    format!("styr workspace disallow {} <prefix-or-tool>", workspace.id);
+                explanation.destination = None;
+                Some(explanation)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum WorkspaceAction {
     Start,
@@ -266,20 +369,26 @@ pub(crate) use styr_core::team::{has_shell_chaining, normalize_prefix};
 /// A shell prefix covers a single command and ends at an argument boundary.
 /// Compound shell syntax requires a workspace approver.
 pub(crate) fn permission_allowed(prefixes: &[String], tool: &styr_core::event::ToolInfo) -> bool {
+    matching_permission_prefix(prefixes, tool).is_some()
+}
+
+pub(crate) fn matching_permission_prefix<'a>(
+    prefixes: &'a [String],
+    tool: &styr_core::event::ToolInfo,
+) -> Option<&'a str> {
     use styr_core::event::ToolKind;
     if tool.kind != ToolKind::Execute {
-        return prefixes.iter().any(|prefix| prefix == &tool.name);
+        return prefixes
+            .iter()
+            .find(|prefix| *prefix == &tool.name)
+            .map(String::as_str);
     }
-    let Some(command) = extract_command(tool) else {
-        return false;
-    };
+    let command = extract_command(tool)?;
     if has_shell_chaining(command) || command.contains(['$', '\\', '(', ')', '#']) {
-        return false;
+        return None;
     }
-    let Some(command) = normalize_prefix(command) else {
-        return false;
-    };
-    prefixes.iter().any(|prefix| {
+    let command = normalize_prefix(command)?;
+    prefixes.iter().map(String::as_str).find(|prefix| {
         !prefix.is_empty()
             && command
                 .strip_prefix(prefix)

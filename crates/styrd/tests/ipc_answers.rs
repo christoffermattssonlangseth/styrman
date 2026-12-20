@@ -171,6 +171,7 @@ async fn owner_mail_approval_still_requires_the_phone() {
                     label: "Allow once".into(),
                 }],
                 expires_at_ms: None,
+                decided_by: None,
             }],
         )
         .unwrap();
