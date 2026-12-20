@@ -123,7 +123,10 @@ struct SessionListView: View {
         ProjectFilter(projectID: activeLeadRepo == nil ? selectedProject?.project.id : nil)
     }
     private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
-        machines.leadIndex.filter(sessions, repo: activeLeadRepo)
+        machines.leadIndex.filter(sessions, repo: activeLeadRepo, includePinnedLead: true)
+    }
+    private func listSessions(_ sessions: [SessionSummary]) -> [SessionSummary] {
+        machines.leadIndex.filter(sessions, repo: nil)
     }
     private var all: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.sessions)) }
     private var orderedSessions: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: order.ordered(machines.sessions))) }
@@ -587,10 +590,10 @@ struct SessionListView: View {
                 let tops = orderedSessions
                 let topIds = Set(tops.map(\.id))
                 // Ones quiet for a while fold away at the bottom (tap to open).
-                cardsWithQuietSection(tops + all.filter { !topIds.contains($0.id) }, arranging: true)
+                cardsWithQuietSection(listSessions(tops + all.filter { !topIds.contains($0.id) }), arranging: true)
             } else {
-                cardsWithQuietSection(active)
-                group(SessionSection.done.title, done)
+                cardsWithQuietSection(listSessions(active))
+                group(SessionSection.done.title, listSessions(done))
             }
     }
 

@@ -272,7 +272,8 @@ struct MacMainView: View {
 
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
                 let activeSessions = inLeadRepo(filter.sessions(in: conn.sessions)).filter { $0.status != .done }
-                let leads = activeSessions.filter { $0.helperOf == nil }
+                let pinnedLeadID = machines.leadIndex.row?.session.id
+                let leads = activeSessions.filter { $0.helperOf == nil || $0.helperOf == pinnedLeadID }
                 Section {
                     ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
                         RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }

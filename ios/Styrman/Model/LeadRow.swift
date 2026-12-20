@@ -109,10 +109,15 @@ struct LeadIndex: Equatable, Sendable {
         return parts.suffix(2).joined(separator: "/")
     }
 
-    /// The sessions in `repo` (all of them when nil), and a session that has a helper in
-    /// it: the list draws helpers under their session, so the parent stays.
-    func filter(_ sessions: [SessionSummary], repo: String?) -> [SessionSummary] {
-        guard let repo, row != nil else { return sessions }
+    /// The sessions in `repo` (all repos when nil), including parents of its helpers.
+    /// The pinned session is omitted from list rows by default.
+    func filter(_ sessions: [SessionSummary], repo: String?, includePinnedLead: Bool = false) -> [SessionSummary] {
+        guard let row else { return sessions }
+        let hiddenID = includePinnedLead ? nil : row.session.id
+        guard let repo else {
+            guard let hiddenID else { return sessions }
+            return sessions.filter { $0.id != hiddenID }
+        }
         var keep = Set(repoOf.filter { $0.value == repo }.keys)
         for id in Array(keep) {
             var parent = parentOf[id]
@@ -123,6 +128,6 @@ struct LeadIndex: Equatable, Sendable {
                 hops += 1
             }
         }
-        return sessions.filter { keep.contains($0.id) }
+        return sessions.filter { $0.id != hiddenID && keep.contains($0.id) }
     }
 }

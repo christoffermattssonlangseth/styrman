@@ -80,12 +80,29 @@ struct LeadRowTests {
         #expect(row.session.id == "new")
     }
 
+    @Test func filterHidesOnlyThePinnedLead() {
+        let otherSessions = [
+            make("helper", helperOf: "lead"),
+            make("other-lead", role: "lead", updated: 1_500),
+            make("other-repo", cwd: "/w/beacon"),
+        ]
+        let sessions = [make("lead", role: "lead")] + otherSessions
+        let index = LeadIndex.build(from: sessions)
+        #expect(index.filter(sessions, repo: nil).map(\.id) == otherSessions.map(\.id))
+        #expect(index.filter(sessions, repo: "/w/harbor").map(\.id) == ["helper", "other-lead"])
+        #expect(index.filter(sessions, repo: nil, includePinnedLead: true).map(\.id) == sessions.map(\.id))
+
+        let finishedSessions = [make("lead", status: "done", role: "lead"), make("helper", helperOf: "lead")]
+        let finishedIndex = LeadIndex.build(from: finishedSessions)
+        #expect(finishedIndex.row == nil)
+        #expect(finishedIndex.filter(finishedSessions, repo: nil).map(\.id) == ["lead", "helper"])
+    }
+
     @Test func filterKeepsOneRepoAndParentsOfItsHelpers() {
         let sessions = [make("l", cwd: "/h", role: "lead"), make("a", cwd: "/w/harbor"),
                         make("b", cwd: "/w/beacon"), make("c", cwd: "/w/wt/x", ownRepo: "/w/harbor"),
                         make("p", cwd: "/w/harbor"), make("h", cwd: "/w/beacon", status: "needs_approval", helperOf: "p")]
         let index = LeadIndex.build(from: sessions)
-        #expect(index.filter(sessions, repo: nil).count == 6)
         #expect(index.filter(sessions, repo: "/w/harbor").map(\.id) == ["a", "c", "p"])
         // Beacon's helper needs you: its parent (in harbor) stays so the helper shows.
         #expect(index.filter(sessions, repo: "/w/beacon").map(\.id) == ["b", "p", "h"])
