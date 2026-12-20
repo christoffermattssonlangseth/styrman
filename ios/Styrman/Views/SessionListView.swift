@@ -114,13 +114,23 @@ struct SessionListView: View {
         guard !selectedProjectKey.isEmpty else { return nil }
         return machines.all.lazy.flatMap { MachineProject.on($0) }.first { $0.id == selectedProjectKey }
     }
-    private var projectFilter: ProjectFilter { ProjectFilter(projectID: selectedProject?.project.id) }
-    private var all: [SessionSummary] { projectFilter.sessions(in: machines.sessions) }
-    private var orderedSessions: [SessionSummary] { projectFilter.sessions(in: order.ordered(machines.sessions)) }
+    /// The repo picked on the Lead row (nil: all).
+    @State private var leadRepo: String?
+    /// The picked repo, only while the Lead row (the way to clear it) is shown.
+    private var activeLeadRepo: String? { machines.leadIndex.row == nil ? nil : leadRepo }
+    /// A picked repo replaces the project filter (picking a project clears the repo).
+    private var projectFilter: ProjectFilter {
+        ProjectFilter(projectID: activeLeadRepo == nil ? selectedProject?.project.id : nil)
+    }
+    private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
+        machines.leadIndex.filter(sessions, repo: activeLeadRepo)
+    }
+    private var all: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.sessions)) }
+    private var orderedSessions: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: order.ordered(machines.sessions))) }
     /// Everything not done, in one list: where something happened last on top
     /// (each row shows whether it works or waits for you).
-    private var active: [SessionSummary] { projectFilter.sessions(in: machines.activeSessions) }
-    private var done: [SessionSummary] { projectFilter.sessions(in: machines.grouped.done) }
+    private var active: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.activeSessions)) }
+    private var done: [SessionSummary] { inLeadRepo(projectFilter.sessions(in: machines.grouped.done)) }
     /// Now, for what counts as quiet: moves on with each change to the list, so a
     /// session settles into Quiet the next time anything updates.
     private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
@@ -508,6 +518,13 @@ struct SessionListView: View {
             SummaryHeader()
                 .plainRow(top: 2, bottom: 4)
             projectChips
+            // Pinned lead session with a line per repo; nothing at all without one.
+            if let leadRow = machines.leadIndex.row {
+                LeadRowView(row: leadRow, selectedRepo: leadRepo, open: { show(leadRow.session.id) }) { repo in
+                    withAnimation { leadRepo = repo }
+                }
+                .plainRow(top: 4, bottom: 4)
+            }
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
                 ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
                     RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
@@ -581,6 +598,12 @@ struct SessionListView: View {
         .onAppear {
             folded = machines.isDemo ? [] : SessionSection.migrateFolded(folded)
         }
+        // The picked repo goes when the Lead ends or the repo has no line any more, and
+        // when a project is picked.
+        .onChange(of: machines.leadIndex) { _, index in
+            if let repo = leadRepo, index.row?.repos.contains(where: { $0.repo == repo }) != true { leadRepo = nil }
+        }
+        .onChange(of: selectedProjectKey) { _, _ in leadRepo = nil }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(HomeBackground())
@@ -844,7 +867,7 @@ struct SessionListView: View {
     private var projectChips: some View {
         let groups = machines.all.map { MachineProject.on($0) }.filter { !$0.isEmpty }
         if !groups.isEmpty {
-            let selected = selectedProject
+            let selected = activeLeadRepo == nil ? selectedProject : nil
             ScrollView(.horizontal) {
                 HStack(alignment: .bottom, spacing: 12) {
                     projectChip("All", selected: selected == nil) { selectedProjectKey = "" }
@@ -880,7 +903,7 @@ struct SessionListView: View {
                     .font(.footnote)
                     .plainRow()
             }
-            if selected != nil, all.isEmpty {
+            if selected != nil, activeLeadRepo == nil, all.isEmpty {
                 Text("No shared sessions in this project")
                     .font(.footnote)
                     .foregroundStyle(.secondary)

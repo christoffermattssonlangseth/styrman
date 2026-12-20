@@ -231,9 +231,17 @@ struct MacMainView: View {
 
     // MARK: - Sidebar
 
+    /// The repo picked on the Lead row (nil: all); applies only while that row is shown.
+    @State private var leadRepo: String?
+    private var activeLeadRepo: String? { machines.leadIndex.row == nil ? nil : leadRepo }
+    private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
+        machines.leadIndex.filter(sessions, repo: activeLeadRepo)
+    }
+
     var sidebar: some View {
         @Bindable var state = appState
-        let selected = selectedProject
+        // A picked repo replaces the project filter.
+        let selected = activeLeadRepo == nil ? selectedProject : nil
         let filter = ProjectFilter(projectID: selected?.project.id)
         return List(selection: $state.selection) {
             Section("Places") {
@@ -252,10 +260,18 @@ struct MacMainView: View {
                     .tag(MacSelection.nights)
             }
 
+            if let leadRow = machines.leadIndex.row {
+                Section {
+                    LeadRowView(row: leadRow, selectedRepo: leadRepo, open: {
+                        appState.selection = .session(leadRow.session.id)
+                    }) { repo in leadRepo = repo }
+                }
+            }
+
             projectSection(selected: selected, filter: filter)
 
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
-                let activeSessions = filter.sessions(in: conn.sessions).filter { $0.status != .done }
+                let activeSessions = inLeadRepo(filter.sessions(in: conn.sessions)).filter { $0.status != .done }
                 let leads = activeSessions.filter { $0.helperOf == nil }
                 Section {
                     ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
@@ -301,7 +317,7 @@ struct MacMainView: View {
                 }
             }
 
-            let doneSessions = filter.sessions(in: machines.sessions).filter { $0.status == .done && $0.helperOf == nil }
+            let doneSessions = inLeadRepo(filter.sessions(in: machines.sessions)).filter { $0.status == .done && $0.helperOf == nil }
             if !doneSessions.isEmpty {
                 Section(isExpanded: $showDone) {
                     ForEach(doneSessions) { s in
@@ -314,6 +330,11 @@ struct MacMainView: View {
             }
         }
         .listStyle(.sidebar)
+        // The picked repo goes when the Lead ends, the repo has no line any more, or a project is picked.
+        .onChange(of: machines.leadIndex) { _, index in
+            if let repo = leadRepo, index.row?.repos.contains(where: { $0.repo == repo }) != true { leadRepo = nil }
+        }
+        .onChange(of: selectedProjectKey) { _, _ in leadRepo = nil }
     }
 
     @ViewBuilder
