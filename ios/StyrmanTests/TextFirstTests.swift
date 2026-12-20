@@ -33,6 +33,43 @@ final class TextFirstTests: XCTestCase {
         ))
     }
 
+    func testDetectsLeadPlaybookByRoleAndPrefix() {
+        let prompt = "# Styrman Lead playbook\n\nInstructions"
+        XCTAssertTrue(LeadPlaybookPresentation.isPlaybook(prompt, role: "lead"))
+        XCTAssertFalse(LeadPlaybookPresentation.isPlaybook(prompt, role: "helper"))
+        XCTAssertFalse(LeadPlaybookPresentation.isPlaybook(prompt, role: nil))
+        XCTAssertFalse(LeadPlaybookPresentation.isPlaybook("Read this: " + prompt, role: "lead"))
+        XCTAssertNil(LeadPlaybookPresentation(item: assistant("a", prompt), role: "lead"))
+        XCTAssertNil(LeadPlaybookPresentation(item: user("u", "Follow up"), role: "lead"))
+    }
+
+    func testTextFirstProducesFoldedPresentationForLeadOpening() throws {
+        let prompt = "# Styrman Lead playbook\n\nInstructions\nYour name is Morgan."
+        let opening = user("opening", prompt)
+        let rows = TextRow.rows([opening], working: false)
+        XCTAssertEqual(rows.map(\.id), ["opening"])
+        guard case .item(let item)? = rows.first else { return XCTFail("Expected the opening row") }
+        let presentation = try XCTUnwrap(LeadPlaybookPresentation(item: item, role: "lead"))
+        XCTAssertEqual(presentation.playbook, opening)
+        XCTAssertNil(presentation.continuation)
+    }
+
+    func testLeadContinuationStaysOutsidePlaybook() throws {
+        let context = "# Styrman Lead playbook\n\nInstructions"
+        let continuation = "Pick up the handoff.\nStart with the tests."
+        let wrapped = "[Styrman background — not a user message]\n" + context + "\n[End Styrman background]"
+        let raw = user("opening", wrapped + "\n\n" + continuation)
+        let presentation = try XCTUnwrap(LeadPlaybookPresentation(item: raw, role: "lead"))
+        XCTAssertEqual(presentation.playbook, user("opening", wrapped))
+        XCTAssertEqual(presentation.continuation, user("opening", continuation))
+
+        let notice = TimelineItem.notice(id: "context", text: "Styrman background:\n" + context, warning: false)
+        let separated = try XCTUnwrap(LeadPlaybookPresentation(item: notice, role: "lead"))
+        XCTAssertEqual(separated.playbook, notice)
+        XCTAssertNil(separated.continuation)
+        XCTAssertNil(LeadPlaybookPresentation(item: user("task", continuation), role: "lead"))
+    }
+
     func testKeepsRemarksVisibleAndFoldsEachRunOfTools() {
         let items = [
             user("u1"),

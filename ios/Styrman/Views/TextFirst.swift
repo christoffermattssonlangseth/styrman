@@ -183,6 +183,36 @@ enum TextRow: Identifiable {
     }
 }
 
+struct LeadPlaybookRow<Content: View>: View {
+    let presentation: LeadPlaybookPresentation
+    let content: (TimelineItem) -> Content
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.medium))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .frame(width: 16)
+                    Text(expanded ? "Lead playbook" : "Lead playbook · tap to read")
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+
+            if expanded { content(presentation.playbook) }
+            if let continuation = presentation.continuation { content(continuation) }
+        }
+    }
+}
+
 /// One expandable line for the reasoning recorded during a turn.
 struct ReasoningRow: View, Equatable {
     let notes: [String]

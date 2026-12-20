@@ -124,7 +124,8 @@ struct MacConversationView: View {
                             ForEach(textRows.suffix(shown)) { row in
                                 switch row {
                                 case .item(let item):
-                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts,
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent,
+                                                    role: sum?.role, quoteDrafts: quoteDrafts,
                                                     liveReply: history.liveReply.flatMap { $0.id == item.id ? $0 : nil })
                                         .id(item.id)
                                 case .work(let id, let items):
@@ -147,7 +148,8 @@ struct MacConversationView: View {
                             ForEach(displayRows.suffix(shown)) { row in
                                 switch row {
                                 case .item(let item):
-                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent, quoteDrafts: quoteDrafts,
+                                    MacTimelineRow(item: item, cwd: sum?.cwd, sessionId: sessionId, agent: agent,
+                                                    role: sum?.role, quoteDrafts: quoteDrafts,
                                                     liveReply: history.liveReply.flatMap { $0.id == item.id ? $0 : nil })
                                         .id(item.id)
                                 case .tools(let id, let tools) where terminalLook:
@@ -414,6 +416,7 @@ private struct MacTimelineRow: View {
     let cwd: String?
     let sessionId: String
     let agent: AgentKind
+    let role: String?
     let quoteDrafts: ComposerDrafts?
     var liveReply: SessionTimeline.LiveReply? = nil
     @Environment(\.colorScheme) private var scheme
@@ -428,6 +431,15 @@ private struct MacTimelineRow: View {
     }
 
     var body: some View {
+        if let presentation = LeadPlaybookPresentation(item: item, role: role) {
+            LeadPlaybookRow(presentation: presentation, content: row)
+        } else {
+            row(item)
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ item: TimelineItem) -> some View {
         switch item {
         case .user(_, let text, let fromPhone, let at, let readAt) where terminal:
             VStack(alignment: .leading, spacing: 3) {

@@ -92,6 +92,47 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Presentation of the Lead's startup instructions and any separately authored prompt.
+struct LeadPlaybookPresentation {
+    private static let heading = "# Styrman Lead playbook"
+    private static let backgroundStart = "[Styrman background — not a user message]\n"
+    private static let backgroundEnd = "\n[End Styrman background]\n\n"
+
+    let playbook: TimelineItem
+    let continuation: TimelineItem?
+
+    static func isPlaybook(_ text: String, role: String?) -> Bool {
+        role == "lead" && text.hasPrefix(heading)
+    }
+
+    init?(item: TimelineItem, role: String?) {
+        guard role == "lead" else { return nil }
+
+        switch item {
+        case .user(let id, let text, let fromPhone, let at, let readAt):
+            if Self.isPlaybook(text, role: role) {
+                playbook = item
+                continuation = nil
+            } else if text.hasPrefix(Self.backgroundStart + Self.heading),
+                      let end = text.range(of: Self.backgroundEnd) {
+                let remainder = String(text[end.upperBound...])
+                playbook = .user(id: id, text: String(text[..<end.lowerBound]) + "\n[End Styrman background]",
+                                 fromPhone: fromPhone, at: at, readAt: remainder.isEmpty ? readAt : nil)
+                continuation = remainder.isEmpty ? nil : .user(id: id, text: remainder, fromPhone: fromPhone,
+                                                                 at: at, readAt: readAt)
+            } else {
+                return nil
+            }
+        case .notice(_, let text, false, _) where text.hasPrefix("Styrman background:\n" + Self.heading):
+            // The daemon can already have separated the context from the owner's prompt.
+            playbook = item
+            continuation = nil
+        default:
+            return nil
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class SessionTimeline {

@@ -637,7 +637,7 @@ struct SessionDetailView: View {
         // view (a session's status line, any session's update, the input bar).
         ConversationRows(timeline: timeline, sessionId: sessionId, agent: agent, status: summary?.status,
                          cwd: summary?.cwd, latestReplyId: latestReplyId, textFirst: textFirst,
-                         terminalLook: terminalLook, shown: shown,
+                         terminalLook: terminalLook, shown: shown, role: summary?.role,
                          quoteDrafts: summary?.acceptsPrompts == true && summary?.status != .done ? drafts : nil,
                          recallEditorID: recallEditorID,
                          followUpReplyId: followUpReplyId,
@@ -1297,6 +1297,7 @@ struct ConversationRows: View, Equatable {
     let terminalLook: Bool
     /// How many of the latest rows to draw.
     let shown: Int
+    var role: String? = nil
     var quoteDrafts: ComposerDrafts? = nil
     var recallEditorID: UUID? = nil
     var followUpReplyId: String? = nil
@@ -1346,7 +1347,7 @@ struct ConversationRows: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.timeline === b.timeline && a.sessionId == b.sessionId && a.agent == b.agent && a.status == b.status
             && a.cwd == b.cwd && a.latestReplyId == b.latestReplyId && a.textFirst == b.textFirst
-            && a.terminalLook == b.terminalLook && a.shown == b.shown && a.quoteDrafts === b.quoteDrafts
+            && a.terminalLook == b.terminalLook && a.shown == b.shown && a.role == b.role && a.quoteDrafts === b.quoteDrafts
             && a.followUpReplyId == b.followUpReplyId && a.recallEditorID == b.recallEditorID
             && a.terminalMenuOpen == b.terminalMenuOpen && a.terminalCanTypeNow == b.terminalCanTypeNow
     }
@@ -1447,7 +1448,7 @@ struct ConversationRows: View, Equatable {
                               latest: String?) -> some View {
         let isNotice = if case .notice = item { true } else { false }
         let recordedID = history.recordedIDs[item.id] ?? item.id
-        return TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent,
+        return TimelineRow(item: item, cwd: cwd, sessionId: sessionId, agent: agent, role: role,
                            latestReplyId: recordedID == latest ? latest : nil,
                            openAsks: isNotice ? history.openAsks : [], exchanges: isNotice ? history.exchanges : [],
                            quoteDrafts: quoteDrafts, followUpReady: recordedID == followUpReplyId,
@@ -1491,6 +1492,7 @@ struct TimelineRow: View, Equatable {
     var cwd: String? = nil
     var sessionId: String = ""
     var agent: AgentKind = .unknown
+    var role: String? = nil
     var latestReplyId: String? = nil
     /// Asks to other agents still waiting for their reply (notice ids).
     var openAsks: Set<String> = []
@@ -1505,7 +1507,7 @@ struct TimelineRow: View, Equatable {
     @Environment(Machines.self) private var machines: Machines?
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        guard a.item == b.item, a.cwd == b.cwd, a.sessionId == b.sessionId, a.agent == b.agent,
+        guard a.item == b.item, a.cwd == b.cwd, a.sessionId == b.sessionId, a.agent == b.agent, a.role == b.role,
               a.latestReplyId == b.latestReplyId, a.openAsks == b.openAsks, a.exchanges == b.exchanges,
               a.quoteDrafts === b.quoteDrafts, a.followUpReady == b.followUpReady,
               a.recordedID == b.recordedID, a.liveReply === b.liveReply else { return false }
@@ -1520,6 +1522,15 @@ struct TimelineRow: View, Equatable {
     }
 
     var body: some View {
+        if let presentation = LeadPlaybookPresentation(item: item, role: role) {
+            LeadPlaybookRow(presentation: presentation, content: row)
+        } else {
+            row(item)
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ item: TimelineItem) -> some View {
         switch item {
         case .divider(_, let text, let at):
             HStack(spacing: 8) {
