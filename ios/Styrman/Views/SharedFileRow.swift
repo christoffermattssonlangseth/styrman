@@ -11,6 +11,8 @@ struct SharedFileRow: View {
 
     @State private var image: UIImage?
     @State private var failed: String?
+    /// Why opening the file failed; kept apart from `failed`, which is the thumbnail's.
+    @State private var openError: String?
     @State private var preview: URL?
     /// True while the file is fetched from the Mac before Quick Look opens.
     @State private var opening = false
@@ -57,6 +59,9 @@ struct SharedFileRow: View {
             if let failed {
                 Text(failed).font(.caption).foregroundStyle(.secondary)
             }
+            if let openError {
+                Text(openError).font(.caption).foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .task(id: file.file) { if file.isImage { await loadImage() } }
@@ -97,7 +102,7 @@ struct SharedFileRow: View {
     private func open() {
         guard !opening else { return }
         opening = true
-        failed = nil
+        openError = nil
         Task {
             defer { opening = false }
             do {
@@ -112,7 +117,7 @@ struct SharedFileRow: View {
                 if !FileManager.default.fileExists(atPath: url.path) { try data.write(to: url) }
                 preview = url
             } catch {
-                failed = error.localizedDescription
+                openError = error.localizedDescription
             }
         }
     }
