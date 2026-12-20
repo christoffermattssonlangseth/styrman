@@ -30,6 +30,7 @@ pub enum BusMsg {
     TasksChanged,
     /// The people-task queue changed (`ServerMsg::TasksChanged`); throttled.
     HumanTasksChanged,
+    ClaimsChanged,
     IdeasChanged,
     NotesChanged,
     /// A recurring job or one of its runs changed (docs/jobs.md).
@@ -110,6 +111,9 @@ pub(crate) enum PhoneDisconnect {
     Device(String),
     All,
 }
+
+#[path = "coverage.rs"]
+pub(crate) mod coverage;
 
 #[path = "team.rs"]
 pub(crate) mod team;
@@ -228,6 +232,7 @@ pub struct Daemon {
     #[cfg(feature = "testkit")]
     lead_test_terminal: std::sync::OnceLock<crate::launcher::TerminalOpener>,
     tasks: task::Tasks,
+    coverage_changed: tokio::sync::Notify,
     deck_folders: deck::DeckFolders,
     deck_shares: std::sync::OnceLock<deck_share::ShareStore>,
 }
@@ -602,6 +607,7 @@ impl Daemon {
             #[cfg(feature = "testkit")]
             lead_test_terminal: Default::default(),
             tasks: Default::default(),
+            coverage_changed: Default::default(),
             deck_folders: Default::default(),
             deck_shares: Default::default(),
         });
@@ -4858,7 +4864,11 @@ impl Daemon {
                         false,
                     )
                 }
-                Need::Prompt | Need::ControlTerminal | Need::Permission(_) | Need::Commit => {
+                Need::Prompt
+                | Need::Reply
+                | Need::ControlTerminal
+                | Need::Permission(_)
+                | Need::Commit => {
                     let session = session.ok_or_else(|| denied(Denied::new("missing session")))?;
                     let action = match need {
                         Need::Permission(request) => {
@@ -4887,8 +4897,15 @@ impl Daemon {
                         _ => None,
                     };
                     if let Some(tool) = action {
-                        Self::authorize_permission(&g.store, actor, session, &tool)
-                            .map_err(denied)?;
+                        Self::authorize_permission_answer(g, actor, session, &tool)
+                            .map_err(|error| denied(Denied::new(error.to_string())))?;
+                        continue;
+                    }
+                    if matches!(need, Need::Reply)
+                        && Self::session_coverage(g, session, None)
+                            .map_err(|_| denied(Denied::new("couldn't check claim coverage")))?
+                            .is_some_and(|grant| grant.cover_id == actor.id)
+                    {
                         continue;
                     }
                     if actor.role == policy::Role::Owner {
@@ -4991,7 +5008,7 @@ impl Daemon {
                 .store
                 .person_for_device(device.as_str())?
                 .context("this device isn't linked to an active person")?;
-            Self::authorize_permission(&g.store, &actor, session, tool)?;
+            Self::authorize_permission_answer(&g, &actor, session, tool)?;
         }
         Ok(())
     }
@@ -5265,6 +5282,8 @@ impl Daemon {
         device: &str,
         session: Option<&SessionId>,
         request: Option<&str>,
+        waiting_reply: bool,
+        question: bool,
     ) -> Result<bool> {
         let g = self.lock();
         let mode = g.store.team_mode()?;
@@ -5280,7 +5299,14 @@ impl Daemon {
         let Some(person) = person else {
             return Ok(false);
         };
-        Self::person_can_receive_notification(&g, &person, session, request)
+        Self::person_can_receive_notification(
+            &g,
+            &person,
+            session,
+            request,
+            waiting_reply,
+            question,
+        )
     }
 
     fn person_can_receive_notification(
@@ -5288,10 +5314,26 @@ impl Daemon {
         person: &policy::Person,
         session: Option<&SessionId>,
         request: Option<&str>,
+        waiting_reply: bool,
+        question: bool,
     ) -> Result<bool> {
         let Some(session) = session else {
             return Ok(true);
         };
+        let decision = if let Some(request) = request {
+            let pending = Self::pending_permission(g, session, &RequestId::from(request))?;
+            if pending.is_none() && !question {
+                return Ok(false);
+            }
+            pending.map(|(tool, _)| tool)
+        } else {
+            None
+        };
+        if (decision.is_some() || waiting_reply)
+            && let Some(grant) = Self::session_coverage(g, session, decision.as_ref())?
+        {
+            return Ok(grant.cover_id == person.id);
+        }
         let (workspaces, owner) = Self::session_workspaces(&g.store, session)?;
         // Every workspace the session is in must agree (the stricter wins).
         let approver = !workspaces.is_empty()
@@ -5310,18 +5352,14 @@ impl Daemon {
         };
         let own_session = owner.as_deref() == Some(person.id.as_str()) && owner_active(&person.id)?;
         let steer = own_session || approver;
-        let Some(request) = request else {
+        let Some(tool) = decision.filter(|_| !question) else {
             return Ok(steer);
-        };
-        let Some((tool, _)) = Self::pending_permission(g, session, &RequestId::from(request))?
-        else {
-            return Ok(false);
         };
         if tool.name == mail::APPROVAL_TOOL {
             return Ok(mail::team_owner(&g.store)?.as_deref() == Some(person.id.as_str()));
         }
         // A question is steering: it goes to the owner and the approvers.
-        if tool.name == "AskUserQuestion" {
+        if matches!(tool.name.as_str(), "AskUserQuestion" | "terminal") {
             return Ok(steer);
         }
         if policy::WorkspaceMemberGate::evaluate(&workspaces, &tool).allows_member()
@@ -6329,7 +6367,7 @@ impl Daemon {
                         .is_some_and(|(tool, _)| tool.name == mail::APPROVAL_TOOL),
                     "mail access must be approved on the Mac owner's phone"
                 );
-                self.answer_permission(&session, &request, &option, "mac".into())
+                self.answer_permission_from_mac(&session, &request, &option)
                     .await
                     .map(|_| Response::Ok)
                     .map_err(|e| anyhow::anyhow!(e))
@@ -7315,7 +7353,7 @@ mod tests {
         }
         let receives = |device, request| {
             daemon
-                .can_receive_notification(device, Some(&session), request)
+                .can_receive_notification(device, Some(&session), request, false, false)
                 .unwrap()
         };
         assert!(receives("member", Some("listed")));

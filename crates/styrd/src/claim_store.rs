@@ -3,7 +3,7 @@
 use super::Store;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
-use styr_core::team::{ClaimKind, ClaimNote, InboxClaim};
+use styr_core::team::{ClaimCoverage, ClaimKind, ClaimNote, InboxClaim, SetClaimCoverage};
 
 pub(crate) const SCHEMA_V15: &str = r#"
 CREATE TABLE IF NOT EXISTS inbox_claims (
@@ -30,6 +30,18 @@ CREATE TABLE IF NOT EXISTS claim_notes (
 CREATE INDEX IF NOT EXISTS claim_notes_item ON claim_notes(item_kind, item_id, created_ms, id);
 "#;
 
+// Keep the schema version readable by older daemons. This table is additive.
+pub(crate) const COVERAGE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS claim_coverage (
+    claimer_id TEXT PRIMARY KEY NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    cover_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    expires_ms INTEGER NOT NULL,
+    returned INTEGER NOT NULL DEFAULT 0
+);
+";
+
+pub(crate) const COVERAGE_RETURN_MS: i64 = 5 * 60 * 1000;
+
 const MAX_NOTE_CHARS: usize = 2000;
 
 pub(crate) fn validate_note(text: &str) -> Result<&str> {
@@ -43,6 +55,97 @@ pub(crate) fn validate_note(text: &str) -> Result<&str> {
 }
 
 impl Store {
+    pub(crate) fn claim_coverages(&self, now: i64) -> Result<Vec<ClaimCoverage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.claimer_id, c.cover_id, p.name, c.expires_ms
+             FROM claim_coverage c JOIN people p ON p.id = c.cover_id
+             WHERE c.expires_ms > ?1 ORDER BY c.claimer_id",
+        )?;
+        Ok(stmt
+            .query_map([now], read_coverage)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn claim_coverage(&self, claimer: &str, now: i64) -> Result<Option<ClaimCoverage>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT c.claimer_id, c.cover_id, p.name, c.expires_ms
+             FROM claim_coverage c JOIN people p ON p.id = c.cover_id
+             WHERE c.claimer_id = ?1 AND c.returned = 0 AND c.expires_ms > ?2",
+                params![claimer, now.saturating_add(COVERAGE_RETURN_MS)],
+                read_coverage,
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn claim_coverage_until_expiry(
+        &self,
+        claimer: &str,
+        now: i64,
+    ) -> Result<Option<ClaimCoverage>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT c.claimer_id, c.cover_id, p.name, c.expires_ms
+             FROM claim_coverage c JOIN people p ON p.id = c.cover_id
+             WHERE c.claimer_id = ?1 AND c.expires_ms > ?2",
+                params![claimer, now],
+                read_coverage,
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_claim_coverage(&self, grant: &SetClaimCoverage) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO claim_coverage (claimer_id, cover_id, expires_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(claimer_id) DO UPDATE SET
+                 cover_id = excluded.cover_id, expires_ms = excluded.expires_ms, returned = 0",
+            params![grant.claimer_id, grant.cover_id, grant.expires_ms],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn end_claim_coverage(&self, claimer: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM claim_coverage WHERE claimer_id = ?1",
+            [claimer],
+        )? != 0)
+    }
+
+    pub(crate) fn clear_claim_coverage(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM claim_coverage", [])?;
+        Ok(())
+    }
+
+    pub(crate) fn due_claim_coverage(&self, now: i64) -> Result<Vec<ClaimCoverage>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.claimer_id, c.cover_id, p.name, c.expires_ms
+             FROM claim_coverage c JOIN people p ON p.id = c.cover_id
+             WHERE c.returned = 0 AND c.expires_ms <= ?1",
+        )?;
+        Ok(stmt
+            .query_map([now.saturating_add(COVERAGE_RETURN_MS)], read_coverage)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn finish_claim_coverage(&self, now: i64) -> Result<(bool, Option<i64>)> {
+        self.conn.execute(
+            "UPDATE claim_coverage SET returned = 1 WHERE returned = 0 AND expires_ms <= ?1",
+            [now.saturating_add(COVERAGE_RETURN_MS)],
+        )?;
+        let expired = self
+            .conn
+            .execute("DELETE FROM claim_coverage WHERE expires_ms <= ?1", [now])?;
+        let next = self.conn.query_row(
+            "SELECT MIN(CASE WHEN returned = 1 THEN expires_ms ELSE expires_ms - ?1 END)
+             FROM claim_coverage",
+            [COVERAGE_RETURN_MS],
+            |r| r.get(0),
+        )?;
+        Ok((expired != 0, next))
+    }
+
     pub fn list_claims(&self) -> Result<Vec<InboxClaim>> {
         let mut stmt = self.conn.prepare(
             "SELECT item_kind, item_id, claimed_by, claimed_by_name, claimed_ms,
@@ -89,6 +192,7 @@ impl Store {
                 handed_by,
                 handed_by_name,
                 notes,
+                coverage: None,
             });
         }
         Ok(out)
@@ -126,6 +230,7 @@ impl Store {
             handed_by,
             handed_by_name,
             notes,
+            coverage: None,
         }))
     }
 
@@ -349,4 +454,13 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_notes, 0);
     }
+}
+
+fn read_coverage(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimCoverage> {
+    Ok(ClaimCoverage {
+        claimer_id: row.get(0)?,
+        cover_id: row.get(1)?,
+        cover_name: row.get(2)?,
+        expires_ms: row.get(3)?,
+    })
 }

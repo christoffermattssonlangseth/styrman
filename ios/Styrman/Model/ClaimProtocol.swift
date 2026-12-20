@@ -39,6 +39,7 @@ struct InboxClaim: Codable, Sendable, Identifiable, Equatable {
     let handedBy: String?
     let handedByName: String?
     let notes: [ClaimNote]
+    var coverage: ClaimCoverage? = nil
 
     var id: String { "\(itemKind.rawValue):\(itemId)" }
 
@@ -84,6 +85,58 @@ struct HandOffRequest: Codable, Sendable, Equatable {
     let note: String?
 }
 
+struct ClaimCoverage: Codable, Sendable, Equatable, Identifiable {
+    let claimerId: String
+    let coverId: String
+    let coverName: String
+    let expiresMs: Int64
+
+    var id: String { claimerId }
+    var expires: Date { Date(timeIntervalSince1970: Double(expiresMs) / 1000) }
+}
+
+struct SetClaimCoverage: Encodable {
+    let claimerId: String
+    let coverId: String
+    let expiresMs: Int64
+}
+
+struct CoverageSheetModel {
+    static let maximumDuration: TimeInterval = 7 * 24 * 60 * 60
+
+    enum Duration: String, CaseIterable {
+        case halfHour = "30 min"
+        case hour = "1 hour"
+        case twoHours = "2 hours"
+        case endOfDay = "End of day"
+        case custom = "Custom"
+    }
+
+    var claimerId: String
+    var coverId = ""
+    var duration: Duration = .halfHour
+    var customExpiry = Date.now.addingTimeInterval(30 * 60)
+
+    func expiry(now: Date, calendar: Calendar = .current) -> Date {
+        switch duration {
+        case .halfHour: now.addingTimeInterval(30 * 60)
+        case .hour: now.addingTimeInterval(60 * 60)
+        case .twoHours: now.addingTimeInterval(120 * 60)
+        case .endOfDay: calendar.dateInterval(of: .day, for: now)?.end ?? now
+        case .custom: customExpiry
+        }
+    }
+
+    func request(now: Date, calendar: Calendar = .current) -> SetClaimCoverage? {
+        let until = expiry(now: now, calendar: calendar)
+        let seconds = until.timeIntervalSince(now)
+        guard !claimerId.isEmpty, !coverId.isEmpty, claimerId != coverId,
+              seconds > 5 * 60, seconds <= Self.maximumDuration else { return nil }
+        return SetClaimCoverage(claimerId: claimerId, coverId: coverId,
+                                expiresMs: Int64(until.timeIntervalSince1970 * 1000))
+    }
+}
+
 /// Filter for the Team Inbox: Mine / Unclaimed / All.
 enum InboxClaimFilter: String, CaseIterable, Identifiable, Sendable {
     case mine = "Mine"
@@ -100,7 +153,7 @@ enum InboxClaimFilter: String, CaseIterable, Identifiable, Sendable {
             return claim == nil
         case .mine:
             guard let claim, let myPersonId else { return false }
-            return claim.claimedBy == myPersonId
+            return claim.claimedBy == myPersonId || claim.coverage?.coverId == myPersonId
         }
     }
 }

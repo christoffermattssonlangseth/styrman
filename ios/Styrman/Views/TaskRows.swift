@@ -518,7 +518,14 @@ struct TaskClaimBar: View {
         let actions = connection.taskClaimActions(task)
         if connection.teamModeSupported, actions.any || actions.claimedByOther != nil || actions.claimedByMe {
             HStack(spacing: Theme.Spacing.sm) {
-                if let other = actions.claimedByOther {
+                if let claim = task.claim, let coverage = claim.coverage {
+                    ClaimInitialsAvatar(name: coverage.coverName, size: 20,
+                                        highlight: coverage.coverId == connection.currentTeamPerson?.id)
+                    Text("\(coverage.coverName) covering for \(claim.claimedByName)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                } else if let other = actions.claimedByOther {
                     ClaimInitialsAvatar(name: other, size: 20)
                     Text("Claimed by \(other)")
                         .font(.caption.weight(.medium))

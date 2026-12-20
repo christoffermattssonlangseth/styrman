@@ -35,6 +35,8 @@ pub struct AuditEntry {
     pub kind: AuditKind,
     pub device_id: Option<String>,
     pub person_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covering_for: Option<String>,
     pub session: Option<String>,
     pub detail: String,
 }
@@ -46,6 +48,7 @@ impl AuditEntry {
             kind,
             device_id: None,
             person_id: None,
+            covering_for: None,
             session: None,
             detail: cap_detail(detail.as_ref()).into_owned(),
         }

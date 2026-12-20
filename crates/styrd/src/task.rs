@@ -333,6 +333,36 @@ fn valid_answer(item: &TaskItem, v: &Value, labels: &DeckLabels) -> bool {
     }
 }
 
+impl Record {
+    pub(super) fn into_task_record(self) -> Record<TaskItem> {
+        let r = self;
+        Record {
+            id: r.id,
+            folder: r.folder,
+            title: r.title,
+            source: r.source,
+            labels: r.labels,
+            created_ms: r.created_ms,
+            cancelled: r.cancelled,
+            items: r.items.into_iter().map(TaskItem::from).collect(),
+            task: None,
+            notified: r.notified,
+            notify_failed: r.notify_failed,
+            notify_attempts: r.notify_attempts,
+            due_soon_sent: r.due_soon_sent,
+            overdue_sent: r.overdue_sent,
+            human_task: r.human_task,
+            poster: r.poster,
+            sender: r.sender,
+            poster_session: r.poster_session,
+            reviewers: r.reviewers,
+            closed_ms: r.closed_ms,
+            closed_state: r.closed_state,
+            posting: r.posting,
+        }
+    }
+}
+
 impl Record<TaskItem> {
     fn options(&self) -> TaskOptions {
         self.task.clone().unwrap_or(TaskOptions {
@@ -342,7 +372,7 @@ impl Record<TaskItem> {
             notify: None,
         })
     }
-    fn claim_kind(&self) -> ClaimKind {
+    pub(super) fn claim_kind(&self) -> ClaimKind {
         if self.task.is_none() {
             ClaimKind::Deck
         } else {
@@ -432,7 +462,7 @@ impl Record<TaskItem> {
         &self,
         store: &Store,
     ) -> Result<Option<styr_core::team::InboxClaim>> {
-        let claim = store.get_claim(self.claim_kind(), &self.id)?;
+        let mut claim = store.get_claim(self.claim_kind(), &self.id)?;
         if self.task.is_some()
             && let Some(c) = &claim
         {
@@ -443,8 +473,40 @@ impl Record<TaskItem> {
                 return Ok(None);
             }
         }
+        if let Some(claim) = &mut claim {
+            claim.coverage = self.active_coverage(store, claim)?;
+        }
         Ok(claim)
     }
+
+    pub(super) fn coverage_allowed(
+        &self,
+        store: &Store,
+        claimer: &Person,
+        cover: &Person,
+    ) -> Result<bool> {
+        Ok(self.eligible(store, claimer)? && self.eligible(store, cover)?)
+    }
+
+    fn active_coverage(
+        &self,
+        store: &Store,
+        claim: &InboxClaim,
+    ) -> Result<Option<styr_core::team::ClaimCoverage>> {
+        if store.team_mode()? != Mode::Team {
+            return Ok(None);
+        }
+        let Some(grant) = store.claim_coverage(&claim.claimed_by, now_ms())? else {
+            return Ok(None);
+        };
+        let Some((claimer, cover)) = Daemon::coverage_people(store, &grant)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .coverage_allowed(store, &claimer, &cover)?
+            .then_some(grant))
+    }
+
     pub(super) fn eligible(&self, store: &Store, person: &Person) -> Result<bool> {
         Ok(person.role >= Role::Member && self.route_visible(store, person)?)
     }
@@ -473,7 +535,9 @@ impl Record<TaskItem> {
             return Ok(false);
         }
         if let Some(c) = self.active_claim(store)? {
-            return Ok(c.claimed_by == p.id);
+            return Ok(c.claimed_by == p.id
+                || c.coverage
+                    .is_some_and(|grant| grant.cover_id == p.id || p.role == Role::Owner));
         }
         Ok(match route {
             TaskRoute::Me => p.role == Role::Owner,
@@ -686,32 +750,9 @@ impl Daemon {
         self.task_count_and_notice(r, wait).0
     }
 
-    fn task_record(&self, id: &str) -> Result<Record<TaskItem>> {
+    pub(super) fn task_record(&self, id: &str) -> Result<Record<TaskItem>> {
         if let Ok(r) = self.deck_record(id) {
-            return Ok(Record {
-                id: r.id,
-                folder: r.folder,
-                title: r.title,
-                source: r.source,
-                labels: r.labels,
-                created_ms: r.created_ms,
-                cancelled: r.cancelled,
-                items: r.items.into_iter().map(TaskItem::from).collect(),
-                task: None,
-                notified: r.notified,
-                notify_failed: r.notify_failed,
-                notify_attempts: r.notify_attempts,
-                due_soon_sent: r.due_soon_sent,
-                overdue_sent: r.overdue_sent,
-                human_task: r.human_task,
-                poster: r.poster,
-                sender: r.sender,
-                poster_session: r.poster_session,
-                reviewers: r.reviewers,
-                closed_ms: r.closed_ms,
-                closed_state: r.closed_state,
-                posting: r.posting,
-            });
+            return Ok(r.into_task_record());
         }
         let r: Record<TaskItem> = self.record(id)?;
         ensure!(r.task.is_some(), "no task");
@@ -1079,7 +1120,7 @@ impl Daemon {
         let (answers, notice, count) = if r.task.is_none() {
             let (mut answers, notice, _, count) = self.legacy_task_answers(&r, true);
             // On a reviewer deck, show this person their own labels only.
-            let mine = super::deck::app_reviewer_by(&self.lock().store, &r.reviewers, person);
+            let mine = self.app_deck_by(id, person);
             if let Some(by) = mine {
                 answers = self
                     .deck_labels_by(&r.id, &by)?
@@ -1321,6 +1362,7 @@ impl Daemon {
         let count = self.task_count(&r, true);
         let device_name = self.deck_device_name(device);
         let reviewer_by;
+        let coverage_audit;
         let mut progress = {
             let g = self.lock();
             let fresh_person = if g.store.team_mode()? == Mode::Team {
@@ -1339,7 +1381,12 @@ impl Daemon {
             };
             let person = fresh_person.as_ref();
             ensure!(r.visible(&g.store, person)?, "no task");
-            reviewer_by = super::deck::app_reviewer_by(&g.store, &r.reviewers, person);
+            let grant = r.active_claim(&g.store)?.and_then(|claim| claim.coverage);
+            let (answer_as, audit) =
+                Self::covered_task_answer(&g.store, person, grant.as_ref(), id, device)?;
+            coverage_audit = audit;
+            let effective = answer_as.as_ref().or(person);
+            reviewer_by = super::deck::app_reviewer_by(&g.store, &r.reviewers, effective);
             let by = reviewer_by
                 .clone()
                 .unwrap_or_else(|| person.map(|p| p.name.clone()).unwrap_or(device_name));
@@ -1400,6 +1447,9 @@ impl Daemon {
                 r.progress(r.current().len())
             }
         };
+        if let Some(audit) = coverage_audit {
+            self.audit(audit);
+        }
         self.tasks.counts.lock().unwrap().remove(id);
         if progress.state == DeckState::Done && r.is_human_task() {
             self.close_observed(&mut r, progress.answered)?;
@@ -1854,6 +1904,10 @@ impl Daemon {
         {
             return Ok(false);
         }
+        if let Some(grant) = r.active_claim(&g.store)?.and_then(|claim| claim.coverage) {
+            return Ok(r.progress(count).state == DeckState::Open
+                && person.as_ref().is_some_and(|p| p.id == grant.cover_id));
+        }
         Ok(r.progress(count).state == DeckState::Open
             && person.as_ref().is_none_or(|p| p.role >= Role::Member)
             && r.visible(&g.store, person.as_ref())?)
@@ -2232,6 +2286,84 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 5);
         assert_eq!(d.task_detail(&task.id, None).unwrap().answers["a"], "same");
+    }
+
+    #[test]
+    fn coverage_for_a_task_matches_the_claim_list_and_keeps_owner_access() {
+        let (root, d) = setup();
+        let cover = {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+            let members = [
+                g.store.add_person("a", "Anna", Role::Member, 0).unwrap(),
+                g.store.add_person("b", "Bo", Role::Member, 0).unwrap(),
+                g.store
+                    .add_person("owner", "Owner", Role::Owner, 0)
+                    .unwrap(),
+            ];
+            g.store
+                .add_workspace("team", "Team", root.path(), 0)
+                .unwrap();
+            for member in &members {
+                g.store
+                    .insert_paired_device(&member.id, &member.name, &[], 0, Some(&member.id))
+                    .unwrap();
+                g.store
+                    .set_workspace_person("team", &member.id, false, false)
+                    .unwrap();
+            }
+            members[1].clone()
+        };
+        let path = folder(
+            root.path(),
+            "covered",
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        );
+        let task = d
+            .create_task(
+                &path,
+                TaskOptions {
+                    kind: TaskType::Compare,
+                    route: TaskRoute::Team("team".into()),
+                    due_ms: None,
+                    notify: None,
+                },
+                labels(),
+            )
+            .unwrap();
+        d.claim_task(ClaimActor::Device("a"), task.id.clone())
+            .unwrap();
+        d.grant_claim_coverage(
+            "a",
+            styr_core::team::SetClaimCoverage {
+                claimer_id: "a".into(),
+                cover_id: "b".into(),
+                expires_ms: now_ms() + 1_800_000,
+            },
+        )
+        .unwrap();
+        let claim = d
+            .task_detail(&task.id, Some(&cover))
+            .unwrap()
+            .summary
+            .claim
+            .unwrap();
+        assert_eq!(
+            claim.coverage.as_ref().map(|grant| grant.cover_id.as_str()),
+            Some("b")
+        );
+        assert_eq!(d.list_claims("b", true).unwrap().claims, [claim.clone()]);
+        assert_eq!(d.list_claims("a", true).unwrap().claims, [claim.clone()]);
+        assert_eq!(d.list_claims("owner", true).unwrap().claims, [claim]);
+        assert!(d.list_claims("b", false).unwrap().claims.is_empty());
+        let owner = d.lock().store.person("owner").unwrap().unwrap();
+        assert_eq!(
+            d.task_answer(&task.id, answer("x", json!("a")), "owner", Some(&owner))
+                .unwrap()
+                .state,
+            DeckState::Done
+        );
     }
 
     #[test]

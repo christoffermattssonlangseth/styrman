@@ -271,6 +271,29 @@ impl Daemon {
         device: DeviceId,
         audit: Option<styr_core::audit::AuditEntry>,
     ) -> Result<PermissionAnswer, String> {
+        self.answer_permission_as(session, request, option, device, audit, false)
+            .await
+    }
+
+    pub(crate) async fn answer_permission_from_mac(
+        self: &std::sync::Arc<Self>,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+    ) -> Result<PermissionAnswer, String> {
+        self.answer_permission_as(session, request, option, "mac".into(), None, true)
+            .await
+    }
+
+    async fn answer_permission_as(
+        self: &std::sync::Arc<Self>,
+        session: &SessionId,
+        request: &RequestId,
+        option: &str,
+        device: DeviceId,
+        audit: Option<styr_core::audit::AuditEntry>,
+        local: bool,
+    ) -> Result<PermissionAnswer, String> {
         let visible = self
             .summary(session)
             .map_err(|e| format!("{e:#}"))?
@@ -281,6 +304,9 @@ impl Daemon {
         if !self.request_open(session, request) {
             return Err("that request was already answered or closed".into());
         }
+        let audit = self
+            .prepare_permission_audit(device.as_str(), local, session, request, option, audit)
+            .map_err(|error| error.to_string())?;
         if let Some(r) = self
             .resolve_screen_permission(
                 session,

@@ -7531,3 +7531,258 @@ async fn events_review_transcript_retries_only_the_unsaved_suffix_after_stop() {
     assert_eq!(finals(), ["Already committed", "Retry this final"]);
     server.stop().await;
 }
+
+async fn coverage_http(
+    server: &Server,
+    device: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> String {
+    let (mut client, stream) = tokio::io::duplex(16 * 1024);
+    server.connections.send(stream).await.unwrap();
+    let token = auth::make_token(device, SECRET);
+    let body = body.to_string();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: styr.test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+#[tokio::test]
+async fn claim_coverage_allows_the_cover_to_answer_and_audits_both_people() {
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    {
+        let mut store = Store::open(&db).unwrap();
+        for (person, name, role, device) in [
+            ("anna", "Anna", Role::Owner, DEVICE),
+            ("bo", "Bo", Role::Member, "bo-phone"),
+            ("pat", "Pat", Role::Owner, "pat-phone"),
+            ("cy", "Cy", Role::Member, "cy-phone"),
+        ] {
+            store.add_person(person, name, role, now_ms()).unwrap();
+            if device != DEVICE {
+                store
+                    .insert_device(device, name, &auth::hash_secret(SECRET), now_ms())
+                    .unwrap();
+            }
+            store.link_device_to_person(device, Some(person)).unwrap();
+        }
+        store.set_team_mode(Mode::Team).unwrap();
+    }
+    for request in [
+        Request::AddWorkspace {
+            path: home.path().to_path_buf(),
+            name: Some("coverage".into()),
+        },
+        Request::SetWorkspacePerson {
+            workspace: "coverage".into(),
+            person: "bo".into(),
+            approver: false,
+            remove: false,
+        },
+    ] {
+        assert_eq!(server.daemon.handle(request).await, Response::Ok);
+    }
+    let (script, session) = share(&server, "covered-approval", home.path()).await;
+    let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;
+    let daemon = server.daemon.clone();
+    let request_hook = hook(script.permission("Bash", json!({"command": "pwd"})));
+    let hook = tokio::spawn(async move { daemon.handle_hook(request_hook).await });
+    let request = loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionRequested { request, .. } = event.kind
+        {
+            break request;
+        }
+    };
+    let answer_path = format!("/v1/permission/{session}/{request}");
+    let answer = json!({"option":"allow"});
+    let grant_path = "/v1/claims/coverage";
+    let grant = json!({"claimer_id":"anna","cover_id":"bo","expires_ms":now_ms()+1_800_000});
+
+    let response = coverage_http(
+        &server,
+        DEVICE,
+        "POST",
+        "/v1/claims",
+        json!({"item_kind":"session","item_id":session}),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = coverage_http(&server, "bo-phone", "POST", &answer_path, answer.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let response = coverage_http(&server, "bo-phone", "POST", grant_path, grant.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let response = coverage_http(&server, DEVICE, "POST", grant_path, grant.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = coverage_http(&server, "cy-phone", "POST", &answer_path, answer.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let response = coverage_http(&server, "bo-phone", "GET", "/v1/claims", Value::Null).await;
+    assert!(response.contains(r#""cover_id":"bo""#), "{response}");
+
+    let response = coverage_http(
+        &server,
+        DEVICE,
+        "DELETE",
+        "/v1/claims/coverage/anna",
+        Value::Null,
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = coverage_http(&server, "bo-phone", "POST", &answer_path, answer.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let response = coverage_http(&server, DEVICE, "GET", "/v1/claims", Value::Null).await;
+    assert!(response.contains(r#""claimed_by":"anna""#), "{response}");
+    assert!(!response.contains("cover_id"), "{response}");
+
+    let response = coverage_http(&server, "pat-phone", "POST", grant_path, grant).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (response, hook) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            coverage_http(&server, "bo-phone", "POST", &answer_path, answer),
+            hook
+        )
+    })
+    .await
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(hook.unwrap().stdout.is_some());
+    let entries = Store::open(&db)
+        .unwrap()
+        .audit_entries(0, 100, Some("bo"))
+        .unwrap();
+    assert!(
+        entries.iter().any(|entry| {
+            entry.kind == styr_core::audit::AuditKind::Approve
+                && entry.detail.contains("answered by Bo covering for Anna")
+                && entry.covering_for.as_deref() == Some("anna")
+                && entry.session.as_deref() == Some(session.as_str())
+        }),
+        "{entries:?}"
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn coverage_personal_deck_endpoint_keeps_reviewer_progress() {
+    use styr_core::deck::DeckLabels;
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    server.daemon.reload_push(Some(home.path())).unwrap();
+    let folder = home.path().join("deck");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("card.png"), b"\x89PNG\r\n\x1a\n0000").unwrap();
+    std::fs::write(
+        folder.join("items.json"),
+        r#"[{"id":"s1","image":"card.png"}]"#,
+    )
+    .unwrap();
+    std::fs::write(folder.join("deck.json"), r#"{"reviewers":["Anna","Bo"]}"#).unwrap();
+    server.daemon.set_my_name("Anna").unwrap();
+    let deck = server
+        .daemon
+        .create_deck(
+            &folder,
+            DeckLabels::parse("right=real,left=false,up=skip").unwrap(),
+        )
+        .unwrap();
+
+    let response = coverage_http(
+        &server,
+        DEVICE,
+        "POST",
+        &format!("/v1/decks/{}/answers", deck.id),
+        json!({"id":"s1","label":"real"}),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.contains(r#""answered":1"#), "{response}");
+    assert!(response.contains(r#""state":"open""#), "{response}");
+    let log = std::fs::read_to_string(folder.join("answers.jsonl")).unwrap();
+    assert!(log.contains("Anna (link)"), "{log}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn coverage_failed_reply_still_records_the_attempt() {
+    use styrd::policy::{Mode, Role};
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .add_person("anna", "Anna", Role::Owner, now_ms())
+            .unwrap();
+        store
+            .add_person("bo", "Bo", Role::Member, now_ms())
+            .unwrap();
+        store.link_device_to_person(DEVICE, Some("anna")).unwrap();
+        store
+            .insert_device("bo-phone", "Bo", &auth::hash_secret(SECRET), now_ms())
+            .unwrap();
+        store.link_device_to_person("bo-phone", Some("bo")).unwrap();
+        store.set_team_mode(Mode::Team).unwrap();
+    }
+    let (script, session) = share(&server, "covered-reply", home.path()).await;
+    server
+        .daemon
+        .handle_hook(hook(script.stop("Waiting for your input")))
+        .await;
+    let response = coverage_http(
+        &server,
+        DEVICE,
+        "POST",
+        "/v1/claims",
+        json!({"item_kind":"session","item_id":session}),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = coverage_http(
+        &server,
+        DEVICE,
+        "POST",
+        "/v1/claims/coverage",
+        json!({"claimer_id":"anna","cover_id":"bo","expires_ms":now_ms()+1_800_000}),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+    let response = coverage_http(
+        &server,
+        "bo-phone",
+        "POST",
+        &format!("/v1/prompt/{session}"),
+        json!({"text":""}),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(response.contains("empty prompt"), "{response}");
+    let entries = Store::open(db.as_path())
+        .unwrap()
+        .audit_entries(0, 100, Some("bo"))
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.kind == styr_core::audit::AuditKind::Prompt
+                && entry.covering_for.as_deref() == Some("anna")
+                && entry.detail.contains("Bo covering for Anna")),
+        "{entries:?}"
+    );
+    server.stop().await;
+}

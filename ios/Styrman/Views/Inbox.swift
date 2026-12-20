@@ -344,6 +344,10 @@ struct InboxView: View {
                             .id(entry.summary.untilMs)
                         }
                         if anyTeamMode {
+                            ForEach(machines.all, id: \.credentials?.deviceId) { connection in
+                                ClaimCoverageControl(showHost: machines.several)
+                                    .environment(connection)
+                            }
                             Picker("Filter", selection: $claimFilter) {
                                 ForEach(InboxClaimFilter.allCases) { mode in
                                     Text(mode.rawValue).tag(mode)

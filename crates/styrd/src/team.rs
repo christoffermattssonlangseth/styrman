@@ -45,7 +45,7 @@ impl From<anyhow::Error> for TeamError {
 pub(crate) const ADMIN_REQUEST_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// Expire week-old admin requests, audited.
-fn expire_stale_admin(store: &Store) -> Result<()> {
+pub(super) fn expire_stale_admin(store: &Store) -> Result<()> {
     let now = now_ms();
     for id in store.expire_admin(Some(now - ADMIN_REQUEST_TTL_MS), now)? {
         store.insert_audit(&AuditEntry::new(
@@ -64,6 +64,7 @@ fn clear_team_leftovers(store: &Store) -> Result<()> {
     }
     let requests = store.expire_admin(None, now_ms())?.len();
     let claims = store.clear_all_claims()?;
+    store.clear_claim_coverage()?;
     if requests + claims > 0 {
         store.insert_audit(&AuditEntry::new(
             AuditKind::ModeChange,
@@ -77,11 +78,11 @@ fn clear_team_leftovers(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn denied(message: &str) -> TeamError {
+pub(super) fn denied(message: &str) -> TeamError {
     TeamError(StatusCode::FORBIDDEN, message.into())
 }
 
-fn invalid(message: impl Into<String>) -> TeamError {
+pub(super) fn invalid(message: impl Into<String>) -> TeamError {
     TeamError(StatusCode::BAD_REQUEST, message.into())
 }
 
@@ -664,6 +665,7 @@ impl Daemon {
         let mut g = self.lock();
         let actor = team_actor(&g.store, device, true)?;
         expire_stale_admin(&g.store)?;
+        let coverage = Self::admin_coverage(&g.store, id)?;
         let mut request = g.store.pending_admin(Some(id))?.pop().ok_or_else(|| {
             TeamError(
                 StatusCode::NOT_FOUND,
@@ -673,6 +675,12 @@ impl Daemon {
         let approved = decision == AdminDecision::Approve;
         let now = now_ms();
         let status = if approved { "approved" } else { "denied" };
+        let mut audit = admin_audit(&request.change, &format!("request {id} {status}"))
+            .person(&actor.id)
+            .device(device);
+        if let Some(grant) = coverage.filter(|grant| grant.cover_id == actor.id) {
+            Self::add_coverage_audit(&g.store, &actor, &grant, &mut audit)?;
+        }
         g.store
             .atomic_team(|store| {
                 if approved {
@@ -689,11 +697,7 @@ impl Daemon {
                 store.decide_admin(id, approved, &actor.id, now)?;
                 store.clear_claim(ClaimKind::AdminRequest, id)?;
                 clear_team_leftovers(store)?;
-                store.insert_audit(
-                    &admin_audit(&request.change, &format!("request {id} {status}"))
-                        .person(&actor.id)
-                        .device(device),
-                )
+                store.insert_audit(&audit)
             })
             .map_err(|error| TeamError(StatusCode::CONFLICT, error.to_string()))?;
         request.status = if approved {
@@ -812,17 +816,54 @@ impl Daemon {
 
     // MARK: - Inbox claims & hand-offs
 
-    pub(crate) fn list_claims(&self, device: &str) -> Result<InboxClaims, TeamError> {
+    pub(crate) fn list_claims(
+        &self,
+        device: &str,
+        include_tasks: bool,
+    ) -> Result<InboxClaims, TeamError> {
+        let claims = {
+            let g = self.lock();
+            let actor = team_actor(&g.store, device, false)?;
+            g.store
+                .list_claims()?
+                .into_iter()
+                .filter(|claim| match claim.item_kind {
+                    ClaimKind::Task => include_tasks,
+                    ClaimKind::AdminRequest => actor.role == Role::Owner,
+                    _ => true,
+                })
+                .collect::<Vec<_>>()
+        };
+        let records = claims
+            .into_iter()
+            .map(|claim| {
+                let record = matches!(claim.item_kind, ClaimKind::Task | ClaimKind::Deck)
+                    .then(|| self.task_record(&claim.item_id).ok())
+                    .flatten();
+                (claim, record)
+            })
+            .collect::<Vec<_>>();
         let g = self.lock();
         let actor = team_actor(&g.store, device, false)?;
-        let mut claims = g.store.list_claims()?;
-        // Task claims travel with TaskSummary so old clients never see a new claim kind.
-        claims.retain(|c| c.item_kind != ClaimKind::Task);
-        // Admin requests are owners' business.
-        if actor.role != Role::Owner {
-            claims.retain(|c| c.item_kind != ClaimKind::AdminRequest);
+        let mut visible = Vec::new();
+        for (claim, record) in records {
+            if let Some(record) = record.filter(|record| record.claim_kind() == claim.item_kind) {
+                if record.visible(&g.store, Some(&actor))?
+                    && let Some(active) = record.active_claim(&g.store)?
+                {
+                    visible.push(active);
+                }
+            } else if claim.item_kind != ClaimKind::Task
+                && (claim.item_kind != ClaimKind::AdminRequest || actor.role == Role::Owner)
+                && let Some(mut current) = g.store.get_claim(claim.item_kind, &claim.item_id)?
+            {
+                if current.item_kind != ClaimKind::Deck {
+                    current.coverage = self.active_item_coverage(&g, &current)?;
+                }
+                visible.push(current);
+            }
         }
-        Ok(InboxClaims { claims })
+        Ok(InboxClaims { claims: visible })
     }
 
     /// Admin request items are owner-only; everything else needs a member.
@@ -1240,7 +1281,7 @@ fn require_team_mode(store: &Store) -> Result<(), TeamError> {
     Ok(())
 }
 
-fn team_actor(store: &Store, device: &str, owner: bool) -> Result<Person, TeamError> {
+pub(super) fn team_actor(store: &Store, device: &str, owner: bool) -> Result<Person, TeamError> {
     require_team_mode(store)?;
     let person = store
         .person_for_device(device)?
@@ -1891,7 +1932,7 @@ pub(crate) mod tests {
             .unwrap();
 
         // Viewer can list claims, but cannot claim.
-        assert!(d.list_claims(&viewer_dev).is_ok());
+        assert!(d.list_claims(&viewer_dev, false).is_ok());
         assert_eq!(
             d.claim_item(
                 &viewer_dev,
@@ -1919,7 +1960,7 @@ pub(crate) mod tests {
             .0,
             StatusCode::BAD_REQUEST,
         );
-        assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
+        assert!(d.list_claims(&owner_dev, false).unwrap().claims.is_empty());
 
         for kind in [ClaimKind::Session, ClaimKind::AdminRequest, ClaimKind::Deck] {
             assert_eq!(
@@ -2000,7 +2041,7 @@ pub(crate) mod tests {
         );
 
         // An invalid handoff note preserves the claimant, note, and metadata.
-        let original = d.list_claims(&owner_dev).unwrap().claims;
+        let original = d.list_claims(&owner_dev, false).unwrap().claims;
         assert_eq!(
             d.hand_off_item(
                 &approver_dev,
@@ -2015,7 +2056,7 @@ pub(crate) mod tests {
             .0,
             StatusCode::BAD_REQUEST,
         );
-        assert_eq!(d.list_claims(&owner_dev).unwrap().claims, original);
+        assert_eq!(d.list_claims(&owner_dev, false).unwrap().claims, original);
 
         // Pat (approver) CAN reassign Anna's claim to Bo, with a note.
         let (reassigned, target, _, actor_name) = d
@@ -2066,7 +2107,7 @@ pub(crate) mod tests {
             ],
         )
         .unwrap();
-        assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
+        assert!(d.list_claims(&owner_dev, false).unwrap().claims.is_empty());
 
         let new_claim = d
             .claim_item(
@@ -2081,7 +2122,10 @@ pub(crate) mod tests {
             .ingest(&update, EventSource::Hook, vec![resolution])
             .unwrap();
         assert!(seqs.is_empty());
-        assert_eq!(d.list_claims(&owner_dev).unwrap().claims, [new_claim]);
+        assert_eq!(
+            d.list_claims(&owner_dev, false).unwrap().claims,
+            [new_claim]
+        );
 
         d.ingest(
             &update,
@@ -2148,10 +2192,10 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        assert_eq!(d.list_claims(&owner_dev).unwrap().claims.len(), 1);
+        assert_eq!(d.list_claims(&owner_dev, false).unwrap().claims.len(), 1);
         d.resolve_admin(&owner_dev, &admin_req.id, AdminDecision::Deny)
             .unwrap();
-        assert!(d.list_claims(&owner_dev).unwrap().claims.is_empty());
+        assert!(d.list_claims(&owner_dev, false).unwrap().claims.is_empty());
         assert_eq!(
             d.claim_item(
                 &owner_dev,
@@ -2288,6 +2332,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn coverage_question_with_missing_request_keeps_legacy_push_recipients() {
+        let f = fixture();
+        let notification = crate::push::Notification {
+            title: "Claude".into(),
+            body: "Asks you a question".into(),
+            session: Some(f.sid.clone()),
+            category: Some("QUESTION"),
+            collapse_id: None,
+            request: Some("not-in-pending-requests".into()),
+        };
+        assert!(notification.request_is_open(&f.d));
+        for device in [&f.sam_dev, &f.pat_dev] {
+            assert!(
+                f.d.can_receive_notification(
+                    device,
+                    notification.session.as_ref(),
+                    notification.decision_request(),
+                    false,
+                    true,
+                )
+                .unwrap()
+            );
+        }
+        assert!(
+            !f.d.can_receive_notification(
+                &f.ada_dev,
+                notification.session.as_ref(),
+                notification.decision_request(),
+                false,
+                true,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn coverage_preserves_the_claimers_and_owners_approval_rights() {
+        let f = fixture();
+        f.d.apply_admin_direct(AdminChange::SetWorkspaceAllow {
+            workspace: "harbor".into(),
+            prefix: "cargo test".into(),
+            remove: false,
+        })
+        .unwrap();
+        let request = ask(&f, "covered-test-approval", "Bash", "cargo test");
+        f.d.claim_item(
+            &f.sam_dev,
+            ClaimItemRequest {
+                item_kind: ClaimKind::Session,
+                item_id: f.sid.to_string(),
+            },
+        )
+        .unwrap();
+        f.d.grant_claim_coverage(
+            &f.sam_dev,
+            SetClaimCoverage {
+                claimer_id: f.sam.clone(),
+                cover_id: f.pat.clone(),
+                expires_ms: now_ms() + 1_800_000,
+            },
+        )
+        .unwrap();
+        for device in [&f.sam_dev, &f.pat_dev, &f.ada_dev] {
+            assert!(
+                f.d.check(device, Need::Permission(&request), Some(&f.sid))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn removal_and_demotion_revoke_open_access() {
         let f = fixture();
         let d = &f.d;
@@ -2307,7 +2422,7 @@ pub(crate) mod tests {
                 .is_ok()
         );
         let notified = |dev: &str, req: Option<&RequestId>| {
-            d.can_receive_notification(dev, Some(&f.sid), req.map(|r| r.as_str()))
+            d.can_receive_notification(dev, Some(&f.sid), req.map(|r| r.as_str()), false, false)
                 .unwrap()
         };
         assert!(notified(&f.sam_dev, Some(&cargo)));
@@ -2375,7 +2490,7 @@ pub(crate) mod tests {
             person: f.sam.clone(),
         })
         .unwrap();
-        assert!(d.list_claims(&f.pat_dev).unwrap().claims.is_empty());
+        assert!(d.list_claims(&f.pat_dev, false).unwrap().claims.is_empty());
 
         // Pat opens a terminal; turning team terminals off closes it at once.
         d.set_team_shell(true).unwrap();
@@ -2521,7 +2636,7 @@ mod folder_tests {
             "the stricter of the two workspaces applies"
         );
         assert!(
-            !f.d.can_receive_notification(&f.sam_dev, Some(&f.sid), None)
+            !f.d.can_receive_notification(&f.sam_dev, Some(&f.sid), None, false, false)
                 .unwrap()
         );
 
@@ -2597,8 +2712,8 @@ mod admin_claim_tests {
             StatusCode::FORBIDDEN
         );
         // Non-owners don't see admin request claims.
-        assert!(d.list_claims(&f.pat_dev).unwrap().claims.is_empty());
-        assert_eq!(d.list_claims(&f.ada_dev).unwrap().claims.len(), 1);
+        assert!(d.list_claims(&f.pat_dev, false).unwrap().claims.is_empty());
+        assert_eq!(d.list_claims(&f.ada_dev, false).unwrap().claims.len(), 1);
     }
 }
 
@@ -2751,7 +2866,7 @@ mod admin_expiry_tests {
         })
         .unwrap();
         assert!(d.list_admin(&f.ada_dev).unwrap().requests.is_empty());
-        assert!(d.list_claims(&f.ada_dev).unwrap().claims.is_empty());
+        assert!(d.list_claims(&f.ada_dev, false).unwrap().claims.is_empty());
         assert!(audited(d, "cleared 1 pending admin request"));
     }
 }
@@ -2833,7 +2948,7 @@ mod scenario_tests {
                 .is_none()
         );
         let notified = |dev: &str| {
-            d.can_receive_notification(dev, Some(&f.sid), Some(chained.as_str()))
+            d.can_receive_notification(dev, Some(&f.sid), Some(chained.as_str()), false, false)
                 .unwrap()
         };
         assert!(notified(&f.pat_dev));
@@ -2886,7 +3001,10 @@ mod scenario_tests {
             d.lock().store.mark_device_verified(dev).unwrap();
             assert!(d.check(dev, Need::Prompt, Some(&f.sid)).is_err());
             assert!(d.check(dev, Need::Read, None).is_ok());
-            assert!(!d.can_receive_notification(dev, Some(&f.sid), None).unwrap());
+            assert!(
+                !d.can_receive_notification(dev, Some(&f.sid), None, false, false)
+                    .unwrap()
+            );
         }
     }
 }

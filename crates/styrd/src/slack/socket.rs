@@ -511,16 +511,27 @@ impl Daemon {
             return Ok(Answer::AlreadyAnswered);
         }
         let owner = local_owner(&g)?;
-        if let Some(owner) = &owner
-            && !Self::person_can_receive_notification(
-                &g,
-                owner,
-                Some(session),
-                Some(request.as_str()),
-            )?
-        {
-            return Ok(Answer::UseApp);
-        }
+        let coverage = if let Some(owner) = &owner {
+            let Ok(coverage) = Self::authorize_permission_answer(&g, owner, session, &tool) else {
+                return Ok(Answer::UseApp);
+            };
+            if coverage.is_none()
+                && Self::session_coverage(&g, session, Some(&tool))?.is_none()
+                && !Self::person_can_receive_notification(
+                    &g,
+                    owner,
+                    Some(session),
+                    Some(request.as_str()),
+                    false,
+                    false,
+                )?
+            {
+                return Ok(Answer::UseApp);
+            }
+            coverage
+        } else {
+            None
+        };
         if !binary_approval(&tool, &options) {
             return Ok(Answer::UseApp);
         }
@@ -532,13 +543,16 @@ impl Daemon {
             Decision::Allow => AuditKind::Approve,
             Decision::Deny => AuditKind::Deny,
         };
-        let audit = slack_audit(
+        let mut audit = slack_audit(
             kind,
             format!("{} ({request})", option.id),
             session,
             source.clone(),
-            owner,
+            owner.clone(),
         );
+        if let Some((owner, grant)) = owner.as_ref().zip(coverage.as_ref()) {
+            Self::add_coverage_audit(&g.store, owner, grant, &mut audit)?;
+        }
         // Hold the session and policy lock through the broker decision, so an
         // unshare or team change cannot slip in between authorization and answering.
         let result =
@@ -576,6 +590,87 @@ mod tests {
     use styr_core::event::{EventKind, EventSource, ToolKind};
     use styr_core::ids::{AgentKind, NativeSessionRef};
     use styr_core::ipc::SessionUpdate;
+
+    #[tokio::test]
+    async fn coverage_slack_and_mac_answers_record_the_claimer() {
+        use styr_core::team::{AdminChange, ClaimItemRequest, ClaimKind, SetClaimCoverage};
+        let f = crate::daemon::team::tests::fixture();
+        let d = &f.d;
+        d.apply_admin_direct(AdminChange::SetWorkspaceAllow {
+            workspace: "harbor".into(),
+            prefix: "cargo test".into(),
+            remove: false,
+        })
+        .unwrap();
+        d.grant_claim_coverage(
+            &f.sam_dev,
+            SetClaimCoverage {
+                claimer_id: f.sam.clone(),
+                cover_id: "p-ada".into(),
+                expires_ms: styr_core::event::now_ms() + 1_800_000,
+            },
+        )
+        .unwrap();
+        for (request, source) in [("covered-slack", "slack:U_TEST"), ("covered-mac", "mac")] {
+            let request = crate::daemon::team::tests::ask(&f, request, "Bash", "cargo test");
+            let (_, options) = d.permission_record(&f.sid, &request).unwrap().unwrap();
+            let wait = d.wait_for_permission(
+                f.sid.clone(),
+                request.clone(),
+                options,
+                Duration::from_secs(5),
+            );
+            d.claim_item(
+                &f.sam_dev,
+                ClaimItemRequest {
+                    item_kind: ClaimKind::Session,
+                    item_id: f.sid.to_string(),
+                },
+            )
+            .unwrap();
+            if source == "mac" {
+                let (response, _) = tokio::join!(
+                    d.handle_as_test_owner(styr_core::ipc::Request::AnswerPermission {
+                        session: f.sid.clone(),
+                        request: request.clone(),
+                        option: "allow".into(),
+                    }),
+                    wait,
+                );
+                assert_eq!(response, styr_core::ipc::Response::Ok);
+            } else {
+                let Answer::Offered(receipt) = d
+                    .slack_answer(
+                        &Approval {
+                            session: f.sid.clone(),
+                            request,
+                            root: "thread".into(),
+                            block_id: "card".into(),
+                        },
+                        Decision::Allow,
+                        "U_TEST",
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected an offer");
+                };
+                wait.await;
+                assert!(matches!(receipt.await, Ok(CommitReceipt::Committed)));
+            }
+            assert!(
+                d.lock()
+                    .store
+                    .audit_entries(0, 100, Some("p-ada"))
+                    .unwrap()
+                    .iter()
+                    .any(
+                        |entry| entry.covering_for.as_deref() == Some(f.sam.as_str())
+                            && entry.device_id.as_deref() == Some(source)
+                            && entry.detail.contains("Ada covering for Sam")
+                    )
+            );
+        }
+    }
 
     #[tokio::test]
     async fn review_perms_losing_slack_offer_has_no_success_audit() {

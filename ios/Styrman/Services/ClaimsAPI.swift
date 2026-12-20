@@ -26,7 +26,9 @@ extension DaemonConnection {
     }
 
     func fetchClaims() async throws -> [InboxClaim] {
-        let (data, status) = try await httpCall("v1/claims", timeout: 12)
+        let (data, status) = try await httpCall(
+            "v1/claims", query: [URLQueryItem(name: "include_tasks", value: "true")], timeout: 12
+        )
         guard status == 200 else { throw TeamAPIError.parse(status: status, data: data) }
         return try ClaimsJSON.decoder.decode(InboxClaims.self, from: data).claims
     }
@@ -73,6 +75,40 @@ extension DaemonConnection {
         let updated = try ClaimsJSON.decoder.decode(InboxClaim.self, from: data)
         upsertLocalClaim(updated)
         return updated
+    }
+
+    func refreshClaimCoverageAndClaims() async {
+        await refreshClaims()
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard state == .connected, teamModeSupported, credentials != nil else { return }
+        do {
+            let (data, status) = try await httpCall("v1/claims/coverage", timeout: 12)
+            if status == 200 {
+                claimCoverage = try ClaimsJSON.decoder.decode([ClaimCoverage].self, from: data)
+            } else if status == 404 {
+                claimCoverage = nil
+            }
+        } catch {
+            // Keep the last known coverage during a transient connection failure.
+        }
+    }
+
+    func setClaimCoverage(_ request: SetClaimCoverage) async throws {
+        let body = try ClaimsJSON.encoder.encode(request)
+        let (data, status) = try await httpCall("v1/claims/coverage", method: "POST", body: body, timeout: 12)
+        guard status == 200 else { throw TeamAPIError.parse(status: status, data: data) }
+        let grant = try ClaimsJSON.decoder.decode(ClaimCoverage.self, from: data)
+        claimCoverage = (claimCoverage ?? []).filter { $0.claimerId != grant.claimerId } + [grant]
+        await refreshClaims()
+    }
+
+    func endClaimCoverage(claimerId: String) async throws {
+        let (data, status) = try await httpCall("v1/claims/coverage/\(claimerId)", method: "DELETE", timeout: 12)
+        guard status == 200 else { throw TeamAPIError.parse(status: status, data: data) }
+        claimCoverage?.removeAll { $0.claimerId == claimerId }
+        await refreshClaims()
     }
 
     func refreshClaims() async {

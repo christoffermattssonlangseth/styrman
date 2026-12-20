@@ -85,39 +85,12 @@ pub(super) async fn answer(
     Path(id): Path<String>,
     Json(a): Json<DeckAnswer>,
 ) -> Response {
-    let (device, person) = match authed(&st, &headers, Need::Read, None) {
+    let (device, _) = match authed(&st, &headers, Need::Read, None) {
         Ok(auth) => auth,
         Err(r) => return r,
     };
     tokio::task::spawn_blocking(move || {
-        let reviewer_by = st.daemon.app_deck_by(&id, person.as_ref());
-        let by = reviewer_by.clone().unwrap_or_else(|| match &person {
-            Some(p) => p.name.clone(),
-            None => st.daemon.deck_device_name(&device),
-        });
-        if person
-            .as_ref()
-            .is_some_and(|p| p.role < crate::policy::Role::Member)
-        {
-            match st.daemon.deck_is_human_task(&id) {
-                Ok(true) => return error(StatusCode::FORBIDDEN, "viewers cannot answer"),
-                Ok(false) => {}
-                Err(e) => return error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-            }
-        }
-        match st.daemon.answer_deck(&id, &a.id, &a.label, &by) {
-            Ok(mut p) => {
-                st.daemon.tasks_queue_changed();
-                // A reviewer sees their own progress (the deck's waits for everyone).
-                if reviewer_by.is_some()
-                    && let Ok(mine) = st.daemon.deck_labels_by(&id, &by)
-                {
-                    p.answered = mine.len();
-                }
-                Json(p).into_response()
-            }
-            Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-        }
+        super::team_reply(st.daemon.answer_phone_deck(&id, &a, &device))
     })
     .await
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not answer deck"))
