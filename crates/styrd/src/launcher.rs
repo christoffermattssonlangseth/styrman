@@ -489,7 +489,11 @@ impl Daemon {
                     .runaway
                     .initial_message(&SessionId::from(sender), &session);
             }
-            let prompt = crate::prompts::QueuedPrompt::new(&text, device, None);
+            let id = device
+                .as_str()
+                .starts_with(crate::peers::AGENT_DEVICE_PREFIX)
+                .then(|| crate::peers::peer_start_prompt_id(&session));
+            let prompt = crate::prompts::QueuedPrompt::new(&text, device, id);
             if let Err(error) = self.enqueue_terminal_prompt(&session, prompt) {
                 if form.is_some() {
                     self.remove_form_submission(&session)?;

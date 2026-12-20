@@ -9,15 +9,14 @@
 //! only from where the file stood when following began: history isn't replayed.
 
 use crate::daemon::Daemon;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use styr_core::event::{EventKind, EventSource, PlanEntry, PlanStatus, TextMode};
+use styr_core::event::{EventKind, PlanEntry, PlanStatus, TextMode};
 use styr_core::ids::MessageId;
-use styr_core::ids::{AgentKind, SessionId};
-use styr_core::ipc::SessionUpdate;
+use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use tokio::sync::watch;
 
 const TICK: Duration = Duration::from_millis(500);
@@ -33,35 +32,73 @@ pub struct Target {
     pub active: bool,
 }
 
-/// Where each followed transcript has been read up to.
+type Cursors = HashMap<SessionId, Arc<Mutex<Cursor>>>;
+
+struct Cursor {
+    native: NativeSessionRef,
+    offset: Option<u64>,
+    pending: Vec<EventKind>,
+}
+
+impl Cursor {
+    fn flush(&mut self, daemon: &Daemon, session: &SessionId) {
+        if self.pending.is_empty() {
+            return;
+        }
+        match daemon.ingest_transcript(session, &self.native, &self.pending) {
+            Ok(()) => self.pending.clear(),
+            Err((committed, error)) => {
+                self.pending.drain(..committed);
+                tracing::warn!(%session, %error, "passing on transcript text; will retry");
+            }
+        }
+    }
+}
+
+/// Where each followed transcript has been read up to, including uncommitted events.
 #[derive(Default)]
 pub struct Follower {
-    offsets: std::sync::Mutex<HashMap<SessionId, u64>>,
+    cursors: Mutex<Cursors>,
 }
 
 impl Follower {
-    fn offsets(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, u64>> {
-        self.offsets.lock().unwrap_or_else(|p| p.into_inner())
+    fn cursors(&self) -> std::sync::MutexGuard<'_, Cursors> {
+        self.cursors.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Read what's new in one session's transcript and pass it on.
     pub fn step(&self, daemon: &Daemon, t: &Target) {
+        let cursor = self
+            .cursors()
+            .entry(t.id.clone())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(Cursor {
+                    native: t.native.clone(),
+                    offset: None,
+                    pending: Vec::new(),
+                }))
+            })
+            .clone();
+        // The polling loop and hook catch-up may read the same session. Only
+        // advance its cursor and ingest under this session's lock.
+        let mut cursor = cursor.lock().unwrap_or_else(|p| p.into_inner());
+        cursor.flush(daemon, &t.id);
+        if !cursor.pending.is_empty() {
+            return;
+        }
+        if cursor.native != t.native {
+            cursor.native = t.native.clone();
+            cursor.offset = None;
+        }
         let Ok(len) = std::fs::metadata(&t.path).map(|m| m.len()) else {
             return;
         };
-        let from = {
-            let mut offsets = self.offsets();
-            match offsets.get(&t.id).copied() {
-                // First sight: start at the end (no replaying history).
-                None => {
-                    offsets.insert(t.id.clone(), len);
-                    return;
-                }
-                Some(f) if len <= f || !t.active => {
-                    offsets.insert(t.id.clone(), len);
-                    return;
-                }
-                Some(f) => f,
+        let from = match cursor.offset {
+            Some(from) if t.active && len > from => from,
+            _ => {
+                // First sight, truncation or idle: keep up without reading history.
+                cursor.offset = Some(len);
+                return;
             }
         };
         let (texts, ended, consumed) =
@@ -72,19 +109,8 @@ impl Follower {
                     return;
                 }
             };
-        {
-            // Another reader (the loop, or a hook catching up) may have gone further.
-            let mut offsets = self.offsets();
-            let at = offsets.entry(t.id.clone()).or_insert(from);
-            if *at != from {
-                return;
-            }
-            *at = from + consumed;
-        }
-        if texts.is_empty() && ended.is_empty() {
-            return;
-        }
-        let events = texts
+        cursor.offset = Some(from + consumed);
+        cursor.pending = texts
             .into_iter()
             .map(|(key, text)| EventKind::AssistantMessage {
                 message: MessageId(format!("{}:t:{key}", t.native.native_id)),
@@ -93,12 +119,31 @@ impl Follower {
             })
             .chain(ended)
             .collect();
-        if let Err(e) = daemon.ingest(
-            &SessionUpdate::for_native(t.native.clone()),
-            EventSource::Transcript,
-            events,
-        ) {
-            tracing::warn!(session = %t.id, "passing on transcript text: {e:#}");
+        cursor.flush(daemon, &t.id);
+    }
+
+    fn flush_removed(&self, daemon: &Daemon, followed: &HashSet<&SessionId>) {
+        let removed: Vec<_> = self
+            .cursors()
+            .iter()
+            .filter(|(id, _)| !followed.contains(id))
+            .map(|(id, cursor)| (id.clone(), cursor.clone()))
+            .collect();
+        for (id, handle) in removed {
+            let mut cursor = handle.lock().unwrap_or_else(|p| p.into_inner());
+            // A session that just ended can still have an uncommitted suffix.
+            // Ingest itself checks that the session is still shared.
+            cursor.flush(daemon, &id);
+            if cursor.pending.is_empty() {
+                let mut cursors = self.cursors();
+                if Arc::strong_count(&handle) == 2
+                    && cursors
+                        .get(&id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &handle))
+                {
+                    cursors.remove(&id);
+                }
+            }
         }
     }
 
@@ -127,8 +172,8 @@ pub async fn run(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) {
                     return;
                 }
             };
-            let ids: std::collections::HashSet<_> = targets.iter().map(|t| &t.id).collect();
-            d.follower.offsets().retain(|id, _| ids.contains(id));
+            let ids = targets.iter().map(|t| &t.id).collect();
+            d.follower.flush_removed(&d, &ids);
             for t in &targets {
                 if *stopped.borrow() {
                     break;

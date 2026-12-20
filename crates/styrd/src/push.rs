@@ -3,13 +3,14 @@
 use crate::daemon::{BusMsg, Daemon};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use styr_core::event::{EventKind, TurnEndReason, now_ms};
-use styr_core::ids::SessionId;
+use styr_core::event::{Event, EventKind, TurnEndReason, now_ms};
+use styr_core::ids::{RequestId, SessionId};
 use styr_core::phone::PushPlatform;
+use tokio::sync::{broadcast, watch};
 
 pub const CONFIG_FILE: &str = "apns.json";
 pub const KEY_FILE: &str = "apns-key.p8";
@@ -72,6 +73,17 @@ impl Notification {
         self.request
             .as_deref()
             .filter(|_| matches!(self.category, Some("PERMISSION" | "PERMISSION_REMINDER")))
+    }
+
+    pub(crate) fn request_is_open(&self, daemon: &Daemon) -> bool {
+        if matches!(
+            self.category,
+            Some("PERMISSION" | "PERMISSION_REMINDER" | "QUESTION")
+        ) && let (Some(session), Some(request)) = (&self.session, self.request.as_deref())
+        {
+            return daemon.notification_request_open(session, &request.into());
+        }
+        true
     }
 
     pub fn payload(&self) -> serde_json::Value {
@@ -519,14 +531,14 @@ fn notification_for_event(
         }),
         // A dialog in the terminal Styrman can't read: it opens the session, whose
         // terminal view has the keys to answer it.
-        EventKind::PermissionRequested { tool, .. } if tool.name == "terminal" => {
+        EventKind::PermissionRequested { tool, request, .. } if tool.name == "terminal" => {
             Some(Notification {
                 title,
                 body: "Is waiting for you in its terminal".into(),
                 session: Some(session.clone()),
                 category: Some("QUESTION"),
                 collapse_id: Some(format!("perm-{session}")),
-                request: None,
+                request: Some(request.to_string()),
             })
         }
         // "Do you trust this folder?": said plainly (answering no quits the agent).
@@ -726,7 +738,7 @@ impl Daemon {
                     false
                 })
             };
-            if !wants(&d, n.category) || !can_receive {
+            if !wants(&d, n.category) || !can_receive || !n.request_is_open(self) {
                 continue;
             }
             let r = pusher.send_to_device(&d, &token, n, detailed).await;
@@ -866,24 +878,115 @@ impl Daemon {
     }
 }
 
+struct NotifierEvents {
+    bus: broadcast::Receiver<BusMsg>,
+    scheduled: HashSet<(SessionId, RequestId)>,
+    recovered: VecDeque<Event>,
+    reconcile_at: Option<tokio::time::Instant>,
+    retry_delay: Duration,
+}
+
+impl NotifierEvents {
+    fn new(bus: broadcast::Receiver<BusMsg>) -> Self {
+        Self {
+            bus,
+            scheduled: HashSet::new(),
+            recovered: VecDeque::new(),
+            reconcile_at: None,
+            retry_delay: Duration::from_secs(1),
+        }
+    }
+
+    fn schedule(&mut self, daemon: &Daemon, session: &SessionId, request: &RequestId) -> bool {
+        daemon.notification_request_open(session, request)
+            && self.scheduled.insert((session.clone(), request.clone()))
+    }
+
+    fn retry_reconciliation(&mut self) {
+        if self.reconcile_at.is_none() {
+            self.reconcile_at = Some(tokio::time::Instant::now() + self.retry_delay);
+            self.retry_delay = (self.retry_delay * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    fn reconcile(&mut self, daemon: &Daemon) {
+        self.reconcile_at = None;
+        match daemon.open_permission_events() {
+            Ok(events) => {
+                self.scheduled.retain(|(session, request)| {
+                    daemon.notification_request_open(session, request)
+                });
+                self.recovered.extend(events.into_iter().filter(|ev| {
+                    matches!(&ev.kind, EventKind::PermissionRequested { request, .. }
+                        if !self.scheduled.contains(&(ev.session.clone(), request.clone())))
+                }));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not recover approval alerts after event lag");
+                self.retry_reconciliation();
+            }
+        }
+    }
+
+    async fn next(&mut self, daemon: &Daemon, stop: &mut watch::Receiver<bool>) -> Option<Event> {
+        loop {
+            if *stop.borrow() {
+                return None;
+            }
+            if let Some(ev) = self.recovered.pop_front() {
+                return Some(ev);
+            }
+            if self.reconcile_at.is_none() {
+                self.retry_delay = Duration::from_secs(1);
+            }
+            let reconcile_at = self.reconcile_at;
+            let msg = tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => return None,
+                _ = async {
+                    if let Some(at) = reconcile_at {
+                        tokio::time::sleep_until(at).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    self.reconcile(daemon);
+                    continue;
+                }
+                m = self.bus.recv() => m,
+            };
+            match msg {
+                Ok(BusMsg::Event(ev)) => {
+                    if let EventKind::PermissionResolved { request, .. } = &ev.kind {
+                        self.scheduled
+                            .remove(&(ev.session.clone(), request.clone()));
+                    }
+                    return Some(ev);
+                }
+                Ok(BusMsg::SessionChanged(change)) if change.is_removal() => {
+                    self.scheduled.retain(|(session, request)| {
+                        session != &change.id || daemon.notification_request_open(session, request)
+                    });
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) if self.reconcile_at.is_none() => {
+                    self.reconcile(daemon);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
 /// Watch the event bus and push for shared sessions.
-pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let mut bus = daemon.subscribe();
+pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) {
+    let mut events = NotifierEvents::new(daemon.subscribe());
     let mut turn_started: HashMap<SessionId, Instant> = HashMap::new();
     // Sessions whose current turn another agent asked for (`styr ask`): its reply goes
     // back to that agent, so its end isn't news for you. Approvals still notify.
-    let mut asked_by_agent: std::collections::HashSet<SessionId> = Default::default();
-    loop {
-        let msg = tokio::select! {
-            _ = stop.wait_for(|v| *v) => return,
-            m = bus.recv() => m,
-        };
-        let ev = match msg {
-            Ok(BusMsg::Event(ev)) => ev,
-            Ok(_) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(_) => return,
-        };
+    let mut asked_by_agent = HashSet::new();
+    while let Some(ev) = events.next(&daemon, &mut stop).await {
         // A session that just ran out of budget: one push, with who could go on.
         if daemon.take_budget_push(&ev.session) && daemon.pusher().is_some() {
             let d = daemon.clone();
@@ -935,8 +1038,16 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         {
             continue;
         }
-        let Ok(Some(summary)) = daemon.summary(&ev.session) else {
-            continue;
+        let summary = match daemon.summary(&ev.session) {
+            Ok(Some(summary)) => summary,
+            Ok(None) => continue,
+            Err(error) => {
+                if matches!(ev.kind, EventKind::PermissionRequested { .. }) {
+                    tracing::warn!(%error, session = %ev.session, "could not prepare approval alert");
+                    events.retry_reconciliation();
+                }
+                continue;
+            }
         };
         if !summary.shared {
             continue;
@@ -1005,6 +1116,9 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
         }
         let d = daemon.clone();
         if let EventKind::PermissionRequested { request, .. } = &ev.kind {
+            if !events.schedule(&daemon, &ev.session, request) {
+                continue;
+            }
             let request = request.clone();
             let session = ev.session.clone();
             tokio::spawn(async move {
@@ -1012,7 +1126,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
                 tokio::time::sleep(PERMISSION_PUSH_DELAY).await;
                 // Still unanswered? Hook approvals (Claude) and menus read off the
                 // screen (Codex, agy) both show as an open request on the session.
-                if d.request_open(&session, &request) {
+                if d.notification_request_open(&session, &request) {
                     d.push_to_devices_with_details(&n, detailed.as_ref(), false)
                         .await;
                 } else {
@@ -1027,7 +1141,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: tokio::sync::watch::Rec
                 // waits applies without scheduling duplicate reminders.
                 for minute in 1..=30 {
                     tokio::time::sleep_until(started + Duration::from_secs(minute * 60)).await;
-                    if !d.request_open(&session, &request) {
+                    if !d.notification_request_open(&session, &request) {
                         break;
                     }
                     if Duration::from_secs(minute * 60) == PERMISSION_REMINDER_DELAY {
@@ -1082,6 +1196,157 @@ mod tests {
             options: vec![],
             expires_at_ms: None,
         }
+    }
+
+    #[tokio::test]
+    async fn events_notifier_recovers_unscheduled_open_requests_after_lag() {
+        use styr_core::adapter::RawHook;
+        use styr_core::event::{EventSource, Level};
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+        use styr_testkit::ClaudeScript;
+
+        let home = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(
+            crate::store::Store::open_in_memory().unwrap(),
+            crate::default_adapters(),
+        )
+        .unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "approval");
+        let session = daemon.set_sharing(&native, true).unwrap();
+        let other = NativeSessionRef::new(AgentKind::Claude, "event-burst");
+        let other_id = daemon.set_sharing(&other, true).unwrap();
+        let mut events = NotifierEvents::new(daemon.subscribe());
+        let (_stop, mut stopped) = watch::channel(false);
+        let script = ClaudeScript::new("approval", home.path().to_str().unwrap());
+        let permission = |command| {
+            let (event, mut payload) =
+                script.permission("Bash", serde_json::json!({"command": command}));
+            payload.as_object_mut().unwrap().remove("transcript_path");
+            RawHook {
+                agent: AgentKind::Claude,
+                event,
+                payload,
+                launched_by_styr: false,
+                agent_pid: None,
+                launch_id: None,
+                agent_version: None,
+                hook_timeout_secs: None,
+            }
+        };
+        let first = daemon.handle_hook(permission("pwd"));
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let EventKind::PermissionRequested {
+            request: scheduled, ..
+        } = events.next(&daemon, &mut stopped).await.unwrap().kind
+        else {
+            panic!("expected first approval");
+        };
+        assert!(events.schedule(&daemon, &session, &scheduled));
+
+        let second = daemon.handle_hook(permission("ls"));
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let burst = || {
+            daemon
+                .ingest(
+                    &SessionUpdate::for_native(other.clone()),
+                    EventSource::Hook,
+                    vec![
+                        EventKind::Notice {
+                            level: Level::Info,
+                            text: "progress".into()
+                        };
+                        1100
+                    ],
+                )
+                .unwrap()
+        };
+        burst();
+        let alert = events.next(&daemon, &mut stopped).await.unwrap();
+        let notification = notification_for(&alert.kind, &session, "Claude", "repo", false, None)
+            .expect("recovered approval notification");
+        let EventKind::PermissionRequested {
+            request: recovered, ..
+        } = alert.kind
+        else {
+            panic!("expected the missed approval before subsequent traffic");
+        };
+        assert_eq!(alert.session, session);
+        assert_ne!(recovered, scheduled);
+        assert!(events.schedule(&daemon, &session, &recovered));
+        assert!(notification.request_is_open(&daemon));
+
+        burst();
+        assert_eq!(
+            events.next(&daemon, &mut stopped).await.unwrap().session,
+            other_id
+        );
+        daemon.set_sharing(&native, false).unwrap();
+        assert!(!daemon.notification_request_open(&session, &scheduled));
+        assert!(!notification.request_is_open(&daemon));
+        for reply in [
+            tokio::time::timeout(Duration::from_secs(2), first).await,
+            tokio::time::timeout(Duration::from_secs(2), second).await,
+        ] {
+            assert!(reply.unwrap().stdout.is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_review_notifier_retries_a_failed_reconciliation_without_more_lag() {
+        use styr_core::event::{EventSource, Level};
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("notify.sqlite");
+        let daemon = Daemon::open(crate::store::Store::open(&db).unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "approval");
+        let session = daemon.set_sharing(&native, true).unwrap();
+        let mut events = NotifierEvents::new(daemon.subscribe());
+        let (_stop, mut stopped) = watch::channel(false);
+        let ingest = |kinds| {
+            daemon
+                .ingest(
+                    &SessionUpdate::for_native(native.clone()),
+                    EventSource::Hook,
+                    kinds,
+                )
+                .unwrap()
+        };
+        let first = RequestId::from("first");
+        let mut first_event = perm();
+        if let EventKind::PermissionRequested { request, .. } = &mut first_event {
+            *request = first.clone();
+        }
+        ingest(vec![first_event]);
+        events.next(&daemon, &mut stopped).await.unwrap();
+        assert!(events.schedule(&daemon, &session, &first));
+
+        ingest(vec![perm()]);
+        ingest(vec![
+            EventKind::Notice {
+                level: Level::Info,
+                text: "progress".into()
+            };
+            1100
+        ]);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("ALTER TABLE events RENAME TO events_unavailable")
+            .unwrap();
+        assert!(matches!(
+            events.next(&daemon, &mut stopped).await.unwrap().kind,
+            EventKind::Notice { .. }
+        ));
+        assert!(events.scheduled.contains(&(session.clone(), first)));
+        conn.execute_batch("ALTER TABLE events_unavailable RENAME TO events")
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let recovered = events.next(&daemon, &mut stopped).await.unwrap();
+        assert!(
+            matches!(recovered.kind, EventKind::PermissionRequested { request, .. } if request.as_str() == "r")
+        );
     }
 
     fn ended(reason: TurnEndReason) -> EventKind {

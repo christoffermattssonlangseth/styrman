@@ -20,8 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use styr_core::SessionStatus;
 use styr_core::event::{
-    EventKind, EventSource, OptionKind, PermissionOption, PermissionOutcome, Resolver, ToolInfo,
-    ToolKind,
+    EventKind, OptionKind, PermissionOption, PermissionOutcome, Resolver, ToolInfo, ToolKind,
 };
 use styr_core::ids::AgentKind;
 use styr_core::ids::{DeviceId, NativeSessionRef, RequestId, SessionId};
@@ -91,6 +90,8 @@ struct ScreenPermission {
     prompt: TerminalPrompt,
     options: Vec<PermissionOption>,
     mapping_readable: bool,
+    /// Unsharing cancelled this request while the dialog itself stayed open.
+    renew_on_share: bool,
     /// An answer has been accepted from the phone, even if it is still in flight.
     answer_submitted: Option<RequestId>,
     /// When the wrapper last said it left the screen. A readable menu is closed
@@ -1051,6 +1052,14 @@ impl Terminals {
         g.typed.remove(session);
     }
 
+    pub(crate) fn renew_screen_request(&self, session: &SessionId, request: &RequestId) {
+        for screen in self.lock().on_screen.values_mut() {
+            if &screen.session == session && &screen.request == request {
+                screen.renew_on_share = true;
+            }
+        }
+    }
+
     /// What's waiting to be typed for it, left in place.
     pub fn queued(&self, session: &SessionId) -> Vec<QueuedPrompt> {
         self.lock()
@@ -1312,12 +1321,16 @@ impl Daemon {
             }
         });
         let previous = self.terminals.lock().on_screen.get(launch).cloned();
+        let renew = previous
+            .as_ref()
+            .is_some_and(|prev| prev.renew_on_share && self.pump_state(&prev.session).is_some());
         match (prompt, previous) {
             // Same menu (maybe the highlight moved, or a long list scrolled so it
             // shows fewer or more of its options): nothing new. A new card each time
             // would swap under the user's finger.
             (Some(p), Some(prev))
-                if prev.menu_id == menu_id
+                if !renew
+                    && prev.menu_id == menu_id
                     && prev.prompt.title == p.title
                     && prev.prompt.detail == p.detail
                     && prev.prompt.keys == p.keys
@@ -1339,7 +1352,8 @@ impl Daemon {
             // The same for an unreadable dialog whose text changes between reports
             // (a timer, a spinner): one card, not a new one every 5 s.
             (Some(p), Some(prev))
-                if p.options.is_empty()
+                if !renew
+                    && p.options.is_empty()
                     && (prev.menu_id == menu_id || prev.gone_since.is_some())
                     && same_dialog(&prev.prompt.detail, &p.detail) =>
             {
@@ -1426,23 +1440,28 @@ impl Daemon {
                         prompt: p.clone(),
                         options: options.clone(),
                         mapping_readable: !options.is_empty(),
+                        renew_on_share: false,
                         answer_submitted: None,
                         gone_since: None,
                     },
                 );
                 tracing::info!(session = %summary.id, title = %p.title, "permission menu on screen");
-                self.ingest(
+                let recorded = self.ingest_screen_request(
+                    &summary.id,
                     &native_of(&summary),
-                    EventSource::Pty,
-                    vec![EventKind::PermissionRequested {
-                        request,
+                    EventKind::PermissionRequested {
+                        request: request.clone(),
                         call: None,
                         tool,
                         reason: (!p.options.is_empty()).then(|| p.title.clone()),
                         options,
                         expires_at_ms: None,
-                    }],
-                )?;
+                    },
+                );
+                if !matches!(recorded, Ok(true)) {
+                    self.terminals.renew_screen_request(&summary.id, &request);
+                }
+                recorded?;
             }
             // Only Codex redraws its box (and an older wrapper misreads it meanwhile);
             // other agents' menus close as soon as they leave the screen.
@@ -1855,6 +1874,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use styr_core::event::EventSource;
 
     /// A linked terminal that went away for good counts as gone; an attached
     /// one, or a session without a terminal, doesn't.
@@ -1928,14 +1948,7 @@ mod tests {
     }
 
     fn p(t: &str) -> QueuedPrompt {
-        QueuedPrompt {
-            parts: vec![],
-            text: t.into(),
-            device: "phone".into(),
-            id: Some(format!("id-{t}")),
-            app: false,
-            key: None,
-        }
+        QueuedPrompt::new(t, "phone".into(), Some(format!("id-{t}")))
     }
 
     #[test]
@@ -2044,6 +2057,7 @@ mod tests {
                 },
                 options: vec![],
                 mapping_readable: false,
+                renew_on_share: false,
                 answer_submitted: None,
                 gone_since: None,
             },
@@ -2566,10 +2580,6 @@ mod tests {
             if unshare {
                 d.terminals.note_level("L", 5);
                 d.set_sharing(&native, false).unwrap();
-                assert!(
-                    d.request_open(&session, &request),
-                    "exercise sharing separately"
-                );
             } else {
                 d.ingest(
                     &SessionUpdate::for_native(native),
@@ -2584,11 +2594,46 @@ mod tests {
             }
             assert!(d.attach_terminal("L", false).await.is_none());
             assert!(answer.await.is_err());
-            assert!(
-                resolution_events(&d, &session, &request)
-                    .iter()
-                    .all(|outcome| { outcome == &PermissionOutcome::Cancelled })
+            assert!(!d.request_open(&session, &request));
+            assert_eq!(
+                resolution_events(&d, &session, &request),
+                [PermissionOutcome::Cancelled]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn events_review_a_still_visible_menu_gets_a_new_request_after_resharing() {
+        for identified in [false, true] {
+            let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+            let (native, session, _) = report_run_menu(&d);
+            let prompt = d.terminals.lock().on_screen["L"].prompt.clone();
+            let menu_id = identified.then(RequestId::generate);
+            d.terminal_prompt("L", Some(prompt.clone()), menu_id.clone())
+                .unwrap();
+            let first = shown(&d, "L").0;
+
+            d.set_sharing(&native, false).unwrap();
+            d.terminal_prompt("L", Some(prompt.clone()), menu_id.clone())
+                .unwrap();
+            assert_eq!(shown(&d, "L").0, first);
+            assert_eq!(
+                resolution_events(&d, &session, &first),
+                [PermissionOutcome::Cancelled]
+            );
+            d.set_sharing(&native, true).unwrap();
+            d.terminal_prompt("L", Some(prompt.clone()), menu_id.clone())
+                .unwrap();
+            let new = shown(&d, "L").0;
+            assert_ne!(first, new);
+            assert!(d.request_open(&session, &new));
+            assert!(
+                d.answer_permission(&session, &first, "opt-0", "phone".into())
+                    .await
+                    .is_err()
+            );
+            d.terminal_prompt("L", Some(prompt), menu_id).unwrap();
+            assert_eq!(shown(&d, "L").0, new);
         }
     }
 

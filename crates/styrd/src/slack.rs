@@ -360,6 +360,9 @@ impl Daemon {
                 } else {
                     None
                 };
+                if !short.request_is_open(&daemon) {
+                    return Ok(());
+                }
                 let ts = post(
                     daemon.slack.client()?,
                     &current,

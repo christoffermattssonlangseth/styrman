@@ -302,14 +302,11 @@ impl Daemon {
                 let Some((id, text, prompt)) = g.store.claim_task(session, &cwd, now_ms())? else {
                     continue;
                 };
-                let prompt = crate::prompts::QueuedPrompt {
-                    parts: vec![],
-                    text: format!("Task from Styrman's pipeline (id {id}):\n\n{text}"),
-                    device: DEVICE.into(),
-                    id: Some(prompt),
-                    app: false,
-                    key: None,
-                };
+                let prompt = crate::prompts::QueuedPrompt::new(
+                    &format!("Task from Styrman's pipeline (id {id}):\n\n{text}"),
+                    DEVICE.into(),
+                    Some(prompt),
+                );
                 if terminal {
                     self.terminals.enqueue(session, prompt);
                     true

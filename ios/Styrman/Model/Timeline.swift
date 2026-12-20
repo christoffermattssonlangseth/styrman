@@ -416,7 +416,9 @@ final class SessionTimeline {
 
     private func pendingIndex(id: String?, text: String, where ok: (PendingPrompt) -> Bool) -> Int? {
         if let id { return pending.firstIndex { $0.wireId == id && !$0.recallRefused && ok($0) } }
-        return pending.firstIndex { !$0.recallRefused && $0.reviewBatch == nil && $0.text == text && ok($0) }
+        return pending.firstIndex {
+            $0.failed == nil && !$0.recallRefused && $0.reviewBatch == nil && $0.text == text && ok($0)
+        }
     }
 
     func markUnconfirmed(_ id: UUID) {
@@ -574,6 +576,7 @@ final class SessionTimeline {
         guard let i = pending.firstIndex(where: { $0.wireId == id && !$0.recallRefused }) else { return false }
         pending[i].failed = message
         pending[i].unconfirmed = false
+        pending[i].outbox = false
         return true
     }
 
@@ -599,7 +602,8 @@ final class SessionTimeline {
             return
         }
         func canMatch(_ prompt: PendingPrompt) -> Bool {
-            !prompt.recalling && !prompt.recallRefused && prompt.reviewBatch == nil && (eligible?.contains(prompt.id) ?? true)
+            prompt.failed == nil && !prompt.recalling && !prompt.recallRefused
+                && prompt.reviewBatch == nil && (eligible?.contains(prompt.id) ?? true)
         }
         let words = text.split(whereSeparator: \.isWhitespace)
         if let i = pending.firstIndex(where: { canMatch($0) && !$0.outbox && $0.text.split(whereSeparator: \.isWhitespace) == words }) {

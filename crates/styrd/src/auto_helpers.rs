@@ -93,9 +93,10 @@ impl Daemon {
             update,
             EventSource::Daemon,
             vec![EventKind::SharingChanged { shared: true }],
-            None,
-            Some((lead, owner.as_deref())),
-            None,
+            super::IngestOptions {
+                auto_helper: Some((lead, owner.as_deref())),
+                ..Default::default()
+            },
         )?;
         Ok(true)
     }

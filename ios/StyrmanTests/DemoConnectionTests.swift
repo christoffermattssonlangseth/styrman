@@ -588,6 +588,50 @@ struct DaemonReconnectTests {
         #expect(test.defaults.data(forKey: "outbox-\(test.credentials.deviceId)") == nil)
     }
 
+    @Test func refusedPromptSurvivesOlderMatchingHistoryAndRequiresRetryAfterRelaunch() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let first = test.connection
+        first.watch("a")
+        first.connect()
+        try await wait { test.sockets.count == 1 }
+        let socket = test.sockets[0]
+        socket.hello()
+        socket.sessions(a: 0, b: 0)
+        try await wait { socket.messages(of: "subscribe").count == 1 }
+        socket.subscribed("a", at: 0)
+        try await wait { first.existingTimeline(for: "a")?.isLive == true }
+        let id = try #require(first.sendTrackedPrompt(session: "a", text: "continue"))
+        #expect(socket.commands(of: "send_prompt").compactMap { $0["id"] as? String } == [id.uuidString])
+        let refusal = "Not allowed: workspace access changed."
+        socket.push(#"{"type":"error","id":"\#(id.uuidString)","message":"\#(refusal)"}"#)
+        try await wait { first.existingTimeline(for: "a")?.pending.first?.failed == refusal }
+        first.disconnect()
+
+        let replay = TestSocket()
+        let reopened = DaemonConnection(credentials: test.credentials, outboxDefaults: test.defaults,
+                                        eventCache: test.cache, makeSocket: { _ in replay })
+        defer { reopened.disconnect() }
+        let timeline = try #require(reopened.existingTimeline(for: "a"))
+        #expect(timeline.pending.first?.failed == refusal)
+        reopened.watch("a")
+        reopened.connect()
+        replay.hello()
+        replay.sessions(a: 1, b: 0)
+        try await wait { replay.messages(of: "subscribe").count == 1 }
+        replay.push(Self.replay("a", events: [Self.event("a", 1, "continue")]))
+        replay.subscribed("a", at: 1)
+        try await wait { timeline.isLive && timeline.lastSeq == 1 }
+        #expect(timeline.pending.first?.id == id)
+        #expect(timeline.pending.first?.failed == refusal)
+        #expect(replay.commands(of: "send_prompt").isEmpty)
+
+        #expect(reopened.retryPrompt(session: "a", id))
+        let retried = replay.commands(of: "send_prompt")
+        #expect(retried.count == 1)
+        #expect(retried.first?["id"] as? String == id.uuidString)
+    }
+
     @Test(arguments: [false, true], [false, true])
     func onlinePromptKeepsAnUnwatchedSubscriptionThroughItsOutcome(watchDuringSend: Bool,
                                                                     refusesPrompt: Bool) async throws {
