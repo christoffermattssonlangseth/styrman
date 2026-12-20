@@ -70,6 +70,7 @@ pub mod audit;
 mod auto_helpers;
 #[path = "briefs.rs"]
 mod briefs;
+pub(crate) use briefs::{DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, delivery_id as brief_delivery_id};
 #[path = "caller.rs"]
 pub(crate) mod caller;
 pub(crate) mod catch_up;
@@ -172,6 +173,7 @@ pub struct Daemon {
     mail: mail::Mail,
     pub(crate) callers: caller::Peers,
     pub(crate) prompt_gate: Mutex<()>,
+    brief_gates: briefs::BriefGates,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -495,7 +497,10 @@ impl Daemon {
             inner.trackers.insert(rec.id.clone(), tracker);
         }
         let (bus, _) = broadcast::channel(1024);
-        let phone_presence = phone_presence::PhonePresence::new(inner.store.database_path());
+        let phone_presence = phone_presence::PhonePresence::new(
+            inner.store.database_path(),
+            inner.store.catch_up_cursor(),
+        );
         let daemon = Arc::new(Self {
             inner: Mutex::new(inner),
             checkout_roots: Default::default(),
@@ -515,6 +520,7 @@ impl Daemon {
             mail: Default::default(),
             callers: Default::default(),
             prompt_gate: Default::default(),
+            brief_gates: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             shells: Default::default(),

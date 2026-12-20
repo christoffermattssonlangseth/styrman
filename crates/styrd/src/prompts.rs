@@ -418,16 +418,20 @@ impl Daemon {
             if self.prompts.queued(session) != 0 {
                 self.hold_queued_cache_locked(session, false);
             }
-            if let Some(p) = self.prompts.take_queued(session) {
-                return Some(p);
+            while let Some(p) = self.prompts.take_queued(session) {
+                if let Some(p) = self.still_waiting_prompt(session, p) {
+                    return Some(p);
+                }
             }
             // Prompts meant for a terminal wrapper that has gone away come this way.
             if !self.terminals.is_live(session) {
                 if !self.terminals.queued(session).is_empty() {
                     self.hold_queued_cache_locked(session, true);
                 }
-                if let Some(p) = self.terminals.take_queued(session) {
-                    return Some(p);
+                while let Some(p) = self.terminals.take_queued(session) {
+                    if let Some(p) = self.still_waiting_prompt(session, p) {
+                        return Some(p);
+                    }
                 }
             }
             self.prompts.register(session)

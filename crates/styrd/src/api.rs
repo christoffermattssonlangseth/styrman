@@ -33,7 +33,7 @@ use styr_core::phone::{
     ServerMsg, SessionEnrichment,
 };
 use styr_core::workload::{Workload, WorkloadAction};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const PAGE: u32 = 500;
 /// The most history one message carries: the phone's WebSocket drops a message
@@ -1831,6 +1831,8 @@ struct Connection {
     catch_up_gap: Duration,
     session_enrichment: bool,
     prompt_receipts: bool,
+    last_rules: Option<Vec<styr_core::phone::Rule>>,
+    last_brief_save: Option<oneshot::Receiver<()>>,
     workload_subscribed: bool,
     last_workload: Option<Workload>,
     next_workload: tokio::time::Instant,
@@ -1993,6 +1995,8 @@ impl Connection {
             catch_up_gap,
             session_enrichment,
             prompt_receipts,
+            last_rules: None,
+            last_brief_save: None,
             workload_subscribed: false,
             last_workload: None,
             next_workload: tokio::time::Instant::now(),
@@ -2112,7 +2116,7 @@ impl Connection {
             return send(tx, &denial_message(&denied)).await;
         }
         let connected_at = now_ms();
-        let pending =
+        let mut pending =
             self.daemon
                 .phone_presence
                 .connected(&self.device, connected_at, self.catch_up_gap);
@@ -2123,9 +2127,12 @@ impl Connection {
             }
         }
         let _live = Live(self.daemon.clone(), self.device.clone());
-        let catch_up_since_ms = PhonePresence::gap_from(pending)
-            .await
-            .filter(|since| *since <= connected_at);
+        let initial_gap = PhonePresence::gap_from(&mut pending).await;
+        let catch_up_since_ms = initial_gap
+            .as_ref()
+            .ok()
+            .and_then(|gap| *gap)
+            .map(|gap| gap.since_ms());
         let (lan_urls, lan_cert) = self.daemon.lan();
         // Bound the hello's pending requests to the session snapshot this phone receives.
         let (sessions, pending_requests) = self.daemon.phone_snapshot(!self.session_enrichment)?;
@@ -2176,11 +2183,11 @@ impl Connection {
         let start_catch_up = |connection: &Self| {
             Box::pin(connection.daemon.clone().phone_catch_up(
                 connection.device.clone(),
-                connected_at,
                 connection.known.keys().cloned().collect(),
             ))
         };
         let mut catch_up = catch_up_since_ms.map(|_| start_catch_up(&self));
+        let mut waiting_for_presence = initial_gap.is_err();
         let mut retry_catch_up = true;
         loop {
             let history = self
@@ -2239,7 +2246,7 @@ impl Connection {
                     // No ids: a phone must not learn ids of tasks it may not see.
                     Ok(BusMsg::HumanTasksChanged) => send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
-                    Ok(BusMsg::NotesChanged) => send(tx, &self.daemon.notes_message()?).await?,
+                    Ok(BusMsg::NotesChanged) => self.send_notes_refresh(tx).await?,
                     Ok(BusMsg::UsageQueueChanged) => {
                         if let Ok(starts) = self.daemon.starts_for(Some(self.device.as_str())) {
                             send(tx, &ServerMsg::UsageQueue { starts }).await?;
@@ -2290,7 +2297,7 @@ impl Connection {
                         send(tx, &self.daemon.tasks_message()?).await?;
                         send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
-                        send(tx, &self.daemon.notes_message()?).await?;
+                        self.send_notes_refresh(tx).await?;
                         for (shell, owner) in std::mem::take(&mut self.shells) {
                             if self.can_view_shell(&owner) {
                                 if self.daemon.shells.attach(&shell, &owner).is_ok() {
@@ -2331,6 +2338,12 @@ impl Connection {
                         checkout = Some(self.start_initial_checkout());
                     }
                 }
+                result = &mut pending, if waiting_for_presence => {
+                    waiting_for_presence = false;
+                    if result.ok().flatten().is_some() {
+                        catch_up = Some(start_catch_up(&self));
+                    }
+                }
                 result = async { catch_up.as_mut().expect("pending catch-up").await }, if catch_up.is_some() => {
                     catch_up = None;
                     match result {
@@ -2339,6 +2352,10 @@ impl Connection {
                         ) => {
                             if let Some(message) = &delivery.message {
                                 send(tx, message).await?;
+                            } else if catch_up_since_ms.is_none() {
+                                // Hello could not announce this gap. An empty frame
+                                // clears the client's previous catch-up card.
+                                send(tx, &delivery.empty_message()).await?;
                             }
                             delivery.finish(&self.daemon, &self.device);
                         }
@@ -2879,6 +2896,31 @@ impl Connection {
         Ok(())
     }
 
+    async fn note_reply(
+        &self,
+        tx: &mut Tx,
+        result: anyhow::Result<()>,
+        revision: Option<i64>,
+    ) -> anyhow::Result<()> {
+        if result.is_err() && revision.is_some() {
+            // Versioned editors can restore the server's note after a conflict.
+            send(tx, &self.daemon.notes_message()?).await?;
+        }
+        action_reply(tx, result).await
+    }
+
+    async fn send_notes_refresh(&mut self, tx: &mut Tx) -> anyhow::Result<()> {
+        send(tx, &self.daemon.notes_message()?).await?;
+        if let Some(last) = &mut self.last_rules {
+            let rules = self.daemon.rules_snapshot()?;
+            if *last != rules {
+                *last = rules.clone();
+                send(tx, &ServerMsg::Rules { rules }).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn orchestration_reply(
         &self,
         tx: &mut Tx,
@@ -2927,12 +2969,12 @@ impl Connection {
                 .await;
             }
         }
-        let (need, session, cwd) = need(&msg);
-        let mut checks = vec![(need, session)];
-        if let ClientMsg::SetBrief { send_to, .. } = &msg {
-            // A goal brief is sent to every member as a message.
-            checks.extend(send_to.iter().map(|s| (Need::Prompt, Some(s))));
+        if matches!(msg, ClientMsg::SetBrief { .. }) {
+            self.save_brief(msg, device);
+            return Ok(());
         }
+        let (need, session, cwd) = need(&msg);
+        let checks = [(need, session)];
         let (person, mode) = match self.daemon.check_phone_targets(&device, checks, cwd) {
             Ok(identity) => identity,
             Err((need, session, denied)) => {
@@ -2991,6 +3033,51 @@ impl Connection {
         self.handle_client(tx, msg, person.as_ref(), mode).await
     }
 
+    fn save_brief(&mut self, msg: ClientMsg, device: String) {
+        let daemon = self.daemon.clone();
+        let jobs = self.jobs.clone();
+        let previous = self.last_brief_save.take();
+        let (done, next) = oneshot::channel();
+        self.last_brief_save = Some(next);
+        tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let reply = tokio::task::spawn_blocking(move || {
+                let entry = audit_entry(&msg);
+                let ClientMsg::SetBrief { session, text, send_to, revision } = msg else {
+                    unreachable!("only goal saves use this worker");
+                };
+                let checks = std::iter::once((Need::Prompt, Some(&session)))
+                    .chain(send_to.iter().map(|member| (Need::Prompt, Some(member))));
+                let (person, _) = match daemon.check_phone_targets(&device, checks, "") {
+                    Ok(identity) => identity,
+                    Err((need, session, denied)) => {
+                        audit_denial(&daemon, &device, need, session, &denied);
+                        return vec![denial_message(&denied)];
+                    }
+                };
+                if let Some(entry) = entry {
+                    audit_as(&daemon, &device, person.as_ref(), entry);
+                }
+                let result = daemon.set_brief(&session, &text, &send_to, device.into(), revision)
+                    .and_then(|failed| match failed.first() {
+                        None => Ok(()),
+                        Some((member, error)) => Err(anyhow::anyhow!(
+                            "The goal is saved, but it couldn't be sent to {} of the agents ({member}: {error})",
+                            failed.len()
+                        )),
+                    });
+                match result {
+                    Ok(()) => Vec::new(),
+                    Err(error) => vec![or_error(Err(error))],
+                }
+            }).await.unwrap_or_else(|error| vec![or_error(Err(error.into()))]);
+            let _ = jobs.send(reply);
+            let _ = done.send(());
+        });
+    }
+
     async fn handle_client(
         &mut self,
         tx: &mut Tx,
@@ -3020,11 +3107,11 @@ impl Connection {
             | ClientMsg::WorkloadCancel { .. }
             | ClientMsg::WorkloadPause { .. } => unreachable!("handled as a workload action"),
             ClientMsg::GetRules => {
-                self.orchestration_reply(
-                    tx,
-                    self.daemon.rules().map(|rules| ServerMsg::Rules { rules }),
-                )
-                .await
+                let reply = self.daemon.rules_snapshot().map(|rules| {
+                    self.last_rules = Some(rules.clone());
+                    ServerMsg::Rules { rules }
+                });
+                self.orchestration_reply(tx, reply).await
             }
             ClientMsg::GetSizes => {
                 let table = self.daemon.size_table();
@@ -3090,12 +3177,21 @@ impl Connection {
                     .map(|table| ServerMsg::Sizes { table });
                 self.orchestration_reply(tx, reply).await
             }
-            ClientMsg::SetRule { scope, text } => {
+            ClientMsg::SetRule {
+                scope,
+                text,
+                revision,
+            } => {
                 let reply = self
                     .daemon
-                    .set_rule(&scope, &text)
-                    .and_then(|_| self.daemon.rules())
-                    .map(|rules| ServerMsg::Rules { rules });
+                    .replace_rule(&scope, &text, revision, true)
+                    .and_then(|_| self.daemon.rules_snapshot())
+                    .map(|rules| {
+                        if self.last_rules.is_some() {
+                            self.last_rules = Some(rules.clone());
+                        }
+                        ServerMsg::Rules { rules }
+                    });
                 self.orchestration_reply(tx, reply).await
             }
             // Changes reach every phone (this one too) as `Notes`.
@@ -3111,15 +3207,27 @@ impl Connection {
                 let added = self.daemon.add_note(&scope, &text, pinned, actor);
                 action_reply(tx, added.map(drop)).await
             }
-            ClientMsg::EditNote { id, text, pinned } => {
-                let edited = self.daemon.edit_note(id, text.as_deref(), pinned);
-                action_reply(tx, edited).await
+            ClientMsg::EditNote {
+                id,
+                text,
+                pinned,
+                revision,
+            } => {
+                let result = self.daemon.edit_note(id, text.as_deref(), pinned, revision);
+                self.note_reply(tx, result, revision).await
             }
-            ClientMsg::DeleteNote { id } => action_reply(tx, self.daemon.delete_note(id)).await,
-            ClientMsg::AcceptNote { id, text } => {
-                action_reply(tx, self.daemon.accept_note(id, text.as_deref())).await
+            ClientMsg::DeleteNote { id, revision } => {
+                self.note_reply(tx, self.daemon.delete_note(id, revision), revision)
+                    .await
             }
-            ClientMsg::DismissNote { id } => action_reply(tx, self.daemon.dismiss_note(id)).await,
+            ClientMsg::AcceptNote { id, text, revision } => {
+                let result = self.daemon.accept_note(id, text.as_deref(), revision);
+                self.note_reply(tx, result, revision).await
+            }
+            ClientMsg::DismissNote { id, revision } => {
+                self.note_reply(tx, self.daemon.dismiss_note(id, revision), revision)
+                    .await
+            }
             ClientMsg::ProposeNote { scope, text } => {
                 action_reply(tx, self.daemon.propose_note_as(&scope, &text, actor)).await
             }
@@ -3392,23 +3500,7 @@ impl Connection {
             ClientMsg::MarkBriefSeen => {
                 action_reply(tx, self.daemon.mark_brief_seen(Some(self.device.as_str()))).await
             }
-            ClientMsg::SetBrief {
-                session,
-                text,
-                send_to,
-            } => {
-                let result = self
-                    .daemon
-                    .set_brief(&session, &text, &send_to, self.device.as_str().into())
-                    .and_then(|failed| match failed.first() {
-                        None => Ok(()),
-                        Some((s, e)) => Err(anyhow::anyhow!(
-                            "The goal is saved, but it couldn't be sent to {} of the agents ({s}: {e})",
-                            failed.len()
-                        )),
-                    });
-                action_reply(tx, result).await
-            }
+            ClientMsg::SetBrief { .. } => unreachable!("goal saves run on a worker"),
             ClientMsg::ListTasks => self.task_reply(tx, Ok(())).await,
             ClientMsg::AddTask { folder, text } => {
                 let result = self
@@ -3887,7 +3979,14 @@ impl Connection {
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::SendPrompt { text, id },
-            } => match if self.prompt_receipts {
+            } => match if id
+                .as_deref()
+                .is_some_and(|id| id.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX))
+            {
+                Err(anyhow::anyhow!(
+                    "This prompt ID is reserved for goal deliveries."
+                ))
+            } else if self.prompt_receipts {
                 self.daemon.send_app_prompt(
                     &session,
                     &text,

@@ -213,6 +213,7 @@ pub(crate) struct SummaryRow {
 pub struct Store {
     conn: Connection,
     summary_token_totals: usage_store::SummaryTokenTotals,
+    committed_catch_up: std::sync::Arc<std::sync::atomic::AtomicI64>,
 }
 
 fn enum_str<T: serde::Serialize>(v: &T) -> String {
@@ -262,6 +263,7 @@ impl Store {
         }
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(SCHEMA_V2)?;
+        catch_up::migrate(&conn)?;
         conn.execute_batch(SCHEMA_AUDIT)?;
         conn.execute_batch(branch_store::SCHEMA)?;
         conn.execute_batch(size_store::SCHEMA)?;
@@ -663,9 +665,11 @@ impl Store {
         conn.execute_batch(night_explore_store::SCHEMA)?;
 
         let mut store = Self {
+            committed_catch_up: catch_up::shared_cursor(&conn)?,
             conn,
             summary_token_totals: Default::default(),
         };
+        store.migrate_note_revisions()?;
         store.migrate_rules_to_notes()?;
         Ok(store)
     }
@@ -749,14 +753,7 @@ impl Store {
             text.chars().count() <= 8000,
             "the goal is too long (maximum 8000 characters)"
         );
-        let current: Option<(String, u32)> = self
-            .conn
-            .query_row(
-                "SELECT text, rev FROM briefs WHERE session = ?1",
-                [session.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let current = self.brief_revision(session)?;
         if let Some((old, rev)) = &current
             && old == text
         {
@@ -771,6 +768,34 @@ impl Store {
         Ok(rev)
     }
 
+    pub(crate) fn brief_revision(&self, session: &SessionId) -> Result<Option<(String, u32)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT text, rev FROM briefs WHERE session = ?1",
+                [session.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn brief_needs_send(
+        &self,
+        session: &SessionId,
+        member: &SessionId,
+        rev: u32,
+    ) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM briefs WHERE session = ?1 AND rev = ?3
+             AND NOT EXISTS (
+                 SELECT 1 FROM brief_sent WHERE session = ?1 AND member = ?2 AND rev >= ?3
+             )",
+            )?
+            .exists(params![session.as_str(), member.as_str(), rev])?)
+    }
+
     pub fn mark_brief_sent(
         &mut self,
         session: &SessionId,
@@ -779,7 +804,7 @@ impl Store {
     ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO brief_sent(session, member, rev) VALUES (?1, ?2, ?3)
-             ON CONFLICT(session, member) DO UPDATE SET rev=excluded.rev",
+             ON CONFLICT(session, member) DO UPDATE SET rev=MAX(brief_sent.rev, excluded.rev)",
             params![session.as_str(), member.as_str(), rev],
         )?;
         Ok(())
@@ -1592,7 +1617,19 @@ impl Store {
         if let Some(key) = menu_key {
             tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
         }
+        let cursor = if matches!(
+            event.kind,
+            EventKind::PermissionRequested { .. } | EventKind::PermissionResolved { .. }
+        ) {
+            Some(catch_up::database_cursor(&tx)?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some(cursor) = cursor {
+            self.committed_catch_up
+                .fetch_max(cursor, std::sync::atomic::Ordering::Release);
+        }
         Ok(event)
     }
 
@@ -1607,7 +1644,10 @@ impl Store {
         let tx = self.conn.transaction()?;
         let request = Self::append_with_effects(&tx, session, source, request, at_ms)?;
         let resolution = Self::append_with_effects(&tx, session, source, resolution, at_ms)?;
+        let cursor = catch_up::database_cursor(&tx)?;
         tx.commit()?;
+        self.committed_catch_up
+            .fetch_max(cursor, std::sync::atomic::Ordering::Release);
         Ok([request, resolution])
     }
 
@@ -2260,6 +2300,31 @@ impl Store {
             params![session.as_str(), queue, prompt.text, prompt.device.as_str(), id, anonymous, prompt.app],
         ).context(crate::prompts::SAVE_ERROR)?;
         ensure!(inserted == 1, "unknown session");
+        if let Some((lead, member, revision)) = crate::daemon::brief_delivery_id(&id)
+            && &member == session
+        {
+            // Different routes can drain independently. A later goal keeps its
+            // place in its own FIFO and supersedes older undelivered goals on other routes.
+            let mut candidates = tx.prepare(
+                "SELECT prompt_id FROM queued_prompts WHERE session = ?1 AND queue != ?2
+                 AND batch IS NULL AND NOT app AND prompt_id GLOB 'goal-brief:*'",
+            )?;
+            let ids = candidates
+                .query_map(params![session.as_str(), queue], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for candidate in ids {
+                if crate::daemon::brief_delivery_id(&candidate)
+                    .is_some_and(|(l, m, rev)| l == lead && m == member && rev < revision)
+                {
+                    tx.execute(
+                        "DELETE FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
+                        params![session.as_str(), candidate],
+                    )?;
+                }
+            }
+        }
         if prompt.app {
             tx.execute(
                 "INSERT INTO app_prompts (session, id, device, queued_at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -2452,6 +2517,13 @@ impl Store {
         }
         tx.commit()?;
         Ok(Some(batch))
+    }
+
+    pub(crate) fn goal_still_waiting(&self, session: &SessionId, prompt: &QueuedPrompt) -> bool {
+        prompt.key.as_deref().is_none_or(|key| {
+            !key.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX)
+                || self.waiting_key(session, key).unwrap_or(true)
+        })
     }
 
     pub(crate) fn waiting_key(&self, session: &SessionId, key: &str) -> Result<bool> {

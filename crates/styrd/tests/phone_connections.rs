@@ -1167,6 +1167,300 @@ async fn share(server: &Server, name: &str, cwd: &Path) -> (ClaudeScript, Sessio
     (script, id)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_goal_edits_queue_in_revision_order_and_retries_are_idempotent() {
+    async fn save(phone: &mut Phone, lead: &SessionId, member: &SessionId, text: &str) {
+        phone
+            .send(json!({
+                "type": "set_brief", "session": lead, "text": text, "send_to": [member, member]
+            }))
+            .await;
+        loop {
+            match phone.recv().await {
+                ServerMsg::Briefs { briefs }
+                    if briefs.iter().any(|b| &b.session == lead && b.text == text) =>
+                {
+                    return;
+                }
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    Store::open(&db)
+        .unwrap()
+        .insert_device(
+            "goal-editor",
+            "Other editor",
+            &auth::hash_secret(SECRET),
+            now_ms(),
+        )
+        .unwrap();
+    let (_, lead) = share(&server, "goal-lead", home.path()).await;
+    let (_, member) = share(&server, "goal-member", home.path()).await;
+    let mut first = server.connect().await;
+    let mut second = server.connect_device("goal-editor", false, false).await;
+    first.hello().await;
+    second.hello().await;
+    save(&mut first, &lead, &member, "Original goal").await;
+    let send =
+        |text| json!({"type":"set_brief", "session":lead, "text":text, "send_to":[member, member]});
+    tokio::join!(
+        first.send(send("First edit")),
+        second.send(send("Second edit"))
+    );
+    loop {
+        if let ServerMsg::Briefs { briefs } = first.recv().await
+            && briefs
+                .iter()
+                .any(|b| b.session == lead && b.sent.get(&member) == Some(&3))
+        {
+            break;
+        }
+    }
+
+    let db = rusqlite::Connection::open(db).unwrap();
+    let queued = || {
+        db.prepare("SELECT text, prompt_id FROM queued_prompts WHERE session = ?1 ORDER BY pos")
+            .unwrap()
+            .query_map([member.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let original = queued();
+    assert_eq!(original.len(), 3);
+    for (index, (text, id)) in original.iter().enumerate() {
+        let rev = index + 1;
+        assert!(text.contains(&format!("revision {rev}")), "{original:?}");
+        let parts = serde_json::to_string(&(&lead, &member, rev)).unwrap();
+        assert_eq!(id.as_deref(), Some(format!("goal-brief:{parts}").as_str()));
+    }
+
+    // Simulate enqueue succeeding before its delivery marker was committed.
+    db.execute("DELETE FROM brief_sent WHERE session = ?1", [lead.as_str()])
+        .unwrap();
+    let latest: String = db
+        .query_row(
+            "SELECT text FROM briefs WHERE session = ?1",
+            [lead.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    second.send(send(&latest)).await;
+    timeout(Duration::from_secs(3), async {
+        while db
+            .query_row(
+                "SELECT rev FROM brief_sent WHERE session = ?1",
+                [lead.as_str()],
+                |r| r.get::<_, u32>(0),
+            )
+            .ok()
+            != Some(3)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(queued(), original);
+    let sent: i64 = db
+        .query_row(
+            "SELECT rev FROM brief_sent WHERE session = ?1",
+            [lead.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sent, 3);
+    let (_, new_member) = share(&server, "goal-new-member", home.path()).await;
+    second.send(json!({
+        "type":"set_brief", "session":lead, "revision":1, "text":"Original goal", "send_to":[new_member]
+    })).await;
+    loop {
+        if let ServerMsg::Error { message, .. } = second.recv().await {
+            assert!(message.contains("goal changed"), "{message}");
+            break;
+        }
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT rev FROM briefs WHERE session = ?1",
+            [lead.as_str()],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        3
+    );
+
+    drop(first);
+    drop(second);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_rules_refresh_does_not_authorize_an_older_draft() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    server
+        .daemon
+        .handle(Request::SetRule {
+            scope: "".into(),
+            text: "Rule A".into(),
+        })
+        .await;
+    let mut legacy = server.connect().await;
+    legacy.hello().await;
+    legacy.send(json!({"type":"get_rules"})).await;
+    let ServerMsg::Rules { rules } = legacy.recv().await else {
+        panic!("expected rules");
+    };
+    assert_eq!(rules[0].text, "Rule A");
+    let draft_revision = rules[0].revision.unwrap();
+
+    let mut modern = server.connect().await;
+    modern.hello().await;
+    modern
+        .send(json!({"type":"add_note","scope":"","text":"Note B","pinned":true}))
+        .await;
+    loop {
+        match legacy.recv().await {
+            ServerMsg::Rules { rules } => {
+                assert_eq!(rules[0].text, "Note B\n\nRule A");
+                break;
+            }
+            ServerMsg::Error { message, .. } => panic!("{message}"),
+            _ => {}
+        }
+    }
+    legacy.send(json!({"type":"get_rules"})).await;
+    let ServerMsg::Rules { rules } = legacy.recv().await else {
+        panic!("expected refreshed rules");
+    };
+    assert_eq!(rules[0].text, "Note B\n\nRule A");
+    for revision in [Some(draft_revision), None] {
+        legacy
+            .send(json!({"type":"set_rule","scope":"","text":"Edited A","revision":revision}))
+            .await;
+        let ServerMsg::Error { message, .. } = legacy.recv().await else {
+            panic!("stale or unversioned save was accepted");
+        };
+        assert!(message.contains("Reload Rules"));
+    }
+    legacy
+        .send(json!({
+            "type":"set_rule","scope":"","text":"Reviewed replacement","revision":rules[0].revision
+        }))
+        .await;
+    let ServerMsg::Rules { rules } = legacy.recv().await else {
+        panic!("fresh save was refused");
+    };
+    assert_eq!(rules[0].text, "Reviewed replacement");
+    drop(legacy);
+    drop(modern);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn legacy_rules_can_round_trip_an_oversized_projection_as_its_original_notes() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let mut modern = server.connect().await;
+    modern.hello().await;
+    for (letter, pinned) in [("a", false), ("b", true)] {
+        modern
+            .send(
+                json!({"type":"add_note","scope":"","text":letter.repeat(16_000),"pinned":pinned}),
+            )
+            .await;
+    }
+    let before = loop {
+        if let ServerMsg::Notes { notes } = modern.recv().await
+            && notes.len() == 2
+        {
+            break notes;
+        }
+    };
+    let mut legacy = server.connect().await;
+    legacy.hello().await;
+    legacy.send(json!({"type":"get_rules"})).await;
+    let ServerMsg::Rules { rules } = legacy.recv().await else {
+        panic!("expected rules");
+    };
+    assert_eq!(rules[0].text.len(), 32_002);
+    legacy
+        .send(json!({"type":"set_rule","scope":"","text":rules[0].text}))
+        .await;
+    assert!(matches!(legacy.recv().await, ServerMsg::Rules { .. }));
+    legacy
+        .send(json!({"type":"set_rule","scope":"","text":"Clipped draft","revision":rules[0].revision}))
+        .await;
+    let ServerMsg::Error { message, .. } = legacy.recv().await else {
+        panic!("changed oversized rule was accepted");
+    };
+    assert!(message.contains("edit individual notes"));
+    modern.send(json!({"type":"get_notes"})).await;
+    let ServerMsg::Notes { notes } = modern.recv().await else {
+        panic!("expected notes");
+    };
+    assert_eq!(notes, before);
+    drop(modern);
+    drop(legacy);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stale_note_draft_cannot_edit_or_delete_a_newer_note() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone
+        .send(json!({"type":"add_note","scope":"","text":"Original"}))
+        .await;
+    let ServerMsg::Notes { notes } = phone.recv().await else {
+        panic!("expected note");
+    };
+    let (id, old) = (notes[0].id, notes[0].revision.unwrap());
+    phone
+        .send(json!({"type":"edit_note","id":id,"text":"Updated","revision":old}))
+        .await;
+    let ServerMsg::Notes { notes } = phone.recv().await else {
+        panic!("expected edit");
+    };
+    assert_eq!(notes[0].text, "Updated");
+    assert_ne!(notes[0].revision, Some(old));
+    for command in [
+        json!({"type":"edit_note","id":id,"text":"Stale","revision":old}),
+        json!({"type":"delete_note","id":id,"revision":old}),
+    ] {
+        phone.send(command).await;
+        assert!(
+            matches!(phone.recv().await, ServerMsg::Notes { notes: actual } if actual == notes)
+        );
+        assert!(
+            matches!(phone.recv().await, ServerMsg::Error { message, .. } if message.contains("Reload Notes"))
+        );
+    }
+    phone
+        .send(json!({"type":"edit_note","id":id,"text":"Unversioned replacement"}))
+        .await;
+    assert!(
+        matches!(phone.recv().await, ServerMsg::Error { message, .. } if message.contains("Reload Notes"))
+    );
+    phone.send(json!({"type":"get_notes"})).await;
+    assert!(matches!(phone.recv().await, ServerMsg::Notes { notes: actual } if actual == notes));
+    drop(phone);
+    server.stop().await;
+}
+
 async fn prompt(phone: &mut Phone, session_id: &SessionId) -> i64 {
     phone
         .send(
@@ -2368,23 +2662,168 @@ async fn catch_up_presence_does_not_block_hello_or_disconnect_on_a_busy_database
     let db = Paths::in_dir(home.path()).db;
     let server = Server::open(&db);
     let (_, id) = share(&server, "busy-presence", home.path()).await;
+    let mut first = server.connect().await;
+    first.hello().await;
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("busy-presence")),
+            EventSource::Hook,
+            vec![fake_request("record-before-disconnect", "Bash")],
+        )
+        .unwrap();
+
     let writer = rusqlite::Connection::open(&db).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-
-    timeout(Duration::from_secs(2), async {
-        let mut phone = server.connect_with_enrichment(true).await;
-        assert!(matches!(phone.recv().await, ServerMsg::Hello { .. }));
-        let ServerMsg::SessionsCore { sessions } = phone.recv().await else {
-            panic!("expected initial list");
-        };
-        assert_eq!(sessions[0].id, id);
-        phone.disconnect().await;
+    let locked_at = tokio::time::Instant::now();
+    let disconnected_after = timeout(Duration::from_secs(2), async {
+        first.send(json!({"type":"list_sessions"})).await;
+        assert!(matches!(first.recv().await, ServerMsg::Sessions { sessions, .. } if sessions[0].id == id));
+        let before = now_ms();
+        first.disconnect().await;
         assert!(!server.daemon.is_device_live(DEVICE));
+        before
+    }).await.expect("phone must stay responsive while the presence writer is busy");
+
+    tokio::time::sleep_until(locked_at + Duration::from_millis(1_200)).await;
+    writer.execute_batch("ROLLBACK").unwrap();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let at = writer
+                .query_row(
+                    "SELECT last_connected_ms FROM device_connections WHERE device_id = ?1
+                     AND last_cursor = (SELECT seq FROM sqlite_sequence WHERE name = 'catch_up_events')",
+                    [DEVICE],
+                    |row| row.get::<_, i64>(0),
+                )
+                .ok();
+            if at.is_some_and(|at| at >= disconnected_after) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     })
     .await
-    .expect("phone must stay responsive while the presence writer is busy");
+    .expect("disconnect presence must reach the database after the lock is released");
+    server.stop().await;
+}
 
+#[tokio::test]
+async fn catch_up_reports_a_gap_when_the_presence_write_finishes_after_hello() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open_with_gap(&db, Duration::ZERO);
+    let (_, session) = share(&server, "late-presence", home.path()).await;
+    let mut first = server.connect().await;
+    first.hello().await;
+    first.disconnect().await;
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("late-presence")),
+            EventSource::Daemon,
+            vec![
+                fake_request("late-presence", "Bash"),
+                EventKind::PermissionResolved {
+                    request: "late-presence".into(),
+                    outcome: PermissionOutcome::Cancelled,
+                    by: Resolver::Daemon,
+                },
+            ],
+        )
+        .unwrap();
+
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let locked_at = tokio::time::Instant::now();
+    let mut phone = server.connect().await;
+    assert_eq!(phone.hello_with_gap().await.1, None);
+    tokio::time::sleep_until(locked_at + Duration::from_millis(650)).await;
     writer.execute_batch("ROLLBACK").unwrap();
+
+    let ServerMsg::CatchUp { counts, items, .. } = phone.catch_up().await else {
+        unreachable!()
+    };
+    assert_eq!(counts.expired, 1);
+    assert_eq!(items.expired[0].session, session);
+    phone.disconnect().await;
+
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut phone = server.connect().await;
+    assert_eq!(phone.hello_with_gap().await.1, None);
+    writer.execute_batch("ROLLBACK").unwrap();
+    let ServerMsg::CatchUp { counts, .. } = phone.catch_up().await else {
+        unreachable!()
+    };
+    assert_eq!(counts, styr_core::phone::CatchUpCounts::default());
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn catch_up_includes_resolutions_committed_after_disconnect_with_the_same_or_earlier_wall_time()
+ {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open_with_gap(&db, Duration::ZERO);
+    let (_, session) = share(&server, "catch-up-cursor", home.path()).await;
+    let mut store = Store::open(&db).unwrap();
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    let mut first = server.connect().await;
+    first.hello().await;
+    for request in ["same-millisecond", "clock-corrected"] {
+        store
+            .append(
+                &session,
+                EventSource::Hook,
+                fake_request(request, "Bash"),
+                now_ms(),
+            )
+            .unwrap();
+    }
+    first.disconnect().await;
+    let disconnected_ms: i64 = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(at) = reader.query_row(
+                "SELECT last_connected_ms FROM device_connections
+                 WHERE device_id = ?1 AND last_cursor =
+                    (SELECT seq FROM sqlite_sequence WHERE name = 'catch_up_events')",
+                [DEVICE],
+                |row| row.get(0),
+            ) {
+                break at;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("disconnect cursor must include the earlier requests");
+    for (request, at_ms) in [
+        ("same-millisecond", disconnected_ms),
+        ("clock-corrected", disconnected_ms - 60_000),
+    ] {
+        store
+            .append(
+                &session,
+                EventSource::Daemon,
+                EventKind::PermissionResolved {
+                    request: request.into(),
+                    outcome: PermissionOutcome::Cancelled,
+                    by: Resolver::Daemon,
+                },
+                at_ms,
+            )
+            .unwrap();
+    }
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let ServerMsg::CatchUp { counts, items, .. } = phone.catch_up().await else {
+        unreachable!()
+    };
+    assert_eq!(counts.expired, 2);
+    assert_eq!(items.expired[0].request.as_str(), "clock-corrected");
+    assert_eq!(items.expired[1].request.as_str(), "same-millisecond");
+    drop(phone);
     server.stop().await;
 }
 
@@ -2539,6 +2978,7 @@ async fn catch_up_survives_a_socket_dropped_during_the_initial_list() {
     let home = tempfile::tempdir().unwrap();
     let server = Server::open_with_gap(&Paths::in_dir(home.path()).db, Duration::ZERO);
     let (_, waiting) = share(&server, "retry-gap", home.path()).await;
+    share(&server, "connected-work", home.path()).await;
     let mut first = server.connect().await;
     first.hello().await;
     first.disconnect().await;
@@ -2553,20 +2993,73 @@ async fn catch_up_survives_a_socket_dropped_during_the_initial_list() {
         .ingest(
             &SessionUpdate::for_native(native("retry-gap")),
             EventSource::Hook,
-            vec![fake_request("waiting", "Bash")],
+            vec![
+                fake_request("first-gap", "Bash"),
+                EventKind::PermissionResolved {
+                    request: "first-gap".into(),
+                    outcome: PermissionOutcome::Cancelled,
+                    by: Resolver::Daemon,
+                },
+                fake_request("waiting", "Bash"),
+            ],
         )
         .unwrap();
 
     // The oversized list cannot fit in the fake socket's 16 KiB buffer.
     let mut interrupted = server.connect_with_enrichment(true).await;
     assert!(matches!(interrupted.recv().await, ServerMsg::Hello { .. }));
-    let mut retry = server.connect().await;
+    // Both events happen after the original reconnect, while the other socket is live.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("connected-work")),
+            EventSource::Daemon,
+            vec![
+                fake_request("connected-resolution", "Bash"),
+                EventKind::PermissionResolved {
+                    request: "connected-resolution".into(),
+                    outcome: PermissionOutcome::Cancelled,
+                    by: Resolver::Daemon,
+                },
+            ],
+        )
+        .unwrap();
     drop(interrupted);
+    timeout(Duration::from_secs(3), async {
+        while server.daemon.is_device_live(DEVICE) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("connected-work")),
+            EventSource::Daemon,
+            vec![
+                fake_request("second-gap", "Bash"),
+                EventKind::PermissionResolved {
+                    request: "second-gap".into(),
+                    outcome: PermissionOutcome::Cancelled,
+                    by: Resolver::Daemon,
+                },
+            ],
+        )
+        .unwrap();
+    let mut retry = server.connect().await;
     retry.hello().await;
     let ServerMsg::CatchUp { counts, items, .. } = retry.catch_up().await else {
         unreachable!()
     };
     assert_eq!(counts.waiting, 1);
+    assert_eq!(
+        counts.expired, 2,
+        "both gaps must survive, excluding connected work"
+    );
+    assert_eq!(items.expired[0].request.as_str(), "second-gap");
+    assert_eq!(items.expired[1].request.as_str(), "first-gap");
     assert_eq!(items.waiting[0].session, waiting);
     retry.assert_no_catch_up().await;
     drop(retry);

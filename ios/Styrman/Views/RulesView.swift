@@ -104,7 +104,7 @@ struct RulesView: View {
                 }
             }
             .waitingSheet(item: $editing) { item in
-                RuleEditorSheet(connection: connection, scope: item.scope, initialText: item.text)
+                RuleEditorSheet(connection: connection, scope: item.scope, initialText: item.text, revision: item.revision)
             }
             .waitingSheet(isPresented: $addingFolder) {
                 AddFolderRuleSheet(connection: connection)
@@ -123,7 +123,7 @@ struct RulesView: View {
     private var legacyRuleSections: some View {
         Section {
             Button {
-                editing = RuleEdit(scope: "", text: globalRule?.text ?? "")
+                editing = RuleEdit(scope: "", text: globalRule?.text ?? "", revision: globalRule?.revision)
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -163,7 +163,7 @@ struct RulesView: View {
             } else {
                 ForEach(folderRules) { rule in
                     Button {
-                        editing = RuleEdit(scope: rule.scope, text: rule.text)
+                        editing = RuleEdit(scope: rule.scope, text: rule.text, revision: rule.revision)
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
@@ -188,7 +188,7 @@ struct RulesView: View {
                     }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
-                            connection.setRule(scope: rule.scope, text: "")
+                            connection.setRule(scope: rule.scope, text: "", revision: rule.revision)
                         } label: {
                             Label("Delete", systemImage: "trash")
                         }
@@ -245,18 +245,21 @@ struct RulesView: View {
 private struct RuleEdit: Identifiable {
     let scope: String
     let text: String
+    let revision: Int64?
     var id: String { scope }
 }
 
 private struct RuleEditorSheet: View {
     let connection: DaemonConnection
     let scope: String
+    let revision: Int64?
     @Environment(\.dismiss) private var dismiss
     @State private var text: String
 
-    init(connection: DaemonConnection, scope: String, initialText: String) {
+    init(connection: DaemonConnection, scope: String, initialText: String, revision: Int64?) {
         self.connection = connection
         self.scope = scope
+        self.revision = revision
         _text = State(initialValue: initialText)
     }
 
@@ -297,7 +300,8 @@ private struct RuleEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        connection.setRule(scope: scope, text: text.trimmingCharacters(in: .whitespacesAndNewlines))
+                        connection.setRule(scope: scope, text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           revision: revision)
                         dismiss()
                     }
                     .disabled(connection.state != .connected)

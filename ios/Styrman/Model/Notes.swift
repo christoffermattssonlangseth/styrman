@@ -6,6 +6,7 @@ import Foundation
 
 struct Note: Codable, Hashable, Identifiable, Sendable {
     let id: Int64
+    let revision: Int64?
     /// Empty: everywhere. Otherwise a repo's root folder.
     let scope: String
     let text: String
@@ -23,14 +24,15 @@ struct Note: Codable, Hashable, Identifiable, Sendable {
     var scopeName: String { NoteBook.scopeName(scope) }
 
     enum CodingKeys: String, CodingKey {
-        case id, scope, text, by, agent, session, pinned, proposed
+        case id, revision, scope, text, by, agent, session, pinned, proposed
         case createdMs = "created_ms", updatedMs = "updated_ms"
     }
 
     init(id: Int64, scope: String, text: String, by: String = "you", agent: AgentKind? = nil,
          session: String? = nil, createdMs: Int64 = 0, updatedMs: Int64 = 0,
-         pinned: Bool = false, proposed: Bool = false) {
+         pinned: Bool = false, proposed: Bool = false, revision: Int64? = nil) {
         self.id = id
+        self.revision = revision
         self.scope = scope
         self.text = text
         self.by = by
@@ -45,6 +47,7 @@ struct Note: Codable, Hashable, Identifiable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int64.self, forKey: .id)
+        revision = try c.decodeIfPresent(Int64.self, forKey: .revision)
         scope = try c.decode(String.self, forKey: .scope)
         text = try c.decode(String.self, forKey: .text)
         by = (try? c.decodeIfPresent(String.self, forKey: .by)) ?? "you"

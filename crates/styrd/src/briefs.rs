@@ -4,9 +4,33 @@
 //! so the phone can show who works from an older goal.
 
 use super::{BusMsg, Daemon, now_ms};
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use styr_core::ids::{DeviceId, SessionId};
 use styr_core::phone::ServerMsg;
+
+#[derive(Default)]
+pub(super) struct BriefGates(Mutex<HashMap<SessionId, Weak<Mutex<()>>>>);
+
+impl BriefGates {
+    fn for_lead(&self, lead: &SessionId) -> Arc<Mutex<()>> {
+        let mut gates = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(gate) = gates.get(lead).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(Mutex::new(()));
+        gates.insert(lead.clone(), Arc::downgrade(&gate));
+        gate
+    }
+}
+
+pub(crate) const DELIVERY_PREFIX: &str = "goal-brief:";
+
+pub(crate) fn delivery_id(id: &str) -> Option<(SessionId, SessionId, u32)> {
+    serde_json::from_str(id.strip_prefix(DELIVERY_PREFIX)?).ok()
+}
 
 /// What an agent is told when the goal is set or changed.
 fn message(rev: u32, text: &str) -> String {
@@ -36,26 +60,40 @@ impl Daemon {
         text: &str,
         send_to: &[SessionId],
         device: DeviceId,
+        expected: Option<u32>,
     ) -> Result<Vec<(SessionId, String)>> {
         anyhow::ensure!(
             self.summary(session)?.is_some_and(|s| s.shared),
             "that session isn't shared"
         );
-        let rev = self.lock().store.set_brief(session, text, now_ms())?;
-        let sent = self
-            .lock()
-            .store
-            .briefs()?
-            .into_iter()
-            .find(|b| &b.session == session)
-            .map(|b| b.sent)
-            .unwrap_or_default();
+        let gate = self.brief_gates.for_lead(session);
+        let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let rev = {
+            let mut g = self.lock();
+            if let Some(expected) = expected {
+                let current = g.store.brief_revision(session)?.map_or(0, |(_, rev)| rev);
+                ensure!(
+                    current == expected,
+                    "The goal changed. Reload the brief before saving or adding an agent."
+                );
+            }
+            g.store.set_brief(session, text, now_ms())?
+        };
         let mut failed = Vec::new();
         for member in send_to {
-            if sent.get(member).is_some_and(|r| *r >= rev) {
+            if !self.lock().store.brief_needs_send(session, member, rev)? {
                 continue;
             }
-            match self.send_prompt(member, &message(rev, text.trim()), device.clone(), None) {
+            let key = format!(
+                "{DELIVERY_PREFIX}{}",
+                serde_json::to_string(&(session, member, rev))?
+            );
+            match self.send_prompt(
+                member,
+                &message(rev, text.trim()),
+                device.clone(),
+                Some(key),
+            ) {
                 Ok(_) => self.lock().store.mark_brief_sent(session, member, rev)?,
                 Err(e) => failed.push((member.clone(), format!("{e:#}"))),
             }
@@ -73,9 +111,16 @@ impl Daemon {
         text: &str,
         members: &[SessionId],
     ) -> Result<()> {
-        let rev = self.lock().store.set_brief(lead, text, now_ms())?;
+        let gate = self.brief_gates.for_lead(lead);
+        let _save = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        let rev = match g.store.brief_revision(lead)? {
+            Some((current, 1)) if current == text.trim() => 1,
+            Some(_) => return Ok(()),
+            None => g.store.set_brief(lead, text, now_ms())?,
+        };
         for member in members {
-            self.lock().store.mark_brief_sent(lead, member, rev)?;
+            g.store.mark_brief_sent(lead, member, rev)?;
         }
         let _ = self.bus.send(BusMsg::BriefsChanged);
         Ok(())
@@ -104,6 +149,8 @@ mod tests {
             .mark_brief_sent(&s, &SessionId::new("helper"), 1)
             .unwrap();
         store.mark_brief_sent(&s, &s, 2).unwrap();
+        store.mark_brief_sent(&s, &s, 1).unwrap();
+        assert!(!store.brief_needs_send(&s, &"unsent".into(), 1).unwrap());
         let briefs = store.briefs().unwrap();
         assert_eq!(briefs.len(), 1);
         assert_eq!(briefs[0].text, "ship ideas sync to both Macs");
@@ -119,12 +166,76 @@ mod tests {
         assert!(message(3, "x").contains("revision 3"));
     }
 
+    #[tokio::test]
+    async fn a_goal_typed_by_a_reattached_wrapper_supersedes_the_waiting_hook_goal() {
+        use crate::terminals::TerminalAction;
+        use styr_core::event::{EventKind, EventSource};
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+
+        let d = Daemon::open(Store::open_in_memory().unwrap(), crate::default_adapters()).unwrap();
+        let lead = d
+            .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "goal-lead"), true)
+            .unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "goal-member");
+        let member = d.set_sharing(&native, true).unwrap();
+        d.ingest(
+            &SessionUpdate::for_native(native),
+            EventSource::Hook,
+            vec![EventKind::TurnStarted { turn: None }],
+        )
+        .unwrap();
+        d.terminals.link_pending(&member, "fake-wrapper");
+        assert!(!d.terminals.is_live(&member));
+        assert!(
+            d.set_brief(
+                &lead,
+                "First goal",
+                std::slice::from_ref(&member),
+                "phone".into(),
+                None
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(d.prompts.queued(&member), 1);
+
+        let wrapper = d.terminals.attach("fake-wrapper");
+        assert!(
+            d.set_brief(
+                &lead,
+                "Updated goal",
+                std::slice::from_ref(&member),
+                "phone".into(),
+                Some(1)
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let action = tokio::time::timeout(std::time::Duration::from_secs(2), wrapper)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(action, TerminalAction::Type(text) if text.contains("Updated goal")));
+        assert!(
+            d.wait_for_prompt(&member, std::time::Duration::ZERO)
+                .await
+                .is_none()
+        );
+    }
+
     #[test]
     fn an_unshared_lead_is_refused() {
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         assert!(
-            d.set_brief(&SessionId::new("nope"), "goal", &[], DeviceId::new("phone"))
-                .is_err()
+            d.set_brief(
+                &SessionId::new("nope"),
+                "goal",
+                &[],
+                DeviceId::new("phone"),
+                None
+            )
+            .is_err()
         );
     }
 }

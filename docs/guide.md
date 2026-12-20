@@ -591,7 +591,7 @@ styr notes rm 2                    # delete note 2, or dismiss suggestion 2
 styr notes propose "text"          # what agents run (inside a shared session)
 ```
 
-Notes used to be called rules: each folder's rule became one note, word for word. `styr rules` still prints what an agent starting here is given, and `styr rules set [folder] "text"` (and older apps) replace that folder's notes with one text.
+Notes used to be called rules: each folder's rule became one note, word for word. `styr rules` still prints what an agent starting here is given, and `styr rules set [folder] "text"` replaces that folder's notes with one text. Rules editors must send the revision they opened to replace existing text. Older apps can create rules and save unchanged text. Saving unchanged text keeps the individual notes. Use Notes to edit a scope whose combined text is too long for the older editor.
 
 **Team mode:** owners and approvers add, edit, delete and accept notes; members can only suggest one (from the app, it's waiting for an owner or approver); viewers only read them.
 

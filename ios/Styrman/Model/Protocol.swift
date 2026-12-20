@@ -1013,7 +1013,7 @@ enum ClientMsg: Encodable, Sendable {
     case setModel(session: String, model: String?, effort: String?)
     case setNotifications(on: Bool, finished: Bool, reminderMinutes: Int? = nil)
     case getRules
-    case setRule(scope: String, text: String)
+    case setRule(scope: String, text: String, revision: Int64? = nil)
     case getSizes
     /// Estimated spend; days start at the phone's midnight (`tz_offset_minutes` east of UTC).
     case getUsageReport(tzOffsetMinutes: Int)
@@ -1029,11 +1029,11 @@ enum ClientMsg: Encodable, Sendable {
     case getNotes
     /// `scope` empty: everywhere; a folder stands for its repo.
     case addNote(scope: String, text: String, pinned: Bool)
-    case editNote(id: Int64, text: String?, pinned: Bool?)
-    case deleteNote(id: Int64)
+    case editNote(id: Int64, text: String?, pinned: Bool?, revision: Int64? = nil)
+    case deleteNote(id: Int64, revision: Int64? = nil)
     /// Add a proposal, as it is or with `text` instead.
-    case acceptNote(id: Int64, text: String?)
-    case dismissNote(id: Int64)
+    case acceptNote(id: Int64, text: String?, revision: Int64? = nil)
+    case dismissNote(id: Int64, revision: Int64? = nil)
     /// Team members suggest a note; an owner or approver decides.
     case proposeNote(scope: String, text: String)
     /// The sailing game's board for `session`'s workspace.
@@ -1070,7 +1070,7 @@ enum ClientMsg: Encodable, Sendable {
     case deleteIdea(id: String)
     case getBriefs
     /// Sets the goal of the work `session` leads (a new revision) and sends it to `sendTo`.
-    case setBrief(session: String, text: String, sendTo: [String])
+    case setBrief(session: String, text: String, sendTo: [String], revision: Int? = nil)
     case getDigest(sinceMs: Int64)
     /// The morning brief; without `sinceMs`, since this phone last marked it seen.
     case getMorningBrief(sinceMs: Int64? = nil)
@@ -1114,7 +1114,7 @@ enum ClientMsg: Encodable, Sendable {
         case batch, retry, promptIDs = "prompt_ids"
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit
-        case scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
+        case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, worktrees, action
@@ -1345,17 +1345,21 @@ enum ClientMsg: Encodable, Sendable {
         case .addNote(let scope, let text, let pinned):
             try c.encode("add_note", forKey: .type)
             try c.encode(scope, forKey: .scope); try c.encode(text, forKey: .text); try c.encode(pinned, forKey: .pinned)
-        case .editNote(let id, let text, let pinned):
+        case .editNote(let id, let text, let pinned, let revision):
+            try c.encodeIfPresent(revision, forKey: .revision)
             try c.encode("edit_note", forKey: .type)
             try c.encode(id, forKey: .id)
             try c.encodeIfPresent(text, forKey: .text); try c.encodeIfPresent(pinned, forKey: .pinned)
-        case .deleteNote(let id):
+        case .deleteNote(let id, let revision):
+            try c.encodeIfPresent(revision, forKey: .revision)
             try c.encode("delete_note", forKey: .type)
             try c.encode(id, forKey: .id)
-        case .acceptNote(let id, let text):
+        case .acceptNote(let id, let text, let revision):
+            try c.encodeIfPresent(revision, forKey: .revision)
             try c.encode("accept_note", forKey: .type)
             try c.encode(id, forKey: .id); try c.encodeIfPresent(text, forKey: .text)
-        case .dismissNote(let id):
+        case .dismissNote(let id, let revision):
+            try c.encodeIfPresent(revision, forKey: .revision)
             try c.encode("dismiss_note", forKey: .type)
             try c.encode(id, forKey: .id)
         case .proposeNote(let scope, let text):
@@ -1442,7 +1446,8 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(id, forKey: .id)
         case .getBriefs:
             try c.encode("get_briefs", forKey: .type)
-        case .setBrief(let session, let text, let sendTo):
+        case .setBrief(let session, let text, let sendTo, let revision):
+            try c.encodeIfPresent(revision, forKey: .revision)
             try c.encode("set_brief", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(text, forKey: .text)
@@ -1455,7 +1460,8 @@ enum ClientMsg: Encodable, Sendable {
             try c.encodeIfPresent(sinceMs, forKey: .sinceMs)
         case .markBriefSeen:
             try c.encode("mark_brief_seen", forKey: .type)
-        case .setRule(let scope, let text):
+        case .setRule(let scope, let text, let revision):
+            try c.encodeIfPresent(revision, forKey: .revision)
             try c.encode("set_rule", forKey: .type)
             try c.encode(scope, forKey: .scope)
             try c.encode(text, forKey: .text)
@@ -1681,6 +1687,7 @@ struct Rule: Codable, Hashable, Identifiable, Sendable {
     let scope: String
     let text: String
     let updatedMs: Int64
+    let revision: Int64?
 
     var id: String { scope }
     var isGlobal: Bool { scope.isEmpty }
@@ -1689,18 +1696,20 @@ struct Rule: Codable, Hashable, Identifiable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case scope, text
+        case scope, text, revision
         case updatedMs = "updated_ms"
     }
 
-    init(scope: String, text: String, updatedMs: Int64 = 0) {
+    init(scope: String, text: String, updatedMs: Int64 = 0, revision: Int64? = nil) {
         self.scope = scope
         self.text = text
         self.updatedMs = updatedMs
+        self.revision = revision
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try c.decodeIfPresent(Int64.self, forKey: .revision)
         scope = try c.decode(String.self, forKey: .scope)
         text = try c.decode(String.self, forKey: .text)
         updatedMs = (try? c.decodeIfPresent(Int64.self, forKey: .updatedMs)) ?? 0

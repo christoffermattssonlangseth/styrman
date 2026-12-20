@@ -5,8 +5,9 @@
 //! note once (`migrate_rules`), and the `rules` table is left as it was.
 
 use super::Store;
-use anyhow::Result;
-use rusqlite::{OptionalExtension, params};
+use anyhow::{Result, ensure};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::HashMap;
 use styr_core::ids::{AgentKind, SessionId};
 use styr_core::phone::Note;
 
@@ -26,19 +27,39 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE INDEX IF NOT EXISTS notes_scope ON notes(scope, state);
 CREATE INDEX IF NOT EXISTS notes_session ON notes(session, created_ms);
+CREATE TABLE IF NOT EXISTS note_scope_versions (
+    scope TEXT PRIMARY KEY NOT NULL,
+    version INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS note_scope_insert AFTER INSERT ON notes
+WHEN NEW.state = 'active' BEGIN
+    INSERT INTO note_scope_versions VALUES (NEW.scope, 1)
+    ON CONFLICT(scope) DO UPDATE SET version = version + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS note_scope_edit AFTER UPDATE ON notes
+WHEN OLD.state = 'active' OR NEW.state = 'active' BEGIN
+    INSERT INTO note_scope_versions VALUES (NEW.scope, 1)
+    ON CONFLICT(scope) DO UPDATE SET version = version + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS note_scope_delete AFTER DELETE ON notes
+WHEN OLD.state = 'active' BEGIN
+    INSERT INTO note_scope_versions VALUES (OLD.scope, 1)
+    ON CONFLICT(scope) DO UPDATE SET version = version + 1;
+END;
 "#;
 
 /// Set once the rules have been copied into notes.
 const MIGRATED: &str = "notes_from_rules";
 
 const COLS: &str =
-    "id, scope, text, by_label, agent, session, created_ms, updated_ms, pinned, state";
+    "id, scope, text, by_label, agent, session, created_ms, updated_ms, pinned, state, revision";
 
 fn note_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     let agent: Option<String> = r.get(4)?;
     let session: Option<String> = r.get(5)?;
     let state: String = r.get(9)?;
     Ok(Note {
+        revision: Some(r.get(10)?),
         id: r.get(0)?,
         scope: r.get(1)?,
         text: r.get(2)?,
@@ -69,6 +90,26 @@ impl Author<'static> {
 }
 
 impl Store {
+    pub(crate) fn migrate_note_revisions(&self) -> Result<()> {
+        if !self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name = 'revision'")?
+            .exists([])?
+        {
+            self.conn.execute_batch(
+                "ALTER TABLE notes ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        // A downgraded daemon still updates notes with the old column list.
+        self.conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS note_row_revision AFTER UPDATE ON notes
+             WHEN NEW.revision = OLD.revision BEGIN
+                 UPDATE notes SET revision = OLD.revision + 1 WHERE id = NEW.id;
+             END;",
+        )?;
+        Ok(())
+    }
+
     /// Copy each scope's rule text into one note, once. Nothing is lost: the text
     /// is kept whole, and the `rules` table stays (an older styrd still reads it).
     pub(crate) fn migrate_rules_to_notes(&mut self) -> Result<()> {
@@ -146,45 +187,58 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Change a note's text or pin; false when there's no such note.
+    /// Change a note's text or pin. Replacing text requires the draft revision.
     pub(crate) fn edit_note(
         &mut self,
         id: i64,
         text: Option<&str>,
         pinned: Option<bool>,
         now: i64,
+        revision: Option<i64>,
     ) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE notes SET text = coalesce(?2, text), pinned = coalesce(?3, pinned),
-                 updated_ms = ?4
-             WHERE id = ?1 AND state != 'dismissed'",
-            params![id, text, pinned, now],
+                 updated_ms = ?4, revision = revision + 1
+             WHERE id = ?1 AND state != 'dismissed'
+                 AND (revision = ?5 OR (?5 IS NULL AND (?2 IS NULL OR text = ?2)))",
+            params![id, text, pinned, now, revision],
         )? != 0)
     }
 
-    /// Make a proposal a note (with `text` instead, if given); false when there's
-    /// no such proposal.
-    pub(crate) fn accept_note(&mut self, id: i64, text: Option<&str>, now: i64) -> Result<bool> {
+    /// Make a proposal a note. Replacing its text requires the draft revision.
+    pub(crate) fn accept_note(
+        &mut self,
+        id: i64,
+        text: Option<&str>,
+        now: i64,
+        revision: Option<i64>,
+    ) -> Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE notes SET state = 'active', text = coalesce(?2, text), updated_ms = ?3
-             WHERE id = ?1 AND state = 'proposed'",
-            params![id, text, now],
+            "UPDATE notes SET state = 'active', text = coalesce(?2, text), updated_ms = ?3, revision = revision + 1
+             WHERE id = ?1 AND state = 'proposed'
+                 AND (revision = ?4 OR (?4 IS NULL AND (?2 IS NULL OR text = ?2)))",
+            params![id, text, now, revision],
         )? != 0)
     }
 
     /// Dismiss a proposal: kept (hidden) for the proposal limit, then dropped.
-    pub(crate) fn dismiss_note(&mut self, id: i64, now: i64) -> Result<bool> {
+    pub(crate) fn dismiss_note(
+        &mut self,
+        id: i64,
+        now: i64,
+        revision: Option<i64>,
+    ) -> Result<bool> {
         Ok(self.conn.execute(
-            "UPDATE notes SET state = 'dismissed', updated_ms = ?2
-             WHERE id = ?1 AND state = 'proposed'",
-            params![id, now],
+            "UPDATE notes SET state = 'dismissed', updated_ms = ?2, revision = revision + 1
+             WHERE id = ?1 AND state = 'proposed' AND (?3 IS NULL OR revision = ?3)",
+            params![id, now, revision],
         )? != 0)
     }
 
-    pub(crate) fn delete_note(&mut self, id: i64) -> Result<bool> {
+    pub(crate) fn delete_note(&mut self, id: i64, revision: Option<i64>) -> Result<bool> {
         Ok(self.conn.execute(
-            "DELETE FROM notes WHERE id = ?1 AND state != 'dismissed'",
-            [id],
+            "DELETE FROM notes WHERE id = ?1 AND state != 'dismissed' AND (?2 IS NULL OR revision = ?2)",
+            params![id, revision],
         )? != 0)
     }
 
@@ -206,24 +260,86 @@ impl Store {
         Ok(())
     }
 
-    /// Replace the notes of `scope` with one note by you (`text` empty: none), as
-    /// setting a rule did: what older apps and `styr rules set` send.
-    pub(crate) fn replace_scope_notes(&mut self, scope: &str, text: &str, now: i64) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+    pub(crate) fn rules_snapshot(&self) -> Result<(HashMap<String, i64>, Vec<Note>)> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let versions = tx
+            .prepare("SELECT scope, version FROM note_scope_versions")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let notes = active_notes(&tx, None)?;
+        tx.commit()?;
+        Ok((versions, notes))
+    }
+
+    /// The legacy editor replaces the whole scope only if its read is current.
+    /// A matching projection leaves even oversized or separately authored notes intact.
+    pub(crate) fn replace_scope_notes(
+        &mut self,
+        scope: &str,
+        text: &str,
+        now: i64,
+        expected: Option<i64>,
+        from_phone: bool,
+    ) -> Result<(i64, bool)> {
+        let tx = self.conn.transaction()?;
+        let current = scope_version(&tx, scope)?;
+        let projection = crate::daemon::notes::rules_projection(active_notes(&tx, Some(scope))?);
+        let current_text = projection.first().map_or("", |rule| rule.text.as_str());
+        if current_text == text.trim() {
+            return Ok((current, false));
+        }
+        ensure!(
+            expected.is_none_or(|version| version == current),
+            "These notes changed since you opened Rules. Reload Rules before saving."
+        );
+        ensure!(
+            !from_phone || expected.is_some() || projection.is_empty(),
+            "Reload Rules in an updated app, or use Notes to edit individual notes. This editor cannot verify which notes it would replace."
+        );
+        ensure!(
+            text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS
+                && (!from_phone
+                    || current_text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS),
+            "Rule text is too long. Use Notes to edit individual notes in this scope."
+        );
+        let text = text.trim();
         tx.execute(
             "DELETE FROM notes WHERE scope = ?1 AND state = 'active'",
             [scope],
         )?;
-        if !text.trim().is_empty() {
+        if !text.is_empty() {
             tx.execute(
                 "INSERT INTO notes (scope, text, by_label, created_ms, updated_ms, state)
                  VALUES (?1, ?2, 'you', ?3, ?3, 'active')",
                 params![scope, text, now],
             )?;
         }
+        let version = scope_version(&tx, scope)?;
         tx.commit()?;
-        Ok(())
+        Ok((version, true))
     }
+}
+
+fn scope_version(conn: &rusqlite::Connection, scope: &str) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT version FROM note_scope_versions WHERE scope = ?1",
+            [scope],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or_default())
+}
+
+fn active_notes(conn: &rusqlite::Connection, scope: Option<&str>) -> Result<Vec<Note>> {
+    let sql = match scope {
+        Some(_) => format!("SELECT {COLS} FROM notes WHERE scope = ?1 AND state = 'active'"),
+        None => format!("SELECT {COLS} FROM notes WHERE state = 'active'"),
+    };
+    let mut statement = conn.prepare(&sql)?;
+    Ok(statement
+        .query_map(rusqlite::params_from_iter(scope), note_row)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]
@@ -282,12 +398,18 @@ mod tests {
             .add_note("/r", "two", false, &claude, true, 200)
             .unwrap();
         assert_eq!(store.proposals_since(&s, 0).unwrap(), 2);
-        assert!(store.dismiss_note(a, 300).unwrap());
-        assert!(!store.dismiss_note(a, 300).unwrap());
+        assert!(store.dismiss_note(a, 300, None).unwrap());
+        assert!(!store.dismiss_note(a, 300, None).unwrap());
         // Dismissed ones still count toward the limit, but aren't listed.
         assert_eq!(store.proposals_since(&s, 0).unwrap(), 2);
         assert_eq!(store.notes().unwrap().len(), 1);
-        assert!(store.accept_note(b, Some("two, edited"), 400).unwrap());
+        assert!(!store.accept_note(b, Some("unversioned"), 400, None).unwrap());
+        let revision = store.note(b).unwrap().unwrap().revision;
+        assert!(
+            store
+                .accept_note(b, Some("two, edited"), 400, revision)
+                .unwrap()
+        );
         let note = store.note(b).unwrap().unwrap();
         assert!(!note.proposed);
         assert_eq!(note.text, "two, edited");
