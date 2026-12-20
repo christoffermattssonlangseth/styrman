@@ -767,22 +767,27 @@ final class InboxWalk {
             hiddenDeckIds: UserDefaults.standard.string(forKey: HiddenDecks.key) ?? "", claimFilter: claimFilter)
         otherItems = projection.openDeckEntries.count + projection.openTaskEntries.count + machines.branchInbox.count
             + machines.jobInbox.count + machines.jobFileInbox.count
-        return projection.items.flatMap { s -> [WalkCard] in
-            let connection = machines.connection(for: s.id)
-            let open = openItems(s.id, connection)
-            func build(_ item: PermissionItem?) -> WalkCard {
-                let command = item.flatMap { i in
-                    ["command", "CommandLine", "Command"].lazy.compactMap { i.tool.input[$0]?.string }.first
-                }
-                return WalkCard.make(
-                    sessionId: s.id, updatedMs: s.updatedMs, agent: s.agent.displayName, repo: InboxLabel.primary(s),
-                    machine: machines.machineName(of: s.id), permission: item,
-                    title: item.map { displayTitle($0.tool, cwd: s.cwd) } ?? "", command: command,
-                    replyText: connection.existingTimeline(for: s.id)?.latestReply?.text,
-                    canDecide: item.map { canDecide($0, session: s.id, connection: connection) } ?? false)
+        var out: [WalkCard] = []
+        for session in projection.items { out += cards(of: session, machines: machines) }
+        return out
+    }
+
+    /// The cards of one session: each open request, or the reply it waits on.
+    private func cards(of s: SessionSummary, machines: Machines) -> [WalkCard] {
+        let connection = machines.connection(for: s.id)
+        let open = openItems(s.id, connection)
+        func build(_ item: PermissionItem?) -> WalkCard {
+            let command = item.flatMap { i in
+                ["command", "CommandLine", "Command"].lazy.compactMap { i.tool.input[$0]?.string }.first
             }
-            return open.isEmpty ? [build(nil)] : open.map { build($0) }
+            return WalkCard.make(
+                sessionId: s.id, updatedMs: s.updatedMs, agent: s.agent.displayName, repo: InboxLabel.primary(s),
+                machine: machines.machineName(of: s.id), permission: item,
+                title: item.map { displayTitle($0.tool, cwd: s.cwd) } ?? "", command: command,
+                replyText: connection.existingTimeline(for: s.id)?.latestReply?.text,
+                canDecide: item.map { canDecide($0, session: s.id, connection: connection) } ?? false)
         }
+        return open.isEmpty ? [build(nil)] : open.map { build($0) }
     }
 }
 
