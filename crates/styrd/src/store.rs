@@ -6,13 +6,22 @@ use crate::prompts::QueuedPrompt;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
-use styr_core::event::{Event, EventKind, EventSource, TimestampMs};
+use styr_core::event::{Event, EventKind, EventSource, Level, TimestampMs};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{Task, TaskState};
 
 pub(crate) mod catch_up;
 pub(crate) mod review_store;
+
+pub(crate) const PRIVATE_NOTICE: &str = "Private notice";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct EditOverlapNotice {
+    pub(crate) peer: SessionId,
+    pub(crate) person: Option<String>,
+    pub(crate) text: String,
+}
 
 pub(crate) struct TurnBaselineRecord {
     pub session: SessionId,
@@ -1680,6 +1689,55 @@ impl Store {
         self.committed_catch_up
             .fetch_max(cursor, std::sync::atomic::Ordering::Release);
         Ok([request, resolution])
+    }
+
+    pub(crate) fn append_edit_overlap_notices(
+        &mut self,
+        notices: Vec<(SessionId, Vec<EditOverlapNotice>)>,
+        at_ms: TimestampMs,
+    ) -> Result<Vec<(SessionId, Vec<Event>)>> {
+        if notices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tx = self.conn.transaction()?;
+        let mut published = Vec::with_capacity(notices.len());
+        for (session, notices) in notices {
+            let mut events = Vec::with_capacity(notices.len());
+            for notice in notices {
+                let kind = EventKind::Notice {
+                    level: Level::Info,
+                    text: PRIVATE_NOTICE.into(),
+                };
+                let event = Self::append_with_effects(
+                    &tx,
+                    &session,
+                    EventSource::Daemon,
+                    kind,
+                    at_ms,
+                )?;
+                // The public event stays a plain notice. Keep its private text
+                // in the stored body so only authorized history reads can add it.
+                tx.execute(
+                    "UPDATE events SET body = json_set(body, '$.edit_overlap', json(?3))
+                     WHERE session_id = ?1 AND seq = ?2",
+                    params![session.as_str(), event.seq as i64, serde_json::to_string(&notice)?],
+                )?;
+                events.push(event);
+            }
+            published.push((session, events));
+        }
+        tx.commit()?;
+        Ok(published)
+    }
+
+    pub(crate) fn edit_overlap_notice(&self, event: &Event) -> Result<Option<EditOverlapNotice>> {
+        let body: Option<String> = self.conn.query_row(
+            "SELECT json_extract(body, '$.edit_overlap') FROM events
+             WHERE session_id = ?1 AND seq = ?2",
+            params![event.session.as_str(), event.seq as i64],
+            |r| r.get(0),
+        ).optional()?.flatten();
+        body.map(|body| serde_json::from_str(&body).map_err(Into::into)).transpose()
     }
 
     fn append_with_effects(

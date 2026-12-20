@@ -2443,6 +2443,7 @@ impl Connection {
         mut sessions: Vec<SessionSummary>,
         core_only: bool,
     ) -> anyhow::Result<()> {
+        self.daemon.scope_phone_edit_overlaps(&self.device, &mut sessions);
         for summary in &mut sessions {
             self.set_session_access(summary);
         }
@@ -2698,6 +2699,8 @@ impl Connection {
             hide_out_of_scope_branch(&mut summary, &scope);
         }
         self.add_checkout_activity(&mut summary);
+        self.daemon
+            .scope_phone_edit_overlaps(&self.device, std::slice::from_mut(&mut summary));
         if !base.is_visible() || change.is_some_and(|change| !change.is_valid()) {
             return Ok(false);
         }

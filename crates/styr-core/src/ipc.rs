@@ -1319,6 +1319,9 @@ pub struct SessionSummary {
     /// Advisory activity scoped to the phone receiving this summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_activity: Option<CheckoutActivity>,
+    /// A live session in another worktree is editing some of the same lines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit_overlap: bool,
     pub created_ms: TimestampMs,
     pub updated_ms: TimestampMs,
     pub last_seq: u64,

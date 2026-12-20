@@ -1471,6 +1471,7 @@ private struct MacSidebarSessionRow: View {
                                 .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                            if session.editOverlap { EditOverlapBadge() }
                             if let machine {
                                 Text(machine)
                                     .font(.caption2)
@@ -2080,6 +2081,7 @@ struct SessionCard: View {
                     .foregroundStyle(Theme.textSecondary)
                     .accessibilityLabel("Own branch")
             }
+            if session.editOverlap { EditOverlapBadge() }
         }
     }
 

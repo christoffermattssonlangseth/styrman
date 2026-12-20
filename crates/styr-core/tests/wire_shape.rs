@@ -155,6 +155,32 @@ fn waiting_on_is_additive_in_core_sessions_and_updates() {
 }
 
 #[test]
+fn edit_overlap_is_additive_in_session_summaries() {
+    let old = json!({
+        "id":"S", "agent":"codex", "native_id":"n", "shared":true,
+        "status":"waiting", "created_ms":1, "updated_ms":2, "last_seq":3
+    });
+    let summary: styr_core::ipc::SessionSummary = serde_json::from_value(old.clone()).unwrap();
+    assert!(!summary.edit_overlap);
+    assert!(
+        serde_json::to_value(summary)
+            .unwrap()
+            .get("edit_overlap")
+            .is_none()
+    );
+
+    let mut current = old;
+    current["edit_overlap"] = json!(true);
+    let decoded: ServerMsg =
+        serde_json::from_value(json!({"type":"session_updated", "session":current})).unwrap();
+    assert!(matches!(&decoded, ServerMsg::SessionUpdated { session } if session.edit_overlap));
+    assert_eq!(
+        serde_json::to_value(decoded).unwrap()["session"]["edit_overlap"],
+        json!(true)
+    );
+}
+
+#[test]
 fn notify_replies_wire_shape_is_additive() {
     let update = json!({
         "type": "session_updated",

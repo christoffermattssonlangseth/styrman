@@ -854,6 +854,7 @@ private struct InboxCard: View {
                                     .foregroundStyle(Theme.textPrimary)
                                     .lineLimit(1)
                             }
+                            if session.editOverlap { EditOverlapBadge() }
                             Image(systemName: "chevron.right")
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(Theme.textSecondary.opacity(0.6))
