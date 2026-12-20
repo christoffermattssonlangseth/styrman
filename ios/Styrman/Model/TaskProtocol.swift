@@ -145,9 +145,25 @@ private struct TaskWireClaim: Decodable {
     let handedBy: String?
     let handedByName: String?
     let notes: [Note]?
+    private let coverage: Coverage?
+
+    private struct Coverage: Decodable, Sendable {
+        let claimerId: String
+        let coverId: String
+        let coverName: String
+        let expiresMs: Int64
+
+        enum CodingKeys: String, CodingKey {
+            case claimerId = "claimer_id", coverId = "cover_id", coverName = "cover_name", expiresMs = "expires_ms"
+        }
+
+        var claimCoverage: ClaimCoverage {
+            ClaimCoverage(claimerId: claimerId, coverId: coverId, coverName: coverName, expiresMs: expiresMs)
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
-        case notes
+        case notes, coverage
         case itemKind = "item_kind", itemId = "item_id", claimedBy = "claimed_by"
         case claimedByName = "claimed_by_name", claimedMs = "claimed_ms"
         case handedBy = "handed_by", handedByName = "handed_by_name"
@@ -159,7 +175,8 @@ private struct TaskWireClaim: Decodable {
             claimedMs: claimedMs, handedBy: handedBy, handedByName: handedByName,
             notes: (notes ?? []).map {
                 ClaimNote(id: $0.id, authorId: $0.authorId, authorName: $0.authorName, text: $0.text, createdMs: $0.createdMs)
-            }
+            },
+            coverage: coverage?.claimCoverage
         )
     }
 }

@@ -45,7 +45,7 @@ impl From<anyhow::Error> for TeamError {
 pub(crate) const ADMIN_REQUEST_TTL_MS: i64 = 7 * 24 * 3600 * 1000;
 
 /// Expire week-old admin requests, audited.
-fn expire_stale_admin(store: &Store) -> Result<()> {
+pub(super) fn expire_stale_admin(store: &Store) -> Result<()> {
     let now = now_ms();
     for id in store.expire_admin(Some(now - ADMIN_REQUEST_TTL_MS), now)? {
         store.insert_audit(&AuditEntry::new(
@@ -64,6 +64,7 @@ fn clear_team_leftovers(store: &Store) -> Result<()> {
     }
     let requests = store.expire_admin(None, now_ms())?.len();
     let claims = store.clear_all_claims()?;
+    store.clear_claim_coverage()?;
     if requests + claims > 0 {
         store.insert_audit(&AuditEntry::new(
             AuditKind::ModeChange,
@@ -77,11 +78,11 @@ fn clear_team_leftovers(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn denied(message: &str) -> TeamError {
+pub(super) fn denied(message: &str) -> TeamError {
     TeamError(StatusCode::FORBIDDEN, message.into())
 }
 
-fn invalid(message: impl Into<String>) -> TeamError {
+pub(super) fn invalid(message: impl Into<String>) -> TeamError {
     TeamError(StatusCode::BAD_REQUEST, message.into())
 }
 
@@ -664,6 +665,14 @@ impl Daemon {
         let mut g = self.lock();
         let actor = team_actor(&g.store, device, true)?;
         expire_stale_admin(&g.store)?;
+        let coverage = Self::admin_coverage(&g.store, id)?;
+        let coverage_audit = coverage
+            .as_ref()
+            .map(|grant| {
+                Self::coverage_answer(&g.store, &actor, grant)
+                    .map_err(|error| denied(&error.to_string()))
+            })
+            .transpose()?;
         let mut request = g.store.pending_admin(Some(id))?.pop().ok_or_else(|| {
             TeamError(
                 StatusCode::NOT_FOUND,
@@ -690,7 +699,10 @@ impl Daemon {
                 store.clear_claim(ClaimKind::AdminRequest, id)?;
                 clear_team_leftovers(store)?;
                 store.insert_audit(
-                    &admin_audit(&request.change, &format!("request {id} {status}"))
+                    &admin_audit(&request.change, &match &coverage_audit {
+                        Some(detail) => format!("{detail}: request {id} {status}"),
+                        None => format!("request {id} {status}"),
+                    })
                         .person(&actor.id)
                         .device(device),
                 )
@@ -821,6 +833,9 @@ impl Daemon {
         // Admin requests are owners' business.
         if actor.role != Role::Owner {
             claims.retain(|c| c.item_kind != ClaimKind::AdminRequest);
+        }
+        for claim in &mut claims {
+            claim.coverage = self.active_item_coverage(&g, claim)?;
         }
         Ok(InboxClaims { claims })
     }
@@ -1240,7 +1255,7 @@ fn require_team_mode(store: &Store) -> Result<(), TeamError> {
     Ok(())
 }
 
-fn team_actor(store: &Store, device: &str, owner: bool) -> Result<Person, TeamError> {
+pub(super) fn team_actor(store: &Store, device: &str, owner: bool) -> Result<Person, TeamError> {
     require_team_mode(store)?;
     let person = store
         .person_for_device(device)?
@@ -2307,7 +2322,7 @@ pub(crate) mod tests {
                 .is_ok()
         );
         let notified = |dev: &str, req: Option<&RequestId>| {
-            d.can_receive_notification(dev, Some(&f.sid), req.map(|r| r.as_str()))
+            d.can_receive_notification(dev, Some(&f.sid), req.map(|r| r.as_str()), false)
                 .unwrap()
         };
         assert!(notified(&f.sam_dev, Some(&cargo)));
@@ -2521,7 +2536,7 @@ mod folder_tests {
             "the stricter of the two workspaces applies"
         );
         assert!(
-            !f.d.can_receive_notification(&f.sam_dev, Some(&f.sid), None)
+            !f.d.can_receive_notification(&f.sam_dev, Some(&f.sid), None, false)
                 .unwrap()
         );
 
@@ -2833,7 +2848,7 @@ mod scenario_tests {
                 .is_none()
         );
         let notified = |dev: &str| {
-            d.can_receive_notification(dev, Some(&f.sid), Some(chained.as_str()))
+            d.can_receive_notification(dev, Some(&f.sid), Some(chained.as_str()), false)
                 .unwrap()
         };
         assert!(notified(&f.pat_dev));
@@ -2886,7 +2901,10 @@ mod scenario_tests {
             d.lock().store.mark_device_verified(dev).unwrap();
             assert!(d.check(dev, Need::Prompt, Some(&f.sid)).is_err());
             assert!(d.check(dev, Need::Read, None).is_ok());
-            assert!(!d.can_receive_notification(dev, Some(&f.sid), None).unwrap());
+            assert!(
+                !d.can_receive_notification(dev, Some(&f.sid), None, false)
+                    .unwrap()
+            );
         }
     }
 }

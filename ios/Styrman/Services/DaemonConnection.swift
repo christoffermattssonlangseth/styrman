@@ -338,6 +338,7 @@ final class DaemonConnection {
     private(set) var adminRequests: [AdminRequest] = []
     /// Active team Inbox claims on this machine.
     var claims: [InboxClaim] = []
+    var claimCoverage: [ClaimCoverage]?
     /// The first message of a session being started, shown as pending once it opens.
     @ObservationIgnored private var startPrompt: String?
     @ObservationIgnored private var checkoutPeersSupported = false
@@ -587,6 +588,7 @@ final class DaemonConnection {
         host = creds.host
         needsReauth = false
         teamModeSupported = false
+        claimCoverage = nil
         isTeamOwner = false
         teamPeople = []
         teamWorkspaces = []
@@ -654,6 +656,7 @@ final class DaemonConnection {
         pipelinePaused = true
         needsReauth = false
         teamModeSupported = false
+        claimCoverage = nil
         isTeamOwner = false
         teamPeople = []
         teamWorkspaces = []
@@ -1349,6 +1352,8 @@ final class DaemonConnection {
             tasks = list
             pipelinePaused = paused
             tasksLoaded = true
+        case .claimsChanged:
+            Task { [weak self] in await self?.refreshClaimCoverageAndClaims() }
         case .tasksChanged:
             scheduleHumanTasksRefresh()
         case .checkpoints(let sid, let list):
@@ -3108,6 +3113,7 @@ final class DaemonConnection {
                 teamWorkspaces = []
                 adminRequests = []
                 claims = []
+                claimCoverage = nil
                 return
             }
             if err.status == 403 {
@@ -3139,7 +3145,7 @@ final class DaemonConnection {
         }
 
         if teamModeSupported {
-            await refreshClaims()
+            await refreshClaimCoverageAndClaims()
         }
     }
 

@@ -517,6 +517,7 @@ impl Daemon {
                 owner,
                 Some(session),
                 Some(request.as_str()),
+                false,
             )?
         {
             return Ok(Answer::UseApp);

@@ -342,7 +342,7 @@ impl Record<TaskItem> {
             notify: None,
         })
     }
-    fn claim_kind(&self) -> ClaimKind {
+    pub(super) fn claim_kind(&self) -> ClaimKind {
         if self.task.is_none() {
             ClaimKind::Deck
         } else {
@@ -432,7 +432,7 @@ impl Record<TaskItem> {
         &self,
         store: &Store,
     ) -> Result<Option<styr_core::team::InboxClaim>> {
-        let claim = store.get_claim(self.claim_kind(), &self.id)?;
+        let mut claim = store.get_claim(self.claim_kind(), &self.id)?;
         if self.task.is_some()
             && let Some(c) = &claim
         {
@@ -443,8 +443,40 @@ impl Record<TaskItem> {
                 return Ok(None);
             }
         }
+        if let Some(claim) = &mut claim {
+            claim.coverage = self.active_coverage(store, claim)?;
+        }
         Ok(claim)
     }
+
+    pub(super) fn coverage_allowed(
+        &self,
+        store: &Store,
+        claimer: &Person,
+        cover: &Person,
+    ) -> Result<bool> {
+        Ok(self.eligible(store, claimer)? && self.eligible(store, cover)?)
+    }
+
+    fn active_coverage(
+        &self,
+        store: &Store,
+        claim: &InboxClaim,
+    ) -> Result<Option<styr_core::team::ClaimCoverage>> {
+        if store.team_mode()? != Mode::Team {
+            return Ok(None);
+        }
+        let Some(grant) = store.claim_coverage(&claim.claimed_by, now_ms())? else {
+            return Ok(None);
+        };
+        let Some((claimer, cover)) = Daemon::coverage_people(store, &grant)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .coverage_allowed(store, &claimer, &cover)?
+            .then_some(grant))
+    }
+
     pub(super) fn eligible(&self, store: &Store, person: &Person) -> Result<bool> {
         Ok(person.role >= Role::Member && self.route_visible(store, person)?)
     }
@@ -473,7 +505,7 @@ impl Record<TaskItem> {
             return Ok(false);
         }
         if let Some(c) = self.active_claim(store)? {
-            return Ok(c.claimed_by == p.id);
+            return Ok(c.claimed_by == p.id || c.coverage.is_some_and(|grant| grant.cover_id == p.id));
         }
         Ok(match route {
             TaskRoute::Me => p.role == Role::Owner,
@@ -1079,7 +1111,7 @@ impl Daemon {
         let (answers, notice, count) = if r.task.is_none() {
             let (mut answers, notice, _, count) = self.legacy_task_answers(&r, true);
             // On a reviewer deck, show this person their own labels only.
-            let mine = super::deck::app_reviewer_by(&self.lock().store, &r.reviewers, person);
+            let mine = self.app_deck_by(id, person);
             if let Some(by) = mine {
                 answers = self
                     .deck_labels_by(&r.id, &by)?
@@ -1321,6 +1353,7 @@ impl Daemon {
         let count = self.task_count(&r, true);
         let device_name = self.deck_device_name(device);
         let reviewer_by;
+        let coverage_audit;
         let mut progress = {
             let g = self.lock();
             let fresh_person = if g.store.team_mode()? == Mode::Team {
@@ -1339,7 +1372,12 @@ impl Daemon {
             };
             let person = fresh_person.as_ref();
             ensure!(r.visible(&g.store, person)?, "no task");
-            reviewer_by = super::deck::app_reviewer_by(&g.store, &r.reviewers, person);
+            let grant = r.active_claim(&g.store)?.and_then(|claim| claim.coverage);
+            let (answer_as, audit) =
+                Self::covered_task_answer(&g.store, person, grant.as_ref(), id, device)?;
+            coverage_audit = audit;
+            let effective = answer_as.as_ref().or(person);
+            reviewer_by = super::deck::app_reviewer_by(&g.store, &r.reviewers, effective);
             let by = reviewer_by
                 .clone()
                 .unwrap_or_else(|| person.map(|p| p.name.clone()).unwrap_or(device_name));
@@ -1400,6 +1438,9 @@ impl Daemon {
                 r.progress(r.current().len())
             }
         };
+        if let Some(audit) = coverage_audit {
+            self.audit(audit);
+        }
         self.tasks.counts.lock().unwrap().remove(id);
         if progress.state == DeckState::Done && r.is_human_task() {
             self.close_observed(&mut r, progress.answered)?;
@@ -1853,6 +1894,10 @@ impl Daemon {
             && r.options().route != TaskRoute::Me
         {
             return Ok(false);
+        }
+        if let Some(grant) = r.active_claim(&g.store)?.and_then(|claim| claim.coverage) {
+            return Ok(r.progress(count).state == DeckState::Open
+                && person.as_ref().is_some_and(|p| p.id == grant.cover_id));
         }
         Ok(r.progress(count).state == DeckState::Open
             && person.as_ref().is_none_or(|p| p.role >= Role::Member)

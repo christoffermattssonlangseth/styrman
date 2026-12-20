@@ -445,6 +445,16 @@ pub fn router_with_catch_up_gap(
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/v1/claims/coverage",
+            get(claim_coverage_list)
+                .post(claim_coverage_grant)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/v1/claims/coverage/{claimer}",
+            axum::routing::delete(claim_coverage_end),
+        )
+        .route(
             "/v1/claims/unclaim",
             post(claims_unclaim).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
@@ -1007,6 +1017,56 @@ async fn admin_decide(
         Err(r) => return r,
     };
     team_reply(st.daemon.resolve_admin(&device, &id, body.decision))
+}
+
+async fn claim_coverage_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    team_reply(st.daemon.list_claim_coverage(&device))
+}
+
+async fn claim_coverage_grant(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<styr_core::team::SetClaimCoverage>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let daemon = st.daemon.clone();
+    match tokio::task::spawn_blocking(move || daemon.grant_claim_coverage(&device, request)).await {
+        Ok(Ok((grant, claims))) => {
+            let cover = grant.cover_id.clone();
+            tokio::spawn(async move {
+                for claim in claims {
+                    st.daemon.push_claim_coverage(&claim, Some(&cover)).await;
+                }
+            });
+            Json(grant).into_response()
+        }
+        Ok(Err(crate::daemon::team::TeamError(status, message))) => error(status, &message),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not grant coverage",
+        ),
+    }
+}
+
+async fn claim_coverage_end(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(claimer): axum::extract::Path<String>,
+) -> Response {
+    let device = match authenticated_device(&st, &headers) {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    tokio::task::spawn_blocking(move || team_reply(st.daemon.end_claim_coverage(&device, &claimer)))
+        .await
+        .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not end coverage"))
 }
 
 async fn claims_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -1630,15 +1690,7 @@ async fn permission_answer(
         person.as_ref(),
         permission_audit(&st.daemon, &session, &request, &body.option),
     );
-    match st
-        .daemon
-        .answer_permission_with_audit(
-            &session,
-            &request,
-            &body.option,
-            device.as_str().into(),
-            Some(audit),
-        )
+    match answer_phone_permission(&st.daemon, &session, &request, &body.option, &device, audit)
         .await
     {
         Ok(answer) => {
@@ -1657,20 +1709,21 @@ async fn prompt_from_notification(
     Json(body): Json<crate::quick::PromptBody>,
 ) -> Response {
     let session = SessionId::from(session.as_str());
-    let (device, person) = match authed(&st, &headers, Need::Prompt, Some(&session)) {
+    let (device, person) = match authed(&st, &headers, Need::Reply, Some(&session)) {
         Ok(auth) => auth,
         Err(r) => return r,
     };
-    audit_as(
+    match send_phone_reply(
         &st.daemon,
         &device,
         person.as_ref(),
-        AuditEntry::new(AuditKind::Prompt, &body.text).session(session.to_string()),
-    );
-    match st
-        .daemon
-        .send_prompt(&session, &body.text, device.as_str().into(), None)
-    {
+        &session,
+        &body.text,
+        || {
+            st.daemon
+                .send_prompt(&session, &body.text, device.as_str().into(), None)
+        },
+    ) {
         Ok(delivery) => {
             tracing::info!(%device, %session, ?delivery, "reply from a notification");
             let queued = matches!(delivery, crate::prompts::Delivery::Queued(_));
@@ -2254,6 +2307,7 @@ impl Connection {
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
                     // No ids: a phone must not learn ids of tasks it may not see.
+                    Ok(BusMsg::ClaimsChanged) => send(tx, &ServerMsg::ClaimsChanged).await?,
                     Ok(BusMsg::HumanTasksChanged) => send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
                     Ok(BusMsg::NotesChanged) => self.send_notes_refresh(tx).await?,
@@ -4036,14 +4090,7 @@ impl Connection {
                 let (daemon, device, jobs) =
                     (self.daemon.clone(), self.device.clone(), self.jobs.clone());
                 tokio::spawn(async move {
-                    let result = daemon
-                        .answer_permission_with_audit(
-                            &session,
-                            &request,
-                            &option,
-                            device.into(),
-                            Some(audit),
-                        )
+                    let result = answer_phone_permission(&daemon, &session, &request, &option, &device, audit)
                         .await;
                     let message = match result {
                         Ok(answer) => {
@@ -4068,26 +4115,28 @@ impl Connection {
             ClientMsg::Command {
                 session,
                 command: styr_core::Command::SendPrompt { text, id },
-            } => match if id
-                .as_deref()
-                .is_some_and(|id| id.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX))
-            {
-                Err(anyhow::anyhow!(
-                    "This prompt ID is reserved for goal deliveries."
-                ))
-            } else if self.prompt_receipts {
-                self.daemon.send_app_prompt(
-                    &session,
-                    &text,
-                    self.device.as_str().into(),
-                    id.clone(),
-                )
-            } else {
-                // Legacy acknowledgements allow the same id to be sent again
-                // after the client dismisses an unconfirmed offer.
-                self.daemon
-                    .send_prompt(&session, &text, self.device.as_str().into(), id.clone())
-            } {
+            } => match send_phone_reply(&self.daemon, &self.device, actor, &session, &text, || {
+                if id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX))
+                {
+                    Err(anyhow::anyhow!(
+                        "This prompt ID is reserved for goal deliveries."
+                    ))
+                } else if self.prompt_receipts {
+                    self.daemon.send_app_prompt(
+                        &session,
+                        &text,
+                        self.device.as_str().into(),
+                        id.clone(),
+                    )
+                } else {
+                    // Legacy acknowledgements allow the same id to be sent again
+                    // after the client dismisses an unconfirmed offer.
+                    self.daemon
+                        .send_prompt(&session, &text, self.device.as_str().into(), id.clone())
+                }
+            }) {
                 Ok(_) if self.prompt_receipts && id.is_some() => {
                     self.send_app_prompt_status(tx, &session, id.as_deref().expect("checked above"))
                         .await
@@ -4666,6 +4715,7 @@ pub(crate) enum Need<'a> {
     Start,
     TaskEdit,
     Prompt,
+    Reply,
     /// Send unrestricted input to an agent terminal or change its permission mode.
     ControlTerminal,
     Approve,
@@ -4796,6 +4846,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         }
         ClientMsg::Command { session, command } => match command {
             C::ResolvePermission { request, .. } => (Need::Permission(request), Some(session), ""),
+            C::SendPrompt { .. } => (Need::Reply, Some(session), ""),
             C::PressKeys { .. } | C::SetMode { .. } => (Need::ControlTerminal, Some(session), ""),
             _ => (Need::Prompt, Some(session), ""),
         },
@@ -4818,6 +4869,7 @@ fn audit_denial(
 ) {
     let detail = match need {
         Need::Permission(_) => format!("Approve: {denied}"),
+        Need::Reply => format!("Prompt: {denied}"),
         _ => format!("{need:?}: {denied}"),
     };
     let mut entry = AuditEntry::new(AuditKind::Denied, detail).device(device);
@@ -4841,6 +4893,45 @@ fn audit_actor(device: &str, person: Option<&Person>, entry: AuditEntry) -> Audi
         entry = entry.person(person.id.as_str());
     }
     entry
+}
+
+fn send_phone_reply(
+    daemon: &Daemon,
+    device: &str,
+    actor: Option<&Person>,
+    session: &SessionId,
+    text: &str,
+    send: impl FnOnce() -> anyhow::Result<crate::prompts::Delivery>,
+) -> anyhow::Result<crate::prompts::Delivery> {
+    let entry = |detail: &str| AuditEntry::new(AuditKind::Prompt, detail).session(session.to_string());
+    if let Some(detail) = daemon.decision_coverage_audit(device, session, None)? {
+        let delivery = send()?;
+        audit_as(daemon, device, actor, entry(&format!("{detail}: {text}")));
+        Ok(delivery)
+    } else {
+        audit_as(daemon, device, actor, entry(text));
+        send()
+    }
+}
+
+async fn answer_phone_permission(
+    daemon: &Arc<Daemon>,
+    session: &SessionId,
+    request: &RequestId,
+    option: &str,
+    device: &str,
+    mut audit: AuditEntry,
+) -> Result<crate::quick::PermissionAnswer, String> {
+    if let Some(detail) = daemon
+        .decision_coverage_audit(device, session, Some(request))
+        .map_err(|error| error.to_string())?
+    {
+        audit.detail =
+            styr_core::audit::cap_detail(&format!("{detail}: {}", audit.detail)).into_owned();
+    }
+    daemon
+        .answer_permission_with_audit(session, request, option, device.into(), Some(audit))
+        .await
 }
 
 fn permission_audit(
@@ -4978,7 +5069,7 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
             Some(session),
         ),
         ClientMsg::Command { session, command } => match command {
-            C::SendPrompt { text, .. } => (AuditKind::Prompt, text.clone(), Some(session)),
+            C::SendPrompt { .. } => return None,
             C::ReviewPrompt { retry: true, .. } => (
                 AuditKind::Prompt,
                 "retry possibly delivered prompt".into(),

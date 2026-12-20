@@ -202,6 +202,7 @@ async fn run_daemon(
         let slack = tokio::spawn(daemon::slack::run(
             daemon.clone(), paths.data_dir.clone(), stop_rx.clone(),
         ));
+        let claim_coverage = tokio::spawn(daemon.clone().run_claim_coverage(stop_rx.clone()));
         let task_deadlines = tokio::spawn(daemon.clone().run_task_deadlines(stop_rx.clone()));
         let task_callbacks = tokio::spawn(daemon.clone().run_task_callbacks(stop_rx.clone()));
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -293,6 +294,7 @@ async fn run_daemon(
         }
         let _ = notifier.await;
         let _ = slack.await;
+        let _ = claim_coverage.await;
         let _ = task_deadlines.await;
         let _ = task_callbacks.await;
         daemon.shells.shutdown();

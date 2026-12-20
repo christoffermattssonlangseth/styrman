@@ -30,6 +30,7 @@ pub enum BusMsg {
     TasksChanged,
     /// The people-task queue changed (`ServerMsg::TasksChanged`); throttled.
     HumanTasksChanged,
+    ClaimsChanged,
     IdeasChanged,
     NotesChanged,
     /// A recurring job or one of its runs changed (docs/jobs.md).
@@ -107,6 +108,9 @@ pub(crate) enum PhoneDisconnect {
     Device(String),
     All,
 }
+
+#[path = "coverage.rs"]
+pub(crate) mod coverage;
 
 #[path = "team.rs"]
 pub(crate) mod team;
@@ -225,6 +229,7 @@ pub struct Daemon {
     #[cfg(feature = "testkit")]
     lead_test_terminal: std::sync::OnceLock<crate::launcher::TerminalOpener>,
     tasks: task::Tasks,
+    coverage_changed: tokio::sync::Notify,
     deck_folders: deck::DeckFolders,
     deck_shares: std::sync::OnceLock<deck_share::ShareStore>,
 }
@@ -599,6 +604,7 @@ impl Daemon {
             #[cfg(feature = "testkit")]
             lead_test_terminal: Default::default(),
             tasks: Default::default(),
+            coverage_changed: Default::default(),
             deck_folders: Default::default(),
             deck_shares: Default::default(),
         });
@@ -4820,7 +4826,11 @@ impl Daemon {
                         false,
                     )
                 }
-                Need::Prompt | Need::ControlTerminal | Need::Permission(_) | Need::Commit => {
+                Need::Prompt
+                | Need::Reply
+                | Need::ControlTerminal
+                | Need::Permission(_)
+                | Need::Commit => {
                     let session = session.ok_or_else(|| denied(Denied::new("missing session")))?;
                     let action = match need {
                         Need::Permission(request) => {
@@ -4848,6 +4858,18 @@ impl Daemon {
                         }
                         _ => None,
                     };
+                    if matches!(need, Need::Permission(_) | Need::Reply)
+                        && let Some(grant) = Self::session_coverage(g, session, action.as_ref())
+                            .map_err(|_| denied(Denied::new("couldn't check claim coverage")))?
+                    {
+                        if grant.cover_id != actor.id {
+                            return Err(denied(Denied::new(format!(
+                                "this card is assigned to {}",
+                                grant.cover_name
+                            ))));
+                        }
+                        continue;
+                    }
                     if let Some(tool) = action {
                         Self::authorize_permission(&g.store, actor, session, &tool)
                             .map_err(denied)?;
@@ -4953,7 +4975,15 @@ impl Daemon {
                 .store
                 .person_for_device(device.as_str())?
                 .context("this device isn't linked to an active person")?;
-            Self::authorize_permission(&g.store, &actor, session, tool)?;
+            if let Some(grant) = Self::session_coverage(&g, session, Some(tool))? {
+                anyhow::ensure!(
+                    actor.id == grant.cover_id,
+                    "this card is assigned to {}",
+                    grant.cover_name
+                );
+            } else {
+                Self::authorize_permission(&g.store, &actor, session, tool)?;
+            }
         }
         Ok(())
     }
@@ -5227,6 +5257,7 @@ impl Daemon {
         device: &str,
         session: Option<&SessionId>,
         request: Option<&str>,
+        waiting_reply: bool,
     ) -> Result<bool> {
         let g = self.lock();
         let mode = g.store.team_mode()?;
@@ -5242,7 +5273,7 @@ impl Daemon {
         let Some(person) = person else {
             return Ok(false);
         };
-        Self::person_can_receive_notification(&g, &person, session, request)
+        Self::person_can_receive_notification(&g, &person, session, request, waiting_reply)
     }
 
     fn person_can_receive_notification(
@@ -5250,10 +5281,25 @@ impl Daemon {
         person: &policy::Person,
         session: Option<&SessionId>,
         request: Option<&str>,
+        waiting_reply: bool,
     ) -> Result<bool> {
         let Some(session) = session else {
             return Ok(true);
         };
+        let decision = if let Some(request) = request {
+            let Some((tool, _)) = Self::pending_permission(g, session, &RequestId::from(request))?
+            else {
+                return Ok(false);
+            };
+            Some(tool)
+        } else {
+            None
+        };
+        if (decision.is_some() || waiting_reply)
+            && let Some(grant) = Self::session_coverage(g, session, decision.as_ref())?
+        {
+            return Ok(grant.cover_id == person.id);
+        }
         let (workspaces, owner) = Self::session_workspaces(&g.store, session)?;
         // Every workspace the session is in must agree (the stricter wins).
         let approver = !workspaces.is_empty()
@@ -5272,18 +5318,14 @@ impl Daemon {
         };
         let own_session = owner.as_deref() == Some(person.id.as_str()) && owner_active(&person.id)?;
         let steer = own_session || approver;
-        let Some(request) = request else {
+        let Some(tool) = decision else {
             return Ok(steer);
-        };
-        let Some((tool, _)) = Self::pending_permission(g, session, &RequestId::from(request))?
-        else {
-            return Ok(false);
         };
         if tool.name == mail::APPROVAL_TOOL {
             return Ok(mail::team_owner(&g.store)?.as_deref() == Some(person.id.as_str()));
         }
         // A question is steering: it goes to the owner and the approvers.
-        if tool.name == "AskUserQuestion" {
+        if matches!(tool.name.as_str(), "AskUserQuestion" | "terminal") {
             return Ok(steer);
         }
         if policy::WorkspaceMemberGate::evaluate(&workspaces, &tool).allows_member()
@@ -7277,7 +7319,7 @@ mod tests {
         }
         let receives = |device, request| {
             daemon
-                .can_receive_notification(device, Some(&session), request)
+                .can_receive_notification(device, Some(&session), request, false)
                 .unwrap()
         };
         assert!(receives("member", Some("listed")));

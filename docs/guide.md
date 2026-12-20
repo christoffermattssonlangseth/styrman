@@ -824,6 +824,14 @@ In team mode, teammates can claim an Inbox item (a session waiting for approval 
 
 Viewers can read claims but cannot claim, unclaim, add notes, or hand off. Admin request items are owner-only: only owners see their claims, claim, note, unclaim or hand them off, and only to another owner. Claims clear automatically when the underlying item is resolved (approval answered, user reply sent, session ended, or admin request decided). In personal mode, claim controls and filters are hidden.
 
+#### Claim coverage
+
+In the team Inbox, open **Coverage** on the Mac that holds your claims. Choose a teammate and select **30 min**, **1 hour**, **2 hours**, **End of day**, or a custom date and time. End of day uses midnight on your device. The end time must be more than five minutes away. Team owners can also set coverage for another claimer.
+
+The teammate receives decision pushes, sees covered cards under **Mine**, and answers with the claimer’s current permissions for those cards. Workspace visibility still applies, and admin requests can only be covered by another owner. Mail access approvals stay with the Mac owner. The audit log records both people on a covered answer.
+
+Five minutes before the end time, still-unanswered covered cards become unclaimed and the eligible people get an Inbox push. **End coverage** gives control of any remaining claims back to the claimer immediately. Cards already returned to the pool stay unclaimed until someone claims them.
+
 ## Usage monitoring
 
 Open **Usage** from the mobile session list to see the available quota windows, reset times, and activity estimates. Run a KarvMac build with local quota export on the same Mac as `styrd`, then sync Karv once. Styrman reads the export and sends the quota figures over its paired connection. Provider credentials stay with Karv.

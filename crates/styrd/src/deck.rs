@@ -491,7 +491,80 @@ impl Daemon {
         person: Option<&crate::policy::Person>,
     ) -> Option<String> {
         let r = self.deck_record(id).ok()?;
-        app_reviewer_by(&self.lock().store, &r.reviewers, person)
+        let g = self.lock();
+        let claimer = person.and_then(|actor| {
+            let grant = Self::deck_coverage(&g, id).ok()??;
+            if grant.cover_id != actor.id {
+                return None;
+            }
+            g.store.person(&grant.claimer_id).ok().flatten()
+        });
+        app_reviewer_by(&g.store, &r.reviewers, claimer.as_ref().or(person))
+    }
+
+    pub(crate) fn answer_phone_deck(
+        &self,
+        id: &str,
+        answer: &styr_core::deck::DeckAnswer,
+        device: &str,
+    ) -> Result<DeckProgress, super::team::TeamError> {
+        use super::team::{TeamError, denied};
+        use axum::http::StatusCode;
+        let _operation = self.tasks.operation.lock().unwrap();
+        let r = self
+            .deck_record(id)
+            .map_err(|error| TeamError(StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+        let (reviewer, name, audit) = {
+            let g = self.lock();
+            let (actor, _) =
+                Self::check_phone_targets_in(&g, device, [(crate::api::Need::Read, None)], "")
+                    .map_err(|(_, _, error)| denied(&error.to_string()))?;
+            if r.human_task
+                && actor
+                    .as_ref()
+                    .is_some_and(|p| p.role < crate::policy::Role::Member)
+            {
+                return Err(denied("viewers cannot answer"));
+            }
+            let grant = Self::deck_coverage(&g, id)?;
+            let (claimer, audit) =
+                Self::covered_task_answer(&g.store, actor.as_ref(), grant.as_ref(), id, device)
+                    .map_err(|error| denied(&error.to_string()))?;
+            let reviewer =
+                app_reviewer_by(&g.store, &r.reviewers, claimer.as_ref().or(actor.as_ref()));
+            (reviewer, actor.map(|person| person.name), audit)
+        };
+        let by = reviewer
+            .clone()
+            .or(name)
+            .unwrap_or_else(|| self.deck_device_name(device));
+        let mut progress = self
+            .answer_deck_locked(id, &answer.id, &answer.label, &by)
+            .map_err(|error| TeamError(StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+        if let Some(audit) = audit {
+            self.audit(audit);
+        }
+        if reviewer.is_some()
+            && let Ok(mine) = self.deck_labels_by(id, &by)
+        {
+            progress.answered = mine.len();
+        }
+        self.tasks_queue_changed();
+        Ok(progress)
+    }
+
+    fn deck_coverage(g: &super::Inner, id: &str) -> Result<Option<styr_core::team::ClaimCoverage>> {
+        use styr_core::team::ClaimKind;
+        if g.store.team_mode()? != crate::policy::Mode::Team {
+            return Ok(None);
+        }
+        let Some(claim) = g.store.get_claim(ClaimKind::Deck, id)? else {
+            return Ok(None);
+        };
+        let Some(grant) = g.store.claim_coverage(&claim.claimed_by, now_ms())? else {
+            return Ok(None);
+        };
+        Ok(Self::coverage_people(&g.store, &grant)?.map(|_| grant))
     }
 
     /// [`Daemon::deck_detail`], with only `by`'s own labels when given.

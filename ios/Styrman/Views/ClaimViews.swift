@@ -67,6 +67,12 @@ struct ClaimRowBar: View {
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(isMine ? Theme.textPrimary : Theme.textSecondary)
                                 .lineLimit(1)
+                            if let coverage = claim.coverage {
+                                Text("\(coverage.coverName) covering")
+                                    .font(.caption)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .lineLimit(1)
+                            }
                             if !claim.notes.isEmpty {
                                 HStack(spacing: 2) {
                                     Image(systemName: "note.text")
@@ -263,6 +269,12 @@ struct ClaimDetailSheet: View {
                     Spacer()
                 }
 
+                if let coverage = claim.coverage {
+                    Text("\(coverage.coverName) is covering until \(coverage.expires.formatted(date: .abbreviated, time: .shortened)).")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+
                 if canUnclaim {
                     Button {
                         Task { await performUnclaim() }
@@ -452,6 +464,127 @@ struct ClaimDetailSheet: View {
             if let next = handOffCandidates.first {
                 selectedPersonId = next.id
             }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+struct ClaimCoverageControl: View {
+    @Environment(DaemonConnection.self) private var connection
+    let showHost: Bool
+    @State private var showCoverage = false
+
+    var body: some View {
+        if connection.canClaimItems, let grants = connection.claimCoverage,
+           let person = connection.currentTeamPerson {
+            Button {
+                showCoverage = true
+            } label: {
+                Label(showHost ? "Coverage · \(connection.host)" : "Coverage", systemImage: "person.2")
+            }
+            .buttonStyle(StyrmanSecondaryButtonStyle())
+            .waitingSheet(isPresented: $showCoverage) {
+                ClaimCoverageSheet(person: person, grants: grants)
+                    .environment(connection)
+                    .macSheet(width: 500, height: 520)
+            }
+        }
+    }
+}
+
+private struct ClaimCoverageSheet: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+    let person: TeamPerson
+    let grants: [ClaimCoverage]
+    @State private var model: CoverageSheetModel
+    @State private var busy = false
+    @State private var errorMessage: String?
+
+    init(person: TeamPerson, grants: [ClaimCoverage]) {
+        self.person = person
+        self.grants = grants
+        _model = State(initialValue: CoverageSheetModel(claimerId: person.id))
+    }
+
+    private var members: [TeamPerson] {
+        connection.teamPeople.filter { $0.role != "viewer" }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                ForEach(connection.claimCoverage ?? grants) { grant in
+                    let claimer = members.first { $0.id == grant.claimerId }?.name ?? grant.claimerId
+                    VStack(alignment: .leading) {
+                        Text("\(grant.coverName) covering for \(claimer)")
+                        Text("Until \(grant.expires.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                        if grant.claimerId == person.id || connection.isTeamOwner {
+                            Button("End coverage", role: .destructive) {
+                                Task { await save { try await connection.endClaimCoverage(claimerId: grant.claimerId) } }
+                            }
+                            .disabled(busy)
+                        }
+                    }
+                }
+
+                Section {
+                    if connection.isTeamOwner {
+                        Picker("Cover claims for", selection: $model.claimerId) {
+                            ForEach(members, id: \.id) { member in
+                                Text(member.name).tag(member.id)
+                            }
+                        }
+                    }
+                    Picker("Teammate", selection: $model.coverId) {
+                        Text("Choose a teammate").tag("")
+                        ForEach(members.filter { $0.id != model.claimerId }, id: \.id) { member in
+                            Text(member.name).tag(member.id)
+                        }
+                    }
+                    Picker("Until", selection: $model.duration) {
+                        ForEach(CoverageSheetModel.Duration.allCases, id: \.self) { duration in
+                            Text(duration.rawValue).tag(duration)
+                        }
+                    }
+                    if model.duration == .custom {
+                        DatePicker("End time", selection: $model.customExpiry, in: Date.now...)
+                    }
+                    Button("Set coverage") {
+                        guard let request = model.request(now: .now) else {
+                            errorMessage = "Choose an end time more than five minutes from now."
+                            return
+                        }
+                        Task { await save { try await connection.setClaimCoverage(request) } }
+                    }
+                    .disabled(busy || model.request(now: .now) == nil)
+                } footer: {
+                    Text("Unanswered cards return to the Inbox pool five minutes before coverage ends.")
+                }
+                if let errorMessage {
+                    Text(errorMessage).font(.footnote).foregroundStyle(Theme.error)
+                }
+            }
+            .onChange(of: model.claimerId) { _, _ in model.coverId = "" }
+            .navigationTitle("Claim coverage")
+            .taskInlineTitle()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func save(_ action: () async throws -> Void) async {
+        busy = true
+        errorMessage = nil
+        defer { busy = false }
+        do {
+            try await action()
         } catch {
             errorMessage = error.localizedDescription
         }

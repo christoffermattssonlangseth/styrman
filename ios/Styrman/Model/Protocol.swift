@@ -939,6 +939,7 @@ enum ServerMsg: Decodable, Sendable {
     /// The people-task queue (`GET /v1/tasks`) changed on this machine: refetch it.
     /// `ids` is usually empty (the daemon sends none, so a phone learns no ids it may not see).
     case tasksChanged(ids: [String])
+    case claimsChanged
     /// The ideas kept on this machine, per folder.
     case ideas([RemoteIdea])
     /// The goal briefs kept on this machine.
@@ -1143,6 +1144,8 @@ enum ServerMsg: Decodable, Sendable {
         case "morning_brief": self = .morningBrief(try c.decode(MorningBrief.self, forKey: .brief))
         case "tasks": self = .tasks(try c.decode(Lossy<PipelineTask>.self, forKey: .tasks).values,
                                     paused: (try? c.decodeIfPresent(Bool.self, forKey: .paused)) ?? true)
+        case "claims_changed":
+            self = .claimsChanged
         case "tasks_changed":
             self = .tasksChanged(ids: (try? c.decodeIfPresent([String].self, forKey: .ids)) ?? [])
         case "checkpoints":

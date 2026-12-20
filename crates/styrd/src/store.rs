@@ -658,6 +658,7 @@ impl Store {
 
         // Approvals that learn are created and upgraded on open, without
         // using a schema version.
+        conn.execute_batch(claim_store::COVERAGE_SCHEMA)?;
         learn_store::init(&conn)?;
         project_store::init(&conn)?;
         checks_store::init(&conn)?;
@@ -3043,6 +3044,10 @@ impl Store {
             )?;
             // Release their Inbox claims so teammates can pick the items up.
             tx.execute("DELETE FROM inbox_claims WHERE claimed_by = ?1", [id])?;
+            tx.execute(
+                "DELETE FROM claim_coverage WHERE claimer_id = ?1 OR cover_id = ?1",
+                [id],
+            )?;
         }
         tx.commit()?;
         Ok(changed)

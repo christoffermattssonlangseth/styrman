@@ -78,6 +78,14 @@ impl Notification {
             .filter(|_| matches!(self.category, Some("PERMISSION" | "PERMISSION_REMINDER")))
     }
 
+    pub(crate) fn decision_request(&self) -> Option<&str> {
+        self.permission_request().or_else(|| {
+            self.request
+                .as_deref()
+                .filter(|_| self.category == Some("QUESTION"))
+        })
+    }
+
     pub(crate) fn request_is_open(&self, daemon: &Daemon) -> bool {
         if matches!(
             self.category,
@@ -785,7 +793,7 @@ impl Daemon {
             .await
     }
 
-    async fn push_to_devices_filtered(
+    pub(crate) async fn push_to_devices_filtered(
         self: &Arc<Self>,
         n: &Notification,
         detailed: Option<&Notification>,
@@ -816,7 +824,9 @@ impl Daemon {
             // An agent update is about this Mac: for its owner's phones, like admin news.
             let can_receive = if n.category == Some("BRIEF") {
                 self.can_receive_brief_push(&d.id).unwrap_or(false)
-            } else if matches!(n.category, Some("ADMIN" | "AGENT_UPDATE")) {
+            } else if n.category == Some("ADMIN") {
+                self.can_receive_admin_request(&d.id, n.request.as_deref())
+            } else if n.category == Some("AGENT_UPDATE") {
                 self.can_receive_admin(&d.id)
             } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
                 self.can_receive_usage(&d.id, n.request.as_deref())
@@ -843,7 +853,7 @@ impl Daemon {
                 })
             } else {
                 self.can_receive_notification(
-                    &d.id, n.session.as_ref(), n.permission_request(),
+                    &d.id, n.session.as_ref(), n.decision_request(), n.category == Some("TURN"),
                 ).unwrap_or_else(|error| {
                     tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
                     false

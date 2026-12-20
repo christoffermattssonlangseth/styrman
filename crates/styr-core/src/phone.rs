@@ -1039,6 +1039,7 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ids: Vec<String>,
     },
+    ClaimsChanged,
     Hello {
         protocol: u32,
         daemon_version: String,

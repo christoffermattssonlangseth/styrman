@@ -313,6 +313,24 @@ pub struct InboxClaim {
     pub handed_by_name: Option<String>,
     #[serde(default)]
     pub notes: Vec<ClaimNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ClaimCoverage>,
+}
+
+/// A teammate covering the claims of another person on this daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCoverage {
+    pub claimer_id: String,
+    pub cover_id: String,
+    pub cover_name: String,
+    pub expires_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetClaimCoverage {
+    pub claimer_id: String,
+    pub cover_id: String,
+    pub expires_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

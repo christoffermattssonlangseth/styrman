@@ -7148,3 +7148,141 @@ async fn events_review_transcript_retries_only_the_unsaved_suffix_after_stop() {
     assert_eq!(finals(), ["Already committed", "Retry this final"]);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn claim_coverage_allows_the_cover_to_answer_and_audits_both_people() {
+    use styrd::policy::{Mode, Role};
+
+    async fn call(server: &Server, device: &str, method: &str, path: &str, body: Value) -> String {
+        let (mut client, stream) = tokio::io::duplex(16 * 1024);
+        server.connections.send(stream).await.unwrap();
+        let token = auth::make_token(device, SECRET);
+        let body = body.to_string();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: styr.test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        response
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    {
+        let mut store = Store::open(&db).unwrap();
+        for (person, name, role, device) in [
+            ("anna", "Anna", Role::Owner, DEVICE),
+            ("bo", "Bo", Role::Member, "bo-phone"),
+            ("pat", "Pat", Role::Owner, "pat-phone"),
+        ] {
+            store.add_person(person, name, role, now_ms()).unwrap();
+            if device != DEVICE {
+                store
+                    .insert_device(device, name, &auth::hash_secret(SECRET), now_ms())
+                    .unwrap();
+            }
+            store.link_device_to_person(device, Some(person)).unwrap();
+        }
+        store.set_team_mode(Mode::Team).unwrap();
+    }
+    for request in [
+        Request::AddWorkspace {
+            path: home.path().to_path_buf(),
+            name: Some("coverage".into()),
+        },
+        Request::SetWorkspacePerson {
+            workspace: "coverage".into(),
+            person: "bo".into(),
+            approver: false,
+            remove: false,
+        },
+    ] {
+        assert_eq!(server.daemon.handle(request).await, Response::Ok);
+    }
+    let (script, session) = share(&server, "covered-approval", home.path()).await;
+    let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;
+    let daemon = server.daemon.clone();
+    let request_hook = hook(script.permission("Bash", json!({"command": "pwd"})));
+    let hook = tokio::spawn(async move { daemon.handle_hook(request_hook).await });
+    let request = loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionRequested { request, .. } = event.kind
+        {
+            break request;
+        }
+    };
+    let answer_path = format!("/v1/permission/{session}/{request}");
+    let answer = json!({"option":"allow"});
+    let grant_path = "/v1/claims/coverage";
+    let grant = json!({"claimer_id":"anna","cover_id":"bo","expires_ms":now_ms()+1_800_000});
+
+    let response = call(
+        &server,
+        DEVICE,
+        "POST",
+        "/v1/claims",
+        json!({"item_kind":"session","item_id":session}),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = call(&server, "bo-phone", "POST", &answer_path, answer.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let response = call(&server, "bo-phone", "POST", grant_path, grant.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let response = call(&server, DEVICE, "POST", grant_path, grant.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = call(&server, "pat-phone", "POST", &answer_path, answer.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(response.contains("assigned to Bo"), "{response}");
+    let response = call(&server, "bo-phone", "GET", "/v1/claims", Value::Null).await;
+    assert!(response.contains(r#""cover_id":"bo""#), "{response}");
+
+    let response = call(
+        &server,
+        DEVICE,
+        "DELETE",
+        "/v1/claims/coverage/anna",
+        Value::Null,
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let response = call(&server, "bo-phone", "POST", &answer_path, answer.clone()).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let response = call(&server, DEVICE, "GET", "/v1/claims", Value::Null).await;
+    assert!(response.contains(r#""claimed_by":"anna""#), "{response}");
+    assert!(!response.contains("cover_id"), "{response}");
+
+    let response = call(&server, "pat-phone", "POST", grant_path, grant).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let (response, hook) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            call(&server, "bo-phone", "POST", &answer_path, answer),
+            hook
+        )
+    })
+    .await
+    .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(hook.unwrap().stdout.is_some());
+    let entries = Store::open(&db)
+        .unwrap()
+        .audit_entries(0, 100, Some("bo"))
+        .unwrap();
+    assert!(
+        entries.iter().any(|entry| {
+            entry.kind == styr_core::audit::AuditKind::Approve
+                && entry.detail.contains("answered by Bo covering for Anna")
+                && entry.session.as_deref() == Some(session.as_str())
+        }),
+        "{entries:?}"
+    );
+    drop(phone);
+    server.stop().await;
+}
