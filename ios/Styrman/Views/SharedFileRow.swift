@@ -12,6 +12,8 @@ struct SharedFileRow: View {
     @State private var image: UIImage?
     @State private var failed: String?
     @State private var preview: URL?
+    /// True while the file is fetched from the Mac before Quick Look opens.
+    @State private var opening = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -33,6 +35,20 @@ struct SharedFileRow: View {
                 }
             }
             .buttonStyle(.plain)
+            // Fetching it from the Mac takes a moment: say so, as the link path does.
+            .overlay(alignment: .center) {
+                if opening {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Opening…").font(.footnote.weight(.medium)).lineLimit(1)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .transition(.opacity)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .animation(.snappy, value: opening)
             .accessibilityLabel(file.caption ?? file.name)
             .accessibilityHint("Opens it full screen")
             if let caption = file.caption {
@@ -79,7 +95,11 @@ struct SharedFileRow: View {
 
     /// Quick Look needs a file with the right name: the cached copy, under its own name.
     private func open() {
+        guard !opening else { return }
+        opening = true
+        failed = nil
         Task {
+            defer { opening = false }
             do {
                 let data = try await connection.sharedFile(session: sessionId, file: file.file)
                 // The copy's folder is named after its id: plain characters only.
