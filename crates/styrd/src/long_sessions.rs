@@ -965,11 +965,25 @@ impl Daemon {
         tokio::spawn(async move {
             if let Err(err) = daemon.run_queued_lead_fresh(&id).await {
                 tracing::warn!(%id, %err, "Lead restart did not complete");
+                let error = format!("Fresh restart did not complete: {err:#}");
                 if let Some(entry) = daemon.entries().get_mut(&id) {
                     entry.lead_fresh_queued = false;
-                    entry.state.error = Some(format!("Fresh restart did not complete: {err:#}"));
+                    entry.state.error = Some(error.clone());
                 }
                 daemon.notify_session_changed(&id);
+                if let Ok(Some(lead)) = daemon.summary(&id)
+                    && lead.shared
+                {
+                    daemon.long_notice(&lead, error);
+                    if let Err(error) = daemon.send_prompt(
+                        &id,
+                        "Styrman: Your queued fresh restart failed. See the session timeline for details.",
+                        "daemon".into(),
+                        None,
+                    ) {
+                        tracing::warn!(%id, %error, "could not tell the Lead its fresh restart failed");
+                    }
+                }
             }
         });
         Ok(())
@@ -977,21 +991,33 @@ impl Daemon {
 
     async fn run_queued_lead_fresh(self: &Arc<Self>, id: &SessionId) -> Result<()> {
         let mut bus = self.subscribe();
-        tokio::time::timeout(Duration::from_secs(120), async {
+        let idle = tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                let old = self.summary(id)?.context("original session vanished")?;
-                ensure!(
-                    old.shared && old.status != SessionStatus::Done,
-                    "original session closed"
-                );
-                if old.status == SessionStatus::Waiting {
+                if self.queued_lead_is_idle(id)? {
                     return Ok::<_, anyhow::Error>(());
                 }
                 receive_fresh_update(&mut bus, &[id]).await?;
             }
         })
-        .await
-        .context("waiting for the Lead to finish its turn")??;
+        .await;
+        match idle {
+            Ok(result) => result?,
+            Err(_) => {
+                // Keep the request armed for one more attempt. Subscribe
+                // before checking idle to catch a turn ending at the deadline.
+                bus = bus.resubscribe();
+                loop {
+                    if self.queued_lead_is_idle(id)?
+                        && self.lock().store.last_turn_is_finished(id)?
+                    {
+                        break;
+                    }
+                    if receive_fresh_update(&mut bus, &[id]).await? {
+                        break;
+                    }
+                }
+            }
+        }
 
         let replacement = self.fresh_session(id).await?;
         tokio::time::timeout(Duration::from_secs(120), async {
@@ -1015,6 +1041,15 @@ impl Daemon {
         })
         .await
         .context("waiting for the replacement to take its first message")?
+    }
+
+    fn queued_lead_is_idle(&self, id: &SessionId) -> Result<bool> {
+        let old = self.summary(id)?.context("original session vanished")?;
+        ensure!(
+            old.shared && old.status != SessionStatus::Done,
+            "original session closed"
+        );
+        Ok(old.status == SessionStatus::Waiting)
     }
 
     pub(crate) async fn fresh_session(self: &Arc<Self>, id: &SessionId) -> Result<SessionId> {
@@ -1391,19 +1426,24 @@ impl Daemon {
     }
 }
 
+/// Returns whether the wakeup was a TurnEnded event for a watched session.
 async fn receive_fresh_update(
     bus: &mut tokio::sync::broadcast::Receiver<super::BusMsg>,
     sessions: &[&SessionId],
-) -> Result<()> {
+) -> Result<bool> {
     use super::BusMsg;
     use tokio::sync::broadcast::error::RecvError;
 
     loop {
         match bus.recv().await {
-            Ok(BusMsg::SessionChanged(change)) if sessions.contains(&&change.id) => return Ok(()),
-            Ok(BusMsg::Event(event)) if sessions.contains(&&event.session) => return Ok(()),
+            Ok(BusMsg::SessionChanged(change)) if sessions.contains(&&change.id) => {
+                return Ok(false);
+            }
+            Ok(BusMsg::Event(event)) if sessions.contains(&&event.session) => {
+                return Ok(matches!(event.kind, EventKind::TurnEnded { .. }));
+            }
             Ok(_) => {}
-            Err(RecvError::Lagged(_)) => return Ok(()),
+            Err(RecvError::Lagged(_)) => return Ok(false),
             Err(err) => return Err(err.into()),
         }
     }

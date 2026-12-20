@@ -5842,7 +5842,7 @@ impl Daemon {
                 enabled,
                 state_folder,
             } => {
-                self.require_lead_owner(&session, peer_pid)?;
+                self.lead_fresh_is_self(&session, peer_pid)?;
                 self.set_auto_fresh(&session, enabled, state_folder)
                     .map(|_| Response::Ok)
             }

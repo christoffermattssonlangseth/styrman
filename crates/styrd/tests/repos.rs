@@ -1227,19 +1227,31 @@ async fn fresh_lead_handoff_stays_private_and_the_replacement_keeps_the_role() {
             "only the machine owner",
         );
     }
-    assert_error(
+    let set_auto = |enabled| Request::SetAutoFresh {
+        session: lead.clone(),
+        enabled,
+        state_folder: None,
+    };
+    for caller in [HELPER_CLIENT, NESTED_CLIENT, UNBOUND_CLIENT] {
+        assert_error(
+            daemon.handle_from_test_peer(set_auto(true), caller).await,
+            "only the machine owner",
+        );
+    }
+    assert_eq!(
         daemon
-            .handle_from_test_peer(
-                Request::SetAutoFresh {
-                    session: lead.clone(),
-                    enabled: true,
-                    state_folder: None,
-                },
-                HELPER_CLIENT,
-            )
+            .handle_from_test_peer(set_auto(true), LEAD_CLIENT)
             .await,
-        "only the machine owner",
+        Response::Ok
     );
+    assert!(daemon.summary(&lead).unwrap().unwrap().auto_fresh);
+    assert_eq!(
+        daemon
+            .handle_from_test_peer(set_auto(false), OWNER_CLIENT)
+            .await,
+        Response::Ok
+    );
+    assert!(!daemon.summary(&lead).unwrap().unwrap().auto_fresh);
     assert_error(
         ipc(
             &daemon,
@@ -1313,8 +1325,25 @@ async fn fresh_lead_handoff_stays_private_and_the_replacement_keeps_the_role() {
     ));
 }
 
+async fn expire_lead_fresh_wait() {
+    tokio::time::pause();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::task::yield_now().await;
+    tokio::time::resume();
+}
+
 #[tokio::test]
 async fn fresh_lead_can_queue_its_own_restart_mid_turn() {
+    fresh_lead_restarts(false).await;
+}
+
+#[tokio::test]
+async fn fresh_lead_retries_on_turn_end_after_the_wait_expires() {
+    fresh_lead_restarts(true).await;
+}
+
+async fn fresh_lead_restarts(expire_wait: bool) {
     use styr_core::{SessionStatus, event::Origin, size::TaskSize};
 
     let fixture = TestDaemon::stopped();
@@ -1382,6 +1411,9 @@ async fn fresh_lead_can_queue_its_own_restart_mid_turn() {
             .await,
         Response::FreshQueued
     );
+    if expire_wait {
+        expire_lead_fresh_wait().await;
+    }
     assert_error(
         daemon.handle_from_test_peer(restart, LEAD_CLIENT).await,
         "already in progress",
@@ -1460,6 +1492,128 @@ async fn fresh_lead_can_queue_its_own_restart_mid_turn() {
     })
     .await
     .expect("original Lead did not end after the replacement accepted the handoff");
+}
+
+#[tokio::test]
+async fn fresh_lead_notifies_the_agent_when_its_retry_fails() {
+    use styr_core::event::Origin;
+
+    let fixture = TestDaemon::stopped();
+    let daemon = fake_daemon(&fixture);
+    let lead = start_lead(&daemon, &fixture.paths.data_dir).await;
+    let launch = launch_of(&fixture, &lead);
+    let first = typed(&daemon, &launch, LEAD_WRAPPER).await;
+    echo(
+        &daemon,
+        &fixture,
+        &lead,
+        LEAD_PROCESS,
+        &first,
+        Some("Ready"),
+    )
+    .await;
+
+    let summary = daemon.summary(&lead).unwrap().unwrap();
+    let update = SessionUpdate::for_native(NativeSessionRef::new(summary.agent, summary.native_id));
+    daemon
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: "Update your notes and restart.".into(),
+                origin: Origin::Terminal,
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        daemon
+            .handle_from_test_peer(
+                Request::FreshSession {
+                    session: lead.clone()
+                },
+                LEAD_CLIENT
+            )
+            .await,
+        Response::FreshQueued
+    );
+    expire_lead_fresh_wait().await;
+
+    rusqlite::Connection::open(&fixture.paths.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_retry BEFORE INSERT ON meta
+             WHEN NEW.key LIKE 'fresh_pending.%'
+             BEGIN SELECT RAISE(FAIL, 'lost replacement publication'); END;",
+        )
+        .unwrap();
+    daemon
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("Notes updated.".into()),
+            }],
+        )
+        .unwrap();
+
+    let handoff = typed(&daemon, &launch, LEAD_WRAPPER).await;
+    assert!(handoff.contains("handoff note"));
+    echo(
+        &daemon,
+        &fixture,
+        &lead,
+        LEAD_PROCESS,
+        &handoff,
+        Some("Read lead/notes.md."),
+    )
+    .await;
+    let warning = typed(&daemon, &launch, LEAD_WRAPPER).await;
+    assert!(
+        warning.contains("Your queued fresh restart failed"),
+        "{warning}"
+    );
+    echo(
+        &daemon,
+        &fixture,
+        &lead,
+        LEAD_PROCESS,
+        &warning,
+        Some("Understood."),
+    )
+    .await;
+
+    let original = daemon.summary(&lead).unwrap().unwrap();
+    assert!(original.shared);
+    let state = original.long_session.unwrap();
+    assert!(state.replacement.is_none());
+    assert!(
+        state
+            .error
+            .unwrap()
+            .contains("lost replacement publication")
+    );
+    assert!(
+        daemon
+            .events(&lead, 0, 100)
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                &event.kind,
+                EventKind::Notice { text, .. } if text.contains("lost replacement publication")
+            ))
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            daemon.handle_from_test_peer(attach(&launch), LEAD_WRAPPER)
+        )
+        .await
+        .is_err(),
+        "a second retry was delivered"
+    );
 }
 
 #[tokio::test]
