@@ -34,6 +34,12 @@ struct LeadRow: Equatable, Sendable {
 
     var hiddenRepoCount: Int { repos.count - collapsedRepos.count }
 
+    func clearFilterTitle(for selectedRepo: String?) -> String? {
+        guard let selectedRepo else { return nil }
+        let title = repos.first { $0.repo == selectedRepo }?.title ?? selectedRepo
+        return "Showing \(title) · show all"
+    }
+
     var summary: String {
         let needingAttention = repos.count { $0.needYou > 0 }
         let working = repos.count { $0.working > 0 }

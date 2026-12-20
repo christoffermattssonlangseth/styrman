@@ -113,6 +113,16 @@ struct LeadRowTests {
         #expect(row.summary == "1 repo needs you · 6 working")
     }
 
+    @Test func foldedRowKeepsTheClearFilterTitle() throws {
+        let row = try #require(LeadIndex.build(from: [
+            make("lead", role: "lead"), make("worker"),
+        ]).row)
+
+        #expect(LeadRepoDisclosure.initial.visibleRepos(in: row).isEmpty)
+        #expect(row.clearFilterTitle(for: "/w/harbor") == "Showing harbor · show all")
+        #expect(row.clearFilterTitle(for: nil) == nil)
+    }
+
     @Test func summaryCountsReposWithOpenRequestsOrWorkingSessions() {
         let lead = make("lead", role: "lead")
         let idle = make("idle", status: "waiting")
