@@ -259,6 +259,22 @@ impl Store {
         Ok(())
     }
 
+    /// The job held a slot but its launcher was never invoked.
+    pub(crate) fn save_job_launch_skip(&self, row: &RunRow) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.save_job_run(row)?;
+        tx.execute(
+            "UPDATE job_runs SET automatic_start = 0 WHERE id = ?1",
+            [&row.run.id],
+        )?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            [format!("ladder.job.{}", row.run.id)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Record a blocked slot and return whether this is the first of the trip.
     pub(crate) fn save_job_limit_skip(&self, row: &mut RunRow) -> Result<bool> {
         let tx = self.conn.unchecked_transaction()?;

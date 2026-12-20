@@ -39,6 +39,7 @@ use styr_core::checks::{
 use styr_core::event::{EventKind, EventSource, now_ms};
 use styr_core::ids::{NativeSessionRef, SessionId};
 use styr_core::ipc::SessionUpdate;
+use styr_core::jobs::JobChecks;
 use styr_core::workload::WorkloadKind;
 
 /// Time limit for all of a run's commands together, unless the checks file says.
@@ -140,8 +141,33 @@ pub struct Plan {
     pub timeout_secs: u64,
     /// The checks file says `enabled = false`.
     pub config_off: bool,
-    /// A problem with the checks file, or nothing to run.
+    /// Why an otherwise valid plan has nothing to run.
     pub note: Option<String>,
+    config_error: Option<String>,
+}
+
+impl Plan {
+    fn error(error: String) -> Self {
+        Self {
+            commands: vec![],
+            source: Some(PlanSource::Config),
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            config_off: false,
+            note: None,
+            config_error: Some(error),
+        }
+    }
+
+    fn diagnostic(&self) -> Option<&str> {
+        self.config_error.as_deref().or(self.note.as_deref())
+    }
+
+    pub(super) fn config_verdict(&self) -> Option<JobChecks> {
+        self.config_error.as_ref().map(|message| JobChecks {
+            state: ChecksState::Error,
+            summary: message.clone(),
+        })
+    }
 }
 
 pub fn plan_for(root: &Path) -> Plan {
@@ -155,16 +181,17 @@ pub fn plan_for(root: &Path) -> Plan {
                 timeout_secs: cfg.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
                 source: Some(PlanSource::Config),
                 commands: cfg.checks,
+                config_error: None,
             },
-            Err(e) => Plan {
-                commands: vec![],
-                source: Some(PlanSource::Config),
-                timeout_secs: DEFAULT_TIMEOUT_SECS,
-                config_off: false,
-                note: Some(format!("{CONFIG_PATH}: {e}")),
-            },
+            Err(e) => Plan::error(format!("{CONFIG_PATH}: {e}")),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        // A dangling symlink returns NotFound when followed, even though
+        // the repository has an explicit checks config entry.
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
             let commands = infer(root);
             Plan {
                 note: commands.is_empty().then(|| {
@@ -176,15 +203,10 @@ pub fn plan_for(root: &Path) -> Plan {
                 commands,
                 timeout_secs: DEFAULT_TIMEOUT_SECS,
                 config_off: false,
+                config_error: None,
             }
         }
-        Err(e) => Plan {
-            commands: vec![],
-            source: Some(PlanSource::Config),
-            timeout_secs: DEFAULT_TIMEOUT_SECS,
-            config_off: false,
-            note: Some(format!("couldn't read {CONFIG_PATH}: {e}")),
-        },
+        Err(e) => Plan::error(format!("couldn't read {CONFIG_PATH}: {e}")),
     }
 }
 
@@ -196,7 +218,6 @@ pub struct Tail {
     lines: VecDeque<String>,
     dropped: usize,
     cap: usize,
-    line_truncated: bool,
 }
 
 impl Tail {
@@ -205,14 +226,21 @@ impl Tail {
             lines: VecDeque::new(),
             dropped: 0,
             cap,
-            line_truncated: false,
         }
     }
 
     pub fn push(&mut self, line: &str) {
+        self.push_line(line, false);
+    }
+
+    fn push_line(&mut self, line: &str, mut clipped: bool) {
         let mut line = strip_ansi(line.trim_end_matches(['\r', '\n']));
         if line.chars().count() > MAX_LINE_CHARS {
-            line = format!("{}…", line.chars().take(MAX_LINE_CHARS).collect::<String>());
+            line = line.chars().take(MAX_LINE_CHARS).collect();
+            clipped = true;
+        }
+        if clipped {
+            line.push('…');
         }
         if self.lines.len() == self.cap {
             self.lines.pop_front();
@@ -222,7 +250,7 @@ impl Tail {
     }
 
     pub fn truncated(&self) -> bool {
-        self.dropped > 0 || self.line_truncated
+        self.dropped > 0
     }
 
     pub fn text(&self) -> String {
@@ -746,13 +774,10 @@ impl OutputPipe {
 
     fn emit(&mut self, tail: &mut Tail, tally: &mut Tally) {
         let line = String::from_utf8_lossy(&self.line);
-        if self.clipped {
-            tail.line_truncated = true;
-            tail.push(&format!("{line}…"));
-        } else {
+        if !self.clipped {
             tally.feed(&line);
-            tail.push(&line);
         }
+        tail.push_line(&line, self.clipped);
         self.line.clear();
         self.clipped = false;
     }
@@ -1176,18 +1201,19 @@ impl Daemon {
                 tracing::debug!(root = %root.display(), "no checks: {why}");
                 return;
             }
-            if let Some((before_root, before)) = start.before
-                && before_root == root
-                && matches!(fingerprint(&root), Some(Fingerprint::Complete(after)) if after == before)
-            {
-                return; // the turn changed nothing
-            }
             let plan = plan_for(&root);
-            if plan.config_off || plan.commands.is_empty() {
+            if plan.config_off || (plan.commands.is_empty() && plan.config_error.is_none()) {
                 if let Some(note) = plan.note {
                     tracing::debug!(root = %root.display(), "no checks: {note}");
                 }
                 return;
+            }
+            if plan.config_error.is_none()
+                && let Some((before_root, before)) = start.before
+                && before_root == root
+                && matches!(fingerprint(&root), Some(Fingerprint::Complete(after)) if after == before)
+            {
+                return; // the turn changed nothing
             }
             if let Some(ticket) = me.admit_checks(&root, &job) {
                 me.checks_loop(&root, job, ticket, None);
@@ -1324,15 +1350,15 @@ impl Daemon {
         tree: &Path,
         repo: &Path,
     ) -> Result<Option<styr_core::jobs::JobChecks>> {
-        let config = repo.join(CONFIG_PATH);
-        if !config.is_file() || plan_for(repo).config_off {
+        let plan = plan_for(repo);
+        if plan.source != Some(PlanSource::Config) || plan.config_off {
             return Ok(None);
         }
         let ticket = self.queue_checks(repo, Some(session.clone()));
         let id = ticket.id().to_owned();
         let _permit = ticket.blocking_wait()?;
         let plan = plan_for(repo);
-        if !config.is_file() || plan.config_off {
+        if plan.source != Some(PlanSource::Config) || plan.config_off {
             return Ok(None);
         }
         let rec = self
@@ -1383,7 +1409,7 @@ impl Daemon {
         let mut baseline = None;
         let out = if plan.commands.is_empty() {
             let mut tail = Tail::new(MAX_LINES);
-            tail.push(plan.note.as_deref().unwrap_or("nothing to run"));
+            tail.push(plan.diagnostic().unwrap_or("nothing to run"));
             Outcome {
                 state: ChecksState::Error,
                 tail,
@@ -1417,13 +1443,15 @@ impl Daemon {
         b.passed = passed;
         b.failed = failed;
         b.duration_ms = Some(out.duration.as_millis() as u64);
-        b.summary = summarize(
-            out.state,
-            passed,
-            failed,
-            out.failing.as_ref(),
-            plan.timeout_secs,
-        );
+        b.summary = plan.config_error.clone().unwrap_or_else(|| {
+            summarize(
+                out.state,
+                passed,
+                failed,
+                out.failing.as_ref(),
+                plan.timeout_secs,
+            )
+        });
         run.output = out.tail.text();
         run.truncated = out.tail.truncated();
         self.checks_publish(&run, job, baseline.as_deref());
@@ -1592,7 +1620,7 @@ impl Daemon {
                 }
                 let plan = plan_for(r);
                 anyhow::ensure!(
-                    !plan.commands.is_empty(),
+                    !plan.commands.is_empty() || plan.config_error.is_some(),
                     "{}",
                     plan.note.unwrap_or_else(|| "nothing to run here".into())
                 );
@@ -1654,7 +1682,7 @@ impl Daemon {
         let note = match (&allowed, plan.config_off) {
             (Err(why), _) => Some(format!("off: {why}")),
             (_, true) => Some(format!("off: {CONFIG_PATH} says enabled = false")),
-            _ => plan.note.clone(),
+            _ => plan.diagnostic().map(str::to_owned),
         };
         let last = self.lock().store.latest_checks_of_root(root)?;
         let running = self.checks.state().repos.running(root);
@@ -1863,10 +1891,56 @@ run = 'cargo test -q --workspace --exclude styr # not a comment'
         let dir = files(&[("Cargo.toml", ""), (CONFIG_PATH, "oops")]);
         let plan = plan_for(dir.path());
         assert!(plan.commands.is_empty());
-        assert!(plan.note.unwrap().contains("line 1"));
+        assert!(plan.diagnostic().unwrap().contains("line 1"));
         let plan = plan_for(files(&[("Cargo.toml", "")]).path());
         assert_eq!(plan.source, Some(PlanSource::Inferred));
         assert!(plan_for(files(&[]).path()).note.is_some());
+    }
+
+    #[test]
+    fn dangling_checks_file_never_infers_commands_even_after_queueing() {
+        use styr_core::workload::WorkloadAction;
+        let dir = files(&[("Makefile", "test:\n\ttouch inferred-command\n")]);
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        assert_eq!(plan_for(root).source, Some(PlanSource::Inferred));
+
+        let path = root.join(CONFIG_PATH);
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let target = root.join("check-target");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let plan = plan_for(root);
+        assert!(plan.commands.is_empty());
+        assert_eq!(plan.config_verdict().unwrap().state, ChecksState::Error);
+
+        std::fs::write(&target, "[[check]]\nrun = 'touch explicit-command'\n").unwrap();
+        assert_eq!(plan_for(root).commands.len(), 1);
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(sh());
+        d.workload
+            .apply(WorkloadAction::Pause { paused: true })
+            .unwrap();
+        let ticket = d.queue_checks(root, None);
+        std::fs::remove_file(target).unwrap();
+        d.workload
+            .apply(WorkloadAction::Pause { paused: false })
+            .unwrap();
+
+        let job = Job {
+            session: None,
+            native: None,
+            turn_seq: None,
+            respect_settings: true,
+        };
+        let run = d.run_queued_checks(root, &job, ticket).unwrap();
+        assert_eq!(run.brief.state, ChecksState::Error);
+        assert!(
+            run.brief
+                .summary
+                .contains("couldn't read .styrman/checks.toml")
+        );
+        assert!(!root.join("inferred-command").exists());
+        assert!(!root.join("explicit-command").exists());
     }
 
     #[test]
@@ -2068,6 +2142,15 @@ run = 'touch new-command'
                 let report = d.checks_command(&root, ChecksAction::Run, None).unwrap();
                 assert_eq!(report.last.unwrap().brief.state, ChecksState::Passed);
                 assert!(root.join("old-command").exists());
+            } else if change == "disabled config" {
+                let error = d
+                    .checks_command(&root, ChecksAction::Run, None)
+                    .unwrap_err();
+                assert!(error.to_string().contains("Checks are disabled"));
+                assert!(!root.join("disabled-command").exists());
+            } else if change == "unreadable config" {
+                let report = d.checks_command(&root, ChecksAction::Run, None).unwrap();
+                assert_eq!(report.last.unwrap().brief.state, ChecksState::Error);
             }
         }
     }
@@ -2185,21 +2268,37 @@ run = 'touch new-command'
             dir.path(),
             &[cmd(
                 "noisy",
-                "head -c 4194304 /dev/zero | tr '\\000' x; printf '\\nstdout end\\n'; printf 'stderr end' >&2",
+                "head -c 1001 /dev/zero | tr '\\000' y; printf '\\n'; head -c 4194304 /dev/zero | tr '\\000' x; printf '\\nstdout end\\n'; printf 'stderr end' >&2",
             )],
+            Duration::from_secs(10),
+            &sh(),
+        );
+        assert_eq!(out.state, ChecksState::Passed);
+        assert!(!out.tail.truncated());
+        let text = out.tail.text();
+        for ch in ['x', 'y'] {
+            let expected = format!("{}…", ch.to_string().repeat(MAX_LINE_CHARS));
+            assert!(text.lines().any(|line| line == expected));
+        }
+        assert!(text.lines().any(|line| line == "stdout end"));
+        assert!(text.lines().any(|line| line == "stderr end"));
+        assert!(text.len() < 2300);
+
+        let script = format!(
+            "i=0; while [ \"$i\" -lt {} ]; do echo line-$i; i=$((i + 1)); done",
+            MAX_LINES + 1
+        );
+        let out = execute(
+            dir.path(),
+            &[cmd("many", &script)],
             Duration::from_secs(10),
             &sh(),
         );
         assert_eq!(out.state, ChecksState::Passed);
         assert!(out.tail.truncated());
         let text = out.tail.text();
-        assert!(
-            text.lines()
-                .any(|line| line.starts_with("xxx") && line.ends_with('…'))
-        );
-        assert!(text.lines().any(|line| line == "stdout end"));
-        assert!(text.lines().any(|line| line == "stderr end"));
-        assert!(text.len() < 2048);
+        assert_eq!(text.lines().count(), MAX_LINES);
+        assert_eq!(text.lines().next(), Some("line-1"));
     }
 
     #[test]
@@ -2316,6 +2415,24 @@ run = 'touch new-command'
 
     async fn turn_hook(d: &Arc<Daemon>, root: &Path, event: &str) {
         turn_hook_for(d, root, event, "checked", "fix it", None).await;
+    }
+
+    #[tokio::test]
+    async fn turn_end_reports_an_unreadable_checks_file() {
+        let dir = turn_baseline_repo();
+        let root = dir.path();
+        std::fs::write(root.join(CONFIG_PATH), [0xff]).unwrap();
+        std::fs::write(root.join("Makefile"), "test:\n\ttouch inferred-command\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "unreadable checks"]);
+        let (d, id) = turn_baseline_daemon();
+        turn_hook(&d, root, "UserPromptSubmit").await;
+        turn_hook(&d, root, "Stop").await;
+        let briefs = wait_for_checks(&d, &id, |briefs| briefs.len() >= 2);
+        let brief = briefs.last().unwrap();
+        assert_eq!(brief.state, ChecksState::Error);
+        assert!(brief.summary.contains("couldn't read .styrman/checks.toml"));
+        assert!(!root.join("inferred-command").exists());
     }
 
     async fn turn_hook_for(

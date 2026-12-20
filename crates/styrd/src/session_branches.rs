@@ -475,7 +475,9 @@ impl Daemon {
                 let from_night = is_night_branch(branch);
                 let config_from = if from_night { repo } else { &row.tree };
                 let plan = super::checks::plan_for(config_from);
-                row.info.checks = if plan.config_off || plan.commands.is_empty() {
+                row.info.checks = if let Some(verdict) = plan.config_verdict() {
+                    Some(verdict)
+                } else if plan.config_off || plan.commands.is_empty() {
                     None
                 } else {
                     let ticket = self.queue_checks(repo, Some(row.info.session.clone()));
@@ -849,6 +851,10 @@ mod tests {
         let path = tmp.path().canonicalize().unwrap();
         repo(&path);
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(super::super::checks::Shell {
+            program: "/bin/sh".into(),
+            ..Default::default()
+        });
         let row = start(&d, &path);
         std::fs::write(row.tree.join("tracked"), "no marker\n").unwrap();
         commit_left_over(&row.tree, "Agent commit").unwrap();
@@ -873,6 +879,46 @@ mod tests {
             std::fs::read_to_string(path.join("tracked")).unwrap(),
             "no marker\n"
         );
+    }
+
+    #[tokio::test]
+    async fn unreadable_checks_stop_the_first_apply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().canonicalize().unwrap();
+        repo(&path);
+        let initial = branch_tip(&path, "main").unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.checks.use_shell(super::super::checks::Shell {
+            program: "/bin/sh".into(),
+            ..Default::default()
+        });
+        let row = start(&d, &path);
+        std::fs::write(row.tree.join(styr_core::checks::CONFIG_PATH), [0xff]).unwrap();
+        std::fs::write(
+            row.tree.join("Makefile"),
+            "test:\n\ttouch inferred-command\n",
+        )
+        .unwrap();
+        commit_left_over(&row.tree, "Agent commit").unwrap();
+
+        let result = d
+            .review_session_branch(&row.info.session, BranchAction::Apply, None)
+            .unwrap();
+        assert!(
+            result.message.starts_with("Not applied"),
+            "{}",
+            result.message
+        );
+        let checks = result.branch.checks.unwrap();
+        assert_eq!(checks.state, styr_core::checks::ChecksState::Error);
+        assert!(
+            checks
+                .summary
+                .contains("couldn't read .styrman/checks.toml")
+        );
+        assert_eq!(result.branch.review, None);
+        assert_eq!(branch_tip(&path, "main").unwrap(), initial);
+        assert!(!row.tree.join("inferred-command").exists());
     }
 
     #[tokio::test]

@@ -85,6 +85,9 @@ pub(crate) type Launch = Arc<
         + Sync,
 >;
 
+#[cfg(any(test, feature = "testkit"))]
+type BeforeLaunch = Arc<dyn Fn(&Daemon, &Path, &Path) + Send + Sync>;
+
 /// Whether a session's agent is still there.
 type Alive = Arc<dyn Fn(&SessionId) -> bool + Send + Sync>;
 
@@ -105,6 +108,8 @@ pub struct Jobs {
     limit_push: OnceLock<Arc<dyn Fn(Notification) + Send + Sync>>,
     /// Tests: start agents with this instead of a terminal.
     launcher: OnceLock<Launch>,
+    #[cfg(any(test, feature = "testkit"))]
+    before_launch: OnceLock<BeforeLaunch>,
     /// Tests: an agent near its limit, without reading the usage sources.
     near_limit: OnceLock<Arc<dyn Fn(AgentKind) -> Option<String> + Send + Sync>>,
     /// Tests: whether a session's agent is still there (else its terminal),
@@ -545,6 +550,15 @@ pub(crate) fn in_scope(scope: &Option<Vec<PathBuf>>, repo: &str) -> bool {
 }
 
 impl Daemon {
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    pub fn before_job_launch_for_test(
+        &self,
+        before: impl Fn(&Daemon, &Path, &Path) + Send + Sync + 'static,
+    ) {
+        assert!(self.jobs.before_launch.set(Arc::new(before)).is_ok());
+    }
+
     fn jobs_changed(&self) {
         let _ = self.bus.send(BusMsg::JobsChanged);
     }
@@ -1533,11 +1547,19 @@ impl Daemon {
             }
             (row, permit)
         };
-        match self.prepare_and_launch(repo, def, &mut row, &files, actor, size) {
+        match self.prepare_and_launch(repo, job, &mut row, &files, actor, size) {
             Ok(()) => {
                 self.save_run(&row)?;
                 self.spawn_job_waiter(&row.run.id, false, permit);
                 Ok(row)
+            }
+            Err(error) if error.is::<JobConfigChanged>() => {
+                self.skip_prepared_job(repo, &mut row, &error)?;
+                if queued_id.is_some() {
+                    Err(error)
+                } else {
+                    Ok(row)
+                }
             }
             Err(e) => {
                 tracing::warn!(repo = %key, job = %def.name, "job run couldn't start: {e:#}");
@@ -1619,12 +1641,13 @@ impl Daemon {
     fn prepare_and_launch(
         self: &Arc<Self>,
         repo: &Path,
-        def: &JobDef,
+        job: JobSnapshot<'_>,
         row: &mut RunRow,
         files: &[String],
         actor: Option<&str>,
         size: Option<styr_core::size::SizeChoice>,
     ) -> Result<()> {
+        let def = job.def;
         let base = match &def.base {
             Some(b) => b.clone(),
             None => git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).context(
@@ -1667,7 +1690,13 @@ impl Daemon {
         };
         let owner = self.job_owner(actor)?;
         let actual = row.run.agent;
-        let session = (self.launcher())(self, actual, &tree, text, owner.as_deref(), size.clone())?;
+        let launch = self.launcher();
+        #[cfg(any(test, feature = "testkit"))]
+        if let Some(before) = self.jobs.before_launch.get() {
+            before(self, repo, &tree);
+        }
+        self.job_launch_file(repo, job.sha256)?;
+        let session = launch(self, actual, &tree, text, owner.as_deref(), size.clone())?;
         if let Some(size) = size.as_ref().filter(|_| ladder) {
             self.record_ladder_step(&session, size, def.ladder_stuck_minutes, None)?;
             self.record_ladder_location(&session, &branch, Some(&tree))?;
@@ -1678,6 +1707,39 @@ impl Daemon {
         self.save_run(row)?;
         let _ = self.rename_shared(&session, &format!("job · {}", def.name));
         tracing::info!(repo = %repo.display(), job = %def.name, %branch, %session, "job run started");
+        Ok(())
+    }
+
+    fn skip_prepared_job(
+        &self,
+        repo: &Path,
+        row: &mut RunRow,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        let cleanup = (|| {
+            if let Some(tree) = &row.worktree {
+                remove_clean(repo, Path::new(tree))?;
+                row.worktree = None;
+            }
+            if let Some(branch) = &row.run.branch {
+                ensure!(
+                    Some(branch_tip(repo, branch)?).as_ref() == row.run.base_commit.as_ref(),
+                    "the unused job branch moved"
+                );
+                delete_branch(repo, branch)?;
+                row.run.branch = None;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        let mut reason = error.to_string();
+        if let Err(cleanup) = cleanup {
+            reason.push_str(&format!(" Cleanup stopped: {cleanup:#}"));
+        }
+        row.run.outcome = JobOutcome::Skipped;
+        row.run.reason = Some(reason);
+        row.run.finished_ms = Some(now_ms());
+        self.lock().store.save_job_launch_skip(row)?;
+        self.jobs_changed();
         Ok(())
     }
 
@@ -2536,7 +2598,9 @@ impl Daemon {
             && let Some(t) = &tree
         {
             let plan = super::checks::plan_for(t);
-            if !plan.config_off && !plan.commands.is_empty() {
+            if let Some(verdict) = plan.config_verdict() {
+                checks = Some(verdict);
+            } else if !plan.config_off && !plan.commands.is_empty() {
                 let fingerprint = match super::checks::fingerprint(t) {
                     Some(Fingerprint::Complete(digest)) => digest,
                     Some(Fingerprint::Incomplete) => {
@@ -4048,6 +4112,42 @@ prompt = 'Read files'
     }
 
     #[tokio::test]
+    async fn unreadable_checks_fail_job_finish_and_recheck() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = repo(tmp.path());
+        std::fs::write(root.join(styr_core::checks::CONFIG_PATH), [0xff]).unwrap();
+        std::fs::write(root.join("Makefile"), "test:\n\ttouch inferred-command\n").unwrap();
+        sh(&root, &["add", "-A"]);
+        sh(&root, &["commit", "-qm", "unreadable checks"]);
+        write_jobs(&root, "");
+        let d = daemon(
+            Arc::new(|tree| std::fs::write(tree.join("left.txt"), "work").unwrap()),
+            Some("done"),
+        );
+        d.accept_jobs_file(&root, None, None).unwrap();
+        let row = d.run_job_now(&root, "deps", None).unwrap();
+        let tree = PathBuf::from(row.worktree.unwrap());
+        let finished = settle(&d, &row.run.id).await;
+        assert_eq!(finished.outcome, JobOutcome::Failed);
+        assert_eq!(finished.commits, 1);
+        assert!(finished.needs_review);
+        let checks = finished.checks.unwrap();
+        assert_eq!(checks.state, ChecksState::Error);
+        assert!(
+            checks
+                .summary
+                .contains("couldn't read .styrman/checks.toml")
+        );
+        assert!(!tree.join("inferred-command").exists());
+
+        let (rechecked, message) = d.recheck_job_run(&row.run.id).unwrap();
+        assert_eq!(rechecked.run.outcome, JobOutcome::Failed);
+        assert_eq!(rechecked.run.checks, Some(checks));
+        assert!(message.contains("couldn't read .styrman/checks.toml"));
+        assert!(!tree.join("inferred-command").exists());
+    }
+
+    #[tokio::test]
     async fn the_budget_stops_a_run_and_a_bad_base_fails_it() {
         let tmp = tempfile::tempdir().unwrap();
         let r = repo(tmp.path());
@@ -4112,7 +4212,13 @@ prompt = 'Read files'
             now_ms() - 1000,
         );
         d.save_run(&row).unwrap();
-        d.prepare_and_launch(&r, &def, &mut row, &[], None, None)
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let status = d.file_status(&r).unwrap();
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
+        d.prepare_and_launch(&r, job, &mut row, &[], None, None)
             .unwrap();
         d.save_run(&row).unwrap();
         d.resume_job_runs();
@@ -4863,7 +4969,13 @@ prompt = 'Read files'
         let def = Daemon::job_def(&r, "deps").unwrap();
         let mut row = Daemon::new_run(&r.to_string_lossy(), &def, RunTrigger::Schedule, now_ms());
         d.save_run(&row).unwrap();
-        d.prepare_and_launch(&r, &def, &mut row, &[], None, None)
+        d.accept_jobs_file(&r, None, None).unwrap();
+        let status = d.file_status(&r).unwrap();
+        let job = JobSnapshot {
+            def: &def,
+            sha256: &status.sha256,
+        };
+        d.prepare_and_launch(&r, job, &mut row, &[], None, None)
             .unwrap();
         // The session was saved on the run right after launch.
         assert!(d.job_run_row(&row.run.id).unwrap().run.session.is_some());
@@ -4987,6 +5099,50 @@ prompt = 'Read files'
                 .contains("changed since this run was requested")
         );
         assert!(run.session.is_none());
+    }
+
+    #[tokio::test]
+    async fn changed_job_config_at_launcher_boundary_skips_and_cleans_up() {
+        for accept_replacement in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = repo(tmp.path());
+            write_jobs(&root, "");
+            let d = daemon(Arc::new(|_| panic!("the stale job launched")), Some("done"));
+            d.accept_jobs_file(&root, None, None).unwrap();
+            let prepared = Arc::new(OnceLock::new());
+            let seen = prepared.clone();
+            d.before_job_launch_for_test(move |d, repo, tree| {
+                let id = tree.file_name().unwrap().to_str().unwrap();
+                let row = d.job_run_row(id).unwrap();
+                assert_eq!(row.run.outcome, JobOutcome::Running);
+                assert!(tree.is_dir());
+                assert!(branch_exists(repo, row.run.branch.as_deref().unwrap()));
+                seen.set(tree.to_owned()).unwrap();
+                write_jobs(repo, "routing = true\n");
+                if accept_replacement {
+                    d.accept_jobs_file(repo, None, None).unwrap();
+                }
+            });
+            let def = Daemon::job_def(&root, "deps").unwrap();
+            let row = d
+                .start_job_run(&root, &def, RunTrigger::Schedule, vec![], None)
+                .unwrap();
+            assert_eq!(row.run.outcome, JobOutcome::Skipped);
+            assert!(row.run.session.is_none());
+            assert!(row.run.branch.is_none() && row.worktree.is_none());
+            let expected = if accept_replacement {
+                "changed since this run was requested"
+            } else {
+                "nobody has accepted"
+            };
+            assert!(row.run.reason.as_deref().unwrap().contains(expected));
+            assert!(!prepared.get().unwrap().exists());
+            assert_eq!(sh(&root, &["branch", "--list", "styrman/*"]), "");
+            assert_eq!(
+                d.job_run_row(&row.run.id).unwrap().run.outcome,
+                JobOutcome::Skipped
+            );
+        }
     }
 
     #[tokio::test]
