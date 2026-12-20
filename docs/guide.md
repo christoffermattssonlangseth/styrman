@@ -239,7 +239,7 @@ When an agent ends a turn and its repository changed during that turn (an edit, 
 
 Opening the details or running `styr checks` compares the current checkout with what Styrman observed before and after the check and shows **Checkout matches**, **Checkout has changed since this check**, or **State unknown**.
 
-When the same check command fails with the same diagnostic in several sessions in one repository, the Inbox and conversation checks show a card such as **Same failure on 3 branches**. The card shows the earliest matching diagnostic. Tap the heading for that run's output or tap a branch or session to open its conversation. **Ask one agent to look** sends a single prompt to the session with the earliest failure and includes the other affected branches or sessions.
+The Inbox groups matching latest check failures from live sessions in one repository over the past 24 hours. Tap the group's heading for the earliest failure's output, or tap a branch or session to open its conversation. Each conversation's check row opens that session's own output and shows a hint when other sessions share the failure. If you own or have claimed the earliest session, **Ask one agent to look** lets you confirm sending it a single prompt with the check command, quoted diagnostic, and other affected branches or sessions.
 
 **What runs.** `.styrman/checks.toml` in the repository's root, if there is one:
 

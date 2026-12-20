@@ -322,6 +322,8 @@ mod tests {
         done.brief.failure = Some(styr_core::checks::ChecksFailure {
             key: "key".into(),
             diagnostic: "error: boom".into(),
+            command: Some("cargo test".into()),
+            finished_ms: Some(3),
             branch: Some("main".into()),
         });
         done.output = "boom".into();

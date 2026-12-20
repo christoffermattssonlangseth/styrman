@@ -216,7 +216,7 @@ pub fn plan_for(root: &Path) -> Plan {
 /// The last [`MAX_LINES`] lines of output.
 #[derive(Debug, Default)]
 pub struct Tail {
-    first_diagnostic: Option<String>,
+    diagnostic: DiagnosticScan,
     lines: VecDeque<String>,
     dropped: usize,
     cap: usize,
@@ -225,7 +225,7 @@ pub struct Tail {
 impl Tail {
     pub fn new(cap: usize) -> Self {
         Self {
-            first_diagnostic: None,
+            diagnostic: DiagnosticScan::default(),
             lines: VecDeque::new(),
             dropped: 0,
             cap,
@@ -244,8 +244,9 @@ impl Tail {
         }
         if clipped {
             line.push('…');
-        } else if from_command && self.first_diagnostic.is_none() {
-            self.first_diagnostic = failure_diagnostic(&line).map(str::to_owned);
+        }
+        if from_command {
+            self.diagnostic.feed(&line, clipped);
         }
         if self.lines.len() == self.cap {
             self.lines.pop_front();
@@ -314,31 +315,265 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Select a named test failure or an error from common test and build output.
-fn failure_diagnostic(line: &str) -> Option<&str> {
-    static TEST: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^(?:test (.+?) \.\.\. FAILED|[. ]*(\S+) --- FAILED|--- FAIL: (\S+)(?:\s|$)|FAILED (\S+)|Test Case '([^']+)' failed)",
-        )
-        .unwrap()
-    });
-    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^(?:.+:\d+(?::\d+)?:\s*)?(?:fatal )?error(?:\[[\w-]+\])?:\s*\S").unwrap()
-    });
-    let line = line.trim();
-    if let Some(test) = TEST.captures(line) {
-        return test.iter().skip(1).flatten().next().map(|m| m.as_str());
+#[derive(Debug)]
+enum FailureDiagnostic {
+    Error {
+        line: String,
+        file: Option<String>,
+        awaiting_file: bool,
+        inline_file: bool,
+    },
+    RustTest {
+        name: String,
+        in_section: bool,
+        panic_site: Option<String>,
+        detail: Option<String>,
+    },
+    GoTest {
+        name: String,
+        reading_detail: bool,
+        detail: Option<String>,
+        package: Option<String>,
+    },
+    Pytest {
+        name: String,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Default)]
+struct DiagnosticScan {
+    first: Option<FailureDiagnostic>,
+    tally: Tally,
+    // Verbose Go tests can print the assertion before the FAIL marker.
+    go_running: Option<(String, Option<String>)>,
+}
+
+static SOURCE_LOCATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(.+?):\d+(?::\d+)?:?$").unwrap());
+
+fn go_test_detail(line: &str) -> bool {
+    static GO_DETAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^.+?\.go:\d+:\s+\S").unwrap());
+    GO_DETAIL.is_match(line) || line.starts_with("panic: ")
+}
+
+impl DiagnosticScan {
+    fn feed(&mut self, line: &str, clipped: bool) {
+        let line = line.trim();
+        if !clipped {
+            self.tally.feed(line);
+        }
+        if line.is_empty() {
+            return;
+        }
+        match self.first.as_mut() {
+            Some(FailureDiagnostic::Error {
+                file,
+                awaiting_file,
+                ..
+            }) if *awaiting_file => {
+                *awaiting_file = false;
+                if !clipped
+                    && let Some(location) = line.strip_prefix("-->").map(str::trim)
+                    && let Some(parts) = SOURCE_LOCATION.captures(location)
+                {
+                    *file = Some(parts[1].to_owned());
+                }
+            }
+            Some(FailureDiagnostic::RustTest {
+                name,
+                in_section,
+                panic_site,
+                detail,
+            }) if detail.is_none() => {
+                if let Some(section) = line.strip_prefix("---- ") {
+                    *in_section = section
+                        .strip_suffix(" stdout ----")
+                        .is_some_and(|test| test == name);
+                    *panic_site = None;
+                } else if !clipped
+                    && let Some((thread, panic)) = line.split_once(" panicked at ")
+                    && (*in_section
+                        || thread
+                            .strip_prefix("thread '")
+                            .and_then(|s| s.split_once('\''))
+                            .is_some_and(|(thread, _)| thread == name))
+                {
+                    if SOURCE_LOCATION.is_match(panic) {
+                        *panic_site = Some(panic.to_owned());
+                    } else {
+                        *detail = Some(panic.to_owned());
+                    }
+                } else if let Some(site) = panic_site.take() {
+                    if !clipped && !line.starts_with("note: ") {
+                        *detail = Some(format!("{site} {line}"));
+                    }
+                } else if *in_section && !clipped && line.starts_with("assertion ") {
+                    *detail = Some(line.to_owned());
+                }
+            }
+            Some(FailureDiagnostic::GoTest {
+                reading_detail,
+                detail,
+                package,
+                ..
+            }) if package.is_none() => {
+                if let Some(name) = line
+                    .strip_prefix("FAIL")
+                    .filter(|rest| rest.starts_with(char::is_whitespace))
+                    .and_then(|rest| rest.split_whitespace().next())
+                {
+                    *package = (!clipped).then(|| name.to_owned());
+                } else if line.starts_with("--- FAIL:") || line.starts_with("=== RUN") {
+                    *reading_detail = false;
+                } else if *reading_detail && detail.is_none() && !clipped && go_test_detail(line) {
+                    *detail = Some(line.to_owned());
+                }
+            }
+            Some(_) => {}
+            None if !clipped => self.start(line),
+            None => {}
+        }
     }
-    // These are harness summaries without the name of the test or the error.
-    if line.starts_with("error: test failed") || line.starts_with("error: aborting due to") {
-        return None;
+
+    fn start(&mut self, line: &str) {
+        static RUST_TEST: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:test (.+?) \.\.\. FAILED|[. ]*(\S+) --- FAILED)$").unwrap()
+        });
+        static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^(?:(.+?):\d+(?::\d+)?:\s*)?(?:fatal )?error(?:\[[\w-]+\])?:\s*\S")
+                .unwrap()
+        });
+
+        self.first = if let Some(test) = RUST_TEST.captures(line) {
+            Some(FailureDiagnostic::RustTest {
+                name: test
+                    .iter()
+                    .skip(1)
+                    .flatten()
+                    .next()
+                    .unwrap()
+                    .as_str()
+                    .to_owned(),
+                in_section: false,
+                panic_site: None,
+                detail: None,
+            })
+        } else if let Some(name) = line
+            .strip_prefix("--- FAIL: ")
+            .and_then(|s| s.split_whitespace().next())
+        {
+            let detail = self
+                .go_running
+                .take()
+                .and_then(|(test, detail)| (test == name).then_some(detail).flatten());
+            Some(FailureDiagnostic::GoTest {
+                name: name.to_owned(),
+                reading_detail: true,
+                detail,
+                package: None,
+            })
+        } else if let Some(name) = line.strip_prefix("=== RUN").map(str::trim) {
+            self.go_running = Some((name.to_owned(), None));
+            None
+        } else if let Some((_, detail)) = &mut self.go_running
+            && go_test_detail(line)
+        {
+            detail.get_or_insert_with(|| line.to_owned());
+            None
+        } else if let Some((name, detail)) = line
+            .strip_prefix("FAILED ")
+            .and_then(|s| s.split_once(" - "))
+            && name.contains("::")
+            && !detail.is_empty()
+        {
+            Some(FailureDiagnostic::Pytest {
+                name: name.to_owned(),
+                detail: detail.to_owned(),
+            })
+        } else if let Some(error) = ERROR.captures(line) {
+            let file = error.get(1).map(|p| p.as_str().to_owned());
+            Some(FailureDiagnostic::Error {
+                line: line.to_owned(),
+                awaiting_file: file.is_none(),
+                inline_file: file.is_some(),
+                file,
+            })
+        } else {
+            None
+        };
     }
-    ERROR.is_match(line).then_some(line)
+}
+
+impl FailureDiagnostic {
+    fn text(self, root: &Path, failed: Option<u32>) -> Option<String> {
+        match self {
+            Self::Error {
+                line,
+                file: Some(file),
+                inline_file,
+                ..
+            } => {
+                let relative = relative_diagnostic(&file, root);
+                // An anonymous temp path cannot distinguish failures in different files.
+                if normalize_diagnostic(&relative, root) == "<tmp path>" {
+                    return None;
+                }
+                Some(if inline_file {
+                    line
+                } else {
+                    format!("{line}\n--> {relative}")
+                })
+            }
+            Self::RustTest {
+                name,
+                detail: Some(detail),
+                ..
+            }
+            | Self::Pytest { name, detail }
+                if failed.is_some_and(|n| n > 0) =>
+            {
+                Some(format!("{name}\n{detail}"))
+            }
+            Self::GoTest {
+                name,
+                detail: Some(detail),
+                package: Some(package),
+                ..
+            } if failed.is_some_and(|n| n > 0) => Some(format!("{package}::{name}\n{detail}")),
+            _ => None,
+        }
+    }
+}
+
+fn relative_diagnostic(diagnostic: &str, root: &Path) -> String {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let mut prefixes = Vec::new();
+    for path in [root, &canonical] {
+        prefixes.push(format!("{}/", path.display()));
+        if let Ok(suffix) = path.strip_prefix("/private/tmp") {
+            prefixes.push(format!("{}/", Path::new("/tmp").join(suffix).display()));
+        } else if let Ok(suffix) = path.strip_prefix("/tmp") {
+            prefixes.push(format!(
+                "{}/",
+                Path::new("/private/tmp").join(suffix).display()
+            ));
+        }
+    }
+    // The short /tmp spelling is also a suffix of the /private/tmp spelling.
+    prefixes.sort_unstable_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+    prefixes
+        .into_iter()
+        .fold(diagnostic.to_owned(), |line, prefix| {
+            line.replace(&prefix, "")
+        })
 }
 
 fn normalize_diagnostic(diagnostic: &str, root: &Path) -> String {
     static TEMP_PATH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"/(?:private/)?(?:tmp|var/tmp|var/folders)/[^\s"'<>:,\])]+"#).unwrap()
+        Regex::new(r#"(^|[\s"'(<:=\[])/(?:private/)?(?:tmp|var/tmp|var/folders)/[^\s"'<>:,\])]+"#)
+            .unwrap()
     });
     static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -351,18 +586,25 @@ fn normalize_diagnostic(diagnostic: &str, root: &Path) -> String {
             .unwrap()
     });
     static ADDRESS_OR_HASH: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\b(?:0x[0-9a-f]+|[0-9a-f]{7,})\b").unwrap());
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:0x[0-9a-f]+|[0-9a-f]{12,})\b").unwrap());
     let diagnostic = strip_ansi(diagnostic);
     // Keep source paths relative to the checkout so two different files stay distinct.
-    let relative = diagnostic.replace(&format!("{}/", root.display()), "");
-    let paths = TEMP_PATH.replace_all(&relative, "<tmp path>");
+    let relative = relative_diagnostic(&diagnostic, root);
+    let paths = TEMP_PATH.replace_all(&relative, "${1}<tmp path>");
     let locations = LOCATION.replace_all(&paths, "${1}");
     let durations = DURATION.replace_all(&locations, "<duration>");
-    let stable = ADDRESS_OR_HASH.replace_all(&durations, "<hex>");
+    let stable = ADDRESS_OR_HASH.replace_all(&durations, |m: &regex::Captures<'_>| {
+        let token = &m[0];
+        if token.bytes().all(|b| b.is_ascii_digit()) {
+            token.to_owned()
+        } else {
+            "<hex>".to_owned()
+        }
+    });
     stable.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn failure_key(repo: &Path, command: &str, diagnostic: &str) -> String {
+fn failure_key(repo: &Path, command: &str, diagnostic: &str, failed: Option<u32>) -> String {
     let mut hash = Sha256::new();
     for part in [
         repo.as_os_str().as_encoded_bytes(),
@@ -372,10 +614,19 @@ fn failure_key(repo: &Path, command: &str, diagnostic: &str) -> String {
         hash.update((part.len() as u64).to_le_bytes());
         hash.update(part);
     }
+    if let Some(failed) = failed {
+        hash.update(failed.to_le_bytes());
+    }
     hex::encode(hash.finalize())
 }
 
-fn checks_failure(root: &Path, command: &str, diagnostic: String) -> Option<ChecksFailure> {
+fn checks_failure(
+    root: &Path,
+    command: String,
+    diagnostic: FailureDiagnostic,
+    failed: Option<u32>,
+) -> Option<ChecksFailure> {
+    let diagnostic = diagnostic.text(root, failed)?;
     let normalized = normalize_diagnostic(&diagnostic, root);
     if normalized.is_empty() {
         return None;
@@ -392,8 +643,10 @@ fn checks_failure(root: &Path, command: &str, diagnostic: String) -> Option<Chec
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty());
     Some(ChecksFailure {
-        key: failure_key(&repo, command, &normalized),
+        key: failure_key(&repo, &command, &normalized, failed),
         diagnostic,
+        command: Some(command),
+        finished_ms: Some(now_ms()),
         branch,
     })
 }
@@ -586,7 +839,7 @@ pub struct Outcome {
     /// The command that failed or ran out of time, and its exit code.
     pub failing: Option<(String, Option<i32>)>,
     /// The failing command's script and first diagnostic, when recognized.
-    diagnostic: Option<(String, String)>,
+    diagnostic: Option<(String, FailureDiagnostic, Option<u32>)>,
     pub duration: Duration,
 }
 
@@ -616,7 +869,7 @@ pub fn execute(
     let mut tally = Tally::default();
     for c in commands {
         tail.push(&format!("$ {}", c.run));
-        tail.first_diagnostic = None;
+        tail.diagnostic = DiagnosticScan::default();
         let step = run_one(root, &c.run, deadline, shell, &mut tail, &mut tally);
         let failing = Some((c.name.clone(), None));
         let state = match step {
@@ -630,9 +883,10 @@ pub fn execute(
                 return Outcome {
                     state: ChecksState::Failed,
                     diagnostic: tail
-                        .first_diagnostic
+                        .diagnostic
+                        .first
                         .take()
-                        .map(|line| (c.run.clone(), line)),
+                        .map(|line| (c.run.clone(), line, tail.diagnostic.tally.counts().1)),
                     tail,
                     tally,
                     failing: Some((c.name.clone(), code)),
@@ -1552,9 +1806,9 @@ impl Daemon {
                 plan.timeout_secs,
             )
         });
-        b.failure = out
-            .diagnostic
-            .and_then(|(command, line)| checks_failure(root, &command, line));
+        b.failure = out.diagnostic.and_then(|(command, diagnostic, failed)| {
+            checks_failure(root, command, diagnostic, failed)
+        });
         run.output = out.tail.text();
         run.truncated = out.tail.truncated();
         self.checks_publish(&run, job, baseline.as_deref());
@@ -1814,12 +2068,12 @@ mod tests {
     #[test]
     fn checks_failure_normalizes_volatile_diagnostics() {
         let a = normalize_diagnostic(
-            "\x1b[31m/tmp/first/src/lib.rs:12:34: error[E0432]: bad value at /var/folders/ab/cd/T/one.log:7:2 after 12ms (0x1234, abc1234)\x1b[0m",
+            "\x1b[31m/private/tmp/first/src/lib.rs:12:34: error[E0432]: bad value at /var/folders/ab/cd/T/one.log:7:2 after 12ms (0x1234, abc1234def567)\x1b[0m",
             Path::new("/tmp/first"),
         );
         let b = normalize_diagnostic(
-            "/tmp/second/src/lib.rs:56:78: error[E0432]: bad value at /private/tmp/other.log:8 after 3.4s (0x9876, 123abcd)",
-            Path::new("/tmp/second"),
+            "/tmp/second/src/lib.rs:56:78: error[E0432]: bad value at /private/tmp/other.log:8 after 3.4s (0x9876, 123abcd456ef)",
+            Path::new("/private/tmp/second"),
         );
         assert_eq!(a, b);
         assert_eq!(
@@ -1833,59 +2087,153 @@ mod tests {
             ),
             "error: expected 2 items on"
         );
+        assert_eq!(
+            normalize_diagnostic("error: wanted deadbeef or 123456789012", Path::new("/r")),
+            "error: wanted deadbeef or 123456789012"
+        );
     }
 
     #[test]
     fn checks_failure_key_groups_by_repo_command_and_diagnostic() {
         let repo = Path::new("/one/.git");
-        let id = failure_key(repo, "cargo test", "receives_reply");
-        assert_eq!(id, failure_key(repo, "cargo test", "receives_reply"));
-        assert_ne!(id, failure_key(repo, "cargo build", "receives_reply"));
-        assert_ne!(id, failure_key(repo, "cargo test", "sends_reply"));
+        let id = failure_key(repo, "cargo test", "receives_reply", Some(1));
+        assert_eq!(
+            id,
+            failure_key(repo, "cargo test", "receives_reply", Some(1))
+        );
         assert_ne!(
             id,
-            failure_key(Path::new("/two/.git"), "cargo test", "receives_reply")
+            failure_key(repo, "cargo test", "receives_reply", Some(2))
+        );
+        assert_ne!(
+            id,
+            failure_key(repo, "cargo build", "receives_reply", Some(1))
+        );
+        assert_ne!(id, failure_key(repo, "cargo test", "sends_reply", Some(1)));
+        assert_ne!(
+            id,
+            failure_key(
+                Path::new("/two/.git"),
+                "cargo test",
+                "receives_reply",
+                Some(1)
+            )
+        );
+    }
+
+    fn scan_failure(output: &str, root: &Path) -> Option<String> {
+        let mut scan = DiagnosticScan::default();
+        for line in output.lines() {
+            scan.feed(line, false);
+        }
+        scan.first?.text(root, scan.tally.counts().1)
+    }
+
+    #[test]
+    fn checks_failure_rustc_errors_in_different_files_have_different_keys() {
+        let root = Path::new("/tmp/worktree");
+        let diag = |path| {
+            scan_failure(
+                &format!("error[E0308]: mismatched types\n  --> {path}"),
+                root,
+            )
+            .unwrap()
+        };
+        let a = diag("/private/tmp/worktree/src/a.rs:5:9");
+        let b = diag("/tmp/worktree/src/b.rs:5:9");
+        assert_eq!(a, "error[E0308]: mismatched types\n--> src/a.rs");
+        let key = |text: &str| {
+            failure_key(
+                Path::new("/repo/.git"),
+                "cargo check",
+                &normalize_diagnostic(text, root),
+                None,
+            )
+        };
+        assert_ne!(key(&a), key(&b));
+        assert_ne!(
+            key(&diag("src/tmp/a.rs:5:9")),
+            key(&diag("src/tmp/b.rs:5:9"))
+        );
+        assert_eq!(key(&a), key(&diag("src/a.rs:20:2")));
+        assert_eq!(scan_failure("error[E0308]: mismatched types", root), None);
+    }
+
+    #[test]
+    fn checks_failure_same_rust_test_name_with_different_panics_has_different_keys() {
+        let root = Path::new("/repo");
+        let key = |panic| {
+            let output = format!(
+                "... foo::bar --- FAILED\n---- foo::bar stdout ----\n\
+                 thread 'foo::bar' (42) panicked at src/lib.rs:2:1:\n{panic}\n\
+                 test result: FAILED. 0 passed; 1 failed;"
+            );
+            let diag = scan_failure(&output, root).unwrap();
+            assert!(diag.starts_with("foo::bar\n"));
+            failure_key(
+                &root.join(".git"),
+                "cargo test",
+                &normalize_diagnostic(&diag, root),
+                Some(1),
+            )
+        };
+        assert_ne!(key("missing value"), key("invalid value"));
+        assert_eq!(
+            scan_failure(
+                "test foo::bar ... FAILED\ntest result: FAILED. 0 passed; 1 failed;",
+                root
+            ),
+            None
         );
     }
 
     #[test]
-    fn checks_failure_picks_first_diagnostic_of_the_failing_command() {
-        assert_eq!(
-            failure_diagnostic("... foo::bar --- FAILED"),
-            Some("foo::bar")
+    fn checks_failure_go_test_includes_package_and_assertion() {
+        let root = Path::new("/repo");
+        let terse = "--- FAIL: TestFoo (0.01s)\n    foo_test.go:23: want green\nFAIL\nFAIL\texample.com/a\t0.01s";
+        let verbose = "=== RUN   TestFoo\n    foo_test.go:23: want green\n--- FAIL: TestFoo (0.01s)\nFAIL\nFAIL\texample.com/a\t0.01s";
+        let diag = scan_failure(terse, root).unwrap();
+        assert_eq!(diag, "example.com/a::TestFoo\nfoo_test.go:23: want green");
+        assert_eq!(scan_failure(verbose, root), Some(diag.clone()));
+        assert_ne!(
+            scan_failure(&terse.replace("example.com/a", "example.com/b"), root),
+            Some(diag.clone())
+        );
+        assert_ne!(
+            scan_failure(&terse.replace("green", "red"), root),
+            Some(diag)
         );
         assert_eq!(
-            failure_diagnostic("--- FAIL: TestFoo (0.01s)"),
-            Some("TestFoo")
-        );
-        assert_eq!(
-            failure_diagnostic("FAILED tests/thing.py::test_foo - ValueError: nope"),
-            Some("tests/thing.py::test_foo")
-        );
-        assert_eq!(
-            failure_diagnostic("error: test failed, to rerun pass ..."),
+            scan_failure(
+                "--- FAIL: TestFoo (0.01s)\nFAIL\texample.com/a\t0.01s",
+                root
+            ),
             None
         );
+    }
 
+    #[test]
+    fn checks_failure_keeps_diagnostic_of_the_failing_command_past_the_output_tail() {
         let dir = tempfile::tempdir().unwrap();
+        let script = "printf '\\033[31msrc/failing.rs:5:9: error: missing value\\033[0m\\n'; \
+                      i=0; while [ \"$i\" -lt 250 ]; do echo noise; i=$((i + 1)); done; \
+                      echo 'src/later.rs:12:3: error: later'; exit 1";
         let out = execute(
             dir.path(),
             &[
-                cmd("first", "echo 'error: recovered'"),
-                cmd(
-                    "second",
-                    "printf '\\033[31mtest foo::bar ... FAILED\\033[0m\\n'; \
-                     i=0; while [ \"$i\" -lt 250 ]; do echo noise; i=$((i + 1)); done; \
-                     echo 'error: later'; exit 1",
-                ),
+                cmd("first", "echo 'src/recovered.rs:1:2: error: recovered'"),
+                cmd("second", script),
             ],
             Duration::from_secs(10),
             &sh(),
         );
-        let (script, diagnostic) = out.diagnostic.unwrap();
-        assert!(script.contains("echo 'error: later'"));
-        assert_eq!(diagnostic, "foo::bar");
-        assert!(!out.tail.text().contains("foo::bar"));
+        let (failing_command, diagnostic, failed) = out.diagnostic.unwrap();
+        assert_eq!(failing_command, script);
+        assert_eq!(
+            diagnostic.text(dir.path(), failed).as_deref(),
+            Some("src/failing.rs:5:9: error: missing value")
+        );
+        assert!(!out.tail.text().contains("missing value"));
     }
 
     #[test]

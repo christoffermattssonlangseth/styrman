@@ -94,6 +94,10 @@ pub struct ChecksFailure {
     pub key: String,
     pub diagnostic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
 }
 

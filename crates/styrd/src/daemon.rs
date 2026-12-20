@@ -2327,6 +2327,7 @@ impl Daemon {
             agent_updated: false,
             out_of_budget: None,
             checks: None,
+            viewer_owns_session: false,
             own_branch: None,
             own_branch_repo: None,
             form_title: None,
@@ -4505,6 +4506,21 @@ impl Daemon {
 
     pub fn session_owner(&self, session: &SessionId) -> Option<String> {
         self.lock().store.session_started_by(session).ok().flatten()
+    }
+
+    pub(crate) fn phone_owns_session(&self, device: &str, session: &SessionId) -> bool {
+        let g = self.lock();
+        match g.store.team_mode() {
+            Ok(policy::Mode::Personal) => true,
+            Ok(policy::Mode::Team) => match (
+                g.store.person_for_device(device),
+                g.store.session_started_by(session),
+            ) {
+                (Ok(Some(person)), Ok(Some(owner))) => person.id == owner,
+                _ => false,
+            },
+            Err(_) => false,
+        }
     }
 
     pub(crate) fn record_launch_owner(

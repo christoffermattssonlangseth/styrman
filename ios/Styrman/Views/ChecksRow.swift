@@ -8,29 +8,28 @@ import SwiftUI
 struct ChecksRow: View {
     let brief: ChecksBrief
     let sessionId: String?
-    var groupFailures = true
-    @Environment(DaemonConnection.self) private var connection
-    @Environment(Machines.self) private var machines: Machines?
+    var showGroupHint = true
+    @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
     @State private var showing = false
 
     var body: some View {
-        if groupFailures, let sessionId, let key = brief.failure?.key, let machines,
-           let group = connection.checkFailureGroups[key],
-           group.members.contains(where: { $0.id == sessionId && $0.brief.run == brief.run }) {
-            ChecksFailureGroupCard(group: group) { id in
-                machines.request(id, on: connection)
+        Button { showing = true } label: { label }
+            .buttonStyle(.plain)
+            .disabled(brief.isRunning)
+            .accessibilityLabel(brief.headline)
+            .accessibilityHint(brief.isRunning ? "" : "Shows the output")
+            .waitingSheet(isPresented: $showing) {
+                ChecksSheet(brief: brief, sessionId: sessionId)
+                    .environment(connection)
             }
-        } else {
-            Button { showing = true } label: { label }
-                .buttonStyle(.plain)
-                .disabled(brief.isRunning)
-                .accessibilityLabel(brief.headline)
-                .accessibilityHint(brief.isRunning ? "" : "Shows the output")
-                .waitingSheet(isPresented: $showing) {
-                    ChecksSheet(brief: brief, sessionId: sessionId)
-                }
+        if showGroupHint, let sessionId,
+           let group = connection?.checkFailureGroup(session: sessionId, brief: brief) {
+            Text(group.hint)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .padding(.horizontal, 10)
         }
     }
 
@@ -76,10 +75,12 @@ struct ChecksRow: View {
 
 struct ChecksFailureGroupCard: View {
     let group: ChecksFailureGroup
+    let connection: DaemonConnection
     let open: (String) -> Void
-    @Environment(DaemonConnection.self) private var connection
     @State private var showingOutput = false
     @State private var askedRun: String?
+    @State private var confirmingAsk = false
+    @State private var pendingAsk: ChecksFailureGroup?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
@@ -112,13 +113,10 @@ struct ChecksFailureGroupCard: View {
                 .accessibilityHint("Opens this session")
             }
 
-            if group.earliest.acceptsPrompts {
+            if connection.canAskAboutCheckFailure(group) {
                 Button(askedRun == group.earliest.brief.run ? "Asked" : "Ask one agent to look") {
-                    let session = group.earliest.id
-                    if connection.session(session)?.acceptsPrompts == true,
-                       connection.sendPrompt(session: session, text: group.prompt) {
-                        askedRun = group.earliest.brief.run
-                    }
+                    pendingAsk = group
+                    confirmingAsk = true
                 }
                 .buttonStyle(StyrmanSecondaryButtonStyle())
                 .disabled(askedRun == group.earliest.brief.run)
@@ -128,6 +126,16 @@ struct ChecksFailureGroupCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.error.opacity(0.10),
                     in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .confirmationDialog("Ask one agent to look?", isPresented: $confirmingAsk, presenting: pendingAsk) { pending in
+            Button("Send prompt") {
+                guard connection.canAskAboutCheckFailure(pending) else { return }
+                if connection.sendPrompt(session: pending.earliest.id, text: pending.prompt) {
+                    askedRun = pending.earliest.brief.run
+                }
+            }
+        } message: { pending in
+            Text("Ask \(pending.earliest.label) to investigate in its own branch.")
+        }
         .waitingSheet(isPresented: $showingOutput) {
             ChecksSheet(brief: group.earliest.brief, sessionId: group.earliest.id)
                 .environment(connection)
@@ -139,7 +147,7 @@ struct ChecksFailureGroupCard: View {
 struct ChecksSheet: View {
     let brief: ChecksBrief
     let sessionId: String?
-    @Environment(DaemonConnection.self) private var connection
+    @Environment(DaemonConnection.self) private var connection: DaemonConnection?
     @Environment(\.dismiss) private var dismiss
     @State private var run: ChecksRun?
     @State private var failed: String?
@@ -155,7 +163,7 @@ struct ChecksSheet: View {
                             output(run)
                         } else if let failed {
                             Text(failed).font(.footnote).foregroundStyle(Theme.textSecondary)
-                        } else if sessionId != nil {
+                        } else if sessionId != nil, connection != nil {
                             ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
                         }
                         Color.clear.frame(height: 1).id("end")
@@ -178,7 +186,7 @@ struct ChecksSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
-                if let sessionId {
+                if let sessionId, connection != nil {
                     ToolbarItem(placement: .primaryAction) {
                         Button("Run again") { runAgain(sessionId: sessionId) }
                             .disabled(rerun == "started")
@@ -242,7 +250,7 @@ struct ChecksSheet: View {
     }
 
     private func load() async {
-        guard let sessionId else { return }
+        guard let sessionId, let connection else { return }
         do {
             run = try await connection.checksRun(session: sessionId, run: brief.run)
         } catch {
@@ -251,6 +259,7 @@ struct ChecksSheet: View {
     }
 
     private func runAgain(sessionId: String) {
+        guard let connection else { return }
         rerun = "started"
         Task {
             do {

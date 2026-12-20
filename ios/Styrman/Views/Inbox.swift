@@ -132,6 +132,7 @@ struct InboxProjection {
     let items: [SessionSummary]
     let openPermissions: [String: PermissionItem]
     let checkGroupsBySession: [String: ChecksFailureGroup]
+    let checkGroupAnchors: Set<String>
     let openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)]
     let hiddenDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)]
     let openTaskEntries: [(task: TaskSummary, connection: DaemonConnection)]
@@ -162,20 +163,20 @@ struct InboxProjection {
         } : sessions
         self.items = items
 
-        var failuresByMachine: [ObjectIdentifier: [ChecksFailureGroup.Member]] = [:]
-        for session in items {
-            if let member = ChecksFailureGroup.Member(session) {
-                let machine = ObjectIdentifier(machines.connection(for: session.id))
-                failuresByMachine[machine, default: []].append(member)
-            }
-        }
         var groupsBySession: [String: ChecksFailureGroup] = [:]
-        for members in failuresByMachine.values {
-            for group in ChecksFailureGroup.grouped(members).values {
-                for member in group.members { groupsBySession[member.id] = group }
+        var shownByMachine: [ObjectIdentifier: Set<String>] = [:]
+        var anchors: Set<String> = []
+        for session in items {
+            guard let brief = session.checks, brief.failure != nil else { continue }
+            let connection = machines.connection(for: session.id)
+            guard let group = connection.checkFailureGroup(session: session.id, brief: brief) else { continue }
+            groupsBySession[session.id] = group
+            if shownByMachine[ObjectIdentifier(connection), default: []].insert(group.key).inserted {
+                anchors.insert(session.id)
             }
         }
         checkGroupsBySession = groupsBySession
+        checkGroupAnchors = anchors
 
         let hidden = HiddenDecks.ids(hiddenDeckIds)
         let decks = machines.untaskedOpenDecks
@@ -562,9 +563,8 @@ struct InboxView: View {
                                 }
                             )
                             .environment(connection)
-                            if let checkGroup, checkGroup.earliest.id == session.id {
-                                ChecksFailureGroupCard(group: checkGroup, open: open)
-                                    .environment(connection)
+                            if let checkGroup, projection.checkGroupAnchors.contains(session.id) {
+                                ChecksFailureGroupCard(group: checkGroup, connection: connection, open: open)
                             }
                         }
                     }
@@ -913,7 +913,7 @@ private struct InboxCard: View {
                     .buttonStyle(.plain)
                 }
                 if let checks = inboxChecks {
-                    ChecksRow(brief: checks, sessionId: session.id, groupFailures: false)
+                    ChecksRow(brief: checks, sessionId: session.id, showGroupHint: false)
                 }
                 if showSteps {
                     NextStepsBar(steps: parsed.steps, agent: session.agent) { step in

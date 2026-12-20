@@ -1474,7 +1474,8 @@ async fn identical_check_failures_share_a_key_across_worktrees() {
     use styr_core::checks::ChecksState;
 
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::open(&dir.path().join("db"));
+    let db = dir.path().join("db");
+    let server = Server::open(&db);
     server
         .daemon
         .use_workload_test_runner(|_, _, _| panic!("no agent needed for checks"));
@@ -1493,20 +1494,25 @@ async fn identical_check_failures_share_a_key_across_worktrees() {
         (
             "main",
             &main,
-            "\x1b[31msrc/lib.rs:5:4: error: missing value at /tmp/run-a/log (2ms)\x1b[0m",
+            "\x1b[31merror[E0308]: mismatched types (2ms)\x1b[0m\n  --> src/lib.rs:5:4",
         ),
         (
             "second",
             &second,
-            "src/lib.rs:19:2: error: missing value at /private/tmp/run-b/log (1.2s)",
+            "error[E0308]: mismatched types (1.2s)\n  --> src/lib.rs:19:2",
         ),
-        ("third", &third, "src/lib.rs:5:4: error: invalid type"),
+        (
+            "third",
+            &third,
+            "error[E0308]: mismatched types (2ms)\n  --> src/other.rs:5:4",
+        ),
     ] {
         std::fs::write(tree.join("diagnostic"), format!("{diagnostic}\n")).unwrap();
         let (_, session) = share(&server, branch, tree).await;
         cases.push((branch, session));
     }
 
+    let owned = cases[0].1.clone();
     let mut phone = server.connect().await;
     phone.hello().await;
     let mut failures = Vec::new();
@@ -1519,6 +1525,7 @@ async fn identical_check_failures_share_a_key_across_worktrees() {
                     && let Some(brief) = session.checks
                     && brief.state != ChecksState::Running
                 {
+                    assert!(session.viewer_owns_session);
                     break brief;
                 }
             }
@@ -1530,14 +1537,32 @@ async fn identical_check_failures_share_a_key_across_worktrees() {
         assert_eq!(saved.brief, brief);
         let failure = brief.failure.unwrap();
         assert_eq!(failure.branch.as_deref(), Some(branch));
+        assert_eq!(failure.command.as_deref(), Some("cat diagnostic; exit 1"));
+        assert!(failure.finished_ms.is_some());
         failures.push(failure);
     }
     assert_eq!(failures[0].key, failures[1].key);
     assert_ne!(failures[0].key, failures[2].key);
     assert_eq!(
         failures[0].diagnostic,
-        "src/lib.rs:5:4: error: missing value at /tmp/run-a/log (2ms)"
+        "error[E0308]: mismatched types (2ms)\n--> src/lib.rs"
     );
+    drop(phone);
+
+    review_team_member(&server, &db, dir.path()).await;
+    Store::open(&db)
+        .unwrap()
+        .set_session_started_by(&owned, Some("member"))
+        .unwrap();
+    let mut phone = server.connect().await;
+    assert!(matches!(phone.recv().await, ServerMsg::Hello { .. }));
+    let ServerMsg::Sessions { sessions } = phone.recv().await else {
+        panic!("expected session list");
+    };
+    assert_eq!(sessions.len(), 3);
+    for session in sessions {
+        assert_eq!(session.viewer_owns_session, session.id == owned);
+    }
     drop(phone);
     server.stop().await;
 }

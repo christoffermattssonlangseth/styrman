@@ -2444,7 +2444,7 @@ impl Connection {
         core_only: bool,
     ) -> anyhow::Result<()> {
         for summary in &mut sessions {
-            self.set_type_now_access(summary);
+            self.set_session_access(summary);
         }
         self.known = sessions
             .iter()
@@ -2701,7 +2701,7 @@ impl Connection {
         if !base.is_visible() || change.is_some_and(|change| !change.is_valid()) {
             return Ok(false);
         }
-        self.set_type_now_access(&mut summary);
+        self.set_session_access(&mut summary);
         send(tx, &ServerMsg::SessionUpdated { session: summary }).await?;
         Ok(true)
     }
@@ -2728,7 +2728,15 @@ impl Connection {
         }
     }
 
-    fn set_type_now_access(&self, summary: &mut SessionSummary) {
+    fn set_session_access(&self, summary: &mut SessionSummary) {
+        if summary
+            .checks
+            .as_ref()
+            .and_then(|brief| brief.failure.as_ref())
+            .is_some()
+        {
+            summary.viewer_owns_session = self.daemon.phone_owns_session(&self.device, &summary.id);
+        }
         if summary.can_type_now {
             summary.can_type_now = self
                 .daemon

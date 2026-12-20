@@ -46,33 +46,46 @@ import Testing
     }
 
     @Test func groupsMatchingChecksAndUsesTheEarliestFailure() throws {
-        func failed(_ id: String, key: String, branch: String, at: Int64) throws -> SessionSummary {
-            var value = try session(id)
-            let json = #"{"run":"\#(id)","state":"failed","summary":"1 failing","started_ms":\#(at),"failure":{"key":"\#(key)","branch":"\#(branch)","diagnostic":"error from \#(id)"}}"#
-            value.checks = try JSONDecoder().decode(ChecksBrief.self, from: Data(json.utf8))
-            return value
-        }
-
-        let later = try failed("second", key: "shared", branch: "feature-b", at: 20)
-        let earlier = try failed("first", key: "shared", branch: "feature-a", at: 10)
-        let different = try failed("third", key: "different", branch: "feature-c", at: 30)
-        let sameBranch = try failed("fourth", key: "shared", branch: "feature-b", at: 40)
+        let now = Date(timeIntervalSince1970: 100_000)
+        let later = try failed("second", branch: "feature-b", at: 99_002_000)
+        let earlier = try failed("first", branch: "feature-a", at: 99_001_000)
+        let different = try failed("third", key: "different", branch: "feature-c", at: 99_003_000)
+        let sameBranch = try failed("fourth", branch: "feature-b", at: 99_004_000)
+        let ended = try failed("ended", branch: "feature-d", at: 99_005_000, status: "done")
+        let stale = try failed("stale", branch: "feature-e", at: 13_600_000)
+        let retested = try failed("retested", branch: "feature-f", at: 99_006_000, checkState: "passed")
         var legacy = try session("legacy")
-        let oldJSON = #"{"run":"legacy","state":"failed","summary":"1 failing","started_ms":1}"#
+        let oldJSON = #"{"run":"legacy","state":"failed","summary":"1 failing","started_ms":99000000,"failure":{"key":"shared","branch":"legacy","diagnostic":"error without a command"}}"#
         legacy.checks = try JSONDecoder().decode(ChecksBrief.self, from: Data(oldJSON.utf8))
 
         let groups = ChecksFailureGroup.grouped(
-            [later, legacy, different, sameBranch, earlier].compactMap(ChecksFailureGroup.Member.init)
+            [later, legacy, different, sameBranch, earlier, ended, stale, retested].compactMap {
+                ChecksFailureGroup.Member($0, now: now)
+            }
         )
         let group = try #require(groups["shared"])
         #expect(groups.count == 1)
         #expect(group.headline == "Same failure on 2 branches")
-        #expect(group.diagnostic == "error from first")
+        #expect(group.hint == "Also failing on 1 other branch")
+        #expect(group.diagnostic == "error from first\n> extra output")
         #expect(group.members.map(\.id) == ["first", "second", "fourth"])
         #expect(group.members.map(\.label) == ["feature-a · first", "feature-b · second", "feature-b · fourth"])
-        #expect(group.prompt.contains("feature-b · second"))
+        #expect(group.prompt.contains("Check command\n> cargo test"))
+        #expect(group.prompt.contains("Check output\n> error from first\n> > extra output"))
+        #expect(group.prompt.contains("Do not edit other branches."))
+        #expect(group.prompt.contains("> feature-b · second"))
         #expect(!group.prompt.contains("feature-c"))
-        #expect(ChecksFailureGroup.Member(legacy) == nil)
+        #expect(ChecksFailureGroup.Member(legacy, now: now) == nil)
+    }
+
+    private func failed(
+        _ id: String, key: String = "shared", branch: String, at: Int64,
+        status: String = "waiting", checkState: String = "failed"
+    ) throws -> SessionSummary {
+        var value = try session(id, status: status)
+        let json = #"{"run":"\#(id)","state":"\#(checkState)","summary":"1 failing","started_ms":\#(at),"failure":{"key":"\#(key)","branch":"\#(branch)","command":"cargo test","finished_ms":\#(at),"diagnostic":"error from \#(id)\n> extra output"}}"#
+        value.checks = try JSONDecoder().decode(ChecksBrief.self, from: Data(json.utf8))
+        return value
     }
 
     @Test func prioritizesUrgentCardsByWaitingCountThenRecency() throws {
@@ -115,6 +128,46 @@ import Testing
             wsURL: try #require(URL(string: "ws://localhost/v1/ws")),
             token: "test", deviceId: UUID().uuidString, host: "Test Mac"
         ))
+    }
+
+    @MainActor @Test func inboxUsesConversationGroupAndAskingRequiresOwnershipOrClaim() throws {
+        let connection = try fixtureConnection()
+        let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+        var first = try failed("first", branch: "one", at: now - 2_000)
+        let second = try failed("second", branch: "two", at: now - 1_000)
+        connection.applyFixture(sessions: [first, second])
+        let machines = Machines(offline: [connection])
+        defer { connection.applyFixture() }
+        let brief = try #require(second.checks)
+        let group = try #require(connection.checkFailureGroup(session: second.id, brief: brief))
+
+        var cleared = InboxCleared()
+        cleared.markDone(sessionId: first.id, updatedMs: first.updatedMs, saveTo: nil)
+        let projection = InboxProjection(
+            machines: machines, cleared: cleared, hiddenDeckIds: "", claimFilter: .all
+        )
+        #expect(projection.checkGroupAnchors == [second.id])
+        #expect(projection.checkGroupsBySession[second.id] == group)
+        #expect(!connection.canAskAboutCheckFailure(group))
+
+        let device = try #require(connection.credentials?.deviceId)
+        let person = TeamPerson(id: "me", name: "Me", role: "member", email: nil,
+                                devices: [TeamDevice(id: device, name: "Phone")], workspaces: [])
+        let claim = InboxClaim(itemKind: .session, itemId: first.id, claimedBy: person.id,
+                               claimedByName: person.name, claimedMs: now,
+                               handedBy: nil, handedByName: nil, notes: [])
+        connection.applyFixture(sessions: [first, second], teamModeSupported: true,
+                                teamPeople: [person], claims: [claim])
+        #expect(connection.canAskAboutCheckFailure(group))
+
+        first.viewerOwnsSession = true
+        connection.applyFixture(sessions: [first, second], teamModeSupported: true, teamPeople: [person])
+        #expect(connection.canAskAboutCheckFailure(group))
+        first.checks = nil
+        connection.applyFixture(sessions: [first, second], teamModeSupported: true, teamPeople: [person])
+        connection.publishSessionChanges()
+        #expect(!connection.canAskAboutCheckFailure(group))
+        #expect(connection.checkFailureGroup(session: second.id, brief: brief) == nil)
     }
 
     @MainActor @Test func projectingUncachedSessionsDoesNotCreateTimelines() throws {

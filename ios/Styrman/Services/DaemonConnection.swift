@@ -160,7 +160,9 @@ final class DaemonConnection {
     private(set) var stoppableSessionCount = 0
     private(set) var approvalSessions: [SessionSummary] = []
     private(set) var inboxCandidates: [SessionSummary] = []
-    private(set) var checkFailureGroups: [String: ChecksFailureGroup] = [:]
+    private var checkFailureGroups: [String: ChecksFailureGroup] = [:]
+    @ObservationIgnored private var checkFailureExpiryTask: Task<Void, Never>?
+    @ObservationIgnored private var checkFailureExpiry: Date?
     private var askingHelpers: [String: SessionSummary] = [:]
     /// The Mac has sent its session list since connecting (empty means really empty).
     private(set) var sessionsLoaded = false
@@ -2183,14 +2185,50 @@ final class DaemonConnection {
 
     func helperAsking(_ id: String) -> SessionSummary? { askingHelpers[id] }
 
+    func checkFailureGroup(session: String, brief: ChecksBrief) -> ChecksFailureGroup? {
+        guard let key = brief.failure?.key, state == .connected,
+              let group = checkFailureGroups[key],
+              group.expiresAt > .now,
+              group.members.contains(where: { $0.id == session && $0.brief.run == brief.run }) else { return nil }
+        return group
+    }
+
+    func canAskAboutCheckFailure(_ group: ChecksFailureGroup) -> Bool {
+        let member = group.earliest
+        guard checkFailureGroup(session: member.id, brief: member.brief) == group,
+              let session = session(member.id), session.shared, session.acceptsPrompts,
+              session.checks?.run == member.brief.run,
+              session.status != .done, session.status != .unknown else { return false }
+        if session.viewerOwnsSession { return true }
+        guard let person = currentTeamPerson else { return false }
+        return claim(for: .session, itemId: member.id)?.claimedBy == person.id
+    }
+
+    private func publishCheckFailureGroups() {
+        let now = Date.now
+        let groups = ChecksFailureGroup.grouped(sessionRows.compactMap { ChecksFailureGroup.Member($0, now: now) })
+        if groups != checkFailureGroups { checkFailureGroups = groups }
+
+        let expiry = groups.values.map(\.expiresAt).min()
+        guard expiry != checkFailureExpiry else { return }
+        checkFailureExpiryTask?.cancel()
+        checkFailureExpiry = expiry
+        checkFailureExpiryTask = expiry.map { deadline in
+            Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+                catch { return }
+                self?.checkFailureExpiry = nil
+                self?.publishCheckFailureGroups()
+            }
+        }
+    }
+
     /// Publish once for all the summary changes collected by Machines.
     func publishSessionChanges() {
         var approvals: [SessionSummary] = []
         var inbox: [SessionSummary] = []
         var helpers: [String: SessionSummary] = [:]
-        var checkFailures: [ChecksFailureGroup.Member] = []
         for summary in sessionRows {
-            if let failure = ChecksFailureGroup.Member(summary) { checkFailures.append(failure) }
             if summary.shared && summary.status.needsUser {
                 if summary.status == .needsApproval { approvals.append(summary) }
                 if summary.status == .needsApproval || (summary.helperOf == nil && !summary.worker) {
@@ -2205,8 +2243,7 @@ final class DaemonConnection {
         if approvals != approvalSessions { approvalSessions = approvals }
         if inbox != inboxCandidates { inboxCandidates = inbox }
         if helpers != askingHelpers { askingHelpers = helpers }
-        let groups = ChecksFailureGroup.grouped(checkFailures)
-        if groups != checkFailureGroups { checkFailureGroups = groups }
+        publishCheckFailureGroups()
         sessionListRevision &+= 1
     }
 

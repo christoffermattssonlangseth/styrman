@@ -1375,6 +1375,9 @@ pub struct SessionSummary {
     /// The project's checks after its latest turn that changed the repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<crate::checks::ChecksBrief>,
+    /// The receiving phone owns this session and can suggest investigating its checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewer_owns_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
