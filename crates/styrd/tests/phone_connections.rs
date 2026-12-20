@@ -2671,7 +2671,6 @@ async fn catch_up_reports_hook_disconnect_and_keyboard_menu_as_terminal_answers(
     };
     let hook_wait = server.daemon.wait_for_permission(
         session.clone(),
-        native.clone(),
         request.clone(),
         options.clone(),
         Duration::from_secs(60),
@@ -3165,6 +3164,682 @@ async fn a_turn_that_ends_with_an_unanswered_question_closes_it_in_the_history()
     ));
     let mut phone = server.connect().await;
     assert!(phone.hello().await.is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_regression_automation_respects_sharing_and_questions() {
+    use styr_core::team::ApprovalLevel;
+
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let daemon = &server.daemon;
+    let mut store = Store::open(&Paths::in_dir(home.path()).db).unwrap();
+    store
+        .add_person("owner", "Owner", styrd::policy::Role::Owner, now_ms())
+        .unwrap();
+    store.link_device_to_person(DEVICE, Some("owner")).unwrap();
+    store.set_team_mode(styrd::policy::Mode::Team).unwrap();
+    drop(store);
+    assert_eq!(
+        daemon
+            .handle(Request::AddWorkspace {
+                path: home.path().to_path_buf(),
+                name: Some("review".into()),
+            })
+            .await,
+        Response::Ok,
+    );
+    assert_eq!(
+        daemon
+            .handle(Request::AddWorkspaceRule {
+                workspace: "review".into(),
+                tool_kind: "any".into(),
+                prefix: None,
+                level: ApprovalLevel::AutoAllow,
+                allow_shell_chaining: false,
+            })
+            .await,
+        Response::Ok,
+    );
+
+    let cwd = home.path().to_str().unwrap();
+    let private = ClaudeScript::new("private", cwd);
+    daemon.handle_hook(hook(private.start())).await;
+    let reply = timeout(
+        Duration::from_secs(5),
+        daemon.handle_hook(hook(private.permission("Bash", json!({"command": "pwd"})))),
+    )
+    .await
+    .unwrap();
+    assert!(reply.stdout.is_none());
+
+    assert_eq!(
+        daemon
+            .share_launch("deferred", true, None, None, None)
+            .unwrap(),
+        0,
+    );
+    let wrapped = ClaudeScript::new("deferred-share", cwd);
+    let mut ask = hook(wrapped.permission("Bash", json!({"command": "pwd"})));
+    ask.launched_by_styr = true;
+    ask.launch_id = Some("deferred".into());
+    let reply = timeout(Duration::from_secs(5), daemon.handle_hook(ask))
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.stdout.unwrap()["hookSpecificOutput"]["decision"]["behavior"],
+        "allow"
+    );
+    let summary = daemon.session_view(&native("deferred-share")).unwrap();
+    assert!(summary.shared);
+    let history = daemon.events(&summary.id, 0, 100).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|event| event.kind.name())
+            .collect::<Vec<_>>(),
+        [
+            "sharing_changed",
+            "permission_requested",
+            "permission_resolved",
+            "notice"
+        ]
+    );
+
+    let (script, id) = share(&server, "question", home.path()).await;
+    for level in [ApprovalLevel::AutoAllow, ApprovalLevel::Deny] {
+        if level == ApprovalLevel::Deny {
+            assert_eq!(
+                daemon
+                    .handle(Request::AddWorkspaceRule {
+                        workspace: "review".into(),
+                        tool_kind: "other".into(),
+                        prefix: Some("AskUserQuestion".into()),
+                        level,
+                        allow_shell_chaining: false,
+                    })
+                    .await,
+                Response::Ok,
+            );
+        }
+        let mut phone = server.connect().await;
+        phone.hello().await;
+        phone
+            .subscribe(&id, daemon.summary(&id).unwrap().unwrap().last_seq)
+            .await;
+        phone.backfill(&id).await;
+        let ask = hook(script.permission(
+            "AskUserQuestion",
+            json!({"questions": [
+                {"question": "Which colour?", "options": [{"label": "Blue"}]}
+            ]}),
+        ));
+        let daemon = daemon.clone();
+        let wait = tokio::spawn(async move { daemon.handle_hook(ask).await });
+        let approval = loop {
+            if let ServerMsg::Event { event } = phone.recv().await
+                && let EventKind::PermissionRequested { request, .. } = event.kind
+            {
+                break PendingRequest {
+                    session: event.session,
+                    request,
+                    seq: event.seq,
+                };
+            }
+        };
+        assert!(
+            server
+                .daemon
+                .request_open(&approval.session, &approval.request)
+        );
+        assert!(!wait.is_finished());
+        phone
+            .answer(&approval, r#"answer:{"Which colour?":"Blue"}"#)
+            .await;
+        let reply = timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        let decision = &reply.stdout.unwrap()["hookSpecificOutput"]["decision"];
+        assert_eq!(decision["updatedInput"]["answers"]["Which colour?"], "Blue");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_regression_team_terminal_controls_require_an_approver() {
+    use styrd::policy::{Mode, Role};
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_, session) = share(&server, "member-session", home.path()).await;
+    let mut store = Store::open(&db).unwrap();
+    for (device, role) in [("member", Role::Member), ("approver", Role::Approver)] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        store
+            .insert_device(device, device, &auth::hash_secret(SECRET), now_ms())
+            .unwrap();
+        store.link_device_to_person(device, Some(device)).unwrap();
+    }
+    store
+        .set_session_started_by(&session, Some("member"))
+        .unwrap();
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::AddWorkspace {
+                path: home.path().to_path_buf(),
+                name: Some("review".into()),
+            })
+            .await,
+        Response::Ok
+    );
+    for device in ["member", "approver"] {
+        assert_eq!(
+            server
+                .daemon
+                .handle(Request::SetWorkspacePerson {
+                    workspace: "review".into(),
+                    person: device.into(),
+                    approver: device == "approver",
+                    remove: false,
+                })
+                .await,
+            Response::Ok
+        );
+    }
+    let mut phone = server.connect_device("member", false, false).await;
+    phone.hello().await;
+    for msg in [
+        json!({"type": "terminal_input", "session": session, "data": "YQ=="}),
+        json!({"type": "command", "session": session, "command": {"type": "press_keys", "keys": ["a"]}}),
+        json!({"type": "command", "session": session, "command": {"type": "set_mode", "mode": "default"}}),
+    ] {
+        phone.send(msg).await;
+        loop {
+            if let ServerMsg::Error { message, .. } = phone.recv().await {
+                assert!(
+                    message.contains("requires a workspace approver or owner"),
+                    "{message}"
+                );
+                break;
+            }
+        }
+    }
+    let (_, seqs) = server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("member-session")),
+            EventSource::Pty,
+            vec![fake_request("menu", "Bash")],
+        )
+        .unwrap();
+    let pending = PendingRequest {
+        session: session.clone(),
+        request: "menu".into(),
+        seq: seqs[0],
+    };
+    phone.answer(&pending, "allow").await;
+    loop {
+        if let ServerMsg::Error { message, .. } = phone.recv().await {
+            assert!(
+                message.contains("requires a workspace approver or owner"),
+                "{message}"
+            );
+            break;
+        }
+    }
+    let mut approver = server.connect_device("approver", false, false).await;
+    approver.hello().await;
+    approver.answer(&pending, "allow").await;
+    loop {
+        if let ServerMsg::Error { id, message } = approver.recv().await {
+            // Policy accepted it. This synthetic card has no wrapper to deliver it to.
+            assert_eq!(id.as_deref(), Some("permission-menu"));
+            assert!(message.contains("no longer waiting"), "{message}");
+            break;
+        }
+    }
+    drop(phone);
+    drop(approver);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_regression_a_late_resolution_cannot_replace_the_first() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (script, session) = share(&server, "one-outcome", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone
+        .subscribe(
+            &session,
+            server.daemon.summary(&session).unwrap().unwrap().last_seq,
+        )
+        .await;
+    phone.backfill(&session).await;
+    let daemon = server.daemon.clone();
+    let wait = tokio::spawn(async move {
+        daemon
+            .handle_hook(hook(script.permission("Bash", json!({"command": "pwd"}))))
+            .await
+    });
+    let request = loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionRequested { request, .. } = event.kind
+        {
+            break request;
+        }
+    };
+    let update = SessionUpdate::for_native(native("one-outcome"));
+    let (_, seqs) = server
+        .daemon
+        .ingest(
+            &update,
+            EventSource::Hook,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::Interrupted,
+                last_message: None,
+            }],
+        )
+        .unwrap();
+    let reply = timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reply.stdout.is_none());
+    let late = EventKind::PermissionResolved {
+        request: request.clone(),
+        outcome: PermissionOutcome::Selected {
+            option: "allow".into(),
+            kind: OptionKind::AllowOnce,
+        },
+        by: Resolver::Terminal,
+    };
+    assert!(
+        server
+            .daemon
+            .ingest(&update, EventSource::Hook, vec![late.clone()])
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    let mut observed = Vec::new();
+    while observed.len() < 2 {
+        if let ServerMsg::Event { event } = phone.recv().await {
+            observed.push(event);
+        }
+    }
+    assert_eq!(
+        observed.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        seqs
+    );
+    assert!(matches!(&observed[0].kind, EventKind::PermissionResolved {
+        request: id, outcome: PermissionOutcome::Cancelled, by: Resolver::Daemon,
+    } if id == &request));
+    assert!(matches!(&observed[1].kind, EventKind::TurnEnded { .. }));
+    drop(phone);
+    server.stop().await;
+
+    let server = Server::open(&db);
+    let daemon = server.daemon.clone();
+    let reused = fake_request(request.as_str(), "Bash");
+    assert!(
+        daemon
+            .ingest(
+                &update,
+                EventSource::Hook,
+                vec![reused.clone(), late.clone()]
+            )
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    assert_eq!(
+        closed_requests(&daemon.events(&session, 0, 100).unwrap()),
+        [request.clone()]
+    );
+    let other = native("other-outcome");
+    let other_id = daemon.set_sharing(&other, true).unwrap();
+    let EventKind::PermissionRequested { options, .. } = &reused else {
+        unreachable!();
+    };
+    let wait = daemon.wait_for_permission(
+        other_id.clone(),
+        request.clone(),
+        options.clone(),
+        Duration::from_secs(5),
+    );
+    let update = SessionUpdate::for_native(other);
+    daemon
+        .ingest(&update, EventSource::Hook, vec![reused])
+        .unwrap();
+    let answer = daemon.answer_permission(&other_id, &request, "allow", DEVICE.into());
+    tokio::pin!(answer);
+    // Let the phone offer its selection, then commit a terminal outcome before
+    // the hook waiter can persist the phone's selection.
+    assert!(futures_util::poll!(&mut answer).is_pending());
+    daemon
+        .ingest(&update, EventSource::Hook, vec![late.clone()])
+        .unwrap();
+    assert_eq!(wait.await, PermissionOutcome::Cancelled);
+    assert!(
+        answer
+            .await
+            .unwrap_err()
+            .contains("already answered or closed")
+    );
+    let outcomes: Vec<_> = daemon
+        .events(&other_id, 0, 100)
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| {
+            matches!(event.kind, EventKind::PermissionResolved { .. }).then_some(event.kind)
+        })
+        .collect();
+    assert_eq!(outcomes, [late]);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_regression_list_activity_follows_open_requests_and_timeouts() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let (_, session) = share(&server, "permission-titles", home.path()).await;
+    let update = SessionUpdate::for_native(native("permission-titles"));
+    let daemon = &server.daemon;
+    let activity = || daemon.summary(&session).unwrap().unwrap().activity.unwrap();
+    let ingest = |events| daemon.ingest(&update, EventSource::Hook, events).unwrap();
+    let resolution = |request, outcome| EventKind::PermissionResolved {
+        request: RequestId::from(request),
+        outcome,
+        by: Resolver::Daemon,
+    };
+    ingest(vec![
+        fake_request("older", "Edit a file"),
+        fake_request("newest", "List files"),
+    ]);
+    assert_eq!(activity(), "List files");
+    ingest(vec![resolution("newest", PermissionOutcome::Cancelled)]);
+    assert_eq!(activity(), "Edit a file");
+    ingest(vec![
+        fake_request("later", "Read a file"),
+        resolution("older", PermissionOutcome::TimedOut),
+    ]);
+    assert_eq!(activity(), "Read a file");
+    ingest(vec![resolution("later", PermissionOutcome::Cancelled)]);
+    assert_eq!(activity(), "In the terminal: Edit a file");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn review_perms_late_completion_leaves_the_other_hook_answerable() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    for (name, second_command) in [("different-input", "ls"), ("same-input", "pwd")] {
+        let (script, session) = share(&server, name, home.path()).await;
+        let daemon = &server.daemon;
+        let first = daemon.handle_hook(hook(script.permission("Bash", json!({"command": "pwd"}))));
+        let second = daemon.handle_hook(hook(
+            script.permission("Bash", json!({"command": second_command})),
+        ));
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let first_id = daemon.session_view(&native(name)).unwrap().open_requests[0].clone();
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let second_id = daemon
+            .session_view(&native(name))
+            .unwrap()
+            .open_requests
+            .into_iter()
+            .find(|r| r != &first_id)
+            .unwrap();
+        let (answer, first) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                daemon.answer_permission(&session, &first_id, "allow", DEVICE.into()),
+                first
+            )
+        })
+        .await
+        .unwrap();
+        answer.unwrap();
+        assert!(first.stdout.is_some());
+        daemon
+            .handle_hook(hook(script.post_tool(
+                "first",
+                "Bash",
+                json!({"command":"pwd"}),
+                json!({"stdout":"ok"}),
+            )))
+            .await;
+        assert!(daemon.request_open(&session, &second_id));
+        let (answer, second) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                daemon.answer_permission(&session, &second_id, "deny", DEVICE.into()),
+                second
+            )
+        })
+        .await
+        .unwrap();
+        answer.unwrap();
+        assert_eq!(
+            second.stdout.unwrap()["hookSpecificOutput"]["decision"]["behavior"],
+            "deny"
+        );
+    }
+    server.stop().await;
+}
+
+async fn review_team_member(server: &Server, db: &Path, cwd: &Path) {
+    use styrd::policy::{Mode, Role};
+    let mut store = Store::open(db).unwrap();
+    store
+        .add_person("member", "Member", Role::Member, now_ms())
+        .unwrap();
+    store.link_device_to_person(DEVICE, Some("member")).unwrap();
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    for request in [
+        Request::AddWorkspace {
+            path: cwd.to_path_buf(),
+            name: Some("review".into()),
+        },
+        Request::SetWorkspacePerson {
+            workspace: "review".into(),
+            person: "member".into(),
+            approver: false,
+            remove: false,
+        },
+    ] {
+        assert_eq!(server.daemon.handle(request).await, Response::Ok);
+    }
+}
+
+async fn review_wrapped_session(
+    server: &Server,
+    db: &Path,
+    cwd: &Path,
+    name: &str,
+) -> (ClaudeScript, SessionId) {
+    let (script, session) = share(server, name, cwd).await;
+    Store::open(db)
+        .unwrap()
+        .set_session_started_by(&session, Some("member"))
+        .unwrap();
+    let mut start = hook(script.start());
+    start.launch_id = Some(name.into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+    (script, session)
+}
+
+#[tokio::test]
+async fn review_perms_member_prompts_are_text_only_for_all_phone_routes() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    let invalid = "plain\u{7f}text";
+    let valid = "Résumé\n\tindented text";
+    for receipts in [false, true] {
+        let name = if receipts { "receipts" } else { "legacy" };
+        let (_, session) = review_wrapped_session(&server, &db, home.path(), name).await;
+        let attach = server.daemon.handle(Request::AttachTerminal {
+            launch_id: name.into(),
+            agent: Some(AgentKind::Claude),
+            cwd: None,
+            level: 5,
+        });
+        tokio::pin!(attach);
+        assert!(futures_util::poll!(&mut attach).is_pending());
+        let mut phone = server.connect_with_features(false, receipts).await;
+        phone.hello().await;
+        phone
+            .send(json!({"type":"command","session":session,"command":{
+                "type":"send_prompt","text":invalid,"id":"bad"
+            }}))
+            .await;
+        loop {
+            if let ServerMsg::Error { message, .. } = phone.recv().await {
+                assert!(message.contains("terminal controls"), "{message}");
+                break;
+            }
+        }
+        assert!(futures_util::poll!(&mut attach).is_pending());
+        phone
+            .send(json!({"type":"command","session":session,"command":{
+                "type":"send_prompt","text":valid,"id":"good"
+            }}))
+            .await;
+        assert_eq!(
+            timeout(Duration::from_secs(2), &mut attach).await.unwrap(),
+            Response::TypePrompt { text: valid.into() }
+        );
+    }
+
+    let (_, session) = review_wrapped_session(&server, &db, home.path(), "notification").await;
+    let daemon = server.daemon.clone();
+    let attach = daemon.handle(Request::AttachTerminal {
+        launch_id: "notification".into(),
+        agent: Some(AgentKind::Claude),
+        cwd: None,
+        level: 5,
+    });
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    for (text, status) in [(invalid, "409"), (valid, "200")] {
+        let (mut client, stream) = tokio::io::duplex(16 * 1024);
+        server.connections.send(stream).await.unwrap();
+        let token = auth::make_token(DEVICE, SECRET);
+        let body = json!({"text": text}).to_string();
+        let post = format!(
+            "POST /v1/prompt/{session} HTTP/1.1\r\nHost: styr.test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(post.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        if status == "409" {
+            assert!(futures_util::poll!(&mut attach).is_pending());
+        }
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(2), &mut attach).await.unwrap(),
+        Response::TypePrompt { text: valid.into() }
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn review_perms_ambiguous_menus_require_an_approver_in_both_wrapper_versions() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::AddWorkspaceRule {
+                workspace: "review".into(),
+                tool_kind: "any".into(),
+                prefix: None,
+                level: styr_core::team::ApprovalLevel::Member,
+                allow_shell_chaining: false,
+            })
+            .await,
+        Response::Ok
+    );
+    for modern in [false, true] {
+        let name = if modern { "modern-menu" } else { "legacy-menu" };
+        let (mut script, session) = review_wrapped_session(&server, &db, home.path(), name).await;
+        let tool_id = script.next_tool_id();
+        let mut prior = hook(script.pre_tool(&tool_id, "Read", json!({"file_path": "README.md"})));
+        prior.launch_id = Some(name.into());
+        prior.launched_by_styr = true;
+        server.daemon.handle_hook(prior).await;
+        let attach = server.daemon.handle(Request::AttachTerminal {
+            launch_id: name.into(),
+            agent: Some(AgentKind::Claude),
+            cwd: None,
+            level: if modern {
+                styr_core::ipc::WRAPPER_LEVEL_MENU_OUTCOME
+            } else {
+                5
+            },
+        });
+        tokio::pin!(attach);
+        assert!(futures_util::poll!(&mut attach).is_pending());
+        let prompt = styr_core::agy_menu::detect_agy_prompt(concat!(
+            "Requesting permission for:\n    pwd\nRun this command?\n",
+            "> 1. Yes, run command\n  2. No, cancel\n\n",
+            "  ↑/↓ Navigate · enter Confirm\n"
+        ))
+        .unwrap();
+        if modern {
+            // Exercise a card that was classified using the personal-mode
+            // fallback, before policy changed to team mode.
+            Store::open(&db).unwrap().set_team_mode(styrd::policy::Mode::Personal).unwrap();
+        }
+        server
+            .daemon
+            .terminal_prompt(name, Some(prompt), modern.then(RequestId::generate))
+            .unwrap();
+        if modern {
+            Store::open(&db).unwrap().set_team_mode(styrd::policy::Mode::Team).unwrap();
+        }
+        let mut phone = server.connect().await;
+        let pending = phone
+            .hello()
+            .await
+            .into_iter()
+            .find(|p| p.session == session)
+            .unwrap();
+        phone.answer(&pending, "opt-0").await;
+        loop {
+            if let ServerMsg::Error { message, .. } = phone.recv().await {
+                assert!(
+                    message.contains("requires a workspace approver or owner"),
+                    "{message}"
+                );
+                break;
+            }
+        }
+        assert!(futures_util::poll!(&mut attach).is_pending());
+    }
     server.stop().await;
 }
 

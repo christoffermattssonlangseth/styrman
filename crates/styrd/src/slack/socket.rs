@@ -1,7 +1,7 @@
 //! Slack Socket Mode receives events over an outbound, authenticated websocket.
 
 use super::{Config, Daemon, api, api_base, escape, post};
-use crate::permissions::ResolveError;
+use crate::permissions::{CommitReceipt, ResolveError};
 use crate::policy::{Mode, Person};
 use crate::push::Notification;
 use anyhow::{Context, Result, ensure};
@@ -232,8 +232,17 @@ impl Approval {
 }
 
 enum Feedback {
-    Reply { root: String, text: String },
-    Update { ts: String, text: String },
+    Reply {
+        root: String,
+        text: String,
+    },
+    Approval {
+        receipt: tokio::sync::oneshot::Receiver<CommitReceipt>,
+        ts: String,
+        root: String,
+        user: String,
+        decision: Decision,
+    },
 }
 
 impl Feedback {
@@ -242,18 +251,44 @@ impl Feedback {
             Self::Reply { root, text } => {
                 post(client, config, &escape(&text), Some(&root), None).await?;
             }
-            Self::Update { ts, text } => {
-                api(
-                    client,
-                    "chat.update",
-                    &config.token,
-                    Some(&json!({
-                        "channel": config.channel, "ts": ts, "text": text,
-                        "parse": "none", "blocks": []
-                    })),
-                )
-                .await?;
-            }
+            Self::Approval {
+                receipt,
+                ts,
+                root,
+                user,
+                decision,
+            } => match receipt.await {
+                Ok(CommitReceipt::Committed) => {
+                    let verb = match decision {
+                        Decision::Allow => "Allowed",
+                        Decision::Deny => "Denied",
+                    };
+                    api(
+                        client,
+                        "chat.update",
+                        &config.token,
+                        Some(&json!({
+                            "channel": config.channel, "ts": ts,
+                            "text": format!("{verb} by <@{user}>"),
+                            "parse": "none", "blocks": []
+                        })),
+                    )
+                    .await?;
+                }
+                Ok(CommitReceipt::WriteFailed) => {
+                    post(
+                        client,
+                        config,
+                        "Styrman couldn't save that answer. Check the agent's terminal.",
+                        Some(&root),
+                        None,
+                    )
+                    .await?;
+                }
+                Ok(CommitReceipt::Closed) | Err(_) => {
+                    post(client, config, "Already answered.", Some(&root), None).await?;
+                }
+            },
         }
         Ok(())
     }
@@ -350,16 +385,13 @@ fn action(
                 _ => return None,
             };
             match daemon.slack_answer(&approval, decision, user) {
-                Ok(Answer::Recorded) => {
-                    let verb = match decision {
-                        Decision::Allow => "Allowed",
-                        Decision::Deny => "Denied",
-                    };
-                    Some(Feedback::Update {
-                        ts: ts.into(),
-                        text: format!("{verb} by <@{user}>"),
-                    })
-                }
+                Ok(Answer::Offered(receipt)) => Some(Feedback::Approval {
+                    receipt,
+                    ts: ts.into(),
+                    root: approval.root,
+                    user: user.into(),
+                    decision,
+                }),
                 result => {
                     let text = match result {
                         Ok(Answer::AlreadyAnswered) => "Already answered.",
@@ -391,7 +423,7 @@ fn binary_approval(tool: &ToolInfo, options: &[PermissionOption]) -> bool {
 }
 
 enum Answer {
-    Recorded,
+    Offered(tokio::sync::oneshot::Receiver<CommitReceipt>),
     AlreadyAnswered,
     UseApp,
 }
@@ -414,7 +446,7 @@ impl Daemon {
         };
         let request = RequestId::from(request);
         let g = self.lock();
-        if !self.broker.is_pending(&request)
+        if !self.broker.is_pending(session, &request)
             || !Self::pending_permission(&g, session, &request)?
                 .is_some_and(|(tool, options)| binary_approval(&tool, &options))
         {
@@ -465,7 +497,7 @@ impl Daemon {
         let Some((tool, options)) = Self::pending_permission(&g, session, request)? else {
             return Ok(Answer::AlreadyAnswered);
         };
-        if !self.broker.is_pending(request) {
+        if !self.broker.is_pending(session, request) {
             return Ok(Answer::AlreadyAnswered);
         }
         let owner = local_owner(&g)?;
@@ -486,27 +518,24 @@ impl Daemon {
             return Ok(Answer::UseApp);
         };
         let source = format!("slack:{user}");
+        let kind = match decision {
+            Decision::Allow => AuditKind::Approve,
+            Decision::Deny => AuditKind::Deny,
+        };
+        let audit = slack_audit(
+            kind,
+            format!("{} ({request})", option.id),
+            session,
+            source.clone(),
+            owner,
+        );
         // Hold the session and policy lock through the broker decision, so an
         // unshare or team change cannot slip in between authorization and answering.
-        let result = self
-            .broker
-            .resolve_once(session, request, option, source.as_str().into());
-        drop(g);
+        let result =
+            self.broker
+                .resolve_once(session, request, option, source.as_str().into(), audit);
         match result {
-            Ok(()) => {
-                let kind = match decision {
-                    Decision::Allow => AuditKind::Approve,
-                    Decision::Deny => AuditKind::Deny,
-                };
-                self.audit(slack_audit(
-                    kind,
-                    format!("{} ({request})", option.id),
-                    session,
-                    source,
-                    owner,
-                ));
-                Ok(Answer::Recorded)
-            }
+            Ok(receipt) => Ok(Answer::Offered(receipt)),
             Err(ResolveError::NotPending) => Ok(Answer::AlreadyAnswered),
             Err(ResolveError::BadOption(_)) => Ok(Answer::UseApp),
         }
@@ -537,6 +566,86 @@ mod tests {
     use styr_core::event::{EventKind, EventSource, ToolKind};
     use styr_core::ids::{AgentKind, NativeSessionRef};
     use styr_core::ipc::SessionUpdate;
+
+    #[tokio::test]
+    async fn review_perms_losing_slack_offer_has_no_success_audit() {
+        let daemon = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "test");
+        let session = daemon.set_sharing(&native, true).unwrap();
+        let update = SessionUpdate::for_native(native);
+        let request = RequestId::generate();
+        let options = vec![
+            PermissionOption {
+                id: "yes".into(),
+                kind: OptionKind::AllowOnce,
+                label: "Yes".into(),
+            },
+            PermissionOption {
+                id: "no".into(),
+                kind: OptionKind::RejectOnce,
+                label: "No".into(),
+            },
+        ];
+        let wait = daemon.wait_for_permission(
+            session.clone(),
+            request.clone(),
+            options.clone(),
+            Duration::from_secs(5),
+        );
+        daemon
+            .ingest(
+                &update,
+                EventSource::Hook,
+                vec![EventKind::PermissionRequested {
+                    request: request.clone(),
+                    call: None,
+                    reason: None,
+                    options,
+                    expires_at_ms: None,
+                    tool: ToolInfo {
+                        name: "Read".into(),
+                        title: "Read".into(),
+                        kind: ToolKind::Read,
+                        input: json!({}),
+                        locations: vec![],
+                    },
+                }],
+            )
+            .unwrap();
+        let card = Approval {
+            session,
+            request,
+            root: "thread".into(),
+            block_id: "card".into(),
+        };
+        let Answer::Offered(receipt) = daemon
+            .slack_answer(&card, Decision::Allow, "U_TEST")
+            .unwrap()
+        else {
+            panic!("expected an offer")
+        };
+        daemon
+            .ingest(
+                &update,
+                EventSource::Hook,
+                vec![EventKind::TurnEnded {
+                    turn: None,
+                    reason: styr_core::event::TurnEndReason::Interrupted,
+                    last_message: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(wait.await, styr_core::event::PermissionOutcome::Cancelled);
+        assert!(matches!(receipt.await, Ok(CommitReceipt::Closed)));
+        assert!(
+            daemon
+                .lock()
+                .store
+                .audit_entries(0, 100, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn click_rechecks_that_the_local_owner_can_receive_the_approval() {
@@ -575,7 +684,6 @@ mod tests {
         ];
         let wait = daemon.wait_for_permission(
             session.clone(),
-            native,
             request.clone(),
             options.clone(),
             Duration::from_secs(5),
@@ -636,25 +744,37 @@ mod tests {
                 .unwrap(),
             Answer::UseApp
         ));
-        assert!(daemon.broker.is_pending(&request));
+        assert!(daemon.broker.is_pending(&session, &request));
 
         daemon
             .lock()
             .store
             .set_workspace_person("workspace", "local", true, false)
             .unwrap();
-        assert!(matches!(
-            daemon
-                .slack_answer(&card, Decision::Deny, "UALLOWED")
-                .unwrap(),
-            Answer::Recorded
-        ));
+        let Answer::Offered(receipt) = daemon
+            .slack_answer(&card, Decision::Deny, "UALLOWED")
+            .unwrap()
+        else {
+            panic!("expected an offer")
+        };
         assert_eq!(
             wait.await,
             styr_core::event::PermissionOutcome::Selected {
                 option: "no".into(),
                 kind: OptionKind::RejectOnce
             }
+        );
+        assert!(matches!(receipt.await, Ok(CommitReceipt::Committed)));
+        assert_eq!(
+            daemon
+                .lock()
+                .store
+                .audit_entries(0, 100, None)
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.device_id.as_deref() == Some("slack:UALLOWED"))
+                .count(),
+            1,
         );
     }
 }

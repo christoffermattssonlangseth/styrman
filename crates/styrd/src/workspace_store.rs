@@ -212,6 +212,21 @@ impl Store {
             .map(|(seq, _, _)| seq as u64))
     }
 
+    pub(crate) fn permissions_closed_after(
+        &self,
+        session: &SessionId,
+        seq: u64,
+    ) -> Result<Vec<RequestId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json_extract(body, '$.request') FROM events
+             WHERE session_id = ?1 AND seq > ?2 AND kind = 'permission_resolved'",
+        )?;
+        let rows = stmt.query_map(params![session.as_str(), seq as i64], |row| {
+            Ok(RequestId::from(row.get::<_, String>(0)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn permission_row(
         &self,
         session: &SessionId,

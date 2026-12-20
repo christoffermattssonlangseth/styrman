@@ -216,6 +216,7 @@ impl WorkspaceAccess {
 pub(crate) enum WorkspaceAction {
     Start,
     Steer,
+    ControlTerminal,
     Permission { allow_listed: bool },
     Commit,
 }
@@ -251,8 +252,10 @@ pub(crate) fn authorize_workspace(
         {
             Ok(())
         }
-        WorkspaceAction::Commit if workspace.approver => Ok(()),
-        WorkspaceAction::Permission { .. } | WorkspaceAction::Commit => Err(Denied::new(
+        WorkspaceAction::ControlTerminal | WorkspaceAction::Commit if workspace.approver => Ok(()),
+        WorkspaceAction::Permission { .. }
+        | WorkspaceAction::ControlTerminal
+        | WorkspaceAction::Commit => Err(Denied::new(
             "this action requires a workspace approver or owner",
         )),
     }

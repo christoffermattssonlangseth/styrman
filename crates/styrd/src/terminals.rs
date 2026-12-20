@@ -691,7 +691,7 @@ impl Terminals {
         {
             return false;
         }
-        let Some(p) = g.queue.get_mut(session).and_then(|q| {
+        let Some(mut p) = g.queue.get_mut(session).and_then(|q| {
             if pipeline_idle {
                 crate::prompts::take_batch(q)
             } else {
@@ -700,6 +700,24 @@ impl Terminals {
         }) else {
             return false;
         };
+        // A prompt from an older daemon, or from a device whose role changed
+        // while it waited, still crosses the text-only boundary here.
+        if let Some(store) = store.as_deref()
+            && crate::prompts::has_terminal_controls(&p.text)
+        {
+            let mut parts = p.into_parts();
+            for part in &mut parts {
+                if crate::prompts::has_terminal_controls(&part.text)
+                    && Daemon::requires_text_prompt(store, &part.device).unwrap_or(true)
+                {
+                    crate::prompts::strip_terminal_controls(&mut part.text);
+                    if part.text.trim().is_empty() {
+                        part.text = "[Terminal controls removed from this prompt]".into();
+                    }
+                }
+            }
+            p = QueuedPrompt::combine(parts);
+        }
         let batch = match store
             .as_mut()
             .map(|store| store.mark_prompt_dispatch(session, "terminal", &p))
@@ -1374,6 +1392,7 @@ impl Daemon {
                         locations: vec![],
                     }
                 } else if from_screen.kind != ToolKind::Other
+                    || self.mode() == crate::policy::Mode::Team
                     // A night's session: only what the screen itself says (the
                     // night refuses what it can't read), never an older tool.
                     || self.explore.session(&summary.id).is_some()
@@ -1511,6 +1530,18 @@ impl Daemon {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             let open = self.request_open(session, request);
+            if interactive {
+                let tool = self
+                    .terminals
+                    .lock()
+                    .on_screen
+                    .values()
+                    .find(|p| &p.request == request && &p.session == session)
+                    .map(|p| menu_tool(&p.prompt))?;
+                if let Err(error) = self.authorize_screen_answer(&device, session, &tool) {
+                    return Some(Err(error));
+                }
+            }
             let mut g = self.terminals.lock();
             let (l, p) = g
                 .on_screen

@@ -4,7 +4,6 @@
 use crate::event::{EventKind, TurnEndReason};
 use crate::ids::RequestId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,13 +37,12 @@ enum Phase {
 #[derive(Debug, Clone)]
 pub struct StatusTracker {
     phase: Phase,
-    open_requests: BTreeSet<RequestId>,
+    /// Requests and their list titles, in arrival order.
+    open_requests: Vec<(RequestId, Option<String>)>,
     ended: bool,
     shared: bool,
     /// One line on what the session is doing or last said, for the phone's list.
     activity: Option<String>,
-    /// While a permission is open: what it asks to do (wins over `activity`).
-    asking: Option<String>,
     /// A permission or question the phone didn't answer in time: the agent now asks
     /// in its terminal, and waits for you there until it moves on.
     asking_in_terminal: Option<(RequestId, String)>,
@@ -72,11 +70,10 @@ impl Default for StatusTracker {
         // A freshly started interactive session sits at its prompt.
         Self {
             phase: Phase::Waiting,
-            open_requests: BTreeSet::new(),
+            open_requests: Vec::new(),
             ended: false,
             shared: false,
             activity: None,
-            asking: None,
             asking_in_terminal: None,
             asked_while_waiting: false,
         }
@@ -93,12 +90,10 @@ impl StatusTracker {
                 self.ended = false;
                 self.phase = Phase::Waiting;
                 self.open_requests.clear();
-                self.asking = None;
             }
             SessionEnded { .. } => {
                 self.ended = true;
                 self.open_requests.clear();
-                self.asking = None;
             }
             SharingChanged { shared } => self.shared = *shared,
             UserMessage { .. } | TurnStarted { .. } => {
@@ -133,29 +128,25 @@ impl StatusTracker {
                     self.asked_while_waiting = self.phase == Phase::Waiting;
                 }
                 self.phase = Phase::Working;
-                self.open_requests.insert(request.clone());
-                self.asking = first_line(&tool.title);
+                self.open_requests.retain(|(id, _)| id != request);
+                self.open_requests
+                    .push((request.clone(), first_line(&tool.title)));
             }
             PermissionResolved {
                 request, outcome, ..
             } => {
-                if self.open_requests.remove(request)
-                    && *outcome == crate::event::PermissionOutcome::TimedOut
-                {
-                    self.asking_in_terminal = Some((
-                        request.clone(),
-                        self.asking
-                            .clone()
-                            .map_or("Asking in the terminal".into(), |a| {
-                                format!("In the terminal: {a}")
-                            }),
-                    ));
-                }
-                if self.open_requests.is_empty() {
-                    self.asking = None;
-                    if std::mem::take(&mut self.asked_while_waiting) {
-                        self.phase = Phase::Waiting;
+                if let Some(index) = self.open_requests.iter().position(|(id, _)| id == request) {
+                    let (request, title) = self.open_requests.remove(index);
+                    if *outcome == crate::event::PermissionOutcome::TimedOut {
+                        let title = title.map_or_else(
+                            || "Asking in the terminal".into(),
+                            |title| format!("In the terminal: {title}"),
+                        );
+                        self.asking_in_terminal = Some((request, title));
                     }
+                }
+                if self.open_requests.is_empty() && std::mem::take(&mut self.asked_while_waiting) {
+                    self.phase = Phase::Waiting;
                 }
             }
             TurnEnded {
@@ -164,7 +155,6 @@ impl StatusTracker {
                 ..
             } => {
                 self.open_requests.clear();
-                self.asking = None;
                 self.asking_in_terminal = None;
                 if let Some(l) = last_message.as_deref().and_then(first_line) {
                     self.activity = Some(l);
@@ -202,8 +192,10 @@ impl StatusTracker {
         if self.ended {
             return None;
         }
-        self.asking
-            .clone()
+        self.open_requests
+            .iter()
+            .rev()
+            .find_map(|(_, title)| title.clone())
             .or_else(|| {
                 self.asking_in_terminal
                     .as_ref()
@@ -218,7 +210,7 @@ impl StatusTracker {
 
     /// Permission requests that never got a `PermissionResolved`.
     pub fn open_requests(&self) -> impl Iterator<Item = &RequestId> {
-        self.open_requests.iter()
+        self.open_requests.iter().map(|(request, _)| request)
     }
 
     /// The request that timed out on the phone and is still in the agent's terminal.

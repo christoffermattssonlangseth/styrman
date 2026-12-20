@@ -18,6 +18,39 @@ pub const MAX_PROMPT_CHARS: usize = 32_000;
 pub(crate) const PICKUP_GRACE: Duration = Duration::from_secs(60);
 pub(crate) const SAVE_ERROR: &str = "Couldn't save the prompt. Try again.";
 
+fn terminal_control(c: char, next: Option<&char>, multiline: bool) -> bool {
+    c.is_control()
+        && match c {
+            '\n' => false,
+            '\r' => next != Some(&'\n'),
+            '\t' => !multiline,
+            _ => true,
+        }
+}
+
+pub(crate) fn has_terminal_controls(text: &str) -> bool {
+    let multiline = text.contains('\n');
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if terminal_control(c, chars.peek(), multiline) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn strip_terminal_controls(text: &mut String) {
+    let multiline = text.contains('\n');
+    let mut chars = text.chars().peekable();
+    let mut plain = String::with_capacity(text.len());
+    while let Some(c) = chars.next() {
+        if !terminal_control(c, chars.peek(), multiline) {
+            plain.push(c);
+        }
+    }
+    *text = plain;
+}
+
 pub(crate) fn new_prompt_id() -> String {
     format!("styr:{}", crate::launcher::random_hex())
 }

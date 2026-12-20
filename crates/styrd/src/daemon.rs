@@ -253,7 +253,8 @@ enum IngestChange {
     Hidden,
 }
 
-struct MenuResolution<'a> {
+#[derive(Default)]
+struct ResolutionWrite<'a> {
     audit: Option<&'a audit::AuditEntry>,
     key: Option<&'a str>,
     committed: bool,
@@ -447,7 +448,9 @@ impl Daemon {
             }
             dangling.extend(unanswered);
             for request in dangling {
-                if tracker.open_requests().any(|open| open == &request)
+                let resolved = inner.store.permission_resolved(&rec.id, &request)?;
+                if !resolved
+                    && tracker.open_requests().any(|open| open == &request)
                     && recovering_requests.contains(&(rec.id.clone(), request.clone()))
                 {
                     continue;
@@ -458,9 +461,11 @@ impl Daemon {
                     by: Resolver::Daemon,
                 };
                 tracker.apply(&kind);
-                inner
-                    .store
-                    .append(&rec.id, EventSource::Daemon, kind, now)?;
+                if !resolved {
+                    inner
+                        .store
+                        .append(&rec.id, EventSource::Daemon, kind, now)?;
+                }
             }
             if let Some(launch) = &rec.launch_id
                 && tracker.status() != styr_core::SessionStatus::Done
@@ -680,27 +685,30 @@ impl Daemon {
         } else {
             self.fix_codex_launch(adapter, hook.clone())
         };
-        // The first hook from a terminal that had a placeholder adopts it.
-        let adopted = match &hook.launch_id {
-            Some(l) => self.adopt_placeholder(hook.agent, l, &native)?,
-            None => false,
+        let (view, adopted) = {
+            // A wrapper command can find either the placeholder or the linked
+            // native session, but cannot create a placeholder between these steps.
+            let _sharing = hook.launch_id.as_ref().map(|_| {
+                self.pending_shares.lock().unwrap_or_else(|p| p.into_inner())
+            });
+            let adopted = match &hook.launch_id {
+                Some(launch) => self.adopt_placeholder(hook.agent, launch, &native)?,
+                None => false,
+            };
+            // Fork and clear continue the conversation in the same terminal.
+            if !adopted
+                && hook.event == "SessionStart"
+                && let Some(launch) = hook.launch_id.as_deref()
+                && matches!(hook.payload["source"].as_str(), Some("fork" | "clear"))
+            {
+                self.continue_in_terminal(hook.agent, launch, &native)?;
+            }
+            let view = self.session_view(&native)?;
+            if let Some(launch) = &hook.launch_id {
+                self.terminals.link(&view.id, launch);
+            }
+            (view, adopted)
         };
-        // Claude forking or clearing its conversation starts a new session id in the
-        // same terminal: on the phone it's the same session going on (shared as it
-        // was), not a new unshared one the phone never sees.
-        if !adopted
-            && hook.event == "SessionStart"
-            && let Some(l) = hook.launch_id.as_deref()
-            && matches!(
-                hook.payload
-                    .get("source")
-                    .and_then(serde_json::Value::as_str),
-                Some("fork" | "clear")
-            )
-        {
-            self.continue_in_terminal(hook.agent, l, &native)?;
-        }
-        let mut view = self.session_view(&native)?;
         if let Some(v) = &hook.agent_version {
             self.saw_agent_version(hook.agent, v);
         }
@@ -726,7 +734,7 @@ impl Daemon {
         let mut events = plan.events;
         if let Some((_, lead)) = &direct {
             if plan.set_sharing != Some(false) && auto_helpers::can_auto_share(&events) {
-                view.shared |= self.share_direct_helper(&update, lead)?;
+                self.share_direct_helper(&update, lead)?;
             }
             self.attribute_direct_prompt(&view.id, lead, &mut events)?;
         }
@@ -752,21 +760,10 @@ impl Daemon {
                 )
             });
         }
-        // A `/styr` caught by the terminal wrapper before this session existed.
-        let pending = hook.launch_id.as_ref().and_then(|l| {
-            self.pending_shares
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(l)
-        });
-        if let Some(shared) = plan.set_sharing.or(pending)
-            && shared != view.shared
+        if hook.launch_id.is_none()
+            && hook.agent == AgentKind::Claude
+            && self.terminals.launch_of(&view.id).is_some()
         {
-            events.insert(0, EventKind::SharingChanged { shared });
-        }
-        if let Some(launch) = &hook.launch_id {
-            self.terminals.link(&view.id, launch);
-        } else if hook.agent == AgentKind::Claude && self.terminals.launch_of(&view.id).is_some() {
             // It said it ran in a `styr` terminal but doesn't any more (a background
             // session that inherited the wrapper's environment): stop typing into it.
             self.unlink_terminal(&view.id)?;
@@ -838,16 +835,6 @@ impl Daemon {
             );
         }
         let mut events = attributed;
-        let options_for = |request: &styr_core::ids::RequestId| {
-            events.iter().find_map(|e| match e {
-                EventKind::PermissionRequested {
-                    request: r,
-                    options,
-                    ..
-                } if r == request => Some(options.clone()),
-                _ => None,
-            })
-        };
         // A prompt typed in the terminal, unsharing or the session ending stands down
         // any background wait for a phone prompt.
         let typed_in_terminal = events.iter().any(|e| {
@@ -859,46 +846,9 @@ impl Daemon {
                 }
             )
         });
-        let gone = plan.set_sharing == Some(false)
-            || events
-                .iter()
-                .any(|e| matches!(e, EventKind::SessionEnded { .. }));
-        let wait = match &plan.wait {
-            Some(WaitFor::Permission { request, timeout }) => {
-                options_for(request).map(|o| (request.clone(), o, *timeout))
-            }
-            _ => None,
-        };
-        let auto_decision = if let Some((ref request, ref options, _)) = wait {
-            let tool = events.iter().find_map(|e| match e {
-                EventKind::PermissionRequested {
-                    request: r, tool, ..
-                } if r == request => Some(tool),
-                _ => None,
-            });
-            if let Some(tool) = tool {
-                self.auto_decide_permission(&view.id, update.cwd.as_deref(), tool, options)?
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let (Some((request, _, _)), Some((outcome, notice, warning))) = (&wait, &auto_decision) {
-            events.push(EventKind::PermissionResolved {
-                request: request.clone(),
-                outcome: outcome.clone(),
-                by: Resolver::Daemon,
-            });
-            events.push(EventKind::Notice {
-                level: if *warning {
-                    styr_core::event::Level::Warning
-                } else {
-                    styr_core::event::Level::Info
-                },
-                text: notice.clone(),
-            });
-        }
+        let ended = events
+            .iter()
+            .any(|e| matches!(e, EventKind::SessionEnded { .. }));
         // Text the agent wrote before this step goes first (from its transcript).
         if events.iter().any(|e| {
             matches!(
@@ -919,23 +869,67 @@ impl Daemon {
                     | EventKind::SessionEnded { .. }
             )
         });
-        let shared_now = plan.set_sharing.unwrap_or(view.shared);
-        // Install the broker waiter before publishing the card. A phone can answer
-        // as soon as the event reaches its socket.
-        let permission = match (shared_now, &auto_decision, wait) {
-            (true, None, Some((request, options, timeout))) => Some(self.wait_for_permission(
-                view.id.clone(),
-                native.clone(),
-                request,
-                options,
-                timeout,
-            )),
-            _ => None,
-        };
-        let (id, _, baseline) = {
+        let (shared_now, gone, auto_decision, permission, (id, _, baseline)) = {
+            let mut pending_shares = hook.launch_id.as_ref().map(|launch| {
+                (launch, self.pending_shares.lock().unwrap_or_else(|p| p.into_inner()))
+            });
             // Match and record under the same lock so a concurrent hook cannot
             // change which requests are open between the lookup and resolution.
             let g = self.lock();
+            let shared = g.store.session(&view.id)?.is_some_and(|s| s.shared);
+            // A `/styr` caught by the terminal wrapper before this session existed.
+            let pending = pending_shares.as_mut().and_then(|(launch, shares)| shares.remove(*launch));
+            let sharing = plan.set_sharing.or(pending);
+            let shared_now = sharing.unwrap_or(shared);
+            if shared_now != shared {
+                events.insert(0, EventKind::SharingChanged { shared: shared_now });
+            }
+            let mut auto_decision = None;
+            let mut permission = None;
+            if let Some(WaitFor::Permission { request, timeout }) = &plan.wait
+                && !g.store.permission_resolved(&view.id, request)?
+                && let Some((tool, options)) = events.iter().find_map(|event| match event {
+                    EventKind::PermissionRequested {
+                        request: r,
+                        tool,
+                        options,
+                        ..
+                    } if r == request => Some((tool, options)),
+                    _ => None,
+                })
+            {
+                if let Some((outcome, notice, warning)) = self.auto_decide_permission(
+                    &g.store,
+                    &view.id,
+                    shared_now,
+                    update.cwd.as_deref(),
+                    tool,
+                    options,
+                )? {
+                    events.push(EventKind::PermissionResolved {
+                        request: request.clone(),
+                        outcome: outcome.clone(),
+                        by: Resolver::Daemon,
+                    });
+                    events.push(EventKind::Notice {
+                        level: if warning {
+                            styr_core::event::Level::Warning
+                        } else {
+                            styr_core::event::Level::Info
+                        },
+                        text: notice,
+                    });
+                    auto_decision = Some(outcome);
+                } else if shared_now {
+                    // A phone can answer as soon as the event reaches its socket.
+                    permission = Some(self.wait_for_permission(
+                        view.id.clone(),
+                        request.clone(),
+                        options.clone(),
+                        *timeout,
+                    ));
+                }
+            }
             if hook.agent == AgentKind::Claude
                 && matches!(
                     hook.event.as_str(),
@@ -956,7 +950,15 @@ impl Daemon {
                     },
                 );
             }
-            self.ingest_current(g, &update, EventSource::Hook, events, None, None, None)?
+            let ingested =
+                self.ingest_current(g, &update, EventSource::Hook, events, None, None, None)?;
+            (
+                shared_now,
+                ended || plan.set_sharing == Some(false),
+                auto_decision,
+                permission,
+                ingested,
+            )
         };
         if let Some(baseline) = baseline {
             self.capture_turn_baseline(baseline, baseline_deadline)
@@ -966,15 +968,14 @@ impl Daemon {
             let d = self.clone();
             tokio::task::spawn_blocking(move || d.refresh_tokens(&id));
         }
-        if let Some((outcome, _, _)) = auto_decision {
+        if let Some(outcome) = auto_decision {
             return Ok(HookDecision::Permission(outcome));
         }
         if hook.event == "SessionStart" && hook.payload["source"].as_str() != Some("compact") {
             // Next steps as buttons on the phone: only for sessions it shows.
-            let next = (plan.set_sharing.unwrap_or(view.shared)
-                || self.summary(&view.id)?.is_some_and(|s| s.shared))
-            // ... and how to leave a note for later agents (shared sessions can).
-            .then(|| format!("{}\n\n{}", notes::PROPOSE_HINT, pipeline::NEXT_STEPS));
+            let next = (shared_now || self.summary(&view.id)?.is_some_and(|s| s.shared))
+                // ... and how to leave a note for later agents (shared sessions can).
+                .then(|| format!("{}\n\n{}", notes::PROPOSE_HINT, pipeline::NEXT_STEPS));
             let text = match (self.applicable_context(update.cwd.as_deref())?, next) {
                 (Some(context), Some(next)) => Some(format!("{context}\n\n{next}")),
                 (context, next) => context.or(next),
@@ -1324,27 +1325,61 @@ impl Daemon {
         audit: Option<&audit::AuditEntry>,
         menu_key: Option<&str>,
     ) -> Result<bool> {
+        self.persist_permission_resolution(
+            session,
+            request,
+            outcome,
+            by,
+            EventSource::Pty,
+            ResolutionWrite {
+                audit,
+                key: menu_key,
+                committed: false,
+            },
+        )
+    }
+
+    pub(crate) fn persist_hook_resolution(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        outcome: PermissionOutcome,
+        by: Resolver,
+        audit: Option<&audit::AuditEntry>,
+    ) -> Result<bool> {
+        self.persist_permission_resolution(
+            session,
+            request,
+            outcome,
+            by,
+            EventSource::Daemon,
+            ResolutionWrite {
+                audit,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn persist_permission_resolution(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+        outcome: PermissionOutcome,
+        by: Resolver,
+        source: EventSource,
+        mut write: ResolutionWrite<'_>,
+    ) -> Result<bool> {
         let mut g = self.lock();
-        let rec = g.store.session(session)?;
-        let open = g
-            .trackers
-            .get(session)
-            .is_some_and(|t| t.open_requests().any(|r| r == request));
-        let Some(rec) = rec.filter(|rec| rec.shared && open) else {
-            if let Some(key) = menu_key {
-                g.store.finish_closed_menu_answer(key, audit)?;
+        let Some(rec) = g.store.session(session)? else {
+            if let Some(key) = write.key {
+                g.store.finish_closed_menu_answer(key, write.audit)?;
             }
             return Ok(false);
-        };
-        let mut menu = MenuResolution {
-            audit,
-            key: menu_key,
-            committed: false,
         };
         let result = self.ingest_current(
             g,
             &SessionUpdate::for_native(rec.native),
-            EventSource::Pty,
+            source,
             vec![EventKind::PermissionResolved {
                 request: request.clone(),
                 outcome,
@@ -1352,15 +1387,15 @@ impl Daemon {
             }],
             None,
             None,
-            Some(&mut menu),
+            Some(&mut write),
         );
         if let Err(error) = result {
-            if !menu.committed {
+            if !write.committed {
                 return Err(error);
             }
             tracing::warn!(%error, %session, %request, "permission committed but publication failed");
         }
-        Ok(true)
+        Ok(write.committed)
     }
 
     fn ingest_current(
@@ -1371,7 +1406,7 @@ impl Daemon {
         events: Vec<EventKind>,
         reaping: Option<&SessionRecord>,
         auto_helper: Option<(&SessionId, Option<&str>)>,
-        mut menu_resolution: Option<&mut MenuResolution<'_>>,
+        mut resolution_write: Option<&mut ResolutionWrite<'_>>,
     ) -> Result<(SessionId, Vec<u64>, Option<TurnBaseline>)> {
         let now = now_ms();
         let inner = &mut *g;
@@ -1427,18 +1462,75 @@ impl Daemon {
         let mut started_model = None;
         let mut reported_model = None;
         let reopening = inner.reopening.contains(&rec.id);
-        for (kind, source) in events
+        let mut events = events
             .into_iter()
             .flat_map(|kind| notes::attributed_events(kind, source))
             .flat_map(|(kind, source)| {
                 crate::launcher::split_checks_note(kind)
                     .into_iter()
                     .map(move |kind| (kind, source))
-            })
-        {
+            });
+        let mut before_boundary = VecDeque::new();
+        while let Some((kind, source)) = before_boundary.pop_front().or_else(|| events.next()) {
             if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                 continue;
             }
+            if matches!(
+                kind,
+                EventKind::TurnEnded { .. }
+                    | EventKind::SessionEnded { .. }
+                    | EventKind::SessionStarted { .. }
+            ) {
+                // Close the outstanding cards before the tracker moves to the next turn.
+                before_boundary.extend(tracker.open_requests().map(|request| {
+                    (
+                        EventKind::PermissionResolved {
+                            request: request.clone(),
+                            outcome: PermissionOutcome::Cancelled,
+                            by: Resolver::Daemon,
+                        },
+                        EventSource::Daemon,
+                    )
+                }));
+                if !before_boundary.is_empty() {
+                    before_boundary.push_back((kind, source));
+                    continue;
+                }
+            }
+            if let EventKind::PermissionRequested { request, .. } = &kind
+                && inner.store.permission_resolved(&rec.id, request)?
+            {
+                continue;
+            }
+            let closing = if let EventKind::PermissionResolved {
+                request, outcome, ..
+            } = &kind
+            {
+                let was_open = tracker.open_requests().any(|r| r == request);
+                let already_resolved =
+                    was_open && inner.store.permission_resolved(&rec.id, request)?;
+                let unshared_dispatch =
+                    !shared && matches!(outcome, PermissionOutcome::SentUnconfirmed { .. });
+                // A stale confirmation can still need its dispatch journal retired.
+                if !was_open || already_resolved || unshared_dispatch {
+                    if let Some(write) = resolution_write.as_ref()
+                        && let Some(key) = write.key
+                    {
+                        inner.store.finish_closed_menu_answer(key, write.audit)?;
+                    }
+                    if already_resolved {
+                        tracker.apply(&EventKind::PermissionResolved {
+                            request: request.clone(),
+                            outcome: PermissionOutcome::Cancelled,
+                            by: Resolver::Daemon,
+                        });
+                    }
+                    continue;
+                }
+                Some(request.clone())
+            } else {
+                None
+            };
             urgent |= matches!(
                 kind,
                 EventKind::SessionStarted { .. }
@@ -1486,43 +1578,31 @@ impl Daemon {
                 }
                 _ => {}
             }
-            if matches!(
-                kind,
-                EventKind::TurnEnded { .. }
-                    | EventKind::SessionEnded { .. }
-                    | EventKind::SessionStarted { .. }
-            ) {
-                // The tracker drops a turn's unanswered requests here; say so in
-                // the history too, or the app keeps them open (an interrupted
-                // question in the terminal never gets its own answer).
-                let open: Vec<_> = tracker.open_requests().cloned().collect();
-                for request in open {
-                    let closed = EventKind::PermissionResolved {
-                        request,
-                        outcome: PermissionOutcome::Cancelled,
-                        by: Resolver::Daemon,
-                    };
-                    tracker.apply(&closed);
-                    if shared || always_persisted(&closed) {
-                        let ev = inner
-                            .store
-                            .append(&rec.id, EventSource::Daemon, closed, now)?;
-                        seqs.push(ev.seq);
-                    }
-                }
-            }
             if let EventKind::UserMessage { text, .. } = &kind
                 && rec.title.is_none()
                 && title.is_none()
             {
                 title = Some(first_line_title(text));
             }
-            let event = if let Some(menu) = menu_resolution.as_mut() {
-                let event = inner
-                    .store
-                    .append_with_audit(&rec.id, source, kind, now, menu.audit, menu.key)?;
-                menu.committed = true;
-                Some(event)
+            let event = if let Some(request) = closing {
+                // A previously shared request still needs a durable outcome after unsharing.
+                let event = if inner.store.permission_seq(&rec.id, &request)?.is_some() {
+                    let (audit, key) = resolution_write
+                        .as_ref()
+                        .map_or((None, None), |write| (write.audit, write.key));
+                    let event = inner
+                        .store
+                        .append_with_audit(&rec.id, source, kind, now, audit, key)?;
+                    if let Some(write) = resolution_write.as_mut() {
+                        write.committed = true;
+                    }
+                    Some(event)
+                } else {
+                    tracker.apply(&kind);
+                    None
+                };
+                self.broker.close(&rec.id, &request);
+                event
             } else if let EventKind::SharingChanged { shared: s } = kind {
                 let event = inner
                     .store
@@ -1549,9 +1629,7 @@ impl Daemon {
                 }
                 if matches!(
                     ev.kind,
-                    EventKind::PermissionResolved { .. }
-                        | EventKind::UserMessage { .. }
-                        | EventKind::SessionEnded { .. }
+                    EventKind::UserMessage { .. } | EventKind::SessionEnded { .. }
                 ) {
                     let _ = inner
                         .store
@@ -3065,6 +3143,13 @@ impl Daemon {
         id: Option<String>,
         app: bool,
     ) -> Result<crate::prompts::Delivery> {
+        if crate::prompts::has_terminal_controls(text) {
+            let g = self.lock();
+            anyhow::ensure!(
+                !Self::requires_text_prompt(&g.store, &device)?,
+                "Prompts in team mode must contain text without terminal controls."
+            );
+        }
         // Too long to type into a terminal: it goes as a file the agent reads, and
         // a short message pointing at it (a long paste never fails to send).
         let pointer;
@@ -3081,6 +3166,17 @@ impl Daemon {
         let mut prompt = crate::prompts::QueuedPrompt::new(text, device, id);
         prompt.app = app;
         self.send_user_prompt(session, prompt)
+    }
+
+    pub(crate) fn requires_text_prompt(
+        store: &Store,
+        device: &styr_core::ids::DeviceId,
+    ) -> Result<bool> {
+        Ok(store.team_mode()? == policy::Mode::Team
+            && store.device(device.as_str())?.is_some()
+            && !store
+                .person_for_device(device.as_str())?
+                .is_some_and(|p| p.role == policy::Role::Owner))
     }
 
     pub(crate) fn enqueue_terminal_prompt(
@@ -3580,6 +3676,11 @@ impl Daemon {
         cwd: Option<std::path::PathBuf>,
         agent_pid: Option<u32>,
     ) -> Result<usize> {
+        let mut pending_shares = self
+            .pending_shares
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pending_shares.remove(launch_id);
         let mut n = 0;
         for id in self.terminals.sessions_of(launch_id) {
             let Some(rec) = self.lock().store.session(&id)? else {
@@ -3628,10 +3729,7 @@ impl Daemon {
             return Ok(1);
         }
         if n == 0 {
-            self.pending_shares
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(launch_id.to_owned(), shared);
+            pending_shares.insert(launch_id.to_owned(), shared);
         }
         Ok(n)
     }
@@ -4189,7 +4287,7 @@ impl Daemon {
                         false,
                     )
                 }
-                Need::Prompt | Need::Answer | Need::Permission(_) | Need::Commit => {
+                Need::Prompt | Need::ControlTerminal | Need::Permission(_) | Need::Commit => {
                     let session = session.ok_or_else(|| denied(Denied::new("missing session")))?;
                     let action = match need {
                         Need::Permission(request) => {
@@ -4229,10 +4327,10 @@ impl Daemon {
                         Self::session_workspaces(&g.store, session).map_err(|_| {
                             denied(Denied::new("couldn't look up the session workspace"))
                         })?;
-                    let action = if need == Need::Commit {
-                        WorkspaceAction::Commit
-                    } else {
-                        WorkspaceAction::Steer
+                    let action = match need {
+                        Need::Commit => WorkspaceAction::Commit,
+                        Need::ControlTerminal => WorkspaceAction::ControlTerminal,
+                        _ => WorkspaceAction::Steer,
                     };
                     (
                         action,
@@ -4309,12 +4407,33 @@ impl Daemon {
         )
     }
 
+    pub(crate) fn authorize_screen_answer(
+        &self,
+        device: &styr_core::ids::DeviceId,
+        session: &SessionId,
+        tool: &ToolInfo,
+    ) -> Result<()> {
+        let g = self.lock();
+        if g.store.team_mode()? == policy::Mode::Team && g.store.device(device.as_str())?.is_some()
+        {
+            let actor = g
+                .store
+                .person_for_device(device.as_str())?
+                .context("this device isn't linked to an active person")?;
+            Self::authorize_permission(&g.store, &actor, session, tool)?;
+        }
+        Ok(())
+    }
+
     /// Whether a non-approver workspace member may approve `tool` on their own session.
     /// Workspace approval-level rules take precedence over the legacy `workspace_allow` list.
     fn member_may_approve(
         workspace: &styr_core::ipc::WorkspaceInfo,
         tool: &styr_core::event::ToolInfo,
     ) -> bool {
+        if matches!(tool.name.as_str(), "permission" | "terminal") {
+            return false;
+        }
         if let Some(rule) = policy::evaluate_workspace_rules(&workspace.rules, tool) {
             return matches!(
                 rule.level,
@@ -4335,7 +4454,9 @@ impl Daemon {
     /// Evaluate workspace auto-allow / deny rules when a permission request arrives.
     fn auto_decide_permission(
         &self,
+        store: &Store,
         session: &SessionId,
+        shared: bool,
         cwd: Option<&std::path::Path>,
         tool: &styr_core::event::ToolInfo,
         options: &[styr_core::event::PermissionOption],
@@ -4344,20 +4465,27 @@ impl Daemon {
         use styr_core::event::OptionKind;
         use styr_core::team::ApprovalLevel;
 
-        let g = self.lock();
         // A running explore night's session: answered from its plan, never waits.
-        if let Some(decision) = self.night_decision(&g.store, session, tool, options)? {
+        if let Some(decision) = self.night_decision(store, session, tool, options)? {
             return Ok(Some(decision));
         }
-        if g.store.team_mode()? != policy::Mode::Team {
+        if !shared
+            || tool.name == "AskUserQuestion"
+            || options
+                .iter()
+                .any(|o| o.id == styr_core::event::ANSWER_OPTION)
+        {
+            return Ok(None);
+        }
+        if store.team_mode()? != policy::Mode::Team {
             // Personal mode: only the user's own always-allow rules.
-            return Self::learned_decision(&g.store, session, cwd, tool, options);
+            return Self::learned_decision(store, session, cwd, tool, options);
         }
         // The hook's folder and the session's own and current folders: any
         // deny denies; it auto-allows only if every workspace auto-allows.
-        let mut workspaces = Self::session_workspaces(&g.store, session)?.0;
+        let mut workspaces = Self::session_workspaces(store, session)?.0;
         if let Some(cwd) = cwd
-            && let Some(workspace) = Self::folder_workspace(&g.store, cwd)?
+            && let Some(workspace) = Self::folder_workspace(store, cwd)?
             && !workspaces.iter().any(|w| w.id == workspace.id)
         {
             workspaces.push(workspace);
@@ -4387,18 +4515,11 @@ impl Daemon {
         };
         match rule.level {
             ApprovalLevel::AutoAllow => {
-                let opt = options
-                    .iter()
-                    .find(|o| o.kind == OptionKind::AllowOnce)
-                    .or_else(|| options.iter().find(|o| o.kind.is_allow()));
-                let outcome = PermissionOutcome::Selected {
-                    option: opt
-                        .map(|o| o.id.clone())
-                        .unwrap_or_else(|| "allow_once".into()),
-                    kind: opt.map(|o| o.kind).unwrap_or(OptionKind::AllowOnce),
+                let Some(outcome) = learn::allow_once(options) else {
+                    return Ok(None);
                 };
                 let label = rule.pattern_label();
-                let _ = g.store.insert_audit(
+                let _ = store.insert_audit(
                     &AuditEntry::new(
                         AuditKind::Approve,
                         format!(
@@ -4415,16 +4536,15 @@ impl Daemon {
                 )))
             }
             ApprovalLevel::Deny => {
-                let opt = options
-                    .iter()
-                    .find(|o| o.kind == OptionKind::RejectOnce)
-                    .or_else(|| options.iter().find(|o| o.kind == OptionKind::RejectAlways));
+                let Some(opt) = options.iter().find(|o| o.kind == OptionKind::RejectOnce) else {
+                    return Ok(None);
+                };
                 let outcome = PermissionOutcome::Selected {
-                    option: opt.map(|o| o.id.clone()).unwrap_or_else(|| "deny".into()),
-                    kind: opt.map(|o| o.kind).unwrap_or(OptionKind::RejectOnce),
+                    option: opt.id.clone(),
+                    kind: opt.kind,
                 };
                 let label = rule.pattern_label();
-                let _ = g.store.insert_audit(
+                let _ = store.insert_audit(
                     &AuditEntry::new(
                         AuditKind::Denied,
                         format!("denied by workspace rule `{label}` in {}", workspace.name),
@@ -4536,18 +4656,25 @@ impl Daemon {
                 same_tool.push((request, tool));
             }
         }
-        // One open request for this tool: it was this one (its input may have
-        // been rewritten after approval). Several: only an exact input match.
-        if let [(request, _)] = same_tool.as_slice() {
-            return Some((*request).clone());
-        }
+        // A phone may have closed a different request for this tool just
+        // before the completion arrived. Require matching inputs even when
+        // only one request remains open.
         let mut matches = same_tool
             .iter()
             .filter(|(_, tool)| styr_adapter_claude::matches_permission_input(finished, tool));
-        match (matches.next(), matches.next()) {
-            (Some((request, _)), None) => Some((*request).clone()),
-            _ => None,
+        let (Some((request, _)), None) = (matches.next(), matches.next()) else {
+            return None;
+        };
+        // A closed request with the same input overlapped this one. The
+        // completion may still belong to that request.
+        let seq = g.store.permission_seq(session, request).ok()??;
+        for closed in g.store.permissions_closed_after(session, seq).ok()? {
+            let (tool, _) = g.store.permission_request(session, &closed).ok()??;
+            if styr_adapter_claude::matches_permission_input(finished, &tool) {
+                return None;
+            }
         }
+        Some((*request).clone())
     }
 
     pub(crate) fn can_receive_notification(
@@ -6137,6 +6264,145 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn review_perms_deferred_off_keeps_the_native_codex_link() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), crate::default_adapters()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            d.share_launch("wrapper", false, None, None, None).unwrap(),
+            0
+        );
+        let native = NativeSessionRef::new(AgentKind::Codex, "native");
+        d.handle_hook(RawHook {
+            agent: AgentKind::Codex,
+            event: "UserPromptSubmit".into(),
+            payload: serde_json::json!({"session_id": "native", "prompt": "Hello", "cwd": home.path()}),
+            launched_by_styr: true,
+            launch_id: Some("wrapper".into()),
+            agent_pid: None,
+            agent_version: None,
+            hook_timeout_secs: None,
+        }).await;
+        let before = d.session_by_native(&native).unwrap().unwrap();
+        assert!(!before.shared);
+        assert_eq!(
+            d.share_launch(
+                "wrapper",
+                true,
+                Some(AgentKind::Codex),
+                Some(home.path().to_path_buf()),
+                None
+            )
+            .unwrap(),
+            1
+        );
+        let after = d.session_by_native(&native).unwrap().unwrap();
+        assert_eq!(before.id, after.id);
+        assert!(after.shared);
+        assert!(
+            d.session_by_native(&placeholder_native(AgentKind::Codex, "wrapper"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_perms_stop_sharing_wins_after_link_before_permission_ingest() {
+        use styr_adapter_claude::ClaudeAdapter;
+        use styr_core::adapter::{AdapterError, Capabilities, HookPlan};
+
+        struct StopAfterLink(Arc<Daemon>);
+        impl AgentAdapter for StopAfterLink {
+            fn kind(&self) -> AgentKind {
+                AgentKind::Claude
+            }
+            fn capabilities(&self) -> Capabilities {
+                ClaudeAdapter::default().capabilities()
+            }
+            fn launcher(&self) -> styr_core::adapter::LaunchSpec {
+                ClaudeAdapter::default().launcher()
+            }
+            fn native_session(&self, hook: &RawHook) -> Option<NativeSessionRef> {
+                ClaudeAdapter::default().native_session(hook)
+            }
+            fn on_hook(
+                &self,
+                hook: &RawHook,
+                view: &SessionView,
+            ) -> Result<HookPlan, AdapterError> {
+                // The native session exists and is linked, but the hook hasn't
+                // reached the permission decision or consumed the deferred share.
+                assert_eq!(self.0.terminals.sessions_of("wrapper"), [view.id.clone()]);
+                assert!(!view.shared);
+                assert_eq!(
+                    self.0
+                        .share_launch("wrapper", false, None, None, None)
+                        .unwrap(),
+                    1
+                );
+                ClaudeAdapter::default().on_hook(hook, view)
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.lock().store.set_team_mode(policy::Mode::Team).unwrap();
+        assert_eq!(
+            d.handle(Request::AddWorkspace {
+                path: home.path().to_path_buf(),
+                name: Some("review".into()),
+            })
+            .await,
+            Response::Ok
+        );
+        assert_eq!(
+            d.handle(Request::AddWorkspaceRule {
+                workspace: "review".into(),
+                tool_kind: "any".into(),
+                prefix: None,
+                level: styr_core::team::ApprovalLevel::AutoAllow,
+                allow_shell_chaining: false,
+            })
+            .await,
+            Response::Ok
+        );
+        assert_eq!(
+            d.share_launch("wrapper", true, None, None, None).unwrap(),
+            0
+        );
+        let hook = RawHook {
+            agent: AgentKind::Claude,
+            event: "PermissionRequest".into(),
+            payload: serde_json::json!({
+                "session_id": "native", "cwd": home.path(),
+                "tool_name": "Bash", "tool_input": {"command": "pwd"},
+            }),
+            launched_by_styr: true,
+            launch_id: Some("wrapper".into()),
+            agent_pid: None,
+            agent_version: None,
+            hook_timeout_secs: None,
+        };
+        let decision = d
+            .process_hook(&StopAfterLink(d.clone()), &hook, None)
+            .await
+            .unwrap();
+        assert_eq!(decision, HookDecision::PassThrough);
+        let session = d
+            .session_view(&NativeSessionRef::new(AgentKind::Claude, "native"))
+            .unwrap();
+        assert!(!session.shared);
+        assert!(d.events(&session.id, 0, 100).unwrap().is_empty());
+        assert!(
+            !d.lock()
+                .store
+                .audit_entries(0, 100, None)
+                .unwrap()
+                .iter()
+                .any(|entry| entry.kind == audit::AuditKind::Approve)
+        );
+    }
 
     /// An agent that quits at its folder-trust question ("No, exit") before any
     /// hook ran: no pid, only its wrapper. Once the wrapper's request is gone the

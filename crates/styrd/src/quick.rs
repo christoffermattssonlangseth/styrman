@@ -292,16 +292,24 @@ impl Daemon {
         {
             return r.map_err(|e| format!("{e:#}"));
         }
-        self.broker
-            .resolve(session, request, option, device)
+        let receipt = self.broker
+            .resolve_with_receipt(session, request, option, device, audit)
             .map_err(|e| match e {
                 crate::permissions::ResolveError::NotPending =>
                     "that request is no longer waiting for an answer from Styrman. Check the agent's terminal.".into(),
                 other => other.to_string(),
             })?;
-        if let Some(mut audit) = audit {
-            audit.at_ms = styr_core::event::now_ms();
-            self.audit(audit);
+        use crate::permissions::CommitReceipt;
+        match receipt.await {
+            Ok(CommitReceipt::Committed) => {}
+            Ok(CommitReceipt::WriteFailed) => {
+                return Err(
+                    "Styrman couldn't save that answer. Check the agent's terminal.".into(),
+                );
+            }
+            Ok(CommitReceipt::Closed) | Err(_) => {
+                return Err("that request was already answered or closed".into());
+            }
         }
         Ok(PermissionAnswer {
             confirmed: true,
