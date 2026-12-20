@@ -360,6 +360,8 @@ private struct ResultPreview: View {
     @State private var image: UIImage?
     #endif
     @State private var failed: String?
+    /// True while the version is fetched from the Mac before Quick Look opens.
+    @State private var opening = false
 
     var body: some View {
         Button { Task { await openFull() } } label: {
@@ -389,6 +391,18 @@ private struct ResultPreview: View {
             }
             .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).strokeBorder(Theme.hairline))
+            .overlay(alignment: .center) {
+                if opening {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Opening…").font(.footnote.weight(.medium)).lineLimit(1)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .transition(.opacity)
+                }
+            }
+            .animation(.snappy, value: opening)
         }
         .buttonStyle(.plain)
         .disabled(connection.isDemo)
@@ -411,6 +425,9 @@ private struct ResultPreview: View {
     }
 
     private func openFull() async {
+        guard !opening else { return }
+        opening = true
+        defer { opening = false }
         do {
             let data = try await connection.resultFile(id, version: version.version)
             let ext = ResultsFiles.ext(version.mime)
