@@ -3580,6 +3580,270 @@ async fn permission_regression_list_activity_follows_open_requests_and_timeouts(
 }
 
 #[tokio::test]
+async fn review_perms_late_completion_leaves_the_other_hook_answerable() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    for (name, second_command) in [("different-input", "ls"), ("same-input", "pwd")] {
+        let (script, session) = share(&server, name, home.path()).await;
+        let daemon = &server.daemon;
+        let first = daemon.handle_hook(hook(script.permission("Bash", json!({"command": "pwd"}))));
+        let second = daemon.handle_hook(hook(
+            script.permission("Bash", json!({"command": second_command})),
+        ));
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let first_id = daemon.session_view(&native(name)).unwrap().open_requests[0].clone();
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let second_id = daemon
+            .session_view(&native(name))
+            .unwrap()
+            .open_requests
+            .into_iter()
+            .find(|r| r != &first_id)
+            .unwrap();
+        let (answer, first) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                daemon.answer_permission(&session, &first_id, "allow", DEVICE.into()),
+                first
+            )
+        })
+        .await
+        .unwrap();
+        answer.unwrap();
+        assert!(first.stdout.is_some());
+        daemon
+            .handle_hook(hook(script.post_tool(
+                "first",
+                "Bash",
+                json!({"command":"pwd"}),
+                json!({"stdout":"ok"}),
+            )))
+            .await;
+        assert!(daemon.request_open(&session, &second_id));
+        let (answer, second) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                daemon.answer_permission(&session, &second_id, "deny", DEVICE.into()),
+                second
+            )
+        })
+        .await
+        .unwrap();
+        answer.unwrap();
+        assert_eq!(
+            second.stdout.unwrap()["hookSpecificOutput"]["decision"]["behavior"],
+            "deny"
+        );
+    }
+    server.stop().await;
+}
+
+async fn review_team_member(server: &Server, db: &Path, cwd: &Path) {
+    use styrd::policy::{Mode, Role};
+    let mut store = Store::open(db).unwrap();
+    store
+        .add_person("member", "Member", Role::Member, now_ms())
+        .unwrap();
+    store.link_device_to_person(DEVICE, Some("member")).unwrap();
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    for request in [
+        Request::AddWorkspace {
+            path: cwd.to_path_buf(),
+            name: Some("review".into()),
+        },
+        Request::SetWorkspacePerson {
+            workspace: "review".into(),
+            person: "member".into(),
+            approver: false,
+            remove: false,
+        },
+    ] {
+        assert_eq!(server.daemon.handle(request).await, Response::Ok);
+    }
+}
+
+async fn review_wrapped_session(
+    server: &Server,
+    db: &Path,
+    cwd: &Path,
+    name: &str,
+) -> (ClaudeScript, SessionId) {
+    let (script, session) = share(server, name, cwd).await;
+    Store::open(db)
+        .unwrap()
+        .set_session_started_by(&session, Some("member"))
+        .unwrap();
+    let mut start = hook(script.start());
+    start.launch_id = Some(name.into());
+    start.launched_by_styr = true;
+    server.daemon.handle_hook(start).await;
+    (script, session)
+}
+
+#[tokio::test]
+async fn review_perms_member_prompts_are_text_only_for_all_phone_routes() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    let invalid = "plain\u{7f}text";
+    let valid = "Résumé\n\tindented text";
+    for receipts in [false, true] {
+        let name = if receipts { "receipts" } else { "legacy" };
+        let (_, session) = review_wrapped_session(&server, &db, home.path(), name).await;
+        let attach = server.daemon.handle(Request::AttachTerminal {
+            launch_id: name.into(),
+            agent: Some(AgentKind::Claude),
+            cwd: None,
+            level: 5,
+        });
+        tokio::pin!(attach);
+        assert!(futures_util::poll!(&mut attach).is_pending());
+        let mut phone = server.connect_with_features(false, receipts).await;
+        phone.hello().await;
+        phone
+            .send(json!({"type":"command","session":session,"command":{
+                "type":"send_prompt","text":invalid,"id":"bad"
+            }}))
+            .await;
+        loop {
+            if let ServerMsg::Error { message, .. } = phone.recv().await {
+                assert!(message.contains("terminal controls"), "{message}");
+                break;
+            }
+        }
+        assert!(futures_util::poll!(&mut attach).is_pending());
+        phone
+            .send(json!({"type":"command","session":session,"command":{
+                "type":"send_prompt","text":valid,"id":"good"
+            }}))
+            .await;
+        assert_eq!(
+            timeout(Duration::from_secs(2), &mut attach).await.unwrap(),
+            Response::TypePrompt { text: valid.into() }
+        );
+    }
+
+    let (_, session) = review_wrapped_session(&server, &db, home.path(), "notification").await;
+    let daemon = server.daemon.clone();
+    let attach = daemon.handle(Request::AttachTerminal {
+        launch_id: "notification".into(),
+        agent: Some(AgentKind::Claude),
+        cwd: None,
+        level: 5,
+    });
+    tokio::pin!(attach);
+    assert!(futures_util::poll!(&mut attach).is_pending());
+    for (text, status) in [(invalid, "409"), (valid, "200")] {
+        let (mut client, stream) = tokio::io::duplex(16 * 1024);
+        server.connections.send(stream).await.unwrap();
+        let token = auth::make_token(DEVICE, SECRET);
+        let body = json!({"text": text}).to_string();
+        let post = format!(
+            "POST /v1/prompt/{session} HTTP/1.1\r\nHost: styr.test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(post.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        if status == "409" {
+            assert!(futures_util::poll!(&mut attach).is_pending());
+        }
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(2), &mut attach).await.unwrap(),
+        Response::TypePrompt { text: valid.into() }
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn review_perms_ambiguous_menus_require_an_approver_in_both_wrapper_versions() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::AddWorkspaceRule {
+                workspace: "review".into(),
+                tool_kind: "any".into(),
+                prefix: None,
+                level: styr_core::team::ApprovalLevel::Member,
+                allow_shell_chaining: false,
+            })
+            .await,
+        Response::Ok
+    );
+    for modern in [false, true] {
+        let name = if modern { "modern-menu" } else { "legacy-menu" };
+        let (mut script, session) = review_wrapped_session(&server, &db, home.path(), name).await;
+        let tool_id = script.next_tool_id();
+        let mut prior = hook(script.pre_tool(&tool_id, "Read", json!({"file_path": "README.md"})));
+        prior.launch_id = Some(name.into());
+        prior.launched_by_styr = true;
+        server.daemon.handle_hook(prior).await;
+        let attach = server.daemon.handle(Request::AttachTerminal {
+            launch_id: name.into(),
+            agent: Some(AgentKind::Claude),
+            cwd: None,
+            level: if modern {
+                styr_core::ipc::WRAPPER_LEVEL_MENU_OUTCOME
+            } else {
+                5
+            },
+        });
+        tokio::pin!(attach);
+        assert!(futures_util::poll!(&mut attach).is_pending());
+        let prompt = styr_core::agy_menu::detect_agy_prompt(concat!(
+            "Requesting permission for:\n    pwd\nRun this command?\n",
+            "> 1. Yes, run command\n  2. No, cancel\n\n",
+            "  ↑/↓ Navigate · enter Confirm\n"
+        ))
+        .unwrap();
+        if modern {
+            // Exercise a card that was classified using the personal-mode
+            // fallback, before policy changed to team mode.
+            Store::open(&db).unwrap().set_team_mode(styrd::policy::Mode::Personal).unwrap();
+        }
+        server
+            .daemon
+            .terminal_prompt(name, Some(prompt), modern.then(RequestId::generate))
+            .unwrap();
+        if modern {
+            Store::open(&db).unwrap().set_team_mode(styrd::policy::Mode::Team).unwrap();
+        }
+        let mut phone = server.connect().await;
+        let pending = phone
+            .hello()
+            .await
+            .into_iter()
+            .find(|p| p.session == session)
+            .unwrap();
+        phone.answer(&pending, "opt-0").await;
+        loop {
+            if let ServerMsg::Error { message, .. } = phone.recv().await {
+                assert!(
+                    message.contains("requires a workspace approver or owner"),
+                    "{message}"
+                );
+                break;
+            }
+        }
+        assert!(futures_util::poll!(&mut attach).is_pending());
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn startup_closes_questions_an_older_daemon_dropped_at_turn_end() {
     let home = tempfile::tempdir().unwrap();
     let db = Paths::in_dir(home.path()).db;

@@ -2323,9 +2323,10 @@ impl Store {
         let tx = self.conn.transaction()?;
         for (index, member) in members.iter().enumerate() {
             let count = tx.execute(
-                "UPDATE queued_prompts SET batch = ?3, route = ?4, batch_pos = ?5, review_after_ms = ?6, recovered = 0, handed_at_ms = ?7
+                "UPDATE queued_prompts SET batch = ?3, route = ?4, batch_pos = ?5, review_after_ms = ?6, recovered = 0, handed_at_ms = ?7,
+                 text = CASE WHEN ?4 = 'terminal' THEN ?8 ELSE text END
                  WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
-                params![session.as_str(), member.key, batch, route, index as i64, deadline, at],
+                params![session.as_str(), member.key, batch, route, index as i64, deadline, at, member.text],
             )?;
             ensure!(count == 1, "prompt is no longer waiting");
         }
