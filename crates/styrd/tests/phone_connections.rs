@@ -1449,6 +1449,14 @@ async fn stale_note_draft_cannot_edit_or_delete_a_newer_note() {
             matches!(phone.recv().await, ServerMsg::Error { message, .. } if message.contains("Reload Notes"))
         );
     }
+    phone
+        .send(json!({"type":"edit_note","id":id,"text":"Unversioned replacement"}))
+        .await;
+    assert!(
+        matches!(phone.recv().await, ServerMsg::Error { message, .. } if message.contains("Reload Notes"))
+    );
+    phone.send(json!({"type":"get_notes"})).await;
+    assert!(matches!(phone.recv().await, ServerMsg::Notes { notes: actual } if actual == notes));
     drop(phone);
     server.stop().await;
 }

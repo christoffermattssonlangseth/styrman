@@ -363,6 +363,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_connect_is_retried_before_later_presence_updates() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("store.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        store.insert_device("phone", "Phone", &[0], 1).unwrap();
+        let daemon = Daemon::open(store, vec![]).unwrap();
+        let presence = &daemon.phone_presence;
+        let minimum = Duration::from_secs(2);
+        let tick = Instant::now();
+        assert_eq!(
+            presence
+                .connected_at("phone", 1_000, tick, minimum)
+                .await
+                .unwrap(),
+            None
+        );
+        presence.disconnected_at("phone", 1_100, tick + Duration::from_millis(100));
+        assert!(presence.pending_gaps("phone").await.is_empty());
+
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer
+            .execute_batch(
+                "CREATE TRIGGER fail_gap BEFORE INSERT ON phone_presence_gaps
+                 BEGIN SELECT RAISE(FAIL, 'temporary write failure'); END;",
+            )
+            .unwrap();
+        let mut reply =
+            presence.connected_at("phone", 4_000, tick + Duration::from_secs(3), minimum);
+        assert!(PhonePresence::gap_from(&mut reply).await.is_err());
+        presence.seen("phone");
+        writer.execute_batch("DROP TRIGGER fail_gap").unwrap();
+
+        let gap = tokio::time::timeout(Duration::from_secs(3), reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(gap.start.at_ms, 1_100);
+        assert_eq!(gap.end.at_ms, 4_000);
+    }
+
+    #[tokio::test]
     async fn failed_clear_hides_the_delivered_gap_until_sqlite_can_clear_it() {
         let home = tempfile::tempdir().unwrap();
         let db = home.path().join("store.sqlite");

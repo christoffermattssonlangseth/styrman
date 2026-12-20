@@ -187,7 +187,7 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Change a note's text or pin; false when there's no such note.
+    /// Change a note's text or pin. Replacing text requires the draft revision.
     pub(crate) fn edit_note(
         &mut self,
         id: i64,
@@ -199,13 +199,13 @@ impl Store {
         Ok(self.conn.execute(
             "UPDATE notes SET text = coalesce(?2, text), pinned = coalesce(?3, pinned),
                  updated_ms = ?4, revision = revision + 1
-             WHERE id = ?1 AND state != 'dismissed' AND (?5 IS NULL OR revision = ?5)",
+             WHERE id = ?1 AND state != 'dismissed'
+                 AND (revision = ?5 OR (?5 IS NULL AND (?2 IS NULL OR text = ?2)))",
             params![id, text, pinned, now, revision],
         )? != 0)
     }
 
-    /// Make a proposal a note (with `text` instead, if given); false when there's
-    /// no such proposal.
+    /// Make a proposal a note. Replacing its text requires the draft revision.
     pub(crate) fn accept_note(
         &mut self,
         id: i64,
@@ -215,7 +215,8 @@ impl Store {
     ) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE notes SET state = 'active', text = coalesce(?2, text), updated_ms = ?3, revision = revision + 1
-             WHERE id = ?1 AND state = 'proposed' AND (?4 IS NULL OR revision = ?4)",
+             WHERE id = ?1 AND state = 'proposed'
+                 AND (revision = ?4 OR (?4 IS NULL AND (?2 IS NULL OR text = ?2)))",
             params![id, text, now, revision],
         )? != 0)
     }
@@ -402,9 +403,11 @@ mod tests {
         // Dismissed ones still count toward the limit, but aren't listed.
         assert_eq!(store.proposals_since(&s, 0).unwrap(), 2);
         assert_eq!(store.notes().unwrap().len(), 1);
+        assert!(!store.accept_note(b, Some("unversioned"), 400, None).unwrap());
+        let revision = store.note(b).unwrap().unwrap().revision;
         assert!(
             store
-                .accept_note(b, Some("two, edited"), 400, None)
+                .accept_note(b, Some("two, edited"), 400, revision)
                 .unwrap()
         );
         let note = store.note(b).unwrap().unwrap();

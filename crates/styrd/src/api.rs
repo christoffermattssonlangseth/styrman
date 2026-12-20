@@ -2895,9 +2895,14 @@ impl Connection {
         Ok(())
     }
 
-    async fn note_reply(&self, tx: &mut Tx, result: anyhow::Result<()>) -> anyhow::Result<()> {
-        if result.is_err() {
-            // Restore the server's note after a rejected optimistic edit.
+    async fn note_reply(
+        &self,
+        tx: &mut Tx,
+        result: anyhow::Result<()>,
+        revision: Option<i64>,
+    ) -> anyhow::Result<()> {
+        if result.is_err() && revision.is_some() {
+            // Versioned editors can restore the server's note after a conflict.
             send(tx, &self.daemon.notes_message()?).await?;
         }
         action_reply(tx, result).await
@@ -3200,18 +3205,18 @@ impl Connection {
                 revision,
             } => {
                 let result = self.daemon.edit_note(id, text.as_deref(), pinned, revision);
-                self.note_reply(tx, result).await
+                self.note_reply(tx, result, revision).await
             }
             ClientMsg::DeleteNote { id, revision } => {
-                self.note_reply(tx, self.daemon.delete_note(id, revision))
+                self.note_reply(tx, self.daemon.delete_note(id, revision), revision)
                     .await
             }
             ClientMsg::AcceptNote { id, text, revision } => {
-                self.note_reply(tx, self.daemon.accept_note(id, text.as_deref(), revision))
-                    .await
+                let result = self.daemon.accept_note(id, text.as_deref(), revision);
+                self.note_reply(tx, result, revision).await
             }
             ClientMsg::DismissNote { id, revision } => {
-                self.note_reply(tx, self.daemon.dismiss_note(id, revision))
+                self.note_reply(tx, self.daemon.dismiss_note(id, revision), revision)
                     .await
             }
             ClientMsg::ProposeNote { scope, text } => {
@@ -3967,7 +3972,7 @@ impl Connection {
                 command: styr_core::Command::SendPrompt { text, id },
             } => match if id
                 .as_deref()
-                .is_some_and(|id| id.starts_with(crate::daemon::briefs::DELIVERY_PREFIX))
+                .is_some_and(|id| id.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX))
             {
                 Err(anyhow::anyhow!(
                     "This prompt ID is reserved for goal deliveries."

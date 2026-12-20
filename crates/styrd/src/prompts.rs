@@ -278,12 +278,6 @@ impl Prompts {
         }
     }
 
-    fn remove_superseded_goals(&self, session: &SessionId, store: &crate::store::Store) {
-        if let Some(queue) = self.lock().queues.get_mut(session) {
-            queue.retain(|prompt| store.goal_still_waiting(session, prompt));
-        }
-    }
-
     pub fn is_waiting(&self, session: &SessionId) -> bool {
         self.lock().waiters.contains_key(session)
     }
@@ -417,21 +411,23 @@ impl Daemon {
     ) -> Option<QueuedPrompt> {
         let (generation, rx) = {
             let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
-            self.prompts
-                .remove_superseded_goals(session, &self.lock().store);
             if self.prompts.queued(session) != 0 {
                 self.hold_queued_cache_locked(session, false);
             }
-            if let Some(p) = self.prompts.take_queued(session) {
-                return Some(p);
+            while let Some(p) = self.prompts.take_queued(session) {
+                if let Some(p) = self.still_waiting_prompt(session, p) {
+                    return Some(p);
+                }
             }
             // Prompts meant for a terminal wrapper that has gone away come this way.
             if !self.terminals.is_live(session) {
                 if !self.terminals.queued(session).is_empty() {
                     self.hold_queued_cache_locked(session, true);
                 }
-                if let Some(p) = self.terminals.take_queued(session) {
-                    return Some(p);
+                while let Some(p) = self.terminals.take_queued(session) {
+                    if let Some(p) = self.still_waiting_prompt(session, p) {
+                        return Some(p);
+                    }
                 }
             }
             self.prompts.register(session)

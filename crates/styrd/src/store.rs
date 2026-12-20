@@ -2177,7 +2177,7 @@ impl Store {
             params![session.as_str(), queue, prompt.text, prompt.device.as_str(), id, anonymous, prompt.app],
         ).context(crate::prompts::SAVE_ERROR)?;
         ensure!(inserted == 1, "unknown session");
-        if let Some((lead, member, revision)) = crate::daemon::briefs::delivery_id(&id)
+        if let Some((lead, member, revision)) = crate::daemon::brief_delivery_id(&id)
             && &member == session
         {
             // Different routes can drain independently. A later goal keeps its
@@ -2192,7 +2192,7 @@ impl Store {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for candidate in ids {
-                if crate::daemon::briefs::delivery_id(&candidate)
+                if crate::daemon::brief_delivery_id(&candidate)
                     .is_some_and(|(l, m, rev)| l == lead && m == member && rev < revision)
                 {
                     tx.execute(
@@ -2398,7 +2398,7 @@ impl Store {
 
     pub(crate) fn goal_still_waiting(&self, session: &SessionId, prompt: &QueuedPrompt) -> bool {
         prompt.key.as_deref().is_none_or(|key| {
-            !key.starts_with(crate::daemon::briefs::DELIVERY_PREFIX)
+            !key.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX)
                 || self.waiting_key(session, key).unwrap_or(true)
         })
     }

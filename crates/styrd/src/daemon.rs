@@ -70,6 +70,7 @@ pub mod audit;
 mod auto_helpers;
 #[path = "briefs.rs"]
 mod briefs;
+pub(crate) use briefs::{DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, delivery_id as brief_delivery_id};
 #[path = "caller.rs"]
 pub(crate) mod caller;
 pub(crate) mod catch_up;
@@ -476,7 +477,10 @@ impl Daemon {
             inner.trackers.insert(rec.id.clone(), tracker);
         }
         let (bus, _) = broadcast::channel(1024);
-        let phone_presence = phone_presence::PhonePresence::new(inner.store.database_path());
+        let phone_presence = phone_presence::PhonePresence::new(
+            inner.store.database_path(),
+            inner.store.catch_up_cursor(),
+        );
         let daemon = Arc::new(Self {
             inner: Mutex::new(inner),
             checkout_roots: Default::default(),

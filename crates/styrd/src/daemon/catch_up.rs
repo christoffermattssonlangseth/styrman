@@ -167,7 +167,7 @@ impl CatchUpRequest {
     fn collect(
         self,
         lease: OwnedMutexGuard<()>,
-        mut budget: usize,
+        budget_per_gap: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<CatchUpDelivery> {
         let store = Store::open_reader(&self.db)?;
@@ -187,12 +187,9 @@ impl CatchUpRequest {
         // Count only absence intervals. Visit the newest first so the item cap
         // still favors recent resolutions when several gaps need one report.
         for pending in self.gaps.iter().rev() {
+            let mut budget = budget_per_gap;
             let mut cursor = None;
-            if budget == 0 {
-                history_limited = true;
-                break;
-            }
-            loop {
+            while budget > 0 {
                 ensure!(!cancelled(), "catch-up socket closed");
                 let limit = budget.min(RESOLUTION_PAGE);
                 let page =

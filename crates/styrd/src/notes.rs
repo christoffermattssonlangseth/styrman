@@ -1117,6 +1117,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_rule_saves_only_create_or_preserve_notes() {
+        let d = daemon();
+        d.replace_rule("", "Original", None, true).unwrap();
+        let stale = d.rules_snapshot().unwrap()[0].revision;
+        d.add_note("", "New note", true, None).unwrap();
+        let rules = d.rules_snapshot().unwrap();
+        d.replace_rule("", &rules[0].text, None, true).unwrap();
+        assert!(d.replace_rule("", "Edited", None, true).is_err());
+        assert!(d.replace_rule("", "Edited", stale, true).is_err());
+        assert_eq!(d.rules_snapshot().unwrap(), rules);
+        d.replace_rule("", "Edited", rules[0].revision, true).unwrap();
+        assert_eq!(d.rules_snapshot().unwrap()[0].text, "Edited");
+    }
+
+    #[test]
     fn proposals_wait_for_the_user_and_are_limited() {
         let d = daemon();
         let base = std::env::temp_dir().join(format!("styr-notes-propose-{}", std::process::id()));
@@ -1146,7 +1161,7 @@ mod tests {
         assert!(err.to_string().contains("last hour"), "{err}");
 
         // Accepted (edited): now every agent in the repo gets it.
-        d.accept_note(note.id, Some("Never run hook_e2e: it hangs"), None)
+        d.accept_note(note.id, Some("Never run hook_e2e: it hangs"), note.revision)
             .unwrap();
         let context = d.notes_context(Some(&base)).unwrap().unwrap();
         assert!(

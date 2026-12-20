@@ -857,11 +857,17 @@ impl Daemon {
         let Some(offer) = self.cache_offer(&s) else {
             return;
         };
-        let queued = if terminal {
+        let mut queued = if terminal {
             self.terminals.queued(id)
         } else {
             self.prompts.snapshot(id)
         };
+        // A newer goal may have removed an older copy from the durable queue.
+        // Only offer to move prompts that can still be dispatched.
+        {
+            let g = self.lock();
+            queued.retain(|prompt| g.store.goal_still_waiting(id, prompt));
+        }
         if queued.is_empty()
             || queued.iter().any(|p| {
                 notes::is_handoff_prompt(&p.text) || p.device.as_str() == super::pipeline::DEVICE
