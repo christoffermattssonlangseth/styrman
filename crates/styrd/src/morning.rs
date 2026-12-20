@@ -865,6 +865,7 @@ mod tests {
                     started_ms: at,
                     duration_ms: None,
                     inferred: false,
+                    failure: None,
                 },
             },
         );

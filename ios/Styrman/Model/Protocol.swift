@@ -323,6 +323,12 @@ enum PermissionOutcome: Hashable, Sendable {
     case selected(option: String, kind: OptionKind), sentUnconfirmed(option: String), cancelled, timedOut
 }
 
+struct ChecksFailure: Codable, Hashable, Sendable {
+    let key: String
+    let diagnostic: String
+    var branch: String?
+}
+
 /// "Done, checked": the project's checks styrd ran after a turn that changed the
 /// repository. A run shows up twice (running, then its result); the latest wins.
 /// Its output comes from `GET /v1/checks/{session}/{run}`.
@@ -338,9 +344,10 @@ struct ChecksBrief: Codable, Hashable, Sendable {
     var durationMs: Int64?
     /// The commands were guessed from the project's files, not configured.
     var inferred: Bool?
+    var failure: ChecksFailure?
 
     enum CodingKeys: String, CodingKey {
-        case run, state, summary, passed, failed, inferred
+        case run, state, summary, passed, failed, inferred, failure
         case startedMs = "started_ms", durationMs = "duration_ms"
     }
 
@@ -365,6 +372,70 @@ struct ChecksBrief: Codable, Hashable, Sendable {
         guard let ms = durationMs else { return nil }
         let s = Int((Double(ms) / 1000).rounded())
         return s < 60 ? "\(s)s" : String(format: "%dm %02ds", s / 60, s % 60)
+    }
+}
+
+struct ChecksFailureGroup: Equatable {
+    struct Member: Equatable, Identifiable {
+        let id: String
+        let brief: ChecksBrief
+        let failure: ChecksFailure
+        let sessionTitle: String
+        let acceptsPrompts: Bool
+
+        init?(_ session: SessionSummary) {
+            guard session.shared, let brief = session.checks, brief.state == "failed",
+                  let failure = brief.failure else { return nil }
+            id = session.id
+            self.brief = brief
+            self.failure = failure
+            sessionTitle = session.name ?? session.title ?? "\(session.agent.displayName) · \(session.id.suffix(8))"
+            acceptsPrompts = session.acceptsPrompts
+        }
+
+        var label: String {
+            guard let branch = failure.branch, branch != sessionTitle else { return sessionTitle }
+            return "\(branch) · \(sessionTitle)"
+        }
+    }
+
+    let earliest: Member
+    let others: [Member]
+
+    var members: [Member] { [earliest] + others }
+    var diagnostic: String { earliest.failure.diagnostic }
+
+    var headline: String {
+        let branches = members.compactMap(\.failure.branch)
+        let count = Set(branches).count
+        if branches.count == members.count, count > 1 {
+            return "Same failure on \(count) branches"
+        }
+        return "Same failure in \(members.count) sessions"
+    }
+
+    var prompt: String {
+        let affected = others.map { "- \($0.label)" }.joined(separator: "\n")
+        return """
+        Please investigate the check failure below.
+        \(diagnostic)
+
+        Other affected branches or sessions
+        \(affected)
+        """
+    }
+
+    /// Members are latest results from one connection. The caller supplies its visible sessions.
+    static func grouped(_ members: [Member]) -> [String: ChecksFailureGroup] {
+        guard members.count > 1 else { return [:] }
+        let unique = Dictionary(members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return Dictionary(grouping: unique.values, by: \.failure.key).compactMapValues { matches in
+            guard matches.count > 1 else { return nil }
+            let sorted = matches.sorted {
+                ($0.brief.startedMs, $0.id) < ($1.brief.startedMs, $1.id)
+            }
+            return ChecksFailureGroup(earliest: sorted[0], others: Array(sorted.dropFirst()))
+        }
     }
 }
 

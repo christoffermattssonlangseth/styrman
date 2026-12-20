@@ -1470,6 +1470,79 @@ async fn changes_review_rejects_team_members_who_can_read_the_session() {
 }
 
 #[tokio::test]
+async fn identical_check_failures_share_a_key_across_worktrees() {
+    use styr_core::checks::ChecksState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(&dir.path().join("db"));
+    server
+        .daemon
+        .use_workload_test_runner(|_, _, _| panic!("no agent needed for checks"));
+    let main = workload_repo(dir.path(), "grouped-checks", "cat diagnostic; exit 1");
+    let second = dir.path().join("second");
+    let third = dir.path().join("third");
+    for (branch, tree) in [("second", &second), ("third", &third)] {
+        review_git(
+            &main,
+            &["worktree", "add", "-qb", branch, tree.to_str().unwrap()],
+        );
+    }
+
+    let mut cases = Vec::new();
+    for (branch, tree, diagnostic) in [
+        (
+            "main",
+            &main,
+            "\x1b[31msrc/lib.rs:5:4: error: missing value at /tmp/run-a/log (2ms)\x1b[0m",
+        ),
+        (
+            "second",
+            &second,
+            "src/lib.rs:19:2: error: missing value at /private/tmp/run-b/log (1.2s)",
+        ),
+        ("third", &third, "src/lib.rs:5:4: error: invalid type"),
+    ] {
+        std::fs::write(tree.join("diagnostic"), format!("{diagnostic}\n")).unwrap();
+        let (_, session) = share(&server, branch, tree).await;
+        cases.push((branch, session));
+    }
+
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let mut failures = Vec::new();
+    for (branch, id) in cases {
+        server.daemon.checks_rerun(&id).unwrap();
+        let brief = timeout(Duration::from_secs(10), async {
+            loop {
+                if let ServerMsg::SessionUpdated { session } = phone.recv().await
+                    && session.id == id
+                    && let Some(brief) = session.checks
+                    && brief.state != ChecksState::Running
+                {
+                    break brief;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(brief.state, ChecksState::Failed);
+        let saved = server.daemon.checks_output(&id, &brief.run).await.unwrap();
+        assert_eq!(saved.brief, brief);
+        let failure = brief.failure.unwrap();
+        assert_eq!(failure.branch.as_deref(), Some(branch));
+        failures.push(failure);
+    }
+    assert_eq!(failures[0].key, failures[1].key);
+    assert_ne!(failures[0].key, failures[2].key);
+    assert_eq!(
+        failures[0].diagnostic,
+        "src/lib.rs:5:4: error: missing value at /tmp/run-a/log (2ms)"
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn changes_review_flags_checks_until_the_current_tree_is_checked() {
     use styr_core::checks::{ChecksFreshness, ChecksRun, ChecksState};
 

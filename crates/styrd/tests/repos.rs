@@ -219,6 +219,7 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
             started_ms,
             duration_ms: (state != ChecksState::Running).then_some(20),
             inferred: false,
+            failure: None,
         },
         session: Some(helper.clone()),
         root: external.clone(),

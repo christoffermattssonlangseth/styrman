@@ -33,6 +33,12 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
     if !has_baseline {
         conn.execute_batch("ALTER TABLE checks_runs ADD COLUMN baseline TEXT")?;
     }
+    let has_failure = conn
+        .prepare("SELECT 1 FROM pragma_table_info('checks_runs') WHERE name = 'failure'")?
+        .exists([])?;
+    if !has_failure {
+        conn.execute_batch("ALTER TABLE checks_runs ADD COLUMN failure TEXT")?;
+    }
     Ok(())
 }
 
@@ -40,13 +46,14 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
 const KEEP_PER_ROOT: i64 = 50;
 
 const COLS: &str = "id, session_id, root, state, summary, passed, failed, started_ms, \
-     duration_ms, inferred, commands, output, truncated";
+     duration_ms, inferred, commands, output, truncated, failure";
 
 fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
     let session: Option<String> = r.get(1)?;
     let root: String = r.get(2)?;
     let state: String = r.get(3)?;
     let commands: String = r.get(10)?;
+    let failure: Option<String> = r.get("failure")?;
     Ok(ChecksRun {
         brief: ChecksBrief {
             run: r.get(0)?,
@@ -57,6 +64,7 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
             started_ms: r.get(7)?,
             duration_ms: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
             inferred: r.get(9)?,
+            failure: failure.and_then(|json| serde_json::from_str(&json).ok()),
         },
         session: session.map(|s| SessionId::from(s.as_str())),
         root: PathBuf::from(root),
@@ -90,10 +98,11 @@ impl Store {
         let b = &run.brief;
         self.conn.execute(
             "INSERT INTO checks_runs (id, session_id, root, turn_seq, state, summary, passed,
-                 failed, started_ms, duration_ms, inferred, commands, output, truncated, baseline)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 failed, started_ms, duration_ms, inferred, commands, output, truncated, baseline,
+                 failure)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET state = ?5, summary = ?6, passed = ?7, failed = ?8,
-                 duration_ms = ?10, output = ?13, truncated = ?14, baseline = ?15",
+                 duration_ms = ?10, output = ?13, truncated = ?14, baseline = ?15, failure = ?16",
             params![
                 b.run,
                 run.session.as_ref().map(|s| s.as_str()),
@@ -110,6 +119,7 @@ impl Store {
                 run.output,
                 run.truncated,
                 baseline,
+                b.failure.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
         self.conn.execute(
@@ -155,7 +165,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, session_id, root, state, summary, passed, failed, started_ms,
-                    duration_ms, inferred, '[]', '', 0
+                    duration_ms, inferred, '[]', '', 0, failure
                  FROM checks_runs WHERE session_id = ?1 AND state != 'running'
                  ORDER BY started_ms DESC, rowid DESC LIMIT 1",
                 [session.as_str()],
@@ -188,7 +198,7 @@ impl Store {
     ) -> Result<std::collections::HashMap<SessionId, ChecksBrief>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.session_id, c.root, c.state, c.summary, c.passed,
-                    c.failed, c.started_ms, c.duration_ms, c.inferred, '[]', '', 0
+                    c.failed, c.started_ms, c.duration_ms, c.inferred, '[]', '', 0, c.failure
              FROM sessions s JOIN checks_runs c ON c.rowid = (
                 SELECT rowid FROM checks_runs WHERE session_id = s.id
                 ORDER BY started_ms DESC, rowid DESC LIMIT 1)",
@@ -270,6 +280,7 @@ mod tests {
                 started_ms: at,
                 duration_ms: None,
                 inferred: true,
+                failure: None,
             },
             session: Some(SessionId::from("s1")),
             root: root.into(),
@@ -284,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_check_rows_have_no_baseline_after_upgrade() {
+    fn existing_check_rows_have_no_baseline_or_failure_group_after_upgrade() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         conn.execute(
@@ -298,6 +309,7 @@ mod tests {
         let legacy = store.checks_run("legacy").unwrap().unwrap();
         assert_eq!(legacy.run.brief.state, ChecksState::Passed);
         assert_eq!(legacy.baseline, None);
+        assert_eq!(legacy.run.brief.failure, None);
     }
 
     #[test]
@@ -307,10 +319,19 @@ mod tests {
             .unwrap();
         let mut done = run("a", "/r", 1, ChecksState::Failed);
         done.brief.failed = Some(2);
+        done.brief.failure = Some(styr_core::checks::ChecksFailure {
+            key: "key".into(),
+            diagnostic: "error: boom".into(),
+            branch: Some("main".into()),
+        });
         done.output = "boom".into();
         s.save_checks_run(&done, Some(4), Some("tree")).unwrap();
         let got = s.checks_run("a").unwrap().unwrap();
         assert_eq!(got.run, done);
+        assert_eq!(
+            s.latest_checks_of_session(&SessionId::from("s1")).unwrap(),
+            Some(done.brief)
+        );
         assert_eq!(got.baseline.as_deref(), Some("tree"));
         s.save_checks_run(&run("b", "/r", 2, ChecksState::Running), None, None)
             .unwrap();

@@ -8,19 +8,30 @@ import SwiftUI
 struct ChecksRow: View {
     let brief: ChecksBrief
     let sessionId: String?
+    var groupFailures = true
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines: Machines?
     @Environment(\.terminalLook) private var terminal
     @Environment(\.terminalFont) private var terminalFont
     @State private var showing = false
 
     var body: some View {
-        Button { showing = true } label: { label }
-            .buttonStyle(.plain)
-            .disabled(brief.isRunning)
-            .accessibilityLabel(brief.headline)
-            .accessibilityHint(brief.isRunning ? "" : "Shows the output")
-            .waitingSheet(isPresented: $showing) {
-                ChecksSheet(brief: brief, sessionId: sessionId)
+        if groupFailures, let sessionId, let key = brief.failure?.key, let machines,
+           let group = connection.checkFailureGroups[key],
+           group.members.contains(where: { $0.id == sessionId && $0.brief.run == brief.run }) {
+            ChecksFailureGroupCard(group: group) { id in
+                machines.request(id, on: connection)
             }
+        } else {
+            Button { showing = true } label: { label }
+                .buttonStyle(.plain)
+                .disabled(brief.isRunning)
+                .accessibilityLabel(brief.headline)
+                .accessibilityHint(brief.isRunning ? "" : "Shows the output")
+                .waitingSheet(isPresented: $showing) {
+                    ChecksSheet(brief: brief, sessionId: sessionId)
+                }
+        }
     }
 
     private var tint: Color {
@@ -60,6 +71,67 @@ struct ChecksRow: View {
         .background(tint.opacity(brief.isRunning ? 0.06 : 0.10),
                     in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         .contentShape(Rectangle())
+    }
+}
+
+struct ChecksFailureGroupCard: View {
+    let group: ChecksFailureGroup
+    let open: (String) -> Void
+    @Environment(DaemonConnection.self) private var connection
+    @State private var showingOutput = false
+    @State private var askedRun: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Button { showingOutput = true } label: {
+                Label(group.headline, systemImage: "xmark.octagon.fill")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(Theme.error)
+            .accessibilityHint("Shows the earliest check output")
+
+            Text(group.diagnostic)
+                .font(.caption.monospaced())
+                .foregroundStyle(Theme.textPrimary)
+                .textSelection(.enabled)
+
+            ForEach(group.members) { member in
+                Button { open(member.id) } label: {
+                    HStack {
+                        Text(member.label)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .font(.footnote)
+                .accessibilityHint("Opens this session")
+            }
+
+            if group.earliest.acceptsPrompts {
+                Button(askedRun == group.earliest.brief.run ? "Asked" : "Ask one agent to look") {
+                    let session = group.earliest.id
+                    if connection.session(session)?.acceptsPrompts == true,
+                       connection.sendPrompt(session: session, text: group.prompt) {
+                        askedRun = group.earliest.brief.run
+                    }
+                }
+                .buttonStyle(StyrmanSecondaryButtonStyle())
+                .disabled(askedRun == group.earliest.brief.run)
+            }
+        }
+        .padding(Theme.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.error.opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+        .waitingSheet(isPresented: $showingOutput) {
+            ChecksSheet(brief: group.earliest.brief, sessionId: group.earliest.id)
+                .environment(connection)
+        }
     }
 }
 

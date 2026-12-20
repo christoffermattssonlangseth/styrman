@@ -45,6 +45,36 @@ import Testing
         #expect(visible.map(\.id) == ["wait-with-perm", "wait-newer"])
     }
 
+    @Test func groupsMatchingChecksAndUsesTheEarliestFailure() throws {
+        func failed(_ id: String, key: String, branch: String, at: Int64) throws -> SessionSummary {
+            var value = try session(id)
+            let json = #"{"run":"\#(id)","state":"failed","summary":"1 failing","started_ms":\#(at),"failure":{"key":"\#(key)","branch":"\#(branch)","diagnostic":"error from \#(id)"}}"#
+            value.checks = try JSONDecoder().decode(ChecksBrief.self, from: Data(json.utf8))
+            return value
+        }
+
+        let later = try failed("second", key: "shared", branch: "feature-b", at: 20)
+        let earlier = try failed("first", key: "shared", branch: "feature-a", at: 10)
+        let different = try failed("third", key: "different", branch: "feature-c", at: 30)
+        let sameBranch = try failed("fourth", key: "shared", branch: "feature-b", at: 40)
+        var legacy = try session("legacy")
+        let oldJSON = #"{"run":"legacy","state":"failed","summary":"1 failing","started_ms":1}"#
+        legacy.checks = try JSONDecoder().decode(ChecksBrief.self, from: Data(oldJSON.utf8))
+
+        let groups = ChecksFailureGroup.grouped(
+            [later, legacy, different, sameBranch, earlier].compactMap(ChecksFailureGroup.Member.init)
+        )
+        let group = try #require(groups["shared"])
+        #expect(groups.count == 1)
+        #expect(group.headline == "Same failure on 2 branches")
+        #expect(group.diagnostic == "error from first")
+        #expect(group.members.map(\.id) == ["first", "second", "fourth"])
+        #expect(group.members.map(\.label) == ["feature-a · first", "feature-b · second", "feature-b · fourth"])
+        #expect(group.prompt.contains("feature-b · second"))
+        #expect(!group.prompt.contains("feature-c"))
+        #expect(ChecksFailureGroup.Member(legacy) == nil)
+    }
+
     @Test func prioritizesUrgentCardsByWaitingCountThenRecency() throws {
         var most = try session("most", status: "needs_approval", updatedMs: 1_000)
         most.waitingOn = ["a", "c"]

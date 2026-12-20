@@ -924,6 +924,7 @@ fn checks_shape() {
                 started_ms: 1_000,
                 duration_ms: Some(38_000),
                 inferred: true,
+                failure: None,
             },
         },
         json!({
@@ -943,6 +944,7 @@ fn checks_shape() {
                 started_ms: 5,
                 duration_ms: None,
                 inferred: false,
+                failure: None,
             },
         },
         json!({

@@ -84,6 +84,17 @@ pub struct ChecksBrief {
     /// The commands were guessed, not configured.
     #[serde(default)]
     pub inferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ChecksFailure>,
+}
+
+/// Grouping metadata for a failed command with an identifiable diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksFailure {
+    pub key: String,
+    pub diagnostic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// How the checkout looked when the run's details were requested.

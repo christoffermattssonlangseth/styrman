@@ -160,6 +160,7 @@ final class DaemonConnection {
     private(set) var stoppableSessionCount = 0
     private(set) var approvalSessions: [SessionSummary] = []
     private(set) var inboxCandidates: [SessionSummary] = []
+    private(set) var checkFailureGroups: [String: ChecksFailureGroup] = [:]
     private var askingHelpers: [String: SessionSummary] = [:]
     /// The Mac has sent its session list since connecting (empty means really empty).
     private(set) var sessionsLoaded = false
@@ -2187,7 +2188,9 @@ final class DaemonConnection {
         var approvals: [SessionSummary] = []
         var inbox: [SessionSummary] = []
         var helpers: [String: SessionSummary] = [:]
+        var checkFailures: [ChecksFailureGroup.Member] = []
         for summary in sessionRows {
+            if let failure = ChecksFailureGroup.Member(summary) { checkFailures.append(failure) }
             if summary.shared && summary.status.needsUser {
                 if summary.status == .needsApproval { approvals.append(summary) }
                 if summary.status == .needsApproval || (summary.helperOf == nil && !summary.worker) {
@@ -2202,6 +2205,8 @@ final class DaemonConnection {
         if approvals != approvalSessions { approvalSessions = approvals }
         if inbox != inboxCandidates { inboxCandidates = inbox }
         if helpers != askingHelpers { askingHelpers = helpers }
+        let groups = ChecksFailureGroup.grouped(checkFailures)
+        if groups != checkFailureGroups { checkFailureGroups = groups }
         sessionListRevision &+= 1
     }
 

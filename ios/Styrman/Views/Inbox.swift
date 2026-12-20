@@ -131,6 +131,7 @@ struct InboxProjection {
     let anyTeamMode: Bool
     let items: [SessionSummary]
     let openPermissions: [String: PermissionItem]
+    let checkGroupsBySession: [String: ChecksFailureGroup]
     let openDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)]
     let hiddenDeckEntries: [(deck: DeckSummary, connection: DaemonConnection)]
     let openTaskEntries: [(task: TaskSummary, connection: DaemonConnection)]
@@ -152,13 +153,29 @@ struct InboxProjection {
             return true
         }
         openPermissions = permissions
-        items = anyTeamMode ? sessions.filter { session in
+        let items = anyTeamMode ? sessions.filter { session in
             let connection = machines.connection(for: session.id)
             return claimFilter.matches(
                 claim: connection.claim(for: .session, itemId: session.id),
                 myPersonId: connection.currentTeamPerson?.id
             )
         } : sessions
+        self.items = items
+
+        var failuresByMachine: [ObjectIdentifier: [ChecksFailureGroup.Member]] = [:]
+        for session in items {
+            if let member = ChecksFailureGroup.Member(session) {
+                let machine = ObjectIdentifier(machines.connection(for: session.id))
+                failuresByMachine[machine, default: []].append(member)
+            }
+        }
+        var groupsBySession: [String: ChecksFailureGroup] = [:]
+        for members in failuresByMachine.values {
+            for group in ChecksFailureGroup.grouped(members).values {
+                for member in group.members { groupsBySession[member.id] = group }
+            }
+        }
+        checkGroupsBySession = groupsBySession
 
         let hidden = HiddenDecks.ids(hiddenDeckIds)
         let decks = machines.untaskedOpenDecks
@@ -521,10 +538,12 @@ struct InboxView: View {
                         ForEach(items) { session in
                             let connection = machines.connection(for: session.id)
                             let machineName = machines.several && !connection.host.isEmpty ? connection.host : nil
+                            let checkGroup = projection.checkGroupsBySession[session.id]
                             InboxCard(
                                 session: session,
                                 permission: projection.openPermissions[session.id],
                                 machine: machineName,
+                                checksGrouped: checkGroup != nil,
                                 open: { open(session.id) },
                                 openWaitingSession: open,
                                 markDone: {
@@ -543,6 +562,10 @@ struct InboxView: View {
                                 }
                             )
                             .environment(connection)
+                            if let checkGroup, checkGroup.earliest.id == session.id {
+                                ChecksFailureGroupCard(group: checkGroup, open: open)
+                                    .environment(connection)
+                            }
                         }
                     }
                     .padding(.horizontal, Theme.Spacing.lg)
@@ -712,6 +735,7 @@ private struct InboxCard: View {
     let session: SessionSummary
     let permission: PermissionItem?
     let machine: String?
+    let checksGrouped: Bool
     let open: () -> Void
     let openWaitingSession: (String) -> Void
     let markDone: () -> Void
@@ -729,7 +753,7 @@ private struct InboxCard: View {
     /// The project's checks after this reply: a failure until they pass again;
     /// a pass or a run going on only when it's about the latest reply.
     private var inboxChecks: ChecksBrief? {
-        guard let checks = session.checks else { return nil }
+        guard !checksGrouped, let checks = session.checks else { return nil }
         if checks.isBad { return checks }
         return checks.startedMs + 2_000 >= (session.spokeMs ?? 0) ? checks : nil
     }
@@ -889,7 +913,7 @@ private struct InboxCard: View {
                     .buttonStyle(.plain)
                 }
                 if let checks = inboxChecks {
-                    ChecksRow(brief: checks, sessionId: session.id)
+                    ChecksRow(brief: checks, sessionId: session.id, groupFailures: false)
                 }
                 if showSteps {
                     NextStepsBar(steps: parsed.steps, agent: session.agent) { step in

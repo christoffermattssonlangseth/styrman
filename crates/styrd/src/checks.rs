@@ -23,6 +23,7 @@ use crate::store::SessionRecord;
 use crate::store::checks_store::StoredChecksRun;
 use crate::workload::Ticket;
 use anyhow::{Context, Result};
+use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -30,11 +31,11 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use styr_core::checks::{
-    CONFIG_PATH, CheckCommand, ChecksAction, ChecksBrief, ChecksFreshness, ChecksReport, ChecksRun,
-    ChecksState, PlanSource,
+    CONFIG_PATH, CheckCommand, ChecksAction, ChecksBrief, ChecksFailure, ChecksFreshness,
+    ChecksReport, ChecksRun, ChecksState, PlanSource,
 };
 use styr_core::event::{EventKind, EventSource, now_ms};
 use styr_core::ids::{NativeSessionRef, SessionId};
@@ -215,6 +216,7 @@ pub fn plan_for(root: &Path) -> Plan {
 /// The last [`MAX_LINES`] lines of output.
 #[derive(Debug, Default)]
 pub struct Tail {
+    first_diagnostic: Option<String>,
     lines: VecDeque<String>,
     dropped: usize,
     cap: usize,
@@ -223,6 +225,7 @@ pub struct Tail {
 impl Tail {
     pub fn new(cap: usize) -> Self {
         Self {
+            first_diagnostic: None,
             lines: VecDeque::new(),
             dropped: 0,
             cap,
@@ -230,10 +233,10 @@ impl Tail {
     }
 
     pub fn push(&mut self, line: &str) {
-        self.push_line(line, false);
+        self.push_line(line, false, false);
     }
 
-    fn push_line(&mut self, line: &str, mut clipped: bool) {
+    fn push_line(&mut self, line: &str, mut clipped: bool, from_command: bool) {
         let mut line = strip_ansi(line.trim_end_matches(['\r', '\n']));
         if line.chars().count() > MAX_LINE_CHARS {
             line = line.chars().take(MAX_LINE_CHARS).collect();
@@ -241,6 +244,8 @@ impl Tail {
         }
         if clipped {
             line.push('…');
+        } else if from_command && self.first_diagnostic.is_none() {
+            self.first_diagnostic = failure_diagnostic(&line).map(str::to_owned);
         }
         if self.lines.len() == self.cap {
             self.lines.pop_front();
@@ -307,6 +312,90 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+/// Select a named test failure or an error from common test and build output.
+fn failure_diagnostic(line: &str) -> Option<&str> {
+    static TEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^(?:test (.+?) \.\.\. FAILED|[. ]*(\S+) --- FAILED|--- FAIL: (\S+)(?:\s|$)|FAILED (\S+)|Test Case '([^']+)' failed)",
+        )
+        .unwrap()
+    });
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:.+:\d+(?::\d+)?:\s*)?(?:fatal )?error(?:\[[\w-]+\])?:\s*\S").unwrap()
+    });
+    let line = line.trim();
+    if let Some(test) = TEST.captures(line) {
+        return test.iter().skip(1).flatten().next().map(|m| m.as_str());
+    }
+    // These are harness summaries without the name of the test or the error.
+    if line.starts_with("error: test failed") || line.starts_with("error: aborting due to") {
+        return None;
+    }
+    ERROR.is_match(line).then_some(line)
+}
+
+fn normalize_diagnostic(diagnostic: &str, root: &Path) -> String {
+    static TEMP_PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"/(?:private/)?(?:tmp|var/tmp|var/folders)/[^\s"'<>:,\])]+"#).unwrap()
+    });
+    static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(\.[\w]{1,12}|<tmp path>)(?::\d+){1,2}\b|(?i:\bline) \d+(?:, (?:col|column) \d+)?",
+        )
+        .unwrap()
+    });
+    static DURATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b\d+(?:\.\d+)?\s*(?:ns|µs|us|ms|s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hours?)\b")
+            .unwrap()
+    });
+    static ADDRESS_OR_HASH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:0x[0-9a-f]+|[0-9a-f]{7,})\b").unwrap());
+    let diagnostic = strip_ansi(diagnostic);
+    // Keep source paths relative to the checkout so two different files stay distinct.
+    let relative = diagnostic.replace(&format!("{}/", root.display()), "");
+    let paths = TEMP_PATH.replace_all(&relative, "<tmp path>");
+    let locations = LOCATION.replace_all(&paths, "${1}");
+    let durations = DURATION.replace_all(&locations, "<duration>");
+    let stable = ADDRESS_OR_HASH.replace_all(&durations, "<hex>");
+    stable.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn failure_key(repo: &Path, command: &str, diagnostic: &str) -> String {
+    let mut hash = Sha256::new();
+    for part in [
+        repo.as_os_str().as_encoded_bytes(),
+        command.as_bytes(),
+        diagnostic.as_bytes(),
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    hex::encode(hash.finalize())
+}
+
+fn checks_failure(root: &Path, command: &str, diagnostic: String) -> Option<ChecksFailure> {
+    let normalized = normalize_diagnostic(&diagnostic, root);
+    if normalized.is_empty() {
+        return None;
+    }
+    let common = crate::changes::git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let common = PathBuf::from(common.trim());
+    let repo = common.canonicalize().unwrap_or(common);
+    let branch = crate::changes::git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    Some(ChecksFailure {
+        key: failure_key(&repo, command, &normalized),
+        diagnostic,
+        branch,
+    })
 }
 
 /// Test counts read from the output as it goes by (all of it, not just the
@@ -496,6 +585,8 @@ pub struct Outcome {
     pub tally: Tally,
     /// The command that failed or ran out of time, and its exit code.
     pub failing: Option<(String, Option<i32>)>,
+    /// The failing command's script and first diagnostic, when recognized.
+    diagnostic: Option<(String, String)>,
     pub duration: Duration,
 }
 
@@ -525,6 +616,7 @@ pub fn execute(
     let mut tally = Tally::default();
     for c in commands {
         tail.push(&format!("$ {}", c.run));
+        tail.first_diagnostic = None;
         let step = run_one(root, &c.run, deadline, shell, &mut tail, &mut tally);
         let failing = Some((c.name.clone(), None));
         let state = match step {
@@ -537,6 +629,10 @@ pub fn execute(
                 ));
                 return Outcome {
                     state: ChecksState::Failed,
+                    diagnostic: tail
+                        .first_diagnostic
+                        .take()
+                        .map(|line| (c.run.clone(), line)),
                     tail,
                     tally,
                     failing: Some((c.name.clone(), code)),
@@ -560,6 +656,7 @@ pub fn execute(
             tail,
             tally,
             failing,
+            diagnostic: None,
             duration: started.elapsed(),
         };
     }
@@ -568,6 +665,7 @@ pub fn execute(
         tail,
         tally,
         failing: None,
+        diagnostic: None,
         duration: started.elapsed(),
     }
 }
@@ -777,7 +875,7 @@ impl OutputPipe {
         if !self.clipped {
             tally.feed(&line);
         }
-        tail.push_line(&line, self.clipped);
+        tail.push_line(&line, self.clipped, true);
         self.line.clear();
         self.clipped = false;
     }
@@ -1397,6 +1495,7 @@ impl Daemon {
                 started_ms: now_ms(),
                 duration_ms: None,
                 inferred: plan.source == Some(PlanSource::Inferred),
+                failure: None,
             },
             session: job.session.clone(),
             root: root.to_owned(),
@@ -1415,6 +1514,7 @@ impl Daemon {
                 tail,
                 tally: Tally::default(),
                 failing: None,
+                diagnostic: None,
                 duration: Duration::ZERO,
             }
         } else {
@@ -1452,6 +1552,9 @@ impl Daemon {
                 plan.timeout_secs,
             )
         });
+        b.failure = out
+            .diagnostic
+            .and_then(|(command, line)| checks_failure(root, &command, line));
         run.output = out.tail.text();
         run.truncated = out.tail.truncated();
         self.checks_publish(&run, job, baseline.as_deref());
@@ -1707,6 +1810,83 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_failure_normalizes_volatile_diagnostics() {
+        let a = normalize_diagnostic(
+            "\x1b[31m/tmp/first/src/lib.rs:12:34: error[E0432]: bad value at /var/folders/ab/cd/T/one.log:7:2 after 12ms (0x1234, abc1234)\x1b[0m",
+            Path::new("/tmp/first"),
+        );
+        let b = normalize_diagnostic(
+            "/tmp/second/src/lib.rs:56:78: error[E0432]: bad value at /private/tmp/other.log:8 after 3.4s (0x9876, 123abcd)",
+            Path::new("/tmp/second"),
+        );
+        assert_eq!(a, b);
+        assert_eq!(
+            a,
+            "src/lib.rs: error[E0432]: bad value at <tmp path> after <duration> (<hex>, <hex>)"
+        );
+        assert_eq!(
+            normalize_diagnostic(
+                "error: expected 2 items on line 30, column 2",
+                Path::new("/r")
+            ),
+            "error: expected 2 items on"
+        );
+    }
+
+    #[test]
+    fn checks_failure_key_groups_by_repo_command_and_diagnostic() {
+        let repo = Path::new("/one/.git");
+        let id = failure_key(repo, "cargo test", "receives_reply");
+        assert_eq!(id, failure_key(repo, "cargo test", "receives_reply"));
+        assert_ne!(id, failure_key(repo, "cargo build", "receives_reply"));
+        assert_ne!(id, failure_key(repo, "cargo test", "sends_reply"));
+        assert_ne!(
+            id,
+            failure_key(Path::new("/two/.git"), "cargo test", "receives_reply")
+        );
+    }
+
+    #[test]
+    fn checks_failure_picks_first_diagnostic_of_the_failing_command() {
+        assert_eq!(
+            failure_diagnostic("... foo::bar --- FAILED"),
+            Some("foo::bar")
+        );
+        assert_eq!(
+            failure_diagnostic("--- FAIL: TestFoo (0.01s)"),
+            Some("TestFoo")
+        );
+        assert_eq!(
+            failure_diagnostic("FAILED tests/thing.py::test_foo - ValueError: nope"),
+            Some("tests/thing.py::test_foo")
+        );
+        assert_eq!(
+            failure_diagnostic("error: test failed, to rerun pass ..."),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = execute(
+            dir.path(),
+            &[
+                cmd("first", "echo 'error: recovered'"),
+                cmd(
+                    "second",
+                    "printf '\\033[31mtest foo::bar ... FAILED\\033[0m\\n'; \
+                     i=0; while [ \"$i\" -lt 250 ]; do echo noise; i=$((i + 1)); done; \
+                     echo 'error: later'; exit 1",
+                ),
+            ],
+            Duration::from_secs(10),
+            &sh(),
+        );
+        let (script, diagnostic) = out.diagnostic.unwrap();
+        assert!(script.contains("echo 'error: later'"));
+        assert_eq!(diagnostic, "foo::bar");
+        assert!(!out.tail.text().contains("foo::bar"));
+    }
 
     #[test]
     fn config_with_checks_timeout_and_comments() {

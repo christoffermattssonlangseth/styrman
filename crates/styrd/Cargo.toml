@@ -24,6 +24,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 axum = { version = "0.8.9", features = ["ws"] }
 if-addrs = "0.15.0"
 rand = "0.10.4"
+regex = "1"
 sha2 = "0.11.1"
 hmac = "0.13.0"
 subtle = "2.6.1"
