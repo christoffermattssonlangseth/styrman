@@ -2678,7 +2678,16 @@ async fn catch_up_presence_does_not_block_hello_or_disconnect_on_a_busy_database
     let locked_at = tokio::time::Instant::now();
     let disconnected_after = timeout(Duration::from_secs(2), async {
         first.send(json!({"type":"list_sessions"})).await;
-        assert!(matches!(first.recv().await, ServerMsg::Sessions { sessions, .. } if sessions[0].id == id));
+        // The request's own event can arrive first; skip anything before the list.
+        loop {
+            match first.recv().await {
+                ServerMsg::Sessions { sessions, .. } => {
+                    assert_eq!(sessions[0].id, id);
+                    break;
+                }
+                _ => continue,
+            }
+        }
         let before = now_ms();
         first.disconnect().await;
         assert!(!server.daemon.is_device_live(DEVICE));
