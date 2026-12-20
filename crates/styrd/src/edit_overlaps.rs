@@ -1,13 +1,17 @@
 //! Working-tree hunks from the latest completed editing turn of each shared session.
 
 use super::{Daemon, IngestChange, IngestPublication, Inner};
+use crate::api::Need;
 use crate::checkpoints::{TurnDiff, diff_bytes, git_bytes};
+use crate::policy::{Mode, Person, Role};
+use crate::store::{EditOverlapNotice, PRIVATE_NOTICE, Store};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::AtomicBool};
-use styr_core::event::now_ms;
+use styr_core::event::{Event, EventKind, EventSource, now_ms};
 use styr_core::ids::{AgentKind, SessionId};
+use styr_core::ipc::SessionSummary;
 
 const PATCH: &[&str] = &[
     "--raw",
@@ -160,6 +164,7 @@ fn intersect(left: &[Lines], right: impl IntoIterator<Item = Lines>) -> Vec<Line
 }
 
 pub(super) struct Snapshot {
+    end_seq: u64,
     root: PathBuf,
     common: PathBuf,
     branch: Option<String>,
@@ -208,7 +213,7 @@ fn default_branch(root: &Path) -> Result<(String, String)> {
 }
 
 impl Snapshot {
-    pub(super) fn read(turn: &TurnDiff, agent: AgentKind) -> Result<Self> {
+    pub(super) fn read(turn: &TurnDiff, agent: AgentKind, end_seq: u64) -> Result<Self> {
         let root = &turn.root;
         let head = turn.head.as_deref().context("missing HEAD")?;
         let common = PathBuf::from(git(
@@ -238,6 +243,7 @@ impl Snapshot {
             "HEAD changed during turn diff"
         );
         Ok(Self {
+            end_seq,
             root: root.clone(),
             common,
             branch,
@@ -250,10 +256,11 @@ impl Snapshot {
         })
     }
 
-    fn merged(&self, defaults: &mut HashMap<(PathBuf, String), Option<String>>) -> bool {
-        if !self.root.is_dir() {
-            return true;
-        }
+    fn default_key(&self) -> (PathBuf, String) {
+        (self.common.clone(), self.default_ref.clone())
+    }
+
+    fn merged(&self, default: &str) -> bool {
         let Some(branch) = &self.branch else {
             return false;
         };
@@ -261,22 +268,9 @@ impl Snapshot {
             .default_ref
             .strip_prefix("refs/remotes/origin/")
             .is_some_and(|name| branch.strip_prefix("refs/heads/") == Some(name));
-        if branch == &self.default_ref || is_remote_default {
+        if branch == &self.default_ref || is_remote_default || default == self.default_tip {
             return false;
         }
-        let default = defaults
-            .entry((self.common.clone(), self.default_ref.clone()))
-            .or_insert_with(|| {
-                git(
-                    &self.root,
-                    &["rev-parse", "--verify", "-q", &self.default_ref],
-                )
-                .ok()
-            })
-            .as_deref();
-        let Some(default) = default.filter(|tip| *tip != self.default_tip) else {
-            return false;
-        };
         // The editing turn may have left uncommitted changes at the fork
         // point. In that case inspect the branch tip as it stands now.
         let head = if self.head == self.base {
@@ -351,6 +345,7 @@ fn overlaps(a: &Snapshot, b: &Snapshot) -> Files {
 pub(super) struct State {
     sessions: Snapshots,
     peers: HashMap<SessionId, HashMap<SessionId, Arc<Files>>>,
+    checked_defaults: HashMap<(PathBuf, String), String>,
 }
 
 impl State {
@@ -392,13 +387,14 @@ impl State {
         session: &SessionId,
         snapshot: &Snapshot,
         overlaps: &HashMap<SessionId, Files>,
-    ) -> Vec<(SessionId, Vec<String>)> {
-        let mut notices: HashMap<SessionId, Vec<String>> = HashMap::new();
+        person: Option<&str>,
+    ) -> Vec<(SessionId, Vec<EditOverlapNotice>)> {
+        let mut notices: HashMap<SessionId, Vec<EditOverlapNotice>> = HashMap::new();
         for (peer, files) in overlaps {
             let previous = self.peers.get(session).and_then(|peers| peers.get(peer));
             let other = &self.sessions[peer];
             for (path, lines) in files {
-                if previous.and_then(|files| files.get(path)) == Some(lines) {
+                if previous.is_some_and(|files| files.contains_key(path)) {
                     continue;
                 }
                 let shown = lines.len().min(8);
@@ -418,11 +414,20 @@ impl State {
                         display_path.push(ch);
                     }
                 }
-                for (id, editor) in [(session, other.as_ref()), (peer, snapshot)] {
-                    notices.entry(id.clone()).or_default().push(format!(
-                        "{} is also changing {display_path} {label}",
-                        editor.who()
-                    ));
+                for (id, peer_id, editor) in
+                    [(session, peer, other.as_ref()), (peer, session, snapshot)]
+                {
+                    notices
+                        .entry(id.clone())
+                        .or_default()
+                        .push(EditOverlapNotice {
+                            peer: peer_id.clone(),
+                            person: person.map(str::to_owned),
+                            text: format!(
+                                "{} is also changing {display_path} {label}",
+                                editor.who()
+                            ),
+                        });
                 }
             }
         }
@@ -456,10 +461,33 @@ impl State {
             refresh.insert(session.clone());
         }
         if !snapshot.files.is_empty() {
+            let key = snapshot.default_key();
+            if self
+                .checked_defaults
+                .get(&key)
+                .is_some_and(|tip| tip != &snapshot.default_tip)
+            {
+                self.checked_defaults.remove(&key);
+            }
             self.sessions.insert(session.clone(), Arc::new(snapshot));
         }
         refresh
     }
+}
+
+fn may_see_checkout(store: &Store, id: &SessionId, person: &Person) -> bool {
+    let member = (person.role != Role::Owner).then_some(person);
+    Daemon::checkout_session_visible(store, id, member).unwrap_or(false)
+}
+
+fn owns_session(store: &Store, id: &SessionId, person: &Person) -> bool {
+    store.session_started_by(id).ok().flatten().as_deref() == Some(&person.id)
+}
+
+fn team_editor(store: &Store, id: &SessionId) -> Option<Person> {
+    let owner = store.session_started_by(id).ok().flatten()?;
+    let person = store.person(&owner).ok().flatten()?;
+    may_see_checkout(store, id, &person).then_some(person)
 }
 
 impl Daemon {
@@ -468,11 +496,31 @@ impl Daemon {
         session: &SessionId,
         seq: u64,
         checkpoint: u64,
-        snapshot: Snapshot,
+        snapshot: Option<Snapshot>,
     ) {
-        let (mut g, comparisons) = loop {
+        let is_latest = |g: &Inner| {
+            g.shared_sessions.contains_key(session)
+                && g.trackers
+                    .get(session)
+                    .is_some_and(|tracker| tracker.status() != styr_core::SessionStatus::Done)
+                && g.store.finish_checkpoint_seq(session, seq).ok().flatten() == Some(checkpoint)
+        };
+        let Some(snapshot) = snapshot else {
+            let mut g = self.lock();
+            // A prompt may have arrived while Git was reading. Invalidate the
+            // failed turn's older state, unless a newer snapshot already won.
+            if g.edit_overlaps
+                .sessions
+                .get(session)
+                .is_some_and(|old| old.end_seq <= seq)
+            {
+                self.clear_edit_overlaps(&mut g, session);
+            }
+            return;
+        };
+        let (mut g, mut comparisons) = loop {
             let peers = self.lock().edit_overlaps.candidates(session, &snapshot);
-            let comparisons = peers
+            let comparisons: HashMap<_, _> = peers
                 .iter()
                 .filter_map(|(id, other)| {
                     // Use the same session's coordinates regardless of which turn finished.
@@ -485,12 +533,7 @@ impl Daemon {
                 })
                 .collect();
             let g = self.lock();
-            if !g.shared_sessions.contains_key(session)
-                || g.trackers
-                    .get(session)
-                    .is_none_or(|tracker| tracker.status() == styr_core::SessionStatus::Done)
-                || g.store.finish_checkpoint_seq(session, seq).ok().flatten() != Some(checkpoint)
-            {
+            if !is_latest(&g) {
                 return;
             }
             let latest = g.edit_overlaps.candidates(session, &snapshot);
@@ -502,8 +545,28 @@ impl Daemon {
                 break (g, comparisons);
             }
         };
-        let notices = g.edit_overlaps.notices(session, &snapshot, &comparisons);
-        let published = match g.store.append_notices(notices, now_ms()) {
+        let person = match g.store.team_mode() {
+            Ok(Mode::Personal) => None,
+            Ok(Mode::Team) => {
+                let person = team_editor(&g.store, session);
+                comparisons.retain(|peer, _| {
+                    person.as_ref().is_some_and(|person| {
+                        owns_session(&g.store, peer, person)
+                            && may_see_checkout(&g.store, peer, person)
+                    })
+                });
+                person.map(|person| person.id)
+            }
+            Err(_) => {
+                self.clear_edit_overlaps(&mut g, session);
+                return;
+            }
+        };
+        comparisons.retain(|peer, _| g.shared_sessions.contains_key(peer));
+        let notices = g
+            .edit_overlaps
+            .notices(session, &snapshot, &comparisons, person.as_deref());
+        let published = match g.store.append_edit_overlap_notices(notices, now_ms()) {
             Ok(events) => events,
             Err(error) => {
                 tracing::warn!(%error, %session, "could not record edit overlap notices");
@@ -512,8 +575,11 @@ impl Daemon {
         };
         let mut refresh = g.edit_overlaps.update(session, snapshot, comparisons);
         for (id, events) in published {
+            let Some(shared) = g.shared_sessions.get(&id) else {
+                continue;
+            };
             refresh.insert(id.clone());
-            let valid = g.shared_sessions[&id].ordinary.clone();
+            let valid = shared.ordinary.clone();
             if let Some(queue) = g.ingest_publications.get_mut(&id) {
                 queue.push_back(IngestPublication {
                     ready: Arc::new(AtomicBool::new(true)),
@@ -531,6 +597,92 @@ impl Daemon {
         }
     }
 
+    pub(crate) fn scope_phone_edit_overlaps(&self, device: &str, summaries: &mut [SessionSummary]) {
+        if !summaries.iter().any(|summary| summary.edit_overlap) {
+            return;
+        }
+        let g = self.lock();
+        let access = Self::check_phone_targets_in(&g, device, [(Need::Read, None)], "").ok();
+        let mut visible = HashMap::new();
+        let mut editors = HashMap::new();
+        for summary in summaries.iter_mut().filter(|summary| summary.edit_overlap) {
+            summary.edit_overlap = match &access {
+                Some((_, Mode::Personal)) => g.edit_overlaps.active(&summary.id),
+                Some((Some(viewer), Mode::Team)) => {
+                    let mut visible = |id: &SessionId| {
+                        *visible
+                            .entry(id.clone())
+                            .or_insert_with(|| may_see_checkout(&g.store, id, viewer))
+                    };
+                    visible(&summary.id)
+                        && g.edit_overlaps.peers.get(&summary.id).is_some_and(|peers| {
+                            let editor = editors
+                                .entry(summary.id.clone())
+                                .or_insert_with(|| team_editor(&g.store, &summary.id));
+                            peers.keys().any(|peer| {
+                                visible(peer)
+                                    && editor.as_ref().is_some_and(|person| {
+                                        owns_session(&g.store, peer, person)
+                                            && may_see_checkout(&g.store, peer, person)
+                                    })
+                            })
+                        })
+                }
+                _ => false,
+            };
+        }
+    }
+
+    pub(super) fn scope_edit_overlap_history(viewer: Option<(&Inner, &str)>, events: &mut [Event]) {
+        let mut access = None;
+        for event in events {
+            let EventKind::Notice { text, .. } = &event.kind else {
+                continue;
+            };
+            if event.source != EventSource::Daemon {
+                continue;
+            }
+            let legacy = ["Claude ", "Codex ", "agy ", "Terminal agent "]
+                .iter()
+                .any(|prefix| text.starts_with(prefix))
+                && text.contains(" is also changing ");
+            if text != PRIVATE_NOTICE && !legacy {
+                continue;
+            }
+            let scope = access.get_or_insert_with(|| {
+                let (g, device) = viewer?;
+                let (person, mode) =
+                    Self::check_phone_targets_in(g, device, [(Need::Read, None)], "").ok()?;
+                Some((g, person, mode))
+            });
+            let replacement = match (legacy, scope.as_ref()) {
+                (true, Some((_, _, Mode::Personal))) => continue,
+                (true, _) => None,
+                (false, Some((g, person, mode))) => g
+                    .store
+                    .edit_overlap_notice(event)
+                    .ok()
+                    .flatten()
+                    .filter(|notice| match (mode, person) {
+                        (Mode::Personal, _) => notice.person.is_none(),
+                        (Mode::Team, Some(person)) => {
+                            notice.person.as_deref() == Some(&person.id)
+                                && [&event.session, &notice.peer].iter().all(|id| {
+                                    owns_session(&g.store, id, person)
+                                        && may_see_checkout(&g.store, id, person)
+                                })
+                        }
+                        _ => false,
+                    })
+                    .map(|notice| notice.text),
+                (false, None) => None,
+            };
+            if let EventKind::Notice { text, .. } = &mut event.kind {
+                *text = replacement.unwrap_or_else(|| PRIVATE_NOTICE.into());
+            }
+        }
+    }
+
     pub(super) fn clear_edit_overlaps(&self, g: &mut Inner, session: &SessionId) {
         if let Some(peers) = g.edit_overlaps.remove(session) {
             self.queue_session_change(g, session, true);
@@ -541,19 +693,60 @@ impl Daemon {
     }
 
     pub(super) fn reap_merged_edits(&self) {
-        let sessions = self.lock().edit_overlaps.sessions.clone();
+        let (sessions, checked) = {
+            let g = self.lock();
+            (
+                g.edit_overlaps.sessions.clone(),
+                g.edit_overlaps.checked_defaults.clone(),
+            )
+        };
         let mut defaults = HashMap::new();
-        for (id, snapshot) in sessions {
-            if snapshot.merged(&mut defaults) {
-                let mut g = self.lock();
-                if g.edit_overlaps
-                    .sessions
-                    .get(&id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
-                {
-                    self.clear_edit_overlaps(&mut g, &id);
-                }
+        let mut cleared = Vec::new();
+        for (id, snapshot) in &sessions {
+            if !snapshot.root.is_dir() {
+                cleared.push(id);
+                continue;
+            }
+            let key = snapshot.default_key();
+            let tip = defaults.entry(key.clone()).or_insert_with(|| {
+                git(
+                    &snapshot.root,
+                    &["rev-parse", "--verify", "-q", &snapshot.default_ref],
+                )
+                .ok()
+            });
+            if tip
+                .as_ref()
+                .is_some_and(|tip| checked.get(&key) != Some(tip) && snapshot.merged(tip))
+            {
+                cleared.push(id);
             }
         }
+        let mut g = self.lock();
+        for id in cleared {
+            if g.edit_overlaps
+                .sessions
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(current, &sessions[id]))
+            {
+                self.clear_edit_overlaps(&mut g, id);
+            }
+        }
+        // A snapshot published during the sweep may still carry an older tip.
+        // Let the next sweep check that repository again.
+        for (id, snapshot) in &g.edit_overlaps.sessions {
+            if !sessions
+                .get(id)
+                .is_some_and(|old| Arc::ptr_eq(snapshot, old))
+                && let Some(tip) = defaults.get_mut(&snapshot.default_key())
+                && tip.as_deref() != Some(&snapshot.default_tip)
+            {
+                *tip = None;
+            }
+        }
+        g.edit_overlaps.checked_defaults = defaults
+            .into_iter()
+            .filter_map(|(key, tip)| tip.map(|tip| (key, tip)))
+            .collect();
     }
 }

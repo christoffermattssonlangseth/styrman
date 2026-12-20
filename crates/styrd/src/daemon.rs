@@ -1463,7 +1463,6 @@ impl Daemon {
         record: &SessionRecord,
         seq: u64,
         checkpoint: u64,
-        report_stats: bool,
     ) {
         let Some(cwd) = record.cwd.clone() else {
             return;
@@ -1471,7 +1470,7 @@ impl Daemon {
         let session = record.id.clone();
         let agent = record.native.agent;
         let stat = Arc::new(OnceLock::new());
-        if report_stats {
+        {
             let mut turns = self
                 .finished_turns
                 .lock()
@@ -1489,18 +1488,14 @@ impl Daemon {
         let _ = std::thread::Builder::new()
             .name("styrd-turn-diff".into())
             .spawn(move || {
-                let Some(turn) = crate::checkpoints::TurnDiff::read(&cwd, &session, checkpoint)
-                else {
-                    return;
-                };
-                let Some(changes) = turn.stat() else {
-                    return;
-                };
-                let _ = stat.set(changes);
-                if changes.files > 0
-                    && let Ok(snapshot) = edit_overlaps::Snapshot::read(&turn, agent)
-                    && let Some(daemon) = daemon.upgrade()
-                {
+                let snapshot = crate::checkpoints::TurnDiff::read(&cwd, &session, checkpoint)
+                    .and_then(|turn| {
+                        if let Some(changes) = turn.stat() {
+                            let _ = stat.set(changes);
+                        }
+                        edit_overlaps::Snapshot::read(&turn, agent, seq).ok()
+                    });
+                if let Some(daemon) = daemon.upgrade() {
                     daemon.record_edit_overlaps(&session, seq, checkpoint, snapshot);
                 }
             });
@@ -2133,26 +2128,15 @@ impl Daemon {
         {
             tracing::warn!(%error, session = %turn.session, seq = turn.seq, "could not record unavailable turn baseline");
         }
+        let finished_turn_end = published.iter().rev().find_map(|ev| {
+            matches!(ev.kind, EventKind::TurnEnded { reason, .. }
+                if reason != styr_core::event::TurnEndReason::Interrupted)
+            .then_some(ev.seq)
+        });
         let finished_turn = rec.cwd.as_ref().and_then(|_| {
-            published
-                .iter()
-                .rev()
-                .find_map(|ev| match ev.kind {
-                    EventKind::TurnEnded { reason, .. } => Some((ev.seq, reason)),
-                    _ => None,
-                })
-                .and_then(|(end, reason)| {
-                    let checkpoint = inner
-                        .store
-                        .finish_checkpoint_seq(&rec.id, end)
-                        .ok()
-                        .flatten()?;
-                    Some((
-                        end,
-                        checkpoint,
-                        reason != styr_core::event::TurnEndReason::Interrupted,
-                    ))
-                })
+            let end = finished_turn_end?;
+            let checkpoint = inner.store.finish_checkpoint_seq(&rec.id, end).ok().flatten()?;
+            Some((end, checkpoint))
         });
         let publication = if published.is_empty() && matches!(change, IngestChange::Hidden) {
             None
@@ -2172,12 +2156,14 @@ impl Daemon {
         if wait_visibility_changed {
             self.refresh_waiting_on(&mut g);
         }
-        if session_gone || !shared || reset_overlaps {
+        if session_gone || !shared || reset_overlaps
+            || (finished_turn_end.is_some() && finished_turn.is_none())
+        {
             self.clear_edit_overlaps(&mut g, &rec.id);
         }
         drop(g);
-        if let Some((end, checkpoint, report_stats)) = finished_turn {
-            self.compute_finished_turn_changes(&rec, end, checkpoint, report_stats);
+        if let Some((end, checkpoint)) = finished_turn {
+            self.compute_finished_turn_changes(&rec, end, checkpoint);
         }
         if session_gone {
             self.clear_long_session(&rec.id);
@@ -5437,6 +5423,7 @@ impl Daemon {
     }
 
     fn redact_permission_explanations_in(viewer: Option<(&Inner, &str)>, events: &mut [Event]) {
+        Self::scope_edit_overlap_history(viewer, events);
         fn decision(kind: &mut EventKind) -> Option<&mut Option<PermissionDecision>> {
             match kind {
                 EventKind::PermissionRequested { decided_by, .. }

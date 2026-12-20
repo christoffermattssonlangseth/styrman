@@ -302,32 +302,32 @@ fn append(daemon: &Daemon, name: &str, count: usize) -> u64 {
     *seqs.last().unwrap()
 }
 
+fn edit_overlap_file(cwd: &Path, path: &str, lines: &[usize], label: &str) {
+    let contents: String = (1..=12)
+        .map(|line| {
+            if lines.contains(&line) {
+                format!("{label} {line}\n")
+            } else {
+                format!("line {line}\n")
+            }
+        })
+        .collect();
+    std::fs::write(cwd.join(path), contents).unwrap();
+}
+
+fn edit_overlap_repo(parent: &Path, name: &str) -> std::path::PathBuf {
+    let repo = parent.join(name);
+    std::fs::create_dir(&repo).unwrap();
+    review_git(&repo, &["init", "-qb", "main"]);
+    edit_overlap_file(&repo, "shared file.txt", &[], "");
+    edit_overlap_file(&repo, "other.txt", &[], "");
+    review_git(&repo, &["add", "."]);
+    review_git(&repo, &["commit", "-qm", "base"]);
+    repo
+}
+
 #[tokio::test]
 async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
-    fn edit(cwd: &Path, path: &str, lines: &[usize], label: &str) {
-        let contents: String = (1..=12)
-            .map(|line| {
-                if lines.contains(&line) {
-                    format!("{label} {line}\n")
-                } else {
-                    format!("line {line}\n")
-                }
-            })
-            .collect();
-        std::fs::write(cwd.join(path), contents).unwrap();
-    }
-
-    fn repo(parent: &Path, name: &str) -> std::path::PathBuf {
-        let repo = parent.join(name);
-        std::fs::create_dir(&repo).unwrap();
-        review_git(&repo, &["init", "-qb", "main"]);
-        edit(&repo, "shared file.txt", &[], "");
-        edit(&repo, "other.txt", &[], "");
-        review_git(&repo, &["add", "."]);
-        review_git(&repo, &["commit", "-qm", "base"]);
-        repo
-    }
-
     fn prepend_line(cwd: &Path) {
         let path = cwd.join("shared file.txt");
         let body = std::fs::read_to_string(&path).unwrap();
@@ -347,7 +347,7 @@ async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
 
     let home = tempfile::tempdir().unwrap();
     let server = Server::open(&Paths::in_dir(home.path()).db);
-    let root = repo(home.path(), "repo");
+    let root = edit_overlap_repo(home.path(), "repo");
     let a_path = home.path().join("first");
     let b_path = home.path().join("second");
     for (path, branch) in [(&a_path, "first"), (&b_path, "second")] {
@@ -356,7 +356,7 @@ async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
             &["worktree", "add", "-qb", branch, path.to_str().unwrap()],
         );
     }
-    let unrelated = repo(home.path(), "unrelated");
+    let unrelated = edit_overlap_repo(home.path(), "unrelated");
     let (mut a_hook, a) = share(&server, "edit-a", &a_path).await;
     let (mut b_hook, b) = share(&server, "edit-b", &b_path).await;
     let (mut c_hook, c) = share(&server, "edit-c", &unrelated).await;
@@ -374,29 +374,29 @@ async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
             .events(id, 0, 100)
             .unwrap()
             .into_iter()
-            .filter_map(|event| match event.kind {
+            .filter(|event| match &event.kind {
                 EventKind::Notice {
                     level: Level::Info,
                     text,
-                } if text.contains("is also changing") => Some(text),
-                _ => None,
+                } => text == "Private notice",
+                _ => false,
             })
-            .collect::<Vec<_>>()
+            .count()
     };
 
     // Both branches edit the same file. Only "other.txt" overlaps on the first pass.
     daemon
         .handle_hook(hook(a_hook.prompt("Edit two files")))
         .await;
-    edit(&a_path, "shared file.txt", &[4, 5], "first");
-    edit(&a_path, "other.txt", &[8], "first");
+    edit_overlap_file(&a_path, "shared file.txt", &[4, 5], "first");
+    edit_overlap_file(&a_path, "other.txt", &[8, 9], "first");
     daemon.handle_hook(hook(a_hook.stop("Edited first"))).await;
 
     daemon
         .handle_hook(hook(c_hook.prompt("Edit a separate repository")))
         .await;
-    edit(&unrelated, "shared file.txt", &[4, 5], "unrelated");
-    edit(&unrelated, "other.txt", &[8], "unrelated");
+    edit_overlap_file(&unrelated, "shared file.txt", &[4, 5], "unrelated");
+    edit_overlap_file(&unrelated, "other.txt", &[8], "unrelated");
     daemon
         .handle_hook(hook(c_hook.stop("Edited separately")))
         .await;
@@ -404,25 +404,37 @@ async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
     daemon
         .handle_hook(hook(b_hook.prompt("Edit different lines")))
         .await;
-    edit(&b_path, "shared file.txt", &[6, 7], "second");
-    edit(&b_path, "other.txt", &[8], "second");
+    edit_overlap_file(&b_path, "shared file.txt", &[6, 7], "second");
+    edit_overlap_file(&b_path, "other.txt", &[8], "second");
     daemon.handle_hook(hook(b_hook.stop("Edited second"))).await;
     badges(&mut phone, true, &a, &b).await;
-    assert_eq!(
-        notices(&a),
-        ["Claude in branch second is also changing other.txt line 8"]
-    );
-    assert_eq!(
-        notices(&b),
-        ["Claude in branch first is also changing other.txt line 8"]
-    );
-    assert!(notices(&c).is_empty());
+    for (id, text) in [
+        (
+            &a,
+            "Claude in branch second is also changing other.txt line 8",
+        ),
+        (
+            &b,
+            "Claude in branch first is also changing other.txt line 8",
+        ),
+    ] {
+        phone.subscribe(id, 0).await;
+        let (history, _, _) = phone.backfill(id).await;
+        assert!(history.iter().any(|event| {
+            matches!(&event.kind, EventKind::Notice { level: Level::Info, text: notice } if notice == text)
+        }));
+    }
+    assert_eq!(notices(&a), 1);
+    assert_eq!(notices(&b), 1);
+    assert_eq!(notices(&c), 0);
 
-    // Adding a second overlap sends a notice for that file only.
+    // Adding a second overlap sends a notice for that file only, even when
+    // the already-reported file gains an overlapping line.
     daemon
         .handle_hook(hook(b_hook.prompt("Edit line five too")))
         .await;
-    edit(&b_path, "shared file.txt", &[5, 6, 7], "second");
+    edit_overlap_file(&b_path, "shared file.txt", &[5, 6, 7], "second");
+    edit_overlap_file(&b_path, "other.txt", &[8, 9], "second");
     daemon
         .handle_hook(hook(b_hook.stop("Edited line five")))
         .await;
@@ -442,27 +454,28 @@ async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
         seen,
         std::collections::HashSet::from([a.clone(), b.clone()])
     );
-    assert_eq!(notices(&a).len(), 2);
-    assert_eq!(notices(&b).len(), 2);
-    assert!(notices(&c).is_empty());
+    assert_eq!(notices(&a), 2);
+    assert_eq!(notices(&b), 2);
+    assert_eq!(notices(&c), 0);
 
+    // The edits were reverted before the prompt. The turn itself has no diff.
+    edit_overlap_file(&b_path, "shared file.txt", &[6, 7], "second");
+    edit_overlap_file(&b_path, "other.txt", &[], "");
     daemon
-        .handle_hook(hook(b_hook.prompt("Remove both overlaps")))
+        .handle_hook(hook(b_hook.prompt("Review after the revert")))
         .await;
-    edit(&b_path, "shared file.txt", &[6, 7], "second");
-    edit(&b_path, "other.txt", &[], "");
     daemon
-        .handle_hook(hook(b_hook.stop("Removed overlapping edits")))
+        .handle_hook(hook(b_hook.stop("Reviewed without editing")))
         .await;
     badges(&mut phone, false, &a, &b).await;
-    assert_eq!(notices(&a).len(), 2);
-    assert_eq!(notices(&b).len(), 2);
+    assert_eq!(notices(&a), 2);
+    assert_eq!(notices(&b), 2);
 
     // A committed branch still overlaps until its tip is reachable from main.
     daemon
         .handle_hook(hook(b_hook.prompt("Commit the new overlap")))
         .await;
-    edit(&b_path, "other.txt", &[8], "second");
+    edit_overlap_file(&b_path, "other.txt", &[8], "second");
     prepend_line(&b_path);
     review_git(&b_path, &["commit", "-qam", "edit second"]);
     daemon
@@ -472,23 +485,150 @@ async fn edit_overlaps_follow_live_worktrees_and_phone_summaries() {
     review_git(&root, &["merge", "--ff-only", "second"]);
     daemon.reap_dead_sessions().unwrap();
     badges(&mut phone, false, &a, &b).await;
-    assert_eq!(notices(&a).len(), 3);
-    assert_eq!(notices(&b).len(), 3);
-    assert!(notices(&c).is_empty());
+    assert_eq!(notices(&a), 3);
+    assert_eq!(notices(&b), 3);
+    assert_eq!(notices(&c), 0);
 
     // A new edit on a still-live branch can overlap again after the merge.
     daemon
         .handle_hook(hook(b_hook.prompt("Edit the shared file again")))
         .await;
-    edit(&b_path, "shared file.txt", &[4, 5, 6, 7], "second");
+    edit_overlap_file(&b_path, "shared file.txt", &[4, 5, 6, 7], "second");
     prepend_line(&b_path);
     daemon
         .handle_hook(hook(b_hook.stop("Edited after merging")))
         .await;
     badges(&mut phone, true, &a, &b).await;
+
+    daemon
+        .handle_hook(hook(b_hook.prompt("Add an oversized patch")))
+        .await;
+    let large = b_path.join("large.txt");
+    std::fs::write(&large, vec![b'x'; 450 * 1024]).unwrap();
+    daemon
+        .handle_hook(hook(b_hook.stop("Added a long text file")))
+        .await;
+    badges(&mut phone, false, &a, &b).await;
+
+    std::fs::remove_file(large).unwrap();
+    daemon
+        .handle_hook(hook(b_hook.prompt("Review after cleanup")))
+        .await;
+    daemon
+        .handle_hook(hook(b_hook.stop("Reviewed without editing")))
+        .await;
+    badges(&mut phone, true, &a, &b).await;
     daemon.handle_hook(hook(b_hook.end())).await;
     badges(&mut phone, false, &a, &b).await;
     drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn edit_overlaps_scope_team_notices_and_badges() {
+    use styrd::policy::Role;
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let root = edit_overlap_repo(home.path(), "repo");
+    let a_path = home.path().join("first");
+    let b_path = home.path().join("second");
+    let c_path = home.path().join("third");
+    for (path, branch) in [(&a_path, "first"), (&b_path, "second"), (&c_path, "third")] {
+        review_git(
+            &root,
+            &["worktree", "add", "-qb", branch, path.to_str().unwrap()],
+        );
+    }
+    let (a_hook, a) = share(&server, "team-edit-a", &a_path).await;
+    let (b_hook, b) = share(&server, "team-edit-b", &b_path).await;
+    let (c_hook, c) = share(&server, "team-edit-c", &c_path).await;
+    review_team_member(&server, &db, home.path()).await;
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .add_person("other", "Other", Role::Viewer, now_ms())
+            .unwrap();
+        store
+            .insert_device("other-phone", "Other", &auth::hash_secret(SECRET), now_ms())
+            .unwrap();
+        store
+            .link_device_to_person("other-phone", Some("other"))
+            .unwrap();
+        for (session, person) in [(&a, "member"), (&b, "member"), (&c, "other")] {
+            store.set_session_started_by(session, Some(person)).unwrap();
+        }
+    }
+    let daemon = &server.daemon;
+    let workspace_access = |remove| Request::SetWorkspacePerson {
+        workspace: "review".into(),
+        person: "other".into(),
+        approver: false,
+        remove,
+    };
+    assert_eq!(daemon.handle(workspace_access(false)).await, Response::Ok);
+
+    let mut member = server.connect().await;
+    member.hello().await;
+    let mut other = server.connect_device("other-phone", false, false).await;
+    other.hello().await;
+    for (mut script, path, value) in [
+        (c_hook, &c_path, "different owner"),
+        (a_hook, &a_path, "same owner first"),
+        (b_hook, &b_path, "same owner second"),
+    ] {
+        daemon
+            .handle_hook(hook(script.prompt("Edit this worktree")))
+            .await;
+        edit_overlap_file(path, "shared file.txt", &[5], value);
+        daemon.handle_hook(hook(script.stop("Edited"))).await;
+    }
+    loop {
+        if matches!(member.recv().await, ServerMsg::SessionUpdated { session }
+            if session.id == a && session.edit_overlap)
+        {
+            break;
+        }
+    }
+    assert!(!daemon.summary(&c).unwrap().unwrap().edit_overlap);
+    let expected = "Claude in branch second is also changing shared file.txt line 5";
+    for (phone, expected) in [(&mut member, expected), (&mut other, "Private notice")] {
+        phone.subscribe(&a, 0).await;
+        let (history, _, _) = phone.backfill(&a).await;
+        let notices: Vec<_> = history
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Notice { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices, [expected]);
+    }
+    async fn list(phone: &mut Phone) -> Vec<SessionSummary> {
+        phone.send(json!({"type": "list_sessions"})).await;
+        loop {
+            if let ServerMsg::Sessions { sessions } = phone.recv().await {
+                return sessions;
+            }
+        }
+    }
+    assert!(
+        list(&mut other)
+            .await
+            .iter()
+            .any(|session| session.id == a && session.edit_overlap)
+    );
+    assert_eq!(daemon.handle(workspace_access(true)).await, Response::Ok);
+    drop(other);
+    let mut other = server.connect_device("other-phone", true, false).await;
+    assert!(matches!(other.recv().await, ServerMsg::Hello { .. }));
+    let ServerMsg::SessionsCore { sessions } = other.recv().await else {
+        panic!("expected scoped core sessions");
+    };
+    assert!(sessions.iter().all(|session| !session.edit_overlap));
+    drop(other);
+    drop(member);
     server.stop().await;
 }
 

@@ -2,8 +2,8 @@
 
 use super::{Daemon, Inner};
 use crate::api::Need;
-use crate::policy::{Mode, Role};
-use crate::store::SessionRecord;
+use crate::policy::{Mode, Person, Role};
+use crate::store::{SessionRecord, Store};
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -210,24 +210,29 @@ impl Daemon {
         let member = person.filter(|p| mode == Mode::Team && p.role != Role::Owner);
         let mut visible = HashSet::new();
         for id in candidates {
-            if !g.store.session(id)?.is_some_and(|s| s.shared) {
-                continue;
+            if Self::checkout_session_visible(&g.store, id, member.as_ref())? {
+                visible.insert(id);
             }
-            if let Some(person) = &member {
-                // Shared sessions are listed across workspaces. A checkout hint reveals where
-                // agents are working, so team non-owners need membership in every session workspace.
-                let (workspaces, _) = Self::session_workspaces(&g.store, id)?;
-                if workspaces.is_empty()
-                    || !workspaces
-                        .iter()
-                        .all(|w| w.people.iter().any(|p| p.id == person.id))
-                {
-                    continue;
-                }
-            }
-            visible.insert(id);
         }
         Ok(visible)
+    }
+
+    pub(super) fn checkout_session_visible(
+        store: &Store,
+        id: &SessionId,
+        member: Option<&Person>,
+    ) -> Result<bool> {
+        if !store.session(id)?.is_some_and(|s| s.shared) {
+            return Ok(false);
+        }
+        let Some(person) = member else {
+            return Ok(true);
+        };
+        // Shared sessions are listed across workspaces. Checkout hints reveal
+        // where agents work, so non-owners need membership in every workspace.
+        let (workspaces, _) = Self::session_workspaces(store, id)?;
+        Ok(!workspaces.is_empty()
+            && workspaces.iter().all(|w| w.people.iter().any(|p| p.id == person.id)))
     }
 
     pub(super) fn checkout_groups(&self, include_unshared: bool) -> Result<Vec<CheckoutGroup>> {
