@@ -270,129 +270,9 @@ struct SessionListView: View {
     }
 
     private var sessions: some View {
-            list
-                .confirmationDialog("End this session?", isPresented: endingShown, titleVisibility: .visible,
-                                    presenting: ending) { s in
-                    Button("End session", role: .destructive) { owner(s.id).endSession(s.id) }
-                } message: { s in
-                    Text(EndSessionText.message(s))
-                }
-                .alert("Styrman", isPresented: errorShown) {
-                    Button("OK") { erring?.lastError = nil }
-                } message: {
-                    Text(erring.map { e in machines.several ? "\(e.host): \(e.lastError ?? "")" : e.lastError ?? "" } ?? "")
-                }
-                .renameSession($renaming)
-                .navigationTitle("Styrman")
-                #if !targetEnvironment(macCatalyst)
-                .toolbar { toolbar }
-                // A solid bar: rows scroll away under it instead of showing through
-                // behind the floating glass buttons.
-                .toolbarBackground(Theme.canvas, for: .navigationBar)
-                .toolbarBackgroundVisibility(.visible, for: .navigationBar)
-                #endif
-                .waitingSheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
-                .waitingSheet(isPresented: $showInbox) {
-                    NavigationStack {
-                        InboxView(
-                            open: { id in showInbox = false; show(id) },
-                            openJobSession: { id, conn in
-                                showInbox = false
-                                machines.request(id, on: conn)
-                            },
-                            openDeck: { deck, conn in
-                                showInbox = false
-                                activeDeck = ActiveDeck(id: deck.id, titleHint: deck.title, connection: conn)
-                            },
-                            openTask: { task, conn in
-                                showInbox = false
-                                openTask(ActiveTask(task: task, connection: conn))
-                            }
-                        )
-                            .toolbar {
-                                ToolbarItem(placement: .cancellationAction) {
-                                    Button("Close") { showInbox = false }
-                                        .keyboardShortcut(.cancelAction)
-                                }
-                            }
-                    }
-                    .macSheet(width: 560, height: 580)
-                }
-                .waitingSheet(item: $activeDeck) { active in
-                    DeckView(deckId: active.id, titleHint: active.titleHint)
-                        .environment(active.connection)
-                        .macSheet(width: 540, height: 700)
-                }
-                .waitingSheet(item: $activeTask) { active in
-                    TaskSheet(task: active.task, initialDetail: active.initialDetail)
-                        .environment(active.connection)
-                        .macSheet(width: 540, height: 700)
-                }
-                .modifier(TaskNotificationRouting(openTask: openTask, openInbox: openInboxFromTask))
-                .waitingSheet(item: $handoffTask) { active in
-                    TaskHandoffSheet(task: active.task)
-                        .environment(active.connection)
-                        .macSheet(width: 460, height: 520)
-                }
-                .waitingSheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
-                .waitingSheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
-                .waitingSheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
-                .waitingSheet(isPresented: $showForms) {
-                    FormsView { id, conn in
-                        showForms = false
-                        machines.request(id, on: conn)
-                    }
-                }
-                .waitingSheet(item: $workloadMachine) { destination in
-                    WorkloadSheet(connection: destination.connection)
-                }
-                .waitingSheet(isPresented: $showJobs) {
-                    JobsView { id, conn in
-                        showJobs = false
-                        machines.request(id, on: conn)
-                    }
-                }
-                .waitingSheet(item: $pushedJob) { request in
-                    PushedJobSheet(request: request) { id, conn in
-                        pushedJob = nil
-                        machines.request(id, on: conn)
-                    }
-                }
-                .waitingSheet(isPresented: $showMorningBrief) {
-                    NavigationStack {
-                        MorningBriefView(
-                            open: { id, conn in showMorningBrief = false; machines.request(id, on: conn) },
-                            openDeck: { id, title, conn in
-                                showMorningBrief = false
-                                activeDeck = ActiveDeck(id: id, titleHint: title, connection: conn)
-                            },
-                            openTask: { task, conn in
-                                showMorningBrief = false
-                                openTask(ActiveTask(task: task, connection: conn))
-                            }
-                        )
-                    }
-                    .macSheet(width: 560, height: 620)
-                }
-                .waitingSheet(isPresented: $showFileBrowser) {
-                    FilesMachinesSheet().environment(machines).macSheet(width: 640, height: 620)
-                }
-                .waitingSheet(isPresented: $showTerminals) {
-                    TerminalsSheet().environment(machines).macSheet(width: 860, height: 600)
-                }
-                .waitingSheet(isPresented: $showFleet) {
-                    FleetView(onOpenSession: { id in showFleet = false; show(id) })
-                        .macSheet(width: 860, height: 660)
-                }
-                .waitingSheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
-                .waitingSheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
-                .waitingSheet(isPresented: $showNewSession) { NewSessionView(prefillCurrentFolder: isMacSidebar).macSheet(width: 520, height: 580) }
-                .waitingSheet(item: $startingProject) { project in
-                    NewSessionView(project: project).macSheet(width: 520, height: 580)
-                }
-                .renameProject($renamingProject)
-                .projectErrors(on: machines.all)
-                .waitingSheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
+            // Three type-erased pieces: one chain of ~45 sheets and modifiers was too deep
+            // a generic type for the iPhone's launch stack (2026-12-20).
+            AnyView(sessionsSheetsLater)
                 .refreshable {
                     machines.retryAll()
                     await machines.refreshDecks()
@@ -490,6 +370,136 @@ struct SessionListView: View {
                     }
                 }
                 #endif
+    }
+
+    private var sessionsSheetsLater: some View {
+            AnyView(sessionsSheetsFirst)
+                .waitingSheet(item: $workloadMachine) { destination in
+                    WorkloadSheet(connection: destination.connection)
+                }
+                .waitingSheet(isPresented: $showJobs) {
+                    JobsView { id, conn in
+                        showJobs = false
+                        machines.request(id, on: conn)
+                    }
+                }
+                .waitingSheet(item: $pushedJob) { request in
+                    PushedJobSheet(request: request) { id, conn in
+                        pushedJob = nil
+                        machines.request(id, on: conn)
+                    }
+                }
+                .waitingSheet(isPresented: $showMorningBrief) {
+                    NavigationStack {
+                        MorningBriefView(
+                            open: { id, conn in showMorningBrief = false; machines.request(id, on: conn) },
+                            openDeck: { id, title, conn in
+                                showMorningBrief = false
+                                activeDeck = ActiveDeck(id: id, titleHint: title, connection: conn)
+                            },
+                            openTask: { task, conn in
+                                showMorningBrief = false
+                                openTask(ActiveTask(task: task, connection: conn))
+                            }
+                        )
+                    }
+                    .macSheet(width: 560, height: 620)
+                }
+                .waitingSheet(isPresented: $showFileBrowser) {
+                    FilesMachinesSheet().environment(machines).macSheet(width: 640, height: 620)
+                }
+                .waitingSheet(isPresented: $showTerminals) {
+                    TerminalsSheet().environment(machines).macSheet(width: 860, height: 600)
+                }
+                .waitingSheet(isPresented: $showFleet) {
+                    FleetView(onOpenSession: { id in showFleet = false; show(id) })
+                        .macSheet(width: 860, height: 660)
+                }
+                .waitingSheet(isPresented: $showSettings) { SettingsView().macSheet(width: 540, height: 600) }
+                .waitingSheet(isPresented: $showAbout) { AboutView().macSheet(width: 440, height: 420) }
+                .waitingSheet(isPresented: $showNewSession) { NewSessionView(prefillCurrentFolder: isMacSidebar).macSheet(width: 520, height: 580) }
+                .waitingSheet(item: $startingProject) { project in
+                    NewSessionView(project: project).macSheet(width: 520, height: 580)
+                }
+                .renameProject($renamingProject)
+                .projectErrors(on: machines.all)
+                .waitingSheet(item: $reauthMachine) { ReauthSheet(connection: $0).macSheet(width: 460, height: 420) }
+    }
+
+    private var sessionsSheetsFirst: some View {
+            list
+                .confirmationDialog("End this session?", isPresented: endingShown, titleVisibility: .visible,
+                                    presenting: ending) { s in
+                    Button("End session", role: .destructive) { owner(s.id).endSession(s.id) }
+                } message: { s in
+                    Text(EndSessionText.message(s))
+                }
+                .alert("Styrman", isPresented: errorShown) {
+                    Button("OK") { erring?.lastError = nil }
+                } message: {
+                    Text(erring.map { e in machines.several ? "\(e.host): \(e.lastError ?? "")" : e.lastError ?? "" } ?? "")
+                }
+                .renameSession($renaming)
+                .navigationTitle("Styrman")
+                #if !targetEnvironment(macCatalyst)
+                .toolbar { toolbar }
+                // A solid bar: rows scroll away under it instead of showing through
+                // behind the floating glass buttons.
+                .toolbarBackground(Theme.canvas, for: .navigationBar)
+                .toolbarBackgroundVisibility(.visible, for: .navigationBar)
+                #endif
+                .waitingSheet(isPresented: $showUsage) { UsageView().macSheet(width: 520, height: 560) }
+                .waitingSheet(isPresented: $showInbox) {
+                    NavigationStack {
+                        InboxView(
+                            open: { id in showInbox = false; show(id) },
+                            openJobSession: { id, conn in
+                                showInbox = false
+                                machines.request(id, on: conn)
+                            },
+                            openDeck: { deck, conn in
+                                showInbox = false
+                                activeDeck = ActiveDeck(id: deck.id, titleHint: deck.title, connection: conn)
+                            },
+                            openTask: { task, conn in
+                                showInbox = false
+                                openTask(ActiveTask(task: task, connection: conn))
+                            }
+                        )
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { showInbox = false }
+                                        .keyboardShortcut(.cancelAction)
+                                }
+                            }
+                    }
+                    .macSheet(width: 560, height: 580)
+                }
+                .waitingSheet(item: $activeDeck) { active in
+                    DeckView(deckId: active.id, titleHint: active.titleHint)
+                        .environment(active.connection)
+                        .macSheet(width: 540, height: 700)
+                }
+                .waitingSheet(item: $activeTask) { active in
+                    TaskSheet(task: active.task, initialDetail: active.initialDetail)
+                        .environment(active.connection)
+                        .macSheet(width: 540, height: 700)
+                }
+                .modifier(TaskNotificationRouting(openTask: openTask, openInbox: openInboxFromTask))
+                .waitingSheet(item: $handoffTask) { active in
+                    TaskHandoffSheet(task: active.task)
+                        .environment(active.connection)
+                        .macSheet(width: 460, height: 520)
+                }
+                .waitingSheet(isPresented: $showPipeline) { PipelineView().macSheet(width: 560, height: 560) }
+                .waitingSheet(isPresented: $showResults) { ResultsView().macSheet(width: 760, height: 640) }
+                .waitingSheet(isPresented: $showNights) { NightsView().macSheet(width: 780, height: 660) }
+                .waitingSheet(isPresented: $showForms) {
+                    FormsView { id, conn in
+                        showForms = false
+                        machines.request(id, on: conn)
+                    }
+                }
     }
 
     // Kept apart from `body`: in one expression it's too much for the type checker.
