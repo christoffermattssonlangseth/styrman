@@ -35,12 +35,6 @@ final class Dictation {
         !active.subtracting([ObjectIdentifier(d)]).isEmpty
     }
 
-    /// Say you are done talking and let the recognizer give its final answer.
-    func endUtterance() {
-        guard state == .listening else { return }
-        request?.endAudio()
-    }
-
     /// Forget what was heard (a phrase that was handled).
     func discardHeard() {
         transcript = ""
@@ -80,6 +74,11 @@ final class Dictation {
               recognizer.isAvailable
         else {
             state = .unavailable
+            return
+        }
+        // Walk mode never starts its recorder while another dictation has the microphone.
+        if walkMode, Self.othersListening(besides: self) {
+            state = .idle
             return
         }
         self.recognizer = recognizer
@@ -129,21 +128,23 @@ final class Dictation {
     }
 
     /// Stop listening; the transcript so far stays.
-    func stop() {
+    /// `releaseAudio: false` when something else has taken the audio session over (the
+    /// message box's microphone): it must not be deactivated under it.
+    func stop(releaseAudio: Bool = true) {
         guard isListening else { return }
         if state == .starting { generation += 1 }
         request?.endAudio()
-        finish()
+        finish(releaseAudio: releaseAudio)
     }
 
-    private func finish() {
+    private func finish(releaseAudio: Bool = true) {
         if engine.isRunning { engine.stop() }
         engine.inputNode.removeTap(onBus: 0)
         task?.cancel()
         task = nil
         request = nil
         if state == .listening || state == .starting { state = .idle }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if releaseAudio { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
     }
 
     // The callbacks below are called by iOS on its own threads. They're made here,
@@ -199,6 +200,22 @@ final class Dictation {
     }
 }
 
+/// Which utterances belong to the reading in progress, and whether any was cut off.
+struct UtteranceTracker: Equatable {
+    private(set) var live: Set<ObjectIdentifier> = []
+    private(set) var cutOff = false
+
+    mutating func reset() { live = []; cutOff = false }
+    mutating func add(_ id: ObjectIdentifier) { live.insert(id) }
+
+    /// An utterance ended. False when it is not part of the reading (a stale callback).
+    mutating func ended(_ id: ObjectIdentifier, completed: Bool) -> Bool {
+        guard live.remove(id) != nil else { return false }
+        if !completed { cutOff = true }
+        return true
+    }
+}
+
 /// Reads replies aloud, each agent in its own voice.
 @MainActor @Observable
 final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
@@ -210,9 +227,8 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     /// The reading that was read to its end (not cut off by another reading, a stop
     /// or dictation).
     private(set) var finishedId: String?
-    private var cutOff = false
-    /// Utterances of the current reading (a late "cancelled" for an old one is not this one's).
-    private var live: Set<ObjectIdentifier> = []
+    /// The utterances of the current reading: a late callback from an old one is not this one's.
+    private var tracker = UtteranceTracker()
     private var verbatimUtterance: ObjectIdentifier?
 
     /// Read new replies aloud while a session is open.
@@ -252,7 +268,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
         let parts = verbatimOnPhone ? [text] : SpeechText.paragraphs(SpeechText.clean(text))
         guard !parts.isEmpty else { return }
         stop()
-        cutOff = false
+        tracker.reset()
         finishedId = nil
         if quiet {
             try? AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default, options: [])
@@ -308,7 +324,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
             u.pitchMultiplier = 1.0
             u.postUtteranceDelay = i == parts.count - 1 ? 0 : 0.3
             if verbatim { verbatimUtterance = ObjectIdentifier(u) }
-            live.insert(ObjectIdentifier(u))
+            tracker.add(ObjectIdentifier(u))
             synth.speak(u)
         }
     }
@@ -320,7 +336,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 
     func stop() {
         remaining = 0
-        live = []
+        tracker.reset()
         verbatimUtterance = nil
         finishedVerbatimId = nil
         chunkPlayer.stop()
@@ -340,7 +356,8 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func phoneSpeechEnded(_ id: ObjectIdentifier, completed: Bool) {
-        if !completed, live.contains(id) { cutOff = true }
+        // A late callback from an utterance that was stopped or replaced counts for nothing.
+        guard tracker.ended(id, completed: completed) else { return }
         if let verbatimUtterance {
             guard id == verbatimUtterance else { return }
             if completed { finishedVerbatimId = speakingId }
@@ -352,7 +369,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     private func done() {
         remaining = max(0, remaining - 1)
         guard remaining == 0 else { return }
-        if !cutOff, let speakingId { finishedId = speakingId }
+        if !tracker.cutOff, let speakingId { finishedId = speakingId }
         speakingId = nil
         releaseAudioSoon()
     }

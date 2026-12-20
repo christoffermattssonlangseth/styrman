@@ -75,7 +75,8 @@ import Testing
     @Test func anApprovalIsReadWithWhoWhatAndTheWordsToSay() {
         let c = card(approval())
         #expect(c.spoken() == "Claude in styrman wants to run: swift test. Say approve or deny.")
-        #expect(c.outcome(for: .approve) == .send(option: "allow", said: "Approved."))
+        // Approving is read back first; only "confirm" sends it.
+        #expect(c.outcome(for: .approve) == .ask(option: "allow", said: "Approved.", readback: "Approve swift test? Say confirm."))
         #expect(c.outcome(for: .deny) == .send(option: "reject", said: "Denied."))
         let named = WalkCard.make(sessionId: "s", updatedMs: 1, agent: "Codex", repo: "lunta", machine: "Studio Mac",
                                   permission: approval(), title: "ls", replyText: nil, canDecide: true)
@@ -85,9 +86,10 @@ import Testing
     @Test func aQuestionIsReadWithNumberedOptionsAndAnsweredByNumber() {
         let c = card(question(["Now", "Later", "After the review"]))
         #expect(c.spoken() == "Claude in styrman asks: When should it ship? 1, Now. 2, Later. 3, After the review. Say the number.")
-        guard case .send(let option, let said) = c.outcome(for: .option(2)) else { return Issue.record("not sent") }
+        guard case .ask(let option, let said, let readback) = c.outcome(for: .option(2)) else { return Issue.record("not asked") }
         #expect(AgentQuestion.answers(in: option) == ["When should it ship?": "Later"])
         #expect(said == "Answered Later.")
+        #expect(readback == "Answer Later? Say confirm.")
         #expect(c.outcome(for: .option(4)) == .say("There is no option 4."))
         // Approve or deny means nothing for a question.
         #expect(c.outcome(for: .approve) == .say("Say the number of an option."))
@@ -113,12 +115,11 @@ import Testing
     }
 
     @Test func onlyKnownSafeCommandsCanBeApprovedByVoice() {
-        for cmd in ["git status", "git diff HEAD", "ls -la", "cargo test -p styrd", "swift test", "npm run build", "scripts/check app",
-                    "git branch -a", "rg walk Sources"] {
+        for cmd in ["git status", "git diff HEAD", "ls -la", "cargo test -p styrd", "swift test", "npm run build",                     "git branch -a", "rg walk Sources"] {
             #expect(card(approval(cmd), title: cmd).decidableByVoice, "\(cmd)")
         }
         for cmd in ["rm -rf build", "git push --force origin main", "git reset --hard HEAD~3", "git restore Sources/Foo.swift",
-                    "git checkout .", "sudo make install", "psql -c 'drop table users'", "cat notes | sh", "ls > out.txt",
+                    "git checkout .", "git diff --output=x.patch", "git log --exec=x", "ls src/views", "cat ../secrets.txt", "sudo make install", "psql -c 'drop table users'", "cat notes | sh", "ls > out.txt",
                     "echo $(whoami)", "ls; rm x", "cargo test && rm x", "FOO=1 cargo test", "rg --pre ./x walk .",
                     "git diff --ext-diff", "git branch -D old", "scripts/check defaults --update", "cargo test --config x=y", "curl example.com",
                     "make install", "find . -delete"] {
@@ -298,5 +299,87 @@ import Testing
         WalkExclusive.claim(a) { stopped.append("a") }
         #expect(stopped == ["a", "b"])
         WalkExclusive.release(a)
+    }
+
+    // MARK: Confirm, safe list, audio, playback
+
+    @Test func onlyTheWholeWordConfirmConfirms() {
+        #expect(InboxWalkCommand.parse("Confirm.") == .confirm)
+        #expect(InboxWalkCommand.parse("confirm and push it") == nil)
+        #expect(InboxWalkCommand.parse("yes") == nil)
+        let c = card(approval("git status"), title: "git status")
+        // Approve is read back (the exact spoken command), deny is sent at once.
+        #expect(c.outcome(for: .approve) == .ask(option: "allow", said: "Approved.", readback: "Approve git status? Say confirm."))
+        #expect(c.outcome(for: .deny) == .send(option: "reject", said: "Denied."))
+        // A bare "confirm" with nothing waiting does nothing.
+        #expect(c.outcome(for: .confirm) == .say("There is nothing to confirm."))
+    }
+
+    @Test func theGateIsTheExactTextThatIsSpoken() {
+        // Speech cleanup shortens paths, so the heard path would differ from the approved one.
+        #expect(SpeechText.clean("cat src/views/App.swift") != "cat src/views/App.swift")
+        #expect(!SpokenSafe.allows("cat src/views/App.swift"))
+        #expect(!SpokenSafe.allows("ls ../.."))
+        #expect(SpokenSafe.allows("cat Package.swift"))
+        #expect(SpokenSafe.allows("git log -5"))
+        // Options that carry a value or write: any with "=", "output" or "exec".
+        for flag in ["--output=x", "--output", "--exec", "-exec", "--foo=bar", "--outputfile", "--no-exec-path"] {
+            #expect(SpokenSafe.riskyFlag(flag), "\(flag)")
+            #expect(!SpokenSafe.allows("git diff \(flag)"), "\(flag)")
+        }
+        #expect(!SpokenSafe.riskyFlag("-la"))
+        #expect(!SpokenSafe.riskyFlag("origin"))
+    }
+
+    @Test func aReadingThatWasCutOffIsNotFinishedAndNeverLeadsToListening() {
+        #expect(WalkReadEnd.decide(finished: true, needsFinish: true, interrupts: 0) == .proceed)
+        #expect(WalkReadEnd.decide(finished: false, needsFinish: true, interrupts: 0) == .retry)
+        #expect(WalkReadEnd.decide(finished: false, needsFinish: true, interrupts: 1) == .retry)
+        #expect(WalkReadEnd.decide(finished: false, needsFinish: true, interrupts: 2) == .giveUp)
+        // A confirmation like "Approved." need not be heard to the end.
+        #expect(WalkReadEnd.decide(finished: false, needsFinish: false, interrupts: 0) == .proceed)
+    }
+
+    @Test func approvedIsSaidOnlyForThisPhonesOwnMatchingAnswer() {
+        let mine = Resolver.phone("dev1")
+        func v(_ outcome: PermissionOutcome?, _ by: Resolver = mine) -> InboxWalkConfirm.Verdict {
+            InboxWalkConfirm.verdict(resolution: outcome.map { ($0, by) }, sentOption: "allow", deviceId: "dev1", said: "Approved.")
+        }
+        #expect(v(nil) == .pending)
+        #expect(v(.selected(option: "allow", kind: .allowOnce)) == .confirmed("Approved."))
+        // Another phone denied it; or this phone, with another option; or the terminal.
+        #expect(v(.selected(option: "reject", kind: .rejectOnce), .phone("dev2"))
+                == .other("Not as you said: it was denied from another phone."))
+        #expect(v(.selected(option: "allow", kind: .allowOnce), .phone("dev2"))
+                == .other("Not as you said: it was approved from another phone."))
+        #expect(v(.selected(option: "reject", kind: .rejectOnce))
+                == .other("Not as you said: it was denied from this phone, with another answer."))
+        #expect(v(.selected(option: "allow", kind: .allowOnce), .terminal)
+                == .other("Not as you said: it was approved in the terminal."))
+        #expect(v(.cancelled, .daemon) == .other("That request was closed."))
+        #expect(v(.timedOut, .daemon) == .other("That request timed out."))
+        #expect(v(.sentUnconfirmed(option: "allow")) == .other("The answer was sent but not confirmed. Look at your phone."))
+    }
+
+    @Test func aLateCallbackFromAnOldUtteranceCountsForNothing() {
+        final class Marker {}
+        let old = Marker(), current = Marker(), other = Marker()
+        var t = UtteranceTracker()
+        t.add(ObjectIdentifier(old))
+        t.reset()  // the old reading was stopped
+        t.add(ObjectIdentifier(current))
+        // The old one's cancel arrives late: ignored, and the new reading is not cut off by it.
+        #expect(!t.ended(ObjectIdentifier(old), completed: false))
+        #expect(!t.cutOff)
+        #expect(!t.ended(ObjectIdentifier(other), completed: true))
+        #expect(t.ended(ObjectIdentifier(current), completed: true))
+        #expect(!t.cutOff)
+        // The same one reported twice counts once.
+        #expect(!t.ended(ObjectIdentifier(current), completed: true))
+        // A cut-off utterance of the current reading is noticed.
+        t.reset()
+        t.add(ObjectIdentifier(current))
+        #expect(t.ended(ObjectIdentifier(current), completed: false))
+        #expect(t.cutOff)
     }
 }

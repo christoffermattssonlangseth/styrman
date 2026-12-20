@@ -2985,6 +2985,11 @@ final class DaemonConnection {
         permissionAnswers[PermissionAnswerKey(session: session, request: request)] != nil
     }
 
+    /// Let go of an answer that never got a reply, so the request can be answered again.
+    func abandonPermissionAnswer(session: String, request: String) {
+        permissionAnswers.removeValue(forKey: PermissionAnswerKey(session: session, request: request))
+    }
+
     /// The card closes when the daemon's permission_resolved event arrives.
     @discardableResult
     func resolvePermission(session: String, request: String, option: String,

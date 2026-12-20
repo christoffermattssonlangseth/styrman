@@ -29,7 +29,7 @@ import UIKit
 // MARK: Commands
 
 enum InboxWalkCommand: Equatable {
-    case approve, deny, option(Int), next, repeatCard, stopWalking
+    case approve, deny, option(Int), next, repeatCard, stopWalking, confirm
 
     /// A whole utterance: other talk is not a command (it is dropped).
     static func parse(_ utterance: String) -> Self? {
@@ -37,6 +37,7 @@ enum InboxWalkCommand: Equatable {
             .components(separatedBy: .punctuationCharacters).joined()
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         switch plain {
+        case "confirm", "bekräfta": return .confirm
         case "stop walking", "stop walk", "stop walk mode", "end walk mode", "end walking",
              "stopp promenaden", "sluta gå": return .stopWalking
         default: break
@@ -100,10 +101,22 @@ enum SpokenSafe {
     ]
     private static let checkArgs: Set<String> = ["build", "app", "rust", "defaults", "removals"]
 
+    /// An option that can carry a value, write a file or run something: never by voice.
+    static func riskyFlag(_ token: String) -> Bool {
+        guard token.hasPrefix("-") else { return false }
+        let t = token.lowercased()
+        return t.contains("=") || t.contains("output") || t.contains("exec") || blocked.contains(t)
+    }
+
+    /// Whether this exact text may be approved by voice. It must be the very text that is
+    /// read out: speech cleanup (which shortens paths, says "and" for `&&`…) must leave it
+    /// unchanged, so what is heard is what is approved.
     static func allows(_ command: String) -> Bool {
         let c = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !c.isEmpty, fits(c), c.unicodeScalars.allSatisfy(plain.contains) else { return false }
+        guard !c.isEmpty, fits(c), c.unicodeScalars.allSatisfy(plain.contains),
+              SpeechText.clean(c) == c, SpeechText.paragraphs(SpeechText.clean(c)) == [c] else { return false }
         let w = c.split(separator: " ").map(String.init)
+        if w.dropFirst().contains(where: riskyFlag) { return false }
         guard let first = w.first else { return false }
         let rest = Array(w.dropFirst())
         if first == "scripts/check" || first == "./scripts/check" { return rest.allSatisfy(checkArgs.contains) }
@@ -112,12 +125,10 @@ enum SpokenSafe {
             let args = rest.dropFirst()
             if sub == "branch" { return args.allSatisfy { ["-a", "-v", "-vv", "-r", "--list"].contains($0) } }
             if sub == "remote" { return args.allSatisfy { $0 == "-v" } }
-            return gitRead.contains(sub) && !args.contains(where: blocked.contains)
+            return gitRead.contains(sub)
         }
-        if readOnly.contains(first) { return !rest.contains(where: blocked.contains) }
-        for prefix in testAndBuild where w.starts(with: prefix) {
-            return !w.contains(where: blocked.contains)
-        }
+        if readOnly.contains(first) { return true }
+        for prefix in testAndBuild where w.starts(with: prefix) { return true }
         return false
     }
 
@@ -189,7 +200,10 @@ struct WalkCard: Equatable, Identifiable {
     }
 
     enum Outcome: Equatable {
+        /// Sent at once (a denial).
         case send(option: String, said: String)
+        /// Read back first; sent only when "confirm" follows.
+        case ask(option: String, said: String, readback: String)
         case say(String)
         case skip, again, stop
     }
@@ -198,6 +212,7 @@ struct WalkCard: Equatable, Identifiable {
     func outcome(for command: InboxWalkCommand) -> Outcome {
         switch command {
         case .stopWalking: return .stop
+        case .confirm: return .say("There is nothing to confirm.")
         case .next: return .skip
         case .repeatCard: return .again
         case .approve:
@@ -205,7 +220,8 @@ struct WalkCard: Equatable, Identifiable {
             guard kind == .approval, let approveOption else {
                 return .say(kind == .question ? "Say the number of an option." : "I can't approve this one by voice.")
             }
-            return .send(option: approveOption, said: "Approved.")
+            return .ask(option: approveOption, said: "Approved.",
+                        readback: "Approve \(spokenCommand ?? ask)? Say confirm.")
         case .deny:
             if lookAtPhone != nil { return .say("Look at your phone for this one.") }
             guard kind == .approval, let denyOption else {
@@ -216,7 +232,8 @@ struct WalkCard: Equatable, Identifiable {
             if lookAtPhone != nil { return .say("Look at your phone for this one.") }
             guard kind == .question else { return .say("This one isn't a question. Say approve or deny.") }
             guard choices.indices.contains(n - 1) else { return .say("There is no option \(n).") }
-            return .send(option: choices[n - 1].option, said: "Answered \(choices[n - 1].label).")
+            return .ask(option: choices[n - 1].option, said: "Answered \(choices[n - 1].label).",
+                        readback: "Answer \(choices[n - 1].label)? Say confirm.")
         }
     }
 
@@ -382,6 +399,51 @@ enum WalkExclusive {
     }
 }
 
+// MARK: Reading and confirming, as decisions
+
+/// What to do when a reading stops being heard.
+enum WalkReadEnd: Equatable {
+    case proceed, retry, giveUp
+
+    /// `finished`: it ran to its end. `needsFinish`: listening follows, so only a whole
+    /// reading will do. A cut-off one is read again twice, then given up.
+    static func decide(finished: Bool, needsFinish: Bool, interrupts: Int) -> Self {
+        if finished || !needsFinish { return .proceed }
+        return interrupts < 2 ? .retry : .giveUp
+    }
+}
+
+/// What the daemon's word on a sent answer means.
+enum InboxWalkConfirm {
+    enum Verdict: Equatable {
+        case pending
+        /// Resolved here, with the option that was sent: say what was said.
+        case confirmed(String)
+        /// Resolved some other way: say what really happened.
+        case other(String)
+    }
+
+    static func verdict(resolution: (outcome: PermissionOutcome, by: Resolver)?, sentOption: String,
+                        deviceId: String?, said: String) -> Verdict {
+        guard let (outcome, by) = resolution else { return .pending }
+        switch outcome {
+        case .selected(let option, let kind):
+            if case .phone(let device) = by, device == deviceId, option == sentOption { return .confirmed(said) }
+            let what = kind.isAllow ? "approved" : kind == .other ? "answered" : "denied"
+            let who: String = switch by {
+            case .phone(let device): device == deviceId ? "from this phone, with another answer" : "from another phone"
+            case .terminal: "in the terminal"
+            case .otherClient: "elsewhere"
+            case .daemon: "by Styrman"
+            }
+            return .other("Not as you said: it was \(what) \(who).")
+        case .sentUnconfirmed: return .other("The answer was sent but not confirmed. Look at your phone.")
+        case .cancelled: return .other("That request was closed.")
+        case .timedOut: return .other("That request timed out.")
+        }
+    }
+}
+
 // MARK: Running it
 
 @MainActor @Observable
@@ -391,8 +453,8 @@ final class InboxWalk {
     static let key = "walkInbox"
     /// Quiet this long and it stops listening (and says so).
     static let quietLimit: TimeInterval = 120
-    /// Seconds a partial phrase stays unchanged before the recognizer is asked to finish it.
-    static let settle: TimeInterval = 0.9
+    /// Seconds to say "confirm" after an answer is read back.
+    static let confirmWindow: TimeInterval = 8
 
     private(set) var isOn = false
     /// One line for the screen: what walk mode is doing.
@@ -403,7 +465,10 @@ final class InboxWalk {
 
     private enum Phase: Equatable { case picking, reading, listening, confirming, asleep }
     private enum After { case listen, pick, shutdown, sleep }
-    private struct Sending { let card: WalkCard; let said: String; let since: Date }
+    /// An answer sent and not yet confirmed by the daemon.
+    private struct Sending { let card: WalkCard; let option: String; let said: String; let since: Date }
+    /// An answer read back, waiting for "confirm" (the window starts when listening does).
+    private struct Awaiting { let card: WalkCard; let option: String; let said: String; var deadline: Date? }
 
     private var phase = Phase.picking
     private var after = After.listen
@@ -420,8 +485,9 @@ final class InboxWalk {
     private var paused = false
     private var ticks = 0
     private var heard = ""
-    private var heardAt = Date()
-    private var endAskedAt: Date?
+    /// Each microphone start has one; a start queued before the latest stop is dropped.
+    private var micToken = 0
+    private var awaiting: Awaiting?
     private var listenStartedAt = Date()
     private var lastActivity = Date()
     private var sending: Sending?
@@ -445,6 +511,7 @@ final class InboxWalk {
         announcedEmpty = false
         paused = false
         sending = nil
+        awaiting = nil
         status = "Starting"
         FocusGate.askOnce()
         UIApplication.shared.isIdleTimerDisabled = true
@@ -476,7 +543,14 @@ final class InboxWalk {
 
     private func stopAudio() {
         if readingId != nil { speaker.stop() }
-        dictation.stop()
+        stopMic()
+    }
+
+    /// Stop our recorder at once. If the message box has the microphone, the audio
+    /// session is left alone: it is theirs now.
+    private func stopMic() {
+        micToken += 1
+        dictation.stop(releaseAudio: !Dictation.othersListening(besides: dictation))
         dictation.discardHeard()
     }
 
@@ -519,6 +593,7 @@ final class InboxWalk {
 
     /// Back from a pause: what was being read is read again, not counted as read.
     private func resume() {
+        awaiting = nil
         switch phase {
         case .reading:
             if after == .shutdown { switchSettingOff() }
@@ -537,6 +612,7 @@ final class InboxWalk {
         // Answered elsewhere while it was read or waited: move on.
         stopAudio()
         readingId = nil
+        awaiting = nil
         phase = .picking
     }
 
@@ -569,8 +645,7 @@ final class InboxWalk {
     }
 
     private func speak(_ text: String, after: After) {
-        dictation.stop()
-        dictation.discardHeard()
+        stopMic()
         readings += 1
         let id = "inbox-walk-\(readings)"
         readingId = id
@@ -590,13 +665,22 @@ final class InboxWalk {
         guard speaker.speakingId != readingId else { return }
         let id = readingId
         readingId = nil
-        // Read to its end, or cut off (a reply read aloud, a stop): read it again, twice at most.
-        if speaker.finishedId == id || after == .shutdown || interrupts >= 2 {
+        // Listening starts only after a reading ran to its end. One that was cut off
+        // (a reply read aloud, a stop) is read again, twice at most; then walk mode rests.
+        switch WalkReadEnd.decide(finished: speaker.finishedId == id, needsFinish: after == .listen,
+                                  interrupts: interrupts) {
+        case .proceed:
             interrupts = 0
-            return readingEnded()
+            readingEnded()
+        case .retry:
+            interrupts += 1
+            if let lastSpoken { speak(lastSpoken.text, after: lastSpoken.after) }
+        case .giveUp:
+            interrupts = 0
+            awaiting = nil
+            phase = .asleep
+            status = "Couldn't finish reading"
         }
-        interrupts += 1
-        if let lastSpoken { speak(lastSpoken.text, after: lastSpoken.after) }
     }
 
     private func readingEnded() {
@@ -612,21 +696,28 @@ final class InboxWalk {
 
     private func startListening(fresh: Bool) {
         phase = .listening
-        status = queue.current == nil ? "Waiting for a card" : "Listening"
+        status = awaiting != nil ? "Say confirm" : queue.current == nil ? "Waiting for a card" : "Listening"
         heard = ""
-        heardAt = Date()
-        endAskedAt = nil
         listenStartedAt = Date()
         if fresh { lastActivity = Date() }
-        dictation.discardHeard()
+        // The time to say "confirm" runs from when listening starts.
+        if awaiting?.deadline == nil { awaiting?.deadline = Date().addingTimeInterval(Self.confirmWindow) }
+        stopMic()
         if fresh, queue.current != nil { AudioServicesPlaySystemSound(1113) }
-        Task { await dictation.start(walkMode: true) }
+        let token = micToken
+        Task { [weak self] in
+            // Dropped if anything stopped or restarted the microphone since, or if the
+            // message box has it: this recorder never starts under another dictation.
+            guard let self, self.micToken == token, self.isOn, !self.paused,
+                  !Dictation.othersListening(besides: self.dictation) else { return }
+            await self.dictation.start(walkMode: true)
+        }
     }
 
     private func listen() {
         let now = Date()
         // A card arrived while waiting: a short sound, then it is read.
-        if queue.current == nil, queue.advance() != nil {
+        if awaiting == nil, queue.current == nil, queue.advance() != nil {
             announcedEmpty = false
             _ = queue.takeArrivals()
             AudioServicesPlaySystemSound(1113)
@@ -634,40 +725,47 @@ final class InboxWalk {
             return
         }
         // A decision comes only from the recognizer's final result, and only if the
-        // whole of it is one command. A partial, an error or a longer sentence is dropped.
+        // whole of it is one command. Never from a partial, an error or a longer sentence;
+        // and the recognizer is left to finish by itself (no cut at a pause).
         if let final = dictation.finalTranscript {
             dictation.discardHeard()
             lastActivity = now
-            if let command = InboxWalkCommand.parse(final) { return handle(command) }
+            let command = InboxWalkCommand.parse(final)
+            if let a = awaiting {
+                awaiting = nil
+                if command == .confirm { return submit(a.card, option: a.option, said: a.said) }
+                return cancelAnswer()
+            }
+            if let command { return handle(command) }
             return startListening(fresh: false)
         }
+        if let a = awaiting, let deadline = a.deadline, now >= deadline {
+            awaiting = nil
+            return cancelAnswer()
+        }
         let partial = dictation.transcript
-        if !partial.isEmpty {
-            if partial != heard {
-                heard = partial
-                heardAt = now
-                lastActivity = now
-                endAskedAt = nil
-            } else if endAskedAt == nil, now.timeIntervalSince(heardAt) >= Self.settle {
-                endAskedAt = now
-                dictation.endUtterance()
-            } else if let asked = endAskedAt, now.timeIntervalSince(asked) > 3 {
-                // No final answer came: nothing was decided.
-                dictation.stop()
-                return startListening(fresh: false)
-            }
+        if !partial.isEmpty, partial != heard {
+            heard = partial
+            lastActivity = now
         }
         if !dictation.isListening, dictation.state != .starting, now.timeIntervalSince(listenStartedAt) > 1 {
             if dictation.state == .denied || dictation.state == .unavailable {
                 status = "Can't listen"
                 return
             }
-            // It ended (an error, or its own time limit) without a final answer: listen again.
+            // It ended (an error, its own time limit, or another dictation) without a
+            // final answer: nothing was decided; listen again.
             return startListening(fresh: false)
         }
-        if now.timeIntervalSince(lastActivity) >= Self.quietLimit {
+        if awaiting == nil, now.timeIntervalSince(lastActivity) >= Self.quietLimit {
             speak("I stopped listening after two minutes of quiet. I'll read the next card that arrives.", after: .sleep)
         }
+    }
+
+    /// Anything but "confirm", or no answer in time: nothing is sent, the card is read again.
+    private func cancelAnswer() {
+        guard let card = queue.current else { return startListening(fresh: false) }
+        read(card, after: .listen, intro: "Cancelled.")
     }
 
     /// Stopped listening: a card that arrives wakes it.
@@ -694,41 +792,56 @@ final class InboxWalk {
             read(card, after: .listen)
         case .say(let text):
             speak(text, after: .listen)
+        case .ask(let option, let said, let readback):
+            awaiting = Awaiting(card: card, option: option, said: said, deadline: nil)
+            speak(readback, after: .listen)
         case .send(let option, let said):
-            guard let machines, liveRequest(card) != nil else {
-                queue.skip()
-                return speak("That one changed. Moving on.", after: .pick)
-            }
-            sendFailed = false
-            let sent = machines.connection(for: card.sessionId)
-                .resolvePermission(session: card.sessionId, request: card.request ?? "", option: option,
-                                   failed: { [weak self] in self?.sendFailed = true })
-            guard sent else { return speak("Your answer wasn't sent. The card is still here.", after: .listen) }
-            // Not "approved" until the daemon says so: the request must close with this answer.
-            sending = Sending(card: card, said: said, since: Date())
-            phase = .confirming
-            status = "Sending"
+            submit(card, option: option, said: said)
         }
     }
 
-    /// Waits for the daemon's word on an answer that was sent.
+    /// Sends the answer. It is not "done" until the daemon confirms it (see `confirm`).
+    private func submit(_ card: WalkCard, option: String, said: String) {
+        guard let machines, liveRequest(card) != nil else {
+            queue.skip()
+            return speak("That one changed. Moving on.", after: .pick)
+        }
+        sendFailed = false
+        let sent = machines.connection(for: card.sessionId)
+            .resolvePermission(session: card.sessionId, request: card.request ?? "", option: option,
+                               failed: { [weak self] in self?.sendFailed = true })
+        guard sent else { return speak("Your answer wasn't sent. The card is still here.", after: .listen) }
+        sending = Sending(card: card, option: option, said: said, since: Date())
+        phase = .confirming
+        status = "Sending"
+    }
+
+    /// Waits for the daemon's word on an answer that was sent, and says what really happened.
     private func confirm() {
         guard let s = sending, let machines else { phase = .picking; return }
         let connection = machines.connection(for: s.card.sessionId)
-        let stillOpen = connection.existingTimeline(for: s.card.sessionId)?.openPermissions
-            .contains { $0.request == s.card.request } ?? true
+        let timeline = connection.existingTimeline(for: s.card.sessionId)
+        let stillOpen = timeline?.openPermissions.contains { $0.request == s.card.request } ?? true
         if stillOpen {
-            guard sendFailed || Date().timeIntervalSince(s.since) > 8 else { return }
+            guard sendFailed || Date().timeIntervalSince(s.since) > Self.confirmWindow else { return }
+            // Let go of the in-flight answer, so a new try is not refused as "already sending".
+            connection.abandonPermissionAnswer(session: s.card.sessionId, request: s.card.request ?? "")
             sending = nil
+            sendFailed = false
             return speak("Your answer didn't go through. The card is still waiting.", after: .listen)
         }
         sending = nil
-        let byPhone = connection.existingTimeline(for: s.card.sessionId)?.items.contains { item in
-            if case .permission(_, let p) = item, p.request == s.card.request, case .phone(_)? = p.resolution?.by { return true }
-            return false
-        } ?? false
+        let resolution = timeline?.items.lazy.compactMap { item -> (outcome: PermissionOutcome, by: Resolver)? in
+            if case .permission(_, let p) = item, p.request == s.card.request { return p.resolution }
+            return nil
+        }.first
         queue.finish()
-        speak(byPhone ? s.said : "That was answered elsewhere.", after: .pick)
+        let verdict = InboxWalkConfirm.verdict(resolution: resolution, sentOption: s.option,
+                                               deviceId: connection.credentials?.deviceId, said: s.said)
+        switch verdict {
+        case .confirmed(let said), .other(let said): speak(said, after: .pick)
+        case .pending: speak("That request was closed.", after: .pick)
+        }
     }
 
     // MARK: The Inbox, as cards
