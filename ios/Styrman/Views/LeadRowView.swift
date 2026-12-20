@@ -115,21 +115,25 @@ struct LeadRowView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("lead-repos-toggle")
             }
-            if disclosure.isExpanded, let selectedRepo, let shown = row.repos.first(where: { $0.repo == selectedRepo }) {
-                Button("Showing \(shown.title) · show all") { pick(nil) }
+            if let clearTitle = row.clearFilterTitle(for: selectedRepo) {
+                Button(clearTitle) { pick(nil) }
                     .font(.caption)
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("lead-repo-clear")
             }
         }
         .padding(12)
         .background {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(.quaternary.opacity(0.5))
-                // The card background catches padding and inter-row gaps without
-                // attaching a competing gesture to any of the buttons.
-                .onTapGesture(perform: open)
-                .accessibilityHidden(true)
+            // A plain button behind the content covers the gaps and lets the list
+            // and the foreground header handle swipes and context menus.
+            Button(action: open) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(.quaternary.opacity(0.5))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
         }
     }
 }
