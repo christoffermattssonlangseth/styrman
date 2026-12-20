@@ -47,6 +47,8 @@ pub(crate) struct SessionLaunch {
     pub detached: bool,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<styr_core::ipc::SessionRole>,
 }
 
 impl SessionLaunch {
@@ -57,6 +59,11 @@ impl SessionLaunch {
     }
 
     fn task_prompt(&self) -> Option<&str> {
+        // The Lead playbook is standing context. Its wording should not size
+        // the start or trigger budget-based substitution of the chosen agent.
+        if self.role == Some(styr_core::ipc::SessionRole::Lead) {
+            return None;
+        }
         self.size_prompt.as_deref().or(self.prompt.as_deref())
     }
 }
@@ -510,7 +517,7 @@ impl Daemon {
                 } else {
                     crate::launcher::open_terminal
                 };
-                self.launch_at_with_id(
+                self.launch_at_with_role(
                     agent,
                     crate::launcher::inside_home(Path::new(&launch.cwd))?,
                     prompt,
@@ -522,6 +529,7 @@ impl Daemon {
                     None,
                     launch.area.as_deref(),
                     include_handoffs,
+                    launch.role,
                     |title, cwd, command, id, workspace| {
                         let command = if launch.read_only {
                             crate::launcher::read_only_command(agent, command)?
@@ -638,7 +646,8 @@ impl Daemon {
                 size,
                 include_handoffs,
             )?
-        } else if include_handoffs || launch.detached || launch.area.is_some() {
+        } else if include_handoffs || launch.detached || launch.area.is_some() || launch.role.is_some()
+        {
             let prompt = if include_handoffs {
                 match launch.background.as_deref() {
                     Some(context) => Some(super::notes::with_background(
@@ -1190,6 +1199,7 @@ mod tests {
                 pack_notice: None,
                 detached: false,
                 read_only: false,
+                role: None,
             }),
             false,
             wait_ok,

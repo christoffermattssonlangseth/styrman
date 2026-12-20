@@ -35,10 +35,12 @@ mod fixes;
 mod menu_probe;
 mod net;
 mod jobs;
+mod lead;
 mod mail;
 mod forms;
 mod night;
 mod restart;
+mod repos;
 mod results;
 mod service;
 mod setup;
@@ -336,6 +338,25 @@ enum Cmd {
         all: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Summarize shared sessions by repository on this Mac.
+    Repos {
+        /// Include sessions that ended within this duration (e.g. 30m, 24h, 7d).
+        #[arg(long, default_value = "24h")]
+        since: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a shared Lead session that watches and reports across repositories.
+    Lead {
+        /// The starting folder. Defaults to your home directory.
+        #[arg(short = 'C', long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long, default_value = "claude", value_parser = ["claude", "codex", "agy"])]
+        agent: String,
+        /// Start a new Lead even when one is already live.
+        #[arg(long)]
+        new: bool,
     },
     /// Show recent audit entries.
     Audit {
@@ -1897,6 +1918,8 @@ fn main() -> Result<()> {
                 other => bail!("unexpected review response: {other:?}"),
             }
         }
+        Cmd::Repos { since, json } => repos::run(&since, json)?,
+        Cmd::Lead { dir, agent, new } => lead::run(dir, parse_agent(&agent)?, new)?,
         Cmd::Pack { repo, area } => {
             context_text(Request::ContextPack {
                 cwd: std::fs::canonicalize(repo)?,
@@ -2426,6 +2449,9 @@ fn print_sessions(sessions: &[SessionSummary], all: bool) -> std::io::Result<()>
         let mut cwd = s.cwd.as_ref().map(|p| shorten_home(p)).unwrap_or_default();
         if s.own_branch.is_some() {
             cwd.push_str(" [own branch]");
+        }
+        if s.role == Some(styr_core::ipc::SessionRole::Lead) {
+            cwd.push_str(" [Lead]");
         }
         stdout_line(format_args!(
             "{:<10} {:<12} {:<15} {:<7} {:>8}  {:<16} {}",

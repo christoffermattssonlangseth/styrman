@@ -132,6 +132,8 @@ pub(crate) mod long_sessions;
 pub(crate) mod night;
 #[path = "results.rs"]
 pub(crate) mod results;
+#[path = "repos.rs"]
+mod repos;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
 #[path = "session_updates.rs"]
@@ -209,6 +211,7 @@ pub struct Daemon {
     long_sessions: long_sessions::LongSessions,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
+    pub(crate) lead_start: Mutex<()>,
     tasks: task::Tasks,
     deck_folders: deck::DeckFolders,
     deck_shares: std::sync::OnceLock<deck_share::ShareStore>,
@@ -518,6 +521,7 @@ impl Daemon {
             long_sessions: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
+            lead_start: Mutex::new(()),
             tasks: Default::default(),
             deck_folders: Default::default(),
             deck_shares: Default::default(),
@@ -1841,6 +1845,7 @@ impl Daemon {
             helper_of: None,
             asked_by: None,
             name: None,
+            role: rec.role,
             effort: None,
             outdated: false,
             behind: false,
@@ -5097,6 +5102,22 @@ impl Daemon {
                     .and_then(|result| result)
                     .map(|checkouts| Response::CheckoutSessions { checkouts })
             }
+            Request::ListRepos { since_ms } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || daemon.repo_digest(since_ms))
+                    .await?
+                    .map(|repos| Response::Repos { repos })
+            }
+            Request::StartLead {
+                agent,
+                cwd,
+                prompt,
+                cmux_workspace,
+                force,
+            } => {
+                self.start_lead_request(agent, cwd, prompt, cmux_workspace, force)
+                    .await
+            }
             Request::Ingest {
                 session,
                 source,
@@ -5289,6 +5310,7 @@ impl Daemon {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
             }
@@ -5338,6 +5360,7 @@ impl Daemon {
                     area,
                     background,
                     pack_notice,
+                    None,
                 )
                 .await
             }

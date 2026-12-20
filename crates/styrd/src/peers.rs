@@ -302,6 +302,7 @@ impl Daemon {
                     pack_notice: None,
                     detached: false,
                     read_only: false,
+                    role: None,
                 };
                 let daemon = self.clone();
                 let sender = from.clone();
@@ -770,9 +771,19 @@ impl Daemon {
         area: Option<String>,
         background: Option<String>,
         pack_notice: Option<String>,
+        lead_force: Option<bool>,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
+            let _lead_start = if let Some(force) = lead_force {
+                let guard = d.lead_start.lock().unwrap_or_else(|p| p.into_inner());
+                if !force && let Some(session) = d.live_lead()? {
+                    return Ok(styr_core::ipc::Response::LeadAlreadyLive { session });
+                }
+                Some(guard)
+            } else {
+                None
+            };
             let parent = launch
                 .as_deref()
                 .and_then(|l| d.session_of_launch(l))
@@ -800,11 +811,12 @@ impl Daemon {
                 goal: false,
                 compare: None,
                 area,
-                include_handoffs: true,
+                include_handoffs: lead_force.is_none(),
                 background,
                 pack_notice,
                 detached: false,
                 read_only: false,
+                role: lead_force.map(|_| styr_core::ipc::SessionRole::Lead),
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
                 Ok(session) => d.session_start_response(session),

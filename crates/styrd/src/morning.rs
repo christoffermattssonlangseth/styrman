@@ -679,6 +679,7 @@ mod tests {
             helper_of: None,
             asked_by: None,
             name: None,
+            role: None,
             effort: None,
             outdated: false,
             behind: false,

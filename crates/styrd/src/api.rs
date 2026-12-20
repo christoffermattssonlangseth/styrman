@@ -1785,6 +1785,7 @@ pub(crate) fn submit_phone_start(
                 pack_notice: None,
                 detached: false,
                 read_only: false,
+                role: None,
             },
             false,
             false,

@@ -470,6 +470,28 @@ Sessions that are never shared stay invisible: only their start and end are reco
 
 Helpers started with `styr new` from a shared session appear under that session. When a shared session runs another agent directly (for example, `codex exec` or `claude -p`), Styrman also shares the new session and shows it under the agent that started it, provided its hooks report to the daemon and the daemon can identify the parent process. Use `styr config auto-helpers off` to turn this off for future sessions or `styr config auto-helpers on` to restore the default. `styr status` shows the setting.
 
+### Lead across repos
+
+Run `styr repos` for a digest of shared sessions on this Mac. Linked Git
+worktrees appear under their main repo, with each session's checkout and
+branch. Other sessions are grouped by folder. Repos with open approvals or a
+question waiting in the terminal come first, followed by the most recently
+active repos. Each session includes its latest reply's first line and latest
+completed Done, checked result when available. Helpers stay in the repo
+where they work and link to their lead by session ID.
+
+`styr repos --json` prints an array of repo and folder groups for agents and
+scripts. The digest includes active sessions and sessions that ended in the
+last 24 hours. Use a duration such as `--since 2h` or `--since 7d` to change the
+lookback for ended sessions.
+
+`styr lead [-C <dir>] [--agent claude|codex|agy]` starts a shared session named
+**Lead**. It uses Claude in your home directory by default. If a Lead is
+already live, the command prints its session ID. Use `styr lead --new` to
+start another. The Lead follows the [playbook](lead.md), gives you one short
+update per repo, and starts helpers only when you ask. Its notes live at
+`lead/notes.md` in the Styrman data directory so it can pick up after a restart.
+
 ### Messages between agents
 
 Agent sessions can reach each other with `styr ask` or `styr send`. A pair can exchange up to eight messages total, counting both directions. Further messages are refused until someone replies in either session from the terminal, phone, or Mac app. Each sender can send ten messages and start three helpers per ten minutes. The daily limits are 60 messages per sending session and 200 across all agent sessions in a rolling 24 hours. Daily capacity returns as messages age out. The first refusal for an exchange or daily limit adds a warning to the sessions involved and sends a push to the owner.
