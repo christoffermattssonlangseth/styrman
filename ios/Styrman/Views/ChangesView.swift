@@ -166,11 +166,13 @@ struct ChangesSheet: View {
                         .accessibilityLabel("Refresh")
                 }
                 if connection.branchResults[sessionId]?.branch.review == nil,
-                   let snapshot = connection.changes[sessionId]?.review?.snapshot {
+                   let review = connection.changes[sessionId]?.review {
                     ToolbarItem(placement: .secondaryAction) {
-                        Button("Mark reviewed", systemImage: "checkmark") {
-                            connection.getChanges(sessionId, review: true, markReviewed: snapshot)
+                        Button(review.snapshot == nil ? "Prepare review bookmark" : "Mark reviewed",
+                               systemImage: "checkmark") {
+                            connection.getChanges(sessionId, review: true, markReviewed: review.snapshot ?? "")
                         }
+                        .disabled(connection.state != .connected)
                     }
                 }
             }

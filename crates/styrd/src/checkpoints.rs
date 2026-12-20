@@ -292,13 +292,13 @@ pub(crate) fn snapshot_tree_excluding(root: &Path, exclusions: &[&str]) -> Resul
 }
 
 /// Reviews also include files that were force-added to the real index.
-pub(crate) fn snapshot_review_tree(root: &Path) -> Result<String> {
+pub(crate) fn snapshot_review_tree(root: &Path, env: &[(&str, &str)]) -> Result<String> {
     let tmp = TempIndex::new();
     let index = git_cmd(
         root,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         None,
-        &[],
+        env,
     )?;
     match std::fs::copy(index.trim_end_matches('\n'), &tmp.path) {
         Ok(_) => {}
@@ -309,9 +309,10 @@ pub(crate) fn snapshot_review_tree(root: &Path) -> Result<String> {
         root,
         &["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "add", "-A", "--", "."],
         Some(&tmp.path),
-        &[],
+        env,
     )?;
-    write_snapshot_tree(root, &tmp)
+    let tree = git_cmd(root, &["write-tree"], Some(&tmp.path), env)?;
+    Ok(tree.trim().to_owned())
 }
 
 fn write_snapshot_tree(root: &Path, tmp: &TempIndex) -> Result<String> {

@@ -2787,10 +2787,16 @@ impl Store {
 
     /// Returns whether a device was revoked.
     pub fn revoke_device(&mut self, id: &str) -> Result<bool> {
-        Ok(self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let revoked = tx.execute(
             "UPDATE devices SET revoked = 1 WHERE id = ?1 AND revoked = 0",
             [id],
-        )? > 0)
+        )? > 0;
+        if revoked {
+            tx.execute("DELETE FROM changes_reviews WHERE device_id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(revoked)
     }
 }
 

@@ -1241,7 +1241,14 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
     review_git(&main, &["init", "-q", "-b", "main"]);
     let original: String = (1..=30).map(|i| format!("line {i}\n")).collect();
     std::fs::write(main.join("app.txt"), &original).unwrap();
-    review_git(&main, &["add", "app.txt"]);
+    std::fs::write(
+        main.join("old-name.txt"),
+        "a completely distinct line to rename\n",
+    )
+    .unwrap();
+    std::fs::write(main.join("remove.txt"), "this file will be deleted\n").unwrap();
+    std::fs::write(main.join(".gitignore"), "ignored.txt\n").unwrap();
+    review_git(&main, &["add", "-A"]);
     review_git(&main, &["commit", "-qm", "Initial"]);
     review_git(
         &main,
@@ -1263,7 +1270,9 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
     std::fs::write(worktree.join("app.txt"), &reviewed).unwrap();
     review_git(&worktree, &["add", "app.txt"]);
     std::fs::write(worktree.join("notes.txt"), "reviewed note\n").unwrap();
+    std::fs::write(worktree.join("ignored.txt"), "ignored and never captured\n").unwrap();
     let index_before = std::fs::read(&index).unwrap();
+    let objects_before = review_git(&main, &["count-objects", "-v"]);
 
     let mut phone = server.connect().await;
     phone.hello().await;
@@ -1273,11 +1282,28 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
     assert_eq!(full, legacy);
     let first = first.unwrap();
     assert!(first.since.is_none());
-    let (_, saved) = review_changes(&mut phone, &session, true, first.snapshot.as_deref()).await;
+    assert!(first.snapshot.is_none());
+    assert_eq!(review_git(&main, &["count-objects", "-v"]), objects_before);
+    let (_, prepared) = review_changes(&mut phone, &session, true, Some("")).await;
+    let prepared = prepared.unwrap();
+    assert!(prepared.since.is_none());
+    assert!(prepared.snapshot.is_some());
+    assert_eq!(review_git(&main, &["count-objects", "-v"]), objects_before);
+    let (_, saved) = review_changes(&mut phone, &session, true, prepared.snapshot.as_deref()).await;
     let saved = saved.unwrap().since.unwrap();
     assert_eq!(saved.commit.as_deref(), Some(head.as_str()));
     assert_eq!(saved.diff, "");
     assert_eq!(std::fs::read(index).unwrap(), index_before);
+    let ignored = review_git(&worktree, &["hash-object", "ignored.txt"]);
+    let all_objects = review_git(
+        &main,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    );
+    assert!(!all_objects.lines().any(|id| id == ignored));
 
     std::fs::write(
         worktree.join("app.txt"),
@@ -1286,15 +1312,23 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
     .unwrap();
     review_git(&worktree, &["add", "app.txt"]);
     review_git(&worktree, &["commit", "-qm", "Later edit"]);
+    std::fs::rename(worktree.join("old-name.txt"), worktree.join("new-name.txt")).unwrap();
+    std::fs::remove_file(worktree.join("remove.txt")).unwrap();
     std::fs::write(worktree.join("notes.txt"), "revised note\n").unwrap();
-    let (_, rejected) = review_changes(&mut phone, &session, true, first.snapshot.as_deref()).await;
+    let (_, rejected) =
+        review_changes(&mut phone, &session, true, prepared.snapshot.as_deref()).await;
     let rejected = rejected.unwrap();
     assert!(rejected.error.unwrap().contains("folder changed"));
     assert_eq!(rejected.since.unwrap().at_ms, saved.at_ms);
+    review_git(
+        &main,
+        &["update-ref", "refs/styrman/reviews/orphan", "HEAD^{tree}"],
+    );
     drop(phone);
     server.stop().await;
 
     let server = Server::open(&db);
+    assert!(review_git(&main, &["for-each-ref", "refs/styrman/reviews/orphan"]).is_empty());
     let mut phone = server.connect().await;
     phone.hello().await;
     let (full, after) = review_changes(&mut phone, &session, true, None).await;
@@ -1314,6 +1348,17 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
         since.diff
     );
     assert!(!since.diff.contains("reviewed edit"), "{}", since.diff);
+    assert!(
+        since
+            .diff
+            .contains("rename from old-name.txt\nrename to new-name.txt")
+    );
+    assert!(
+        since
+            .diff
+            .contains("diff --git a/remove.txt b/remove.txt\ndeleted file mode")
+    );
+    assert!(!since.diff.contains("ignored.txt"));
     assert!(review_git(&main, &["status", "--short"]).is_empty());
 
     let (_, other_session) = share(&server, "changes-review-other", &worktree).await;
@@ -1338,40 +1383,117 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
         .count(),
         1
     );
+    let (_, prepared) = review_changes(&mut second, &other_session, true, Some("")).await;
+    let (_, marked) = review_changes(
+        &mut second,
+        &other_session,
+        true,
+        prepared.unwrap().snapshot.as_deref(),
+    )
+    .await;
+    assert!(marked.unwrap().since.is_some());
+    assert!(server.daemon.forget_session(&other_session).unwrap());
+    assert_eq!(
+        review_git(&main, &["for-each-ref", "refs/styrman/reviews"])
+            .lines()
+            .count(),
+        1
+    );
+    review_git(
+        &main,
+        &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+    );
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::RevokeDevice { id: DEVICE.into() })
+            .await,
+        Response::Ok
+    );
+    assert!(review_git(&main, &["for-each-ref", "refs/styrman/reviews"]).is_empty());
     drop(phone);
     drop(second);
     server.stop().await;
 }
 
 #[tokio::test]
+async fn changes_review_rejects_team_members_who_can_read_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let server = Server::open(&db);
+    let repo = workload_repo(dir.path(), "team-review", "true");
+    let (_, session) = share(&server, "team-review", &repo).await;
+    let mut owner = server.connect().await;
+    owner.hello().await;
+    let (_, prepared) = review_changes(&mut owner, &session, true, Some("")).await;
+    let stamp = prepared.unwrap().snapshot.unwrap();
+    drop(owner);
+    review_team_member(&server, &db, &repo).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    let (_, review) = review_changes(&mut phone, &session, true, None).await;
+    assert!(review.is_none());
+    phone
+        .send(json!({"type": "get_changes", "session": session, "mark_reviewed": stamp}))
+        .await;
+    loop {
+        if let ServerMsg::Error { message, .. } = phone.recv().await {
+            assert!(
+                message.contains("Only the owner can mark changes reviewed"),
+                "{message}"
+            );
+            break;
+        }
+    }
+    assert!(review_git(&repo, &["for-each-ref", "refs/styrman/reviews"]).is_empty());
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn changes_review_flags_checks_until_the_current_tree_is_checked() {
-    use styr_core::checks::{ChecksAction, ChecksFreshness, ChecksState};
+    use styr_core::checks::{ChecksFreshness, ChecksRun, ChecksState};
+
+    async fn run_checks(server: &Server, session: &SessionId, expected: ChecksState) -> ChecksRun {
+        let latest = || server.daemon.summary(session).unwrap().unwrap().checks;
+        let previous = latest().map(|run| run.run);
+        server.daemon.checks_rerun(session).unwrap();
+        let brief = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run) = latest()
+                    && Some(&run.run) != previous.as_ref()
+                    && run.state != ChecksState::Running
+                {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(brief.state, expected);
+        let run = server
+            .daemon
+            .checks_output(session, &brief.run)
+            .await
+            .unwrap();
+        assert_eq!(run.freshness, Some(ChecksFreshness::Matches));
+        run
+    }
 
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::open(&dir.path().join("db"));
+    let db = dir.path().join("db");
+    let server = Server::open(&db);
     server
         .daemon
         .use_workload_test_runner(|_, _, _| panic!("no agent needed for checks"));
-    let repo = workload_repo(dir.path(), "review-checks", "true");
+    let repo = workload_repo(dir.path(), "review-checks", "test ! -e fail");
     let (_, session) = share(&server, "review-checks", &repo).await;
-    let run_checks = || {
-        server.daemon.handle_as_test_owner(Request::Checks {
-            folder: repo.clone(),
-            action: ChecksAction::Run,
-            launch_id: None,
-        })
-    };
-    let assert_fresh = |response| {
-        let Response::Checks { report } = response else {
-            panic!("expected checks report");
-        };
-        let run = report.last.unwrap();
-        assert_eq!(run.brief.state, ChecksState::Passed);
-        assert_eq!(run.freshness, Some(ChecksFreshness::Matches));
-    };
+    let (_, other) = share(&server, "review-checks-other-session", &repo).await;
     let mut phone = server.connect().await;
     phone.hello().await;
-    let (_, before) = review_changes(&mut phone, &session, true, None).await;
+    let (_, before) = review_changes(&mut phone, &session, true, Some("")).await;
+    assert!(before.as_ref().unwrap().snapshot.is_some());
     assert!(!before.as_ref().unwrap().checks_stale);
     let (_, saved) = review_changes(
         &mut phone,
@@ -1381,16 +1503,29 @@ async fn changes_review_flags_checks_until_the_current_tree_is_checked() {
     )
     .await;
     assert!(saved.unwrap().since.is_some());
-    assert_fresh(run_checks().await);
+    let checked = run_checks(&server, &session, ChecksState::Passed).await;
     let (_, fresh) = review_changes(&mut phone, &session, true, None).await;
     assert!(!fresh.unwrap().checks_stale);
 
     std::fs::write(repo.join("new.txt"), "edited after checks\n").unwrap();
+    run_checks(&server, &other, ChecksState::Passed).await;
+    let mut cancelled = checked;
+    cancelled.brief.run = "cancelled-fixture".into();
+    cancelled.brief.state = ChecksState::Error;
+    cancelled.brief.summary = "Checks were cancelled".into();
+    cancelled.brief.started_ms = now_ms();
+    Store::open(&db)
+        .unwrap()
+        .save_checks_run(&cancelled, None, None)
+        .unwrap();
+    let objects_before = review_git(&repo, &["count-objects", "-v"]);
     let (_, stale) = review_changes(&mut phone, &session, true, None).await;
     let stale = stale.unwrap();
     assert!(stale.checks_stale);
     assert!(stale.since.unwrap().diff.contains("+edited after checks"));
-    assert_fresh(run_checks().await);
+    assert_eq!(review_git(&repo, &["count-objects", "-v"]), objects_before);
+    std::fs::write(repo.join("fail"), "").unwrap();
+    run_checks(&server, &session, ChecksState::Failed).await;
     let (_, fresh) = review_changes(&mut phone, &session, true, None).await;
     assert!(!fresh.unwrap().checks_stale);
     drop(phone);

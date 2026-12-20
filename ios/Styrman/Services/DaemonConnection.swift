@@ -1290,7 +1290,7 @@ final class DaemonConnection {
             sessionBranches.removeAll { $0.session == session }
             if result.branch.review == nil {
                 sessionBranches.append(result.branch)
-                if self.session(session) != nil { getChanges(session, review: changes[session]?.review != nil) }
+                if self.session(session) != nil { getChanges(session) }
             } else {
                 changes.removeValue(forKey: session)
             }
@@ -2389,8 +2389,11 @@ final class DaemonConnection {
         if isFixture { return }
         #endif
         guard state == .connected else { return }
-        changes[session] = nil
-        send(.getChanges(session: session, review: review, markReviewed: markReviewed))
+        let includeReview = review || markReviewed != nil || changes[session]?.review != nil
+        // Keep the current review data while refreshing so another view's
+        // request can still opt in while this one is in flight.
+        if changes[session]?.review == nil { changes[session] = nil }
+        send(.getChanges(session: session, review: includeReview, markReviewed: markReviewed))
     }
 
     func getCheckpoints(_ session: String) {
@@ -2416,7 +2419,7 @@ final class DaemonConnection {
             return
         }
         reverting.insert(session)
-        send(.revertTurn(session: session, seq: seq, review: review))
+        send(.revertTurn(session: session, seq: seq, review: review || changes[session]?.review != nil))
     }
 
     /// Commit everything in the session's folder (skipped if `message` is empty), then
@@ -2425,7 +2428,7 @@ final class DaemonConnection {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         committing.insert(session)
         commitResult[session] = nil
-        send(.commit(session: session, message: message, push: push, review: review))
+        send(.commit(session: session, message: message, push: push, review: review || changes[session]?.review != nil))
     }
 
     /// Ask for a session's terminal screen for the next 20 s (call again to keep it).

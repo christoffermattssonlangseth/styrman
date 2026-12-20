@@ -587,7 +587,7 @@ pub enum ClientMsg {
         session: SessionId,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         review: bool,
-        /// Mark the snapshot returned by a previous Changes response.
+        /// Prepare a snapshot (empty string), or mark a previously returned snapshot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mark_reviewed: Option<String>,
     },

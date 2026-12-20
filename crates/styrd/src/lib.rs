@@ -236,6 +236,7 @@ async fn run_daemon(
                 uploads::prune(&dir);
                 diagnostics::prune(&dir);
                 d.recover_checks(stale_checks);
+                d.recover_review_refs();
                 if let Err(e) = daemon::tokens::ensure_price_config(&dir) {
                     tracing::warn!(%e, "could not create token price config");
                 }

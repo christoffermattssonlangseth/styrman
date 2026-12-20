@@ -201,6 +201,7 @@ pub struct Daemon {
     pub(crate) checks: checks::Checks,
     pub(crate) workload: Arc<crate::workload::Gate>,
     pub(crate) checkpoint_revert: Mutex<()>,
+    review_refs: Mutex<()>,
     #[cfg(test)]
     pub(crate) turn_capture_gate: Mutex<Option<TurnCaptureGate>>,
     checkout_roots: checkouts::Roots,
@@ -389,6 +390,7 @@ impl Daemon {
     pub fn open(store: Store, adapters: Vec<Arc<dyn AgentAdapter>>) -> Result<Arc<Self>> {
         let (daemon, stale) = Self::open_for_service(store, adapters)?;
         daemon.recover_checks(stale);
+        daemon.recover_review_refs();
         Ok(daemon)
     }
 
@@ -541,6 +543,7 @@ impl Daemon {
             checks: Default::default(),
             workload: Default::default(),
             checkpoint_revert: Default::default(),
+            review_refs: Default::default(),
             #[cfg(test)]
             turn_capture_gate: Default::default(),
             jobs: Default::default(),
@@ -2648,7 +2651,7 @@ impl Daemon {
         }
         self.terminals.forget(id);
         self.mail.end_session(id);
-        let existed = {
+        let (existed, review_roots) = {
             let mut g = self.lock();
             g.trackers.remove(id);
             g.deferred_ended.remove(id);
@@ -2668,6 +2671,7 @@ impl Daemon {
             ] {
                 g.store.delete_meta(&format!("{prefix}.{id}"))?;
             }
+            let review_roots = g.store.review_roots(None, Some(id))?;
             let existed = g.store.delete_session(id)?;
             g.shared_sessions.remove(id);
             g.ingest_publications.remove(id);
@@ -2675,11 +2679,15 @@ impl Daemon {
             if existed {
                 self.session_changes.remove(id, true);
             }
-            existed
+            (existed, review_roots)
         };
         self.prompts.clear(id);
         self.clear_long_session(id);
         self.forget_shown(id);
+        drop(_gate);
+        if !review_roots.is_empty() {
+            self.sweep_review_refs(review_roots);
+        }
         Ok(existed)
     }
 
@@ -6515,15 +6523,18 @@ impl Daemon {
             }
             Request::ListDevices => self.devices().map(|devices| Response::Devices { devices }),
             Request::RevokeDevice { id } => {
-                let revoked = self.lock().store.revoke_device(&id);
-                match revoked {
-                    Ok(true) => {
-                        let _ = self.phone_disconnect.send(PhoneDisconnect::Device(id));
-                        Ok(Response::Ok)
-                    }
-                    Ok(false) => Err(anyhow::anyhow!("no active device {id}")),
-                    Err(e) => Err(e),
+                let review_roots = {
+                    let mut inner = self.lock();
+                    let roots = inner.store.review_roots(Some(&id), None)?;
+                    anyhow::ensure!(inner.store.revoke_device(&id)?, "no active device {id}");
+                    roots
+                };
+                let _ = self.phone_disconnect.send(PhoneDisconnect::Device(id));
+                if !review_roots.is_empty() {
+                    let daemon = self.clone();
+                    tokio::task::spawn_blocking(move || daemon.sweep_review_refs(review_roots)).await?;
                 }
+                Ok(Response::Ok)
             }
             Request::Events {
                 session,
