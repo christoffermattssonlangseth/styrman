@@ -486,6 +486,8 @@ styr net [restart]            # how the phone reaches this Mac; restart Tailscal
 
 Sessions that are never shared stay invisible: only their start and end are recorded (for `styr status --all`). If an agent's process dies without saying goodbye (closed window, crash), its session is marked done within 30 s.
 
+`auto` picks the agent with the most weekly reserve per day: the share of its week left divided by the days until its weekly reset (7 if unknown, at least half a day). An agent whose 5-hour window is 90% used is skipped unless nothing else is left, and an agent that is out never wins. `styr usage` shows each agent's figure.
+
 Helpers started with `styr new` from a shared session appear under that session. When a shared session runs another agent directly (for example, `codex exec` or `claude -p`), Styrman also shares the new session and shows it under the agent that started it, provided its hooks report to the daemon and the daemon can identify the parent process. Use `styr config auto-helpers off` to turn this off for future sessions or `styr config auto-helpers on` to restore the default. `styr status` shows the setting.
 
 ### Lead across repos
@@ -858,7 +860,7 @@ Open **Usage** from the mobile session list to see the available quota windows, 
 Claude Code, Codex and agy each have their own limits. Styrman keeps one view of all three and hands work to whoever has room.
 
 ```sh
-styr usage                       # per agent: each window's % used, reset time, source and age
+styr usage                       # per agent: each window's % used, reset time, source and age, weekly share to spend per day
 styr usage --json
 styr handoff <session>           # continue a session's work with the agent with most room
 styr handoff <session> --to codex

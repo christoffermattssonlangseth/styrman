@@ -288,50 +288,121 @@ pub fn age(ms: i64) -> String {
     }
 }
 
-/// The agent with the most room among `candidates` (installed and verified, say),
-/// and one line on why. Unknown room counts as half: a known 20%-used agent beats
-/// it, a 94%-used one doesn't. None when every candidate is out.
-pub fn pick(budget: &Budget, candidates: &[&str], now: i64) -> Option<(String, String)> {
-    let mut best: Option<(&str, f64, Option<f64>)> = None;
-    for &c in candidates {
-        let room = budget
-            .agents
+const DAY_MS: f64 = 86_400_000.0;
+
+/// What an agent has to spend per day of its week: weekly share left over the days until
+/// the weekly reset (at least half a day; 7 when the reset is unknown).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeeklyPace {
+    /// Share of the week left, 0..=1.
+    pub left: f64,
+    /// Days until the weekly reset, as scored.
+    pub days: f64,
+    /// Whether the reset time was known.
+    pub reset_known: bool,
+    /// `left / days`, as a share per day.
+    pub per_day: f64,
+}
+
+impl AgentBudget {
+    /// The weekly figures at `now`; None when there is no weekly window.
+    pub fn weekly_pace(&self, now: i64) -> Option<WeeklyPace> {
+        let w = self.windows.iter().find(|w| w.kind == "weekly")?;
+        let left = (1.0 - Self::used(w, now)).clamp(0.0, 1.0);
+        let reset = w.resets_at_ms.filter(|r| *r > now);
+        let days = reset.map_or(7.0, |r| ((r - now) as f64 / DAY_MS).max(0.5));
+        Some(WeeklyPace {
+            left,
+            days,
+            reset_known: reset.is_some(),
+            per_day: left / days,
+        })
+    }
+
+    /// The 5-hour window is at least 90% used at `now`.
+    pub fn five_hour_nearly_used(&self, now: i64) -> bool {
+        self.windows
             .iter()
-            .find(|a| a.agent == c)
-            .and_then(|a| a.room(now));
-        let score = room.unwrap_or(0.5);
-        if score <= 0.0 {
-            continue;
-        }
-        if best.is_none_or(|(_, s, _)| score > s) {
-            best = Some((c, score, room));
+            .any(|w| w.kind == "5h" && Self::used(w, now) >= 0.9)
+    }
+
+    /// Share per day this agent can spend: weekly left over days to reset. Without a weekly
+    /// reading the tightest known room (half when nothing is known) over 7 days.
+    pub fn per_day(&self, now: i64) -> f64 {
+        match self.weekly_pace(now) {
+            Some(p) => p.per_day,
+            None => self.room(now).unwrap_or(0.5) / 7.0,
         }
     }
-    let (agent, _, room) = best?;
+}
+
+/// The agent with the most weekly reserve per day among `candidates` (installed and
+/// verified, say), and one line on why. Score: weekly share left / days until the weekly
+/// reset (7 when unknown). Unknown readings count as half a week over 7 days; an agent
+/// that is out scores nothing and is skipped. An agent with its 5-hour window 90% used
+/// is skipped unless nothing else is left. None when every candidate is out.
+pub fn pick(budget: &Budget, candidates: &[&str], now: i64) -> Option<(String, String)> {
+    let find = |c: &str| budget.agents.iter().find(|a| a.agent == c);
+    let mut best: Option<(&str, bool, f64)> = None;
+    for &c in candidates {
+        let a = find(c);
+        if a.and_then(|a| a.room(now)).is_some_and(|r| r <= 0.0) {
+            continue;
+        }
+        let score = a.map_or(0.5 / 7.0, |a| a.per_day(now));
+        let busy = a.is_some_and(|a| a.five_hour_nearly_used(now));
+        let better = match best {
+            None => true,
+            Some((_, b_busy, b_score)) => (!busy && b_busy) || (busy == b_busy && score > b_score),
+        };
+        if better {
+            best = Some((c, busy, score));
+        }
+    }
+    let (agent, busy, score) = best?;
+    let pct = |x: f64| (x * 100.0).round();
     let others: Vec<String> = candidates
         .iter()
         .filter(|&&c| c != agent)
         .map(|&c| {
-            let r = budget
-                .agents
-                .iter()
-                .find(|a| a.agent == c)
-                .and_then(|a| a.room(now));
-            match r {
+            let a = find(c);
+            match a.and_then(|a| a.room(now)) {
                 Some(r) if r <= 0.0 => format!("{c} out"),
-                Some(r) => format!("{c} {}% left", (r * 100.0).round()),
                 None => format!("{c} unknown"),
+                Some(_) => {
+                    let busy = if a.is_some_and(|a| a.five_hour_nearly_used(now)) {
+                        ", 5h nearly used"
+                    } else {
+                        ""
+                    };
+                    format!("{c} {}%/day{busy}", pct(a.map_or(0.0, |a| a.per_day(now))))
+                }
             }
         })
         .collect();
-    let mine = match room {
-        Some(r) => format!("{}% left", (r * 100.0).round()),
-        None => "room unknown, the others are lower".into(),
+    let mine = match find(agent).and_then(|a| a.weekly_pace(now)) {
+        Some(p) => {
+            let reset = if p.reset_known {
+                format!("resets in {:.1} days", p.days)
+            } else {
+                "reset unknown, counted as 7 days".into()
+            };
+            format!(
+                "{}% of the week left, {reset} ({}%/day)",
+                pct(p.left),
+                pct(p.per_day)
+            )
+        }
+        None => match find(agent).and_then(|a| a.room(now)) {
+            Some(r) => format!("{}% left, no weekly figure ({}%/day over 7 days)", pct(r), pct(score)),
+            None => "room unknown, counted as half a week".into(),
+        },
     };
+    let busy = if busy { ", 5h nearly used but nothing else is left" } else { "" };
     let why = if others.is_empty() {
-        format!("{agent}: {mine}, the only one installed and verified")
+        format!("{agent}: {mine}{busy}, the only one installed and verified")
     } else {
-        format!("{agent}: {mine} ({})", others.join(", "))
+        format!("{agent}: {mine}{busy} vs {}", others.join(", "))
     };
     Some((agent.to_owned(), why))
 }
@@ -794,13 +865,31 @@ mod tests {
         }
     }
 
+    fn wk(used: f64, reset_days: Option<f64>) -> BudgetWindow {
+        let mut w = win("weekly", used);
+        w.resets_at_ms = reset_days.map(|d| now() + (d * 86_400_000.0) as i64);
+        w
+    }
+
+    fn agent(name: &str, ws: Vec<BudgetWindow>) -> AgentBudget {
+        let mut a = AgentBudget::new(name);
+        for w in ws {
+            a.add(w);
+        }
+        a
+    }
+
+    fn budget_of(agents: Vec<AgentBudget>) -> Budget {
+        Budget {
+            at_ms: now(),
+            agents,
+        }
+    }
+
     #[test]
     fn picks_the_agent_with_room() {
-        let mut codex = AgentBudget::new("codex");
-        codex.add(win("5h", 0.12));
-        codex.add(win("weekly", 0.94));
-        let mut claude = AgentBudget::new("claude");
-        claude.add(win("5h", 0.3));
+        let codex = agent("codex", vec![win("5h", 0.12), win("weekly", 0.94)]);
+        let claude = agent("claude", vec![win("5h", 0.3)]);
         let mut agy = AgentBudget::new("agy");
         agy.saw_out(BudgetOut {
             until_ms: Some(now() + 86_400_000),
@@ -808,21 +897,70 @@ mod tests {
             message: "quota".into(),
             source: "session".into(),
         });
-        let b = Budget {
-            at_ms: now(),
-            agents: vec![claude, codex, agy],
-        };
-        let (a, why) = pick(&b, &["claude", "codex", "agy"], now()).unwrap();
-        assert_eq!(a, "claude");
-        assert_eq!(why, "claude: 70% left (codex 6% left, agy out)");
-        // Unknown beats nearly spent; nothing beats out.
-        let (a, _) = pick(&b, &["codex", "gemini-unknown"], now()).unwrap();
+        let b = budget_of(vec![claude, codex, agy]);
+        // claude has only a 5h reading: 70% over 7 days = 10%/day; codex 6% over ~0.04 d
+        // clamps to 0.5 d = 12%/day.
+        let (a, _) = pick(&b, &["claude", "codex", "agy"], now()).unwrap();
+        assert_eq!(a, "codex");
+        // Unknown (half a week over 7 days) beats a nearly spent week; nothing beats out.
+        let (a, _) = pick(&b, &["agy", "gemini-unknown"], now()).unwrap();
         assert_eq!(a, "gemini-unknown");
         assert!(pick(&b, &["agy"], now()).is_none());
+        let why = pick(&b, &["codex"], now()).unwrap().1;
+        assert!(why.ends_with("the only one installed and verified"), "{why}");
+    }
+
+    #[test]
+    fn weekly_reserve_per_day_beats_percent_left() {
+        // The owner's case: claude 42% used, resets in 2.4 days (24%/day);
+        // codex 13% used, resets in 6 days (14%/day).
+        let b = budget_of(vec![
+            agent("codex", vec![win("5h", 0.1), wk(0.13, Some(6.0))]),
+            agent("claude", vec![win("5h", 0.1), wk(0.42, Some(2.4))]),
+        ]);
+        let (a, why) = pick(&b, &["codex", "claude"], now()).unwrap();
+        assert_eq!(a, "claude");
         assert_eq!(
-            pick(&b, &["codex"], now()).unwrap().1,
-            "codex: 6% left, the only one installed and verified"
+            why,
+            "claude: 58% of the week left, resets in 2.4 days (24%/day) vs codex 14%/day"
         );
+    }
+
+    #[test]
+    fn skips_a_nearly_used_five_hour_window_unless_nothing_else_is_left() {
+        let b = budget_of(vec![
+            agent("claude", vec![win("5h", 0.92), wk(0.1, Some(2.0))]),
+            agent("codex", vec![win("5h", 0.1), wk(0.9, Some(6.0))]),
+        ]);
+        assert_eq!(pick(&b, &["claude", "codex"], now()).unwrap().0, "codex");
+        let (a, why) = pick(&b, &["claude"], now()).unwrap();
+        assert_eq!(a, "claude");
+        assert!(why.contains("5h nearly used"), "{why}");
+        // The other is out: the busy one is used anyway.
+        let mut b = b;
+        b.agents[1].saw_out(BudgetOut {
+            until_ms: Some(now() + 86_400_000),
+            seen_at_ms: now(),
+            message: "quota".into(),
+            source: "session".into(),
+        });
+        assert_eq!(pick(&b, &["claude", "codex"], now()).unwrap().0, "claude");
+    }
+
+    #[test]
+    fn unknown_weekly_reset_counts_as_seven_days_and_ties_are_stable() {
+        let p = agent("codex", vec![wk(0.3, None)]).weekly_pace(now()).unwrap();
+        assert_eq!((p.days, p.reset_known), (7.0, false));
+        assert!((p.per_day - 0.1).abs() < 1e-9);
+        // A reset in an hour is clamped to half a day.
+        let p = agent("codex", vec![wk(0.3, Some(0.04))]).weekly_pace(now()).unwrap();
+        assert_eq!(p.days, 0.5);
+        let b = budget_of(vec![
+            agent("codex", vec![wk(0.3, None)]),
+            agent("claude", vec![wk(0.3, None)]),
+        ]);
+        assert_eq!(pick(&b, &["codex", "claude"], now()).unwrap().0, "codex");
+        assert_eq!(pick(&b, &["claude", "codex"], now()).unwrap().0, "claude");
     }
 
     #[test]

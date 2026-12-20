@@ -3128,7 +3128,16 @@ fn budget() -> Result<styr_core::budget::Budget> {
 fn usage(json: bool) -> Result<()> {
     let b = budget()?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&b)?);
+        // Additive: each agent also gets `weekly_per_day` (share of the week to spend per day).
+        let mut v = serde_json::to_value(&b)?;
+        if let Some(list) = v.get_mut("agents").and_then(|l| l.as_array_mut()) {
+            for (j, a) in list.iter_mut().zip(&b.agents) {
+                if let (Some(p), Some(o)) = (a.weekly_pace(b.at_ms), j.as_object_mut()) {
+                    o.insert("weekly_per_day".into(), p.per_day.into());
+                }
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
     }
     for a in &b.agents {
@@ -3137,7 +3146,15 @@ fn usage(json: bool) -> Result<()> {
             (true, false) => " (not verified)",
             _ => "",
         };
-        println!("{:<7}{}{tag}", a.agent, a.line(b.at_ms, audit::local_time));
+        let pace = a
+            .weekly_pace(b.at_ms)
+            .map(|p| format!(" · {}%/day of the week to spend", (p.per_day * 100.0).round()))
+            .unwrap_or_default();
+        println!(
+            "{:<7}{}{pace}{tag}",
+            a.agent,
+            a.line(b.at_ms, audit::local_time)
+        );
         if let Some(o) = a.out.as_ref() {
             println!(
                 "       said: {} [{}, {}]",
