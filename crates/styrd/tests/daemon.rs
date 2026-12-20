@@ -85,6 +85,7 @@ fn permission(req: &str) -> EventKind {
         reason: None,
         options: vec![],
         expires_at_ms: None,
+        decided_by: None,
     }
 }
 
@@ -308,7 +309,8 @@ async fn restart_keeps_history_and_cancels_open_permissions() {
         EventKind::PermissionResolved {
             request: "r1".into(),
             outcome: PermissionOutcome::Cancelled,
-            by: Resolver::Daemon
+            by: Resolver::Daemon,
+            decided_by: None,
         }
     );
     // Seqs stay contiguous across the restart.

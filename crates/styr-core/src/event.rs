@@ -102,11 +102,15 @@ pub enum EventKind {
         reason: Option<String>,
         options: Vec<PermissionOption>,
         expires_at_ms: Option<TimestampMs>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decided_by: Option<PermissionDecision>,
     },
     PermissionResolved {
         request: RequestId,
         outcome: PermissionOutcome,
         by: Resolver,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decided_by: Option<PermissionDecision>,
     },
 
     TurnEnded {
@@ -149,6 +153,47 @@ pub enum EventKind {
         #[serde(flatten)]
         brief: crate::checks::ChecksBrief,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionDecision {
+    pub kind: PermissionDecisionKind,
+    pub text: String,
+    pub scope: PermissionDecisionScope,
+    pub scope_name: String,
+    /// The workspace at decision time, even if the session has since moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    pub change_at: String,
+    pub changed_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<PermissionDecisionDestination>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecisionKind {
+    WorkspaceRule,
+    LearnedApproval,
+    PolicyMode,
+    NightGuard,
+    NightPlan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecisionScope {
+    Repo,
+    Workspace,
+    Personal,
+    Team,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecisionDestination {
+    AlwaysAllow,
+    WorkspaceRules,
 }
 
 impl EventKind {

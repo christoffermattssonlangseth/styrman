@@ -8,8 +8,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use styr_core::adapter::RawHook;
 use styr_core::event::{
-    Event, EventKind, EventSource, Level, OptionKind, PermissionOption, PermissionOutcome,
-    Resolver, ToolInfo, ToolKind, TurnEndReason, now_ms,
+    Event, EventKind, EventSource, Level, OptionKind, PermissionDecision,
+    PermissionDecisionDestination, PermissionDecisionKind, PermissionDecisionScope,
+    PermissionOption, PermissionOutcome, Resolver, ToolInfo, ToolKind, TurnEndReason, now_ms,
 };
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate, TerminalPrompt};
@@ -536,6 +537,7 @@ async fn status_and_permission_updates_overtake_a_burst_and_keep_event_order() {
             request: "immediate".into(),
             outcome: PermissionOutcome::Cancelled,
             by: Resolver::Daemon,
+            decided_by: None,
         },
         EventKind::TurnEnded {
             turn: None,
@@ -2285,6 +2287,7 @@ async fn phone_can_answer_a_legacy_terminal_menu_and_sees_an_unconfirmed_resolut
                     request: actual,
                     outcome,
                     by,
+                    ..
                 } = event.kind
                 {
                     assert_eq!(actual, request);
@@ -2464,6 +2467,7 @@ fn fake_request(name: &str, tool: &str) -> EventKind {
             }
         }],
         expires_at_ms: None,
+        decided_by: None,
     }
 }
 
@@ -2533,6 +2537,7 @@ async fn catch_up_reports_terminal_answers_expirations_and_open_requests_from_vi
                     request: "own-device".into(),
                     outcome: allow.clone(),
                     by: Resolver::Phone(DEVICE.into()),
+                    decided_by: None,
                 },
                 EventKind::TurnEnded {
                     turn: None,
@@ -2555,6 +2560,7 @@ async fn catch_up_reports_terminal_answers_expirations_and_open_requests_from_vi
                     request: "hidden-answer".into(),
                     outcome: allow,
                     by: Resolver::Terminal,
+                    decided_by: None,
                 },
                 fake_request("hidden-waiting", "Read"),
             ],
@@ -2737,6 +2743,7 @@ async fn catch_up_reports_a_gap_when_the_presence_write_finishes_after_hello() {
                     request: "late-presence".into(),
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 },
             ],
         )
@@ -2819,6 +2826,7 @@ async fn catch_up_includes_resolutions_committed_after_disconnect_with_the_same_
                     request: request.into(),
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 },
                 at_ms,
             )
@@ -2863,6 +2871,7 @@ async fn catch_up_preserves_the_gap_across_restart_and_caps_items() {
             request: request.into(),
             outcome: PermissionOutcome::TimedOut,
             by: Resolver::Daemon,
+            decided_by: None,
         });
     }
     // A later withdrawal of an already timed-out request should count only once.
@@ -2870,6 +2879,7 @@ async fn catch_up_preserves_the_gap_across_restart_and_caps_items() {
         request: "request-0".into(),
         outcome: PermissionOutcome::Cancelled,
         by: Resolver::Terminal,
+        decided_by: None,
     });
     for (request, by, notice) in [
         ("remote", Resolver::Phone("other-phone".into()), None),
@@ -2893,6 +2903,7 @@ async fn catch_up_preserves_the_gap_across_restart_and_caps_items() {
                 kind: OptionKind::AllowOnce,
             },
             by,
+            decided_by: None,
         });
         if let Some(text) = notice {
             events.push(EventKind::Notice {
@@ -3008,6 +3019,7 @@ async fn catch_up_survives_a_socket_dropped_during_the_initial_list() {
                     request: "first-gap".into(),
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 },
                 fake_request("waiting", "Bash"),
             ],
@@ -3030,6 +3042,7 @@ async fn catch_up_survives_a_socket_dropped_during_the_initial_list() {
                     request: "connected-resolution".into(),
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 },
             ],
         )
@@ -3053,6 +3066,7 @@ async fn catch_up_survives_a_socket_dropped_during_the_initial_list() {
                     request: "second-gap".into(),
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 },
             ],
         )
@@ -3103,6 +3117,7 @@ fn catch_up_worker_yields_to_subscribe_and_rechecks_visibility_before_send() {
                             request: name.into(),
                             outcome: PermissionOutcome::Cancelled,
                             by: Resolver::Daemon,
+                            decided_by: None,
                         },
                     ],
                 )
@@ -3287,6 +3302,7 @@ async fn catch_up_includes_timed_out_questions_until_the_agent_moves_on() {
                     request: "question".into(),
                     outcome: PermissionOutcome::TimedOut,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 },
             ],
         )
@@ -3474,6 +3490,7 @@ async fn phone_recovers_pending_requests_after_disconnect_and_sees_restart_cance
             request,
             outcome: PermissionOutcome::Cancelled,
             by: Resolver::Daemon,
+            ..
         } = event.kind
         else {
             panic!("expected daemon cancellation: {:?}", event.kind);
@@ -3633,6 +3650,7 @@ fn closed_requests(events: &[Event]) -> Vec<RequestId> {
                 request,
                 outcome: PermissionOutcome::Cancelled,
                 by: Resolver::Daemon,
+                ..
             } => Some(request.clone()),
             _ => None,
         })
@@ -3977,6 +3995,7 @@ async fn permission_regression_a_late_resolution_cannot_replace_the_first() {
             kind: OptionKind::AllowOnce,
         },
         by: Resolver::Terminal,
+        decided_by: None,
     };
     assert!(
         server
@@ -3998,6 +4017,7 @@ async fn permission_regression_a_late_resolution_cannot_replace_the_first() {
     );
     assert!(matches!(&observed[0].kind, EventKind::PermissionResolved {
         request: id, outcome: PermissionOutcome::Cancelled, by: Resolver::Daemon,
+        ..
     } if id == &request));
     assert!(matches!(&observed[1].kind, EventKind::TurnEnded { .. }));
     drop(phone);
@@ -4076,6 +4096,7 @@ async fn permission_regression_list_activity_follows_open_requests_and_timeouts(
         request: RequestId::from(request),
         outcome,
         by: Resolver::Daemon,
+        decided_by: None,
     };
     ingest(vec![
         fake_request("older", "Edit a file"),
@@ -4193,6 +4214,292 @@ async fn review_wrapped_session(
     start.launched_by_styr = true;
     server.daemon.handle_hook(start).await;
     (script, session)
+}
+
+async fn ready_permission_phone(
+    server: &Server,
+    device: &str,
+    session: &SessionId,
+) -> (Phone, u64) {
+    let mut phone = server.connect_device(device, false, false).await;
+    phone.hello().await;
+    let cursor = server.daemon.summary(session).unwrap().unwrap().last_seq;
+    phone.subscribe(session, cursor).await;
+    phone.backfill(session).await;
+    (phone, cursor)
+}
+
+async fn next_decided_permission(phone: &mut Phone) -> (OptionKind, Option<PermissionDecision>) {
+    loop {
+        if let ServerMsg::Event { event } = phone.recv().await
+            && let EventKind::PermissionResolved {
+                outcome: PermissionOutcome::Selected { kind, .. },
+                by: Resolver::Daemon,
+                decided_by,
+                ..
+            } = event.kind
+        {
+            return (kind, decided_by);
+        }
+    }
+}
+
+#[tokio::test]
+async fn permission_decision_workspace_rule_stays_in_its_workspace() {
+    use styr_core::team::ApprovalLevel;
+    use styrd::policy::Role;
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    let mut store = Store::open(&db).unwrap();
+    store
+        .add_person("other", "Other", Role::Viewer, now_ms())
+        .unwrap();
+    store
+        .insert_device(
+            "other-phone",
+            "Other phone",
+            &auth::hash_secret(SECRET),
+            now_ms(),
+        )
+        .unwrap();
+    store
+        .link_device_to_person("other-phone", Some("other"))
+        .unwrap();
+    drop(store);
+    for (prefix, level) in [
+        ("cargo fmt", ApprovalLevel::AutoAllow),
+        ("cargo build", ApprovalLevel::Deny),
+    ] {
+        assert_eq!(
+            server
+                .daemon
+                .handle(Request::AddWorkspaceRule {
+                    workspace: "review".into(),
+                    tool_kind: "execute".into(),
+                    prefix: Some(prefix.into()),
+                    level,
+                    allow_shell_chaining: false,
+                })
+                .await,
+            Response::Ok
+        );
+    }
+    let (script, session) =
+        review_wrapped_session(&server, &db, home.path(), "rule-explanation").await;
+    let (mut member, cursor) = ready_permission_phone(&server, DEVICE, &session).await;
+    let (mut outside, _) = ready_permission_phone(&server, "other-phone", &session).await;
+    for (command, expected) in [
+        ("cargo fmt", OptionKind::AllowOnce),
+        ("cargo build", OptionKind::RejectOnce),
+    ] {
+        server
+            .daemon
+            .handle_hook(hook(script.permission("Bash", json!({"command": command}))))
+            .await;
+        let (kind, decision) = next_decided_permission(&mut member).await;
+        let decision = decision.expect("workspace member can see the matching rule");
+        assert_eq!(kind, expected);
+        assert_eq!(decision.kind, PermissionDecisionKind::WorkspaceRule);
+        assert_eq!(decision.scope, PermissionDecisionScope::Workspace);
+        assert_eq!(decision.scope_name, "review");
+        assert!(decision.workspace_id.is_some());
+        assert!(decision.text.contains(command), "{decision:?}");
+        assert_eq!(
+            decision.destination,
+            Some(PermissionDecisionDestination::WorkspaceRules)
+        );
+        assert_eq!(
+            next_decided_permission(&mut outside).await,
+            (expected, None)
+        );
+    }
+    // Historical notices predate scoped metadata and may carry private rule text.
+    server
+        .daemon
+        .ingest(
+            &SessionUpdate::for_native(native("rule-explanation")),
+            EventSource::Daemon,
+            vec![EventKind::Notice {
+                level: Level::Info,
+                text: "Allowed by workspace rule `private historical rule`".into(),
+            }],
+        )
+        .unwrap();
+    drop(outside);
+    let mut outside = server.connect_device("other-phone", false, false).await;
+    outside.hello().await;
+    outside.subscribe(&session, cursor).await;
+    let (events, _, _) = outside.backfill(&session).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e.kind,
+                EventKind::PermissionResolved {
+                    decided_by: None,
+                    ..
+                }
+            ))
+            .count(),
+        2
+    );
+    assert!(events.iter().any(|e| matches!(&e.kind, EventKind::Notice { text, .. } if text == "Allowed by workspace rules")));
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("private historical rule")
+    );
+    drop((member, outside));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_decision_open_rules_and_team_mode() {
+    use styr_core::team::ApprovalLevel;
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    review_team_member(&server, &db, home.path()).await;
+    assert_eq!(
+        server
+            .daemon
+            .handle(Request::AddWorkspaceRule {
+                workspace: "review".into(),
+                tool_kind: "execute".into(),
+                prefix: Some("cargo fmt".into()),
+                level: ApprovalLevel::Approver,
+                allow_shell_chaining: false,
+            })
+            .await,
+        Response::Ok
+    );
+    let (script, session) =
+        review_wrapped_session(&server, &db, home.path(), "open-explanation").await;
+    let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;
+    for (command, source) in [
+        ("cargo fmt", PermissionDecisionKind::WorkspaceRule),
+        ("cargo build", PermissionDecisionKind::PolicyMode),
+    ] {
+        let daemon = server.daemon.clone();
+        let request = hook(script.permission("Bash", json!({"command": command})));
+        let pending = tokio::spawn(async move { daemon.handle_hook(request).await });
+        loop {
+            if let ServerMsg::Event { event } = phone.recv().await
+                && let EventKind::PermissionRequested {
+                    request,
+                    decided_by,
+                    ..
+                } = event.kind
+            {
+                let decision = decided_by.expect("open approval has a policy explanation");
+                assert_eq!(decision.kind, source);
+                assert!(decision.text.contains("Requires an approver or team owner"));
+                assert!(!decision.change_at.is_empty());
+                assert!(!decision.changed_by.is_empty());
+                assert!(server.daemon.request_open(&session, &request));
+                server
+                    .daemon
+                    .answer_permission(&session, &request, "allow", DEVICE.into())
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert!(pending.await.unwrap().stdout.is_some());
+    }
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_decision_learned_approval() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().canonicalize().unwrap().join("example");
+    std::fs::create_dir(&repo).unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    rusqlite::Connection::open(&db).unwrap().execute(
+        "INSERT INTO allow_rules (repo, kind, key, created_ms) VALUES (?1, 'execute', 'cargo test', 1)",
+        [repo.to_str().unwrap()],
+    ).unwrap();
+    let (script, session) = share(&server, "learned-explanation", &repo).await;
+    let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;
+    server
+        .daemon
+        .handle_hook(hook(
+            script.permission("Bash", json!({"command": "cargo test -q"})),
+        ))
+        .await;
+    let (kind, decision) = next_decided_permission(&mut phone).await;
+    let decision = decision.unwrap();
+    assert_eq!(kind, OptionKind::AllowOnce);
+    assert_eq!(decision.kind, PermissionDecisionKind::LearnedApproval);
+    assert_eq!(decision.scope, PermissionDecisionScope::Repo);
+    assert_eq!(decision.scope_name, "example");
+    assert_eq!(decision.text, "Allowed by your rule ‘cargo test’");
+    assert_eq!(
+        decision.destination,
+        Some(PermissionDecisionDestination::AlwaysAllow)
+    );
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn permission_decision_night_guard_and_plan() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().canonicalize().unwrap().join("example");
+    std::fs::create_dir(&repo).unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    rusqlite::Connection::open(&db).unwrap().execute(
+        "INSERT INTO nights (id, name, folder, kind, title, state, machine, plan_yaml, plan_sha256, created_ms)
+         VALUES ('night-1', 'verify', ?1, 'explore', 'Verify', 'building', 'test', ?2, '', 1)",
+        [repo.to_str().unwrap(), "kind: explore\ndirection: Verify\nagents: { claude: 1 }\nunattended: { allow: ['cargo test'] }\n"],
+    ).unwrap();
+    let (script, session) = share(&server, "night-explanation", &repo).await;
+    server
+        .daemon
+        .register_night_session_for_test("night-1", &session, &repo)
+        .unwrap();
+    let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;
+    for (command, expected, source) in [
+        (
+            "git status",
+            OptionKind::AllowOnce,
+            PermissionDecisionKind::NightGuard,
+        ),
+        (
+            "cargo test",
+            OptionKind::AllowOnce,
+            PermissionDecisionKind::NightPlan,
+        ),
+        (
+            "cargo fmt",
+            OptionKind::RejectOnce,
+            PermissionDecisionKind::NightPlan,
+        ),
+    ] {
+        server
+            .daemon
+            .handle_hook(hook(script.permission("Bash", json!({"command": command}))))
+            .await;
+        let (kind, decision) = next_decided_permission(&mut phone).await;
+        let decision = decision.unwrap();
+        assert_eq!(kind, expected);
+        assert_eq!(decision.kind, source);
+        assert_eq!(decision.scope_name, "example");
+        if source == PermissionDecisionKind::NightPlan {
+            assert!(decision.text.contains("the night plan"));
+            assert!(decision.change_at.contains(".styrman/nights/verify.yaml"));
+        } else {
+            assert!(decision.text.contains("the night guard"));
+        }
+    }
+    drop(phone);
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -5289,6 +5596,7 @@ async fn events_unshare_cancels_the_card_and_releases_the_hook_before_reshare() 
         request: resolved,
         outcome: PermissionOutcome::Cancelled,
         by: Resolver::Daemon,
+        ..
     } if resolved == &request));
     assert!(matches!(
         history[2].kind,
@@ -5415,7 +5723,7 @@ async fn events_review_automatic_permission_is_atomic_and_survives_notice_failur
     };
     assert!(matches!((&requested.kind, &resolved.kind),
         (EventKind::PermissionRequested { request, .. },
-         EventKind::PermissionResolved { request: answered, outcome: PermissionOutcome::Selected { kind: OptionKind::RejectOnce, .. }, by: Resolver::Daemon })
+         EventKind::PermissionResolved { request: answered, outcome: PermissionOutcome::Selected { kind: OptionKind::RejectOnce, .. }, by: Resolver::Daemon, decided_by: Some(_) })
             if request == answered && !server.daemon.request_open(&session, request)
     ));
     server.stop().await;

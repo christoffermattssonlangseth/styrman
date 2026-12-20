@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use styr_core::SessionStatus;
 use styr_core::event::{
-    ANSWER_OPTION, EventKind, OptionKind, PermissionOption, PermissionOutcome, Resolver,
-    TimestampMs, ToolInfo, now_ms,
+    ANSWER_OPTION, EventKind, OptionKind, PermissionDecisionKind, PermissionOption,
+    PermissionOutcome, Resolver, TimestampMs, ToolInfo, now_ms,
 };
 use styr_core::ids::{RequestId, SessionId};
 use styr_core::phone::{
@@ -306,6 +306,7 @@ impl CatchUpRequest {
                 request,
                 outcome,
                 by,
+                decided_by,
             }) = store.catch_up_event(&entry.session, entry.seq)?
             else {
                 return Ok(());
@@ -317,7 +318,10 @@ impl CatchUpRequest {
                 PermissionOutcome::SentUnconfirmed { .. } => "Sent (unconfirmed)".into(),
                 _ => "Answered".into(),
             };
-            let notice = if by == Resolver::Daemon && store.catch_up_followed_by(entry, "notice")? {
+            let notice = if decided_by.is_none()
+                && by == Resolver::Daemon
+                && store.catch_up_followed_by(entry, "notice")?
+            {
                 store.catch_up_event(&entry.session, entry.seq + 1)?
             } else {
                 None
@@ -327,7 +331,18 @@ impl CatchUpRequest {
                 request,
                 title,
                 decision,
-                by: answer_source(store, by, notice.as_ref())?,
+                by: if let Some(decision) = decided_by {
+                    match decision.kind {
+                        PermissionDecisionKind::WorkspaceRule => "Workspace policy",
+                        PermissionDecisionKind::LearnedApproval => "Learned rule",
+                        PermissionDecisionKind::NightGuard => "Night guard",
+                        PermissionDecisionKind::NightPlan => "Night plan",
+                        PermissionDecisionKind::PolicyMode => "Styrman",
+                    }
+                    .into()
+                } else {
+                    answer_source(store, by, notice.as_ref())?
+                },
             });
         } else {
             let reason = match (
@@ -515,6 +530,7 @@ mod tests {
                             input: serde_json::Value::Null,
                             locations: vec![],
                         },
+                        decided_by: None,
                     },
                     at_ms,
                 )
@@ -527,6 +543,7 @@ mod tests {
                         request: request.into(),
                         outcome: PermissionOutcome::Cancelled,
                         by: Resolver::Daemon,
+                        decided_by: None,
                     },
                     at_ms,
                 )

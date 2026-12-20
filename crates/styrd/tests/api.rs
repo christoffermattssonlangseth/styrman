@@ -1610,6 +1610,7 @@ async fn only_resolved_answers_are_audited() {
                 input: json!({"command": "ls"}),
                 locations: vec![],
             },
+            decided_by: None,
         }],
     )
     .await;

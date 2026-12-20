@@ -15,7 +15,8 @@ use std::time::Duration;
 use styr_core::StatusTracker;
 use styr_core::adapter::{AgentAdapter, HookDecision, RawHook, SessionView, WaitFor};
 use styr_core::event::{
-    Event, EventKind, EventSource, PermissionOutcome, Resolver, ToolInfo, now_ms,
+    Event, EventKind, EventSource, PermissionDecision, PermissionDecisionKind,
+    PermissionDecisionScope, PermissionOutcome, Resolver, ToolInfo, now_ms,
 };
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate};
@@ -261,16 +262,40 @@ enum IngestChange {
 }
 
 #[derive(Default)]
-struct ResolutionWrite<'a> {
+pub(crate) struct ResolutionWrite<'a> {
     audit: Option<&'a audit::AuditEntry>,
     key: Option<&'a str>,
+    decided_by: Option<PermissionDecision>,
     committed: bool,
+}
+
+impl<'a> ResolutionWrite<'a> {
+    pub(crate) fn menu(
+        audit: Option<&'a audit::AuditEntry>,
+        key: &'a str,
+        decided_by: Option<PermissionDecision>,
+    ) -> Self {
+        Self {
+            audit,
+            key: Some(key),
+            decided_by,
+            committed: false,
+        }
+    }
 }
 
 struct AutomaticPermission {
     request: RequestId,
     outcome: PermissionOutcome,
+    decided_by: PermissionDecision,
     committed: bool,
+}
+
+pub(crate) struct AutomaticDecision {
+    outcome: PermissionOutcome,
+    notice: String,
+    warning: bool,
+    decided_by: PermissionDecision,
 }
 
 #[derive(Default)]
@@ -432,6 +457,7 @@ impl Daemon {
                     request,
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 };
                 inner
                     .store
@@ -481,6 +507,7 @@ impl Daemon {
                     request,
                     outcome: PermissionOutcome::Cancelled,
                     by: Resolver::Daemon,
+                    decided_by: None,
                 };
                 tracker.apply(&kind);
                 if !resolved {
@@ -927,7 +954,7 @@ impl Daemon {
                     _ => None,
                 })
             {
-                if let Some((outcome, notice, warning)) = self.auto_decide_permission(
+                if let Some(decision) = self.auto_decide_permission(
                     &g.store,
                     &view.id,
                     shared_now,
@@ -936,16 +963,17 @@ impl Daemon {
                     options,
                 )? {
                     events.push(EventKind::Notice {
-                        level: if warning {
+                        level: if decision.warning {
                             styr_core::event::Level::Warning
                         } else {
                             styr_core::event::Level::Info
                         },
-                        text: notice,
+                        text: decision.notice,
                     });
                     auto_decision = Some(AutomaticPermission {
                         request: request.clone(),
-                        outcome,
+                        outcome: decision.outcome,
+                        decided_by: decision.decided_by,
                         committed: false,
                     });
                 } else if shared_now {
@@ -975,6 +1003,7 @@ impl Daemon {
                         request,
                         outcome: PermissionOutcome::Cancelled,
                         by: Resolver::Terminal,
+                        decided_by: None,
                     },
                 );
             }
@@ -1444,21 +1473,9 @@ impl Daemon {
         request: &RequestId,
         outcome: PermissionOutcome,
         by: Resolver,
-        audit: Option<&audit::AuditEntry>,
-        menu_key: Option<&str>,
+        write: ResolutionWrite<'_>,
     ) -> Result<bool> {
-        self.persist_permission_resolution(
-            session,
-            request,
-            outcome,
-            by,
-            EventSource::Pty,
-            ResolutionWrite {
-                audit,
-                key: menu_key,
-                committed: false,
-            },
-        )
+        self.persist_permission_resolution(session, request, outcome, by, EventSource::Pty, write)
     }
 
     pub(crate) fn persist_hook_resolution(
@@ -1468,6 +1485,7 @@ impl Daemon {
         outcome: PermissionOutcome,
         by: Resolver,
         audit: Option<&audit::AuditEntry>,
+        decided_by: Option<PermissionDecision>,
     ) -> Result<bool> {
         self.persist_permission_resolution(
             session,
@@ -1477,6 +1495,7 @@ impl Daemon {
             EventSource::Daemon,
             ResolutionWrite {
                 audit,
+                decided_by,
                 ..Default::default()
             },
         )
@@ -1506,6 +1525,7 @@ impl Daemon {
                 request: request.clone(),
                 outcome,
                 by,
+                decided_by: write.decided_by.take(),
             }],
             IngestOptions {
                 resolution: Some(&mut write),
@@ -1609,7 +1629,9 @@ impl Daemon {
         // A later write can fail after earlier events committed. Finish publishing
         // and processing that prefix before returning the write error.
         let result = (|| -> Result<()> {
-            while let Some((kind, source)) = before_boundary.pop_front().or_else(|| events.next()) {
+            while let Some((mut kind, source)) =
+                before_boundary.pop_front().or_else(|| events.next())
+            {
                 if reopening && matches!(kind, EventKind::SessionEnded { .. }) {
                     continue;
                 }
@@ -1626,6 +1648,7 @@ impl Daemon {
                                 request: request.clone(),
                                 outcome: PermissionOutcome::Cancelled,
                                 by: Resolver::Daemon,
+                                decided_by: None,
                             },
                             EventSource::Daemon,
                         )
@@ -1647,6 +1670,7 @@ impl Daemon {
                         request: request.clone(),
                         outcome: auto.outcome.clone(),
                         by: Resolver::Daemon,
+                        decided_by: Some(auto.decided_by.clone()),
                     };
                     if shared {
                         let pair = inner
@@ -1664,6 +1688,23 @@ impl Daemon {
                     auto.committed = true;
                     urgent = true;
                     continue;
+                }
+                if shared
+                    && let EventKind::PermissionRequested {
+                        tool,
+                        options,
+                        decided_by,
+                        ..
+                    } = &mut kind
+                    && decided_by.is_none()
+                {
+                    // This is display metadata. Failure to resolve the scope must
+                    // leave the original request and permission flow intact.
+                    *decided_by = Self::open_permission_decision(&inner.store, &rec.id, tool, options)
+                        .unwrap_or_else(|error| {
+                            tracing::warn!(%error, session = %rec.id, "explaining open permission request");
+                            None
+                        });
                 }
                 let closing = if let EventKind::PermissionResolved {
                     request, outcome, ..
@@ -1686,6 +1727,7 @@ impl Daemon {
                                 request: request.clone(),
                                 outcome: PermissionOutcome::Cancelled,
                                 by: Resolver::Daemon,
+                                decided_by: None,
                             });
                         }
                         continue;
@@ -1753,6 +1795,7 @@ impl Daemon {
                             request: request.clone(),
                             outcome: PermissionOutcome::Cancelled,
                             by: Resolver::Daemon,
+                            decided_by: None,
                         });
                         self.broker.close(&rec.id, &request);
                     }
@@ -4712,7 +4755,7 @@ impl Daemon {
         cwd: Option<&std::path::Path>,
         tool: &styr_core::event::ToolInfo,
         options: &[styr_core::event::PermissionOption],
-    ) -> Result<Option<(PermissionOutcome, String, bool)>> {
+    ) -> Result<Option<AutomaticDecision>> {
         use crate::daemon::audit::{AuditEntry, AuditKind};
         use styr_core::event::OptionKind;
         use styr_core::team::ApprovalLevel;
@@ -4721,12 +4764,7 @@ impl Daemon {
         if let Some(decision) = self.night_decision(store, session, tool, options)? {
             return Ok(Some(decision));
         }
-        if !shared
-            || tool.name == "AskUserQuestion"
-            || options
-                .iter()
-                .any(|o| o.id == styr_core::event::ANSWER_OPTION)
-        {
+        if !shared || Self::permission_is_question(tool, options) {
             return Ok(None);
         }
         if store.team_mode()? != policy::Mode::Team {
@@ -4750,7 +4788,7 @@ impl Daemon {
             .iter()
             .find(|(_, rule)| rule.is_some_and(|r| r.level == ApprovalLevel::Deny));
         let decided = match deny {
-            Some((w, rule)) => Some((*w, rule.expect("deny rule"))),
+            Some((w, rule)) => Some((*w, rule.expect("deny rule"), 0)),
             None if !decisions.is_empty()
                 && decisions
                     .iter()
@@ -4758,11 +4796,11 @@ impl Daemon {
             {
                 decisions
                     .first()
-                    .map(|(w, rule)| (*w, rule.expect("allow rule")))
+                    .map(|(w, rule)| (*w, rule.expect("allow rule"), decisions.len() - 1))
             }
             None => None,
         };
-        let Some((workspace, rule)) = decided else {
+        let Some((workspace, rule, other_workspaces)) = decided else {
             return Ok(None);
         };
         match rule.level {
@@ -4781,11 +4819,21 @@ impl Daemon {
                     )
                     .session(session.as_str()),
                 );
-                Ok(Some((
+                let mut text = format!("Allowed by workspace rule ‘{label}’");
+                if other_workspaces > 0 {
+                    let suffix = if other_workspaces == 1 {
+                        "rule"
+                    } else {
+                        "rules"
+                    };
+                    text.push_str(&format!(" and {other_workspaces} other workspace {suffix}"));
+                }
+                Ok(Some(AutomaticDecision {
                     outcome,
-                    format!("Allowed by workspace rule `{label}`"),
-                    false,
-                )))
+                    notice: format!("Allowed by workspace rule `{label}`"),
+                    warning: false,
+                    decided_by: policy::workspace_rule_decision(workspace, text),
+                }))
             }
             ApprovalLevel::Deny => {
                 let Some(opt) = options.iter().find(|o| o.kind == OptionKind::RejectOnce) else {
@@ -4803,14 +4851,91 @@ impl Daemon {
                     )
                     .session(session.as_str()),
                 );
-                Ok(Some((
+                Ok(Some(AutomaticDecision {
                     outcome,
-                    format!("Denied by workspace rule `{label}`"),
-                    true,
-                )))
+                    notice: format!("Denied by workspace rule `{label}`"),
+                    warning: true,
+                    decided_by: policy::workspace_rule_decision(
+                        workspace,
+                        format!("Denied by workspace rule ‘{label}’"),
+                    ),
+                }))
             }
             ApprovalLevel::Member | ApprovalLevel::Approver => Ok(None),
         }
+    }
+
+    fn permission_is_question(
+        tool: &ToolInfo,
+        options: &[styr_core::event::PermissionOption],
+    ) -> bool {
+        tool.name == "AskUserQuestion"
+            || options
+                .iter()
+                .any(|o| o.id == styr_core::event::ANSWER_OPTION)
+    }
+
+    fn open_permission_decision(
+        store: &Store,
+        session: &SessionId,
+        tool: &ToolInfo,
+        options: &[styr_core::event::PermissionOption],
+    ) -> Result<Option<PermissionDecision>> {
+        if store.team_mode()? != policy::Mode::Team
+            || Self::permission_is_question(tool, options)
+            || tool.name == mail::APPROVAL_TOOL
+        {
+            return Ok(None);
+        }
+        let (workspaces, _) = Self::session_workspaces(store, session)?;
+        let members_may_approve = Self::members_may_approve(&workspaces, tool);
+        let required = if workspaces.is_empty() {
+            "Requires a team owner"
+        } else if members_may_approve {
+            "Members can approve their own sessions"
+        } else {
+            "Requires an approver or team owner"
+        };
+        let workspace = if members_may_approve {
+            workspaces.first()
+        } else {
+            workspaces
+                .iter()
+                .find(|w| !Self::member_may_approve(w, tool))
+        };
+        if let Some(workspace) = workspace
+            && !matches!(tool.name.as_str(), "permission" | "terminal")
+        {
+            if let Some(rule) = policy::evaluate_workspace_rules(&workspace.rules, tool) {
+                let label = rule.pattern_label();
+                return Ok(Some(policy::workspace_rule_decision(
+                    workspace,
+                    format!("{required} under workspace rule ‘{label}’"),
+                )));
+            }
+            if members_may_approve
+                && let Some(prefix) = policy::matching_permission_prefix(&workspace.allow, tool)
+            {
+                let mut explanation = policy::workspace_rule_decision(
+                    workspace,
+                    format!("{required} under workspace allow list entry ‘{prefix}’"),
+                );
+                explanation.change_at =
+                    format!("styr workspace disallow {} <prefix-or-tool>", workspace.id);
+                explanation.destination = None;
+                return Ok(Some(explanation));
+            }
+        }
+        Ok(Some(PermissionDecision {
+            kind: PermissionDecisionKind::PolicyMode,
+            text: format!("{required} in team mode"),
+            scope: PermissionDecisionScope::Team,
+            scope_name: "This machine".into(),
+            workspace_id: None,
+            change_at: "styr team off".into(),
+            changed_by: "the Mac owner".into(),
+            destination: None,
+        }))
     }
 
     fn resolve_workspace(
@@ -5112,6 +5237,78 @@ impl Daemon {
         self.lock()
             .store
             .events_since(session, since_seq, limit.min(5000))
+    }
+
+    /// Session history is readable by teammates outside its workspace. Rule
+    /// details follow the workspace that supplied the decision, including after
+    /// a change of folder or membership.
+    pub(crate) fn redact_permission_explanations(&self, device: &str, events: &mut [Event]) {
+        fn decision(kind: &mut EventKind) -> Option<&mut Option<PermissionDecision>> {
+            match kind {
+                EventKind::PermissionRequested { decided_by, .. }
+                | EventKind::PermissionResolved { decided_by, .. } => Some(decided_by),
+                _ => None,
+            }
+        }
+        fn private_notice(kind: &EventKind) -> Option<&'static str> {
+            let EventKind::Notice { text, .. } = kind else {
+                return None;
+            };
+            // Older events put rule details in unscoped notices. Those details
+            // cannot be attributed to a historical workspace with certainty.
+            [
+                ("Allowed by workspace rule `", "Allowed by workspace rules"),
+                ("Denied by workspace rule `", "Denied by workspace rules"),
+                ("Allowed by your rule: ", "Allowed by a learned approval"),
+                ("Night: allowed `", "Allowed by the night guard"),
+                ("Night: refused `", "Denied by the night guard"),
+            ]
+            .into_iter()
+            .find_map(|(prefix, replacement)| text.starts_with(prefix).then_some(replacement))
+        }
+
+        if !events.iter_mut().any(|event| {
+            decision(&mut event.kind).is_some_and(|explanation| explanation.is_some())
+                || private_notice(&event.kind).is_some()
+        }) {
+            return;
+        }
+        let g = self.lock();
+        let access =
+            Self::check_phone_targets_in(&g, device, [(crate::api::Need::Read, None)], "").ok();
+        if matches!(&access, Some((Some(person), _)) if person.role == policy::Role::Owner) {
+            return;
+        }
+        let personal_device = matches!(&access, Some((None, policy::Mode::Personal)));
+        let person = access.and_then(|(person, _)| person);
+        let mut workspaces = None;
+        for event in events {
+            if let Some(explanation) = decision(&mut event.kind)
+                && let Some(details) = explanation
+            {
+                let visible = match &details.workspace_id {
+                    Some(id) => person.as_ref().is_some_and(|person| {
+                        workspaces
+                            .get_or_insert_with(|| g.store.workspaces().unwrap_or_default())
+                            .iter()
+                            .any(|workspace| {
+                                &workspace.id == id && policy::workspace_visible(workspace, person)
+                            })
+                    }),
+                    None if details.kind == PermissionDecisionKind::PolicyMode => person.is_some(),
+                    None => personal_device,
+                };
+                if !visible {
+                    *explanation = None;
+                }
+            }
+            if let Some(replacement) = private_notice(&event.kind)
+                && let EventKind::Notice { text, .. } = &mut event.kind
+                && !(personal_device && text.starts_with("Allowed by your rule: "))
+            {
+                *text = replacement.into();
+            }
+        }
     }
 
     pub(crate) fn phone_head(&self, session: &SessionId) -> Result<Option<u64>> {
@@ -6805,6 +7002,7 @@ mod tests {
                             input: serde_json::json!({"command": command}),
                             locations: vec![],
                         },
+                        decided_by: None,
                     }],
                 )
                 .unwrap();

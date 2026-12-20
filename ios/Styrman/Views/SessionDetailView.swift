@@ -1492,7 +1492,7 @@ struct TimelineRow: View, Equatable {
               a.latestReplyId == b.latestReplyId, a.openAsks == b.openAsks, a.exchanges == b.exchanges,
               a.quoteDrafts === b.quoteDrafts, a.followUpReady == b.followUpReady,
               a.recordedID == b.recordedID, a.liveReply === b.liveReply else { return false }
-        // PermissionItem equality tracks request identity and open/closed state.
+        // PermissionItem equality tracks request identity, open/closed state and decision.
         // A rendered row also needs the tool details, answers and resolution.
         if case .permission(_, let x) = a.item, case .permission(_, let y) = b.item {
             return x.tool == y.tool && x.reason == y.reason && x.options == y.options
@@ -1886,7 +1886,7 @@ struct PermissionCard: View {
     }
 
     private var canAnswer: Bool {
-        connection.state == .connected && connection.timeline(for: sessionId).isLive
+        connection.state == .connected && connection.existingTimeline(for: sessionId)?.isLive == true
     }
 
     /// "Would you like to run the following command?" says nothing the card doesn't.
@@ -1901,7 +1901,11 @@ struct PermissionCard: View {
                 Text("? Allow: " + title).foregroundStyle(Theme.attention).textSelection(.enabled)
                 if let reason { Text(reason).foregroundStyle(Theme.textSecondary) }
                 if !item.isOpen {
-                    Text(item.resolutionText ?? "").foregroundStyle(Theme.textSecondary)
+                    if let decision = item.decision {
+                        PermissionDecisionLine(decision: decision)
+                    } else {
+                        Text(item.resolutionText ?? "").foregroundStyle(Theme.textSecondary)
+                    }
                 } else if connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd) {
                     Text("Waiting for an approver").foregroundStyle(Theme.textSecondary)
                 } else {
@@ -1939,6 +1943,9 @@ struct PermissionCard: View {
                     }
                     .accessibilityHint("Focus this prompt to use y, n or o on a keyboard")
                     if !canAnswer { Text("Waiting for connection…").foregroundStyle(Theme.textSecondary) }
+                }
+                if item.isOpen, let decision = item.decision {
+                    PermissionDecisionLine(decision: decision)
                 }
             }
             .font(terminalFont)
@@ -1984,7 +1991,7 @@ struct PermissionCard: View {
             }
 
             // What it's about, compact: commands in a small monospaced well, edits as a diff.
-            if let diffs = connection.timeline(for: sessionId).diffs(for: item) {
+            if let diffs = connection.existingTimeline(for: sessionId)?.diffs(for: item) {
                 DiffPreview(diffs: diffs, cwd: cwd, maxLines: pinned ? 8 : 24)
             } else {
             let limit = item.tool.kind == .execute ? (pinned ? 3 : 6) : 4
@@ -2096,6 +2103,11 @@ struct PermissionCard: View {
                     }
                     if !pinned { countdown }
                 }
+                if let decision = item.decision {
+                    PermissionDecisionLine(decision: decision)
+                }
+            } else if let decision = item.decision {
+                PermissionDecisionLine(decision: decision)
             } else if let text = item.resolutionText {
                 Text(text).font(.footnote).foregroundStyle(.secondary)
             }
@@ -2266,6 +2278,51 @@ struct PermissionCard: View {
         } else {
             Text("Answer here or in the terminal").font(.caption).foregroundStyle(.secondary)
         }
+    }
+}
+
+struct PermissionDecisionLine: View {
+    @Environment(DaemonConnection.self) private var connection
+    @State private var showRules = false
+    let decision: PermissionDecision
+
+    var body: some View {
+        Group {
+            if let destination = decision.destination {
+                Button { showRules = true } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(decision.displayText)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Opens approval rule settings")
+                .conversationSheet(isPresented: $showRules) {
+                    NavigationStack {
+                        Group {
+                            switch destination {
+                            case .alwaysAllow:
+                                Form { AllowRulesSection(connection: connection) }
+                                    .navigationTitle("Always allow")
+                            case .workspaceRules:
+                                WorkspaceRulesView(connection: connection, workspaceID: decision.workspaceID)
+                                    .task { await connection.refreshTeamState() }
+                            }
+                        }
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showRules = false }
+                            }
+                        }
+                    }
+                    .macSheet(width: 560, height: 560)
+                }
+            } else {
+                Text(decision.displayText)
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(Theme.textSecondary)
     }
 }
 

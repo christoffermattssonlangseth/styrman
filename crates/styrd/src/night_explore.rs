@@ -14,9 +14,9 @@
 //! result package, pushed and put in the morning brief. Everything it says is
 //! exploratory: a lead is worth confirming, never a win.
 
-use super::super::Daemon;
 use super::super::jobs::End;
 use super::super::worktrees::{branch_tip, commit_count, commit_left_over, git, on_branch};
+use super::super::{AutomaticDecision, Daemon};
 use super::plan::{INSIDE_WORKTREE, Plan, Unattended};
 use super::{detail, file_safe, sha256_hex, stage};
 use crate::push::Notification;
@@ -30,7 +30,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use styr_core::branches::BranchAction;
 use styr_core::event::{
-    EventKind, OptionKind, PermissionOption, PermissionOutcome, ToolInfo, ToolKind, now_ms,
+    EventKind, OptionKind, PermissionDecision, PermissionDecisionKind, PermissionDecisionScope,
+    PermissionOption, PermissionOutcome, ToolInfo, ToolKind, now_ms,
 };
 use styr_core::ids::{AgentKind, DeviceId, SessionId};
 use styr_core::jobs::JobReview;
@@ -1021,7 +1022,14 @@ pub(crate) fn parse_eval(out: &str) -> BTreeMap<String, f64> {
     m
 }
 
-/// How the night answers a request from one of its sessions: (allowed, why).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NightRule {
+    Guard,
+    Plan,
+    Approval,
+}
+
+/// How the night answers a request from one of its sessions.
 /// `workspace`: what the rules say: Some(false) a workspace deny rule (always
 /// taken into account), Some(true) an Always allow rule (only with
 /// `also: workspace_rules`).
@@ -1030,27 +1038,30 @@ pub(crate) fn decide(
     tool: &ToolInfo,
     worktree: &Path,
     workspace: Option<bool>,
-) -> (bool, String) {
+) -> (bool, String, NightRule) {
+    use NightRule::{Approval, Guard, Plan};
     use super::guard;
     use crate::daemon::learn::{risky_command, tool_paths};
     let inside_ok = rules.allow.iter().any(|a| a == INSIDE_WORKTREE);
     if tool.name == crate::terminals::TRUST_FOLDER {
         return if inside_ok {
-            (true, "it's the attempt's own worktree".into())
+            (true, "it's the attempt's own worktree".into(), Plan)
         } else {
             (
                 false,
                 "trusting the folder isn't in the night's allow list".into(),
+                Plan,
             )
         };
     }
     if workspace == Some(false) {
-        return (false, "a workspace rule denies it".into());
+        return (false, "a workspace rule denies it".into(), Approval);
     }
     if tool.kind == ToolKind::Other {
         return (
             false,
             "a request Styrman can't read is refused at night".into(),
+            Guard,
         );
     }
     // Where it runs (Codex says, as `cwd`/`workdir`): the worktree or below.
@@ -1062,6 +1073,7 @@ pub(crate) fn decide(
                 return (
                     false,
                     format!("it runs in {}, outside the attempt's worktree", d.display()),
+                    Guard,
                 );
             }
             base = d;
@@ -1090,6 +1102,7 @@ pub(crate) fn decide(
                     "a patch with a header Styrman doesn't read ({}) is refused at night",
                     one_line(&parsed.unknown_headers[0], 60)
                 ),
+                Guard,
             );
         }
         if let Some(p) = paths.as_mut() {
@@ -1109,6 +1122,7 @@ pub(crate) fn decide(
                 return (
                     false,
                     "writes outside the attempt's own worktree are always refused (`..`)".into(),
+                    Guard,
                 );
             }
             Some(p)
@@ -1118,6 +1132,7 @@ pub(crate) fn decide(
                 return (
                     false,
                     "a write through a symlink is refused at night".into(),
+                    Guard,
                 );
             }
             Some(p) if !p.is_empty() && all_inside(p) => {}
@@ -1125,12 +1140,14 @@ pub(crate) fn decide(
                 return (
                     false,
                     "a write that names no file is refused at night".into(),
+                    Guard,
                 );
             }
             _ => {
                 return (
                     false,
                     "writes outside the attempt's own worktree are always refused".into(),
+                    Guard,
                 );
             }
         }
@@ -1139,20 +1156,21 @@ pub(crate) fn decide(
         .then(|| crate::policy::extract_command(tool))
         .flatten();
     if tool.kind == ToolKind::Execute && command.is_none() {
-        return (false, "a command it can't read".into());
+        return (false, "a command it can't read".into(), Guard);
     }
     if let Some(c) = command {
         if risky_command(&guard::mask_single_quoted(c)) {
             return (
                 false,
                 "it could push, delete, switch branches or run anything; never at night".into(),
+                Guard,
             );
         }
         if let Some(why) = guard::command_problem(c, &base) {
-            return (false, why);
+            return (false, why, Guard);
         }
         if let Some(b) = guard::builtin(c) {
-            return (true, format!("a night's built-in ({b})"));
+            return (true, format!("a night's built-in ({b})"), Guard);
         }
     }
     for a in &rules.allow {
@@ -1167,7 +1185,7 @@ pub(crate) fn decide(
                 _ => false,
             };
             if ok {
-                return (true, "inside its worktree".into());
+                return (true, "inside its worktree".into(), Plan);
             }
         } else if let Some(c) = command {
             let path_prefix = a.ends_with('/')
@@ -1175,16 +1193,16 @@ pub(crate) fn decide(
                 && !c.contains(['$', '\\', '(', ')', '#', '`', '|'])
                 && crate::policy::normalize_prefix(c).is_some_and(|n| n.starts_with(a));
             if path_prefix || crate::policy::permission_allowed(&[a.to_owned()], tool) {
-                return (true, format!("the plan allows `{a}`"));
+                return (true, format!("the plan allows `{a}`"), Plan);
             }
         } else if tool.name == a {
-            return (true, format!("the plan allows {a}"));
+            return (true, format!("the plan allows {a}"), Plan);
         }
     }
     if workspace == Some(true) {
-        return (true, "an Always allow rule".into());
+        return (true, "an Always allow rule".into(), Approval);
     }
-    (false, "not in the night's allow list".into())
+    (false, "not in the night's allow list".into(), Plan)
 }
 
 /// What a request asked for, one line ("git push", "Edit /etc/hosts").
@@ -1796,6 +1814,31 @@ fn review_word(r: Option<JobReview>) -> Option<String> {
 }
 
 impl Daemon {
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn register_night_session_for_test(
+        &self,
+        night: &str,
+        session: &SessionId,
+        worktree: &Path,
+    ) -> Result<()> {
+        let g = self.lock();
+        let row = g.store.night(night)?.context("missing test night")?;
+        let record = g.store.session(session)?.context("missing test session")?;
+        self.explore.sessions().insert(
+            session.clone(),
+            NightSession {
+                night: row.id,
+                attempt: 0,
+                agent: record.native.agent,
+                worktree: worktree.to_path_buf(),
+                folder: PathBuf::from(row.folder),
+                rules: Plan::parse(&row.plan_yaml)?.unattended_rules(),
+            },
+        );
+        Ok(())
+    }
+
     fn explore_row(&self, id: &str) -> Result<ExploreRow> {
         Ok(self
             .lock()
@@ -2148,8 +2191,8 @@ impl Daemon {
         session: &SessionId,
         tool: &ToolInfo,
         options: &[PermissionOption],
-    ) -> Result<Option<(PermissionOutcome, String, bool)>> {
-        let Some((s, allowed, why)) = self.night_verdict(store, session, tool)? else {
+    ) -> Result<Option<AutomaticDecision>> {
+        let Some((s, allowed, why, decided_by)) = self.night_verdict(store, session, tool)? else {
             return Ok(None);
         };
         let action = action_text(tool);
@@ -2159,7 +2202,12 @@ impl Daemon {
         } else {
             format!("Night: refused `{action}` ({why})")
         };
-        Ok(Some((outcome_for(options, allowed), text, !allowed)))
+        Ok(Some(AutomaticDecision {
+            outcome: outcome_for(options, allowed),
+            notice: text,
+            warning: !allowed,
+            decided_by,
+        }))
     }
 
     /// How a night answers a request of one of its sessions (None: not a night's).
@@ -2168,13 +2216,79 @@ impl Daemon {
         store: &crate::store::Store,
         session: &SessionId,
         tool: &ToolInfo,
-    ) -> Result<Option<(NightSession, bool, String)>> {
+    ) -> Result<Option<(NightSession, bool, String, PermissionDecision)>> {
         let Some(s) = self.explore.session(session) else {
             return Ok(None);
         };
-        let workspace = self.night_workspace_verdict(store, &s, session, tool)?;
-        let (allowed, why) = decide(&s.rules, tool, &s.worktree, workspace);
-        Ok(Some((s, allowed, why)))
+        let mode = store.team_mode()?;
+        let workspace = if mode == crate::policy::Mode::Team {
+            Self::folder_workspace(store, &s.folder)?
+        } else {
+            None
+        };
+        let rule = self.night_workspace_verdict(store, &s, mode, workspace.as_ref(), tool)?;
+        let (allowed, why, source) = decide(
+            &s.rules,
+            tool,
+            &s.worktree,
+            rule.as_ref().map(|(allow, _)| *allow),
+        );
+        let decided_by = match rule {
+            Some((_, explanation)) if source == NightRule::Approval => explanation,
+            _ => {
+                let (scope, scope_name, workspace_id) = match workspace {
+                    Some(workspace) => (
+                        PermissionDecisionScope::Workspace,
+                        workspace.name,
+                        Some(workspace.id),
+                    ),
+                    None => (
+                        PermissionDecisionScope::Repo,
+                        crate::daemon::learn::repo_name(&s.folder.to_string_lossy()),
+                        None,
+                    ),
+                };
+                let (change_at, changed_by) = if source == NightRule::Guard {
+                    (
+                        "Styrman’s built-in night guard".into(),
+                        "Styrman maintainers",
+                    )
+                } else if let Some(night) = store.night(&s.night).ok().flatten() {
+                    (
+                        format!(".styrman/nights/{}.yaml for the next run", night.name),
+                        "a maintainer of the night plan",
+                    )
+                } else {
+                    (
+                        ".styrman/nights/ for the next run".into(),
+                        "a maintainer of the night plan",
+                    )
+                };
+                PermissionDecision {
+                    kind: if source == NightRule::Guard {
+                        PermissionDecisionKind::NightGuard
+                    } else {
+                        PermissionDecisionKind::NightPlan
+                    },
+                    text: format!(
+                        "{} by {} ({why})",
+                        if allowed { "Allowed" } else { "Denied" },
+                        if source == NightRule::Guard {
+                            "the night guard"
+                        } else {
+                            "the night plan"
+                        }
+                    ),
+                    scope,
+                    scope_name,
+                    workspace_id,
+                    change_at,
+                    changed_by: changed_by.into(),
+                    destination: None,
+                }
+            }
+        };
+        Ok(Some((s, allowed, why, decided_by)))
     }
 
     /// Every answer goes to the notebook and the audit log.
@@ -2223,21 +2337,29 @@ impl Daemon {
         &self,
         store: &crate::store::Store,
         s: &NightSession,
-        _session: &SessionId,
+        mode: crate::policy::Mode,
+        workspace: Option<&styr_core::ipc::WorkspaceInfo>,
         tool: &ToolInfo,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<(bool, PermissionDecision)>> {
         use styr_core::team::ApprovalLevel;
-        if store.team_mode()? == crate::policy::Mode::Team {
-            let Some(w) = Self::folder_workspace(store, &s.folder)? else {
+        if mode == crate::policy::Mode::Team {
+            let Some(w) = workspace else {
                 return Ok(None);
             };
-            return Ok(
-                match crate::policy::evaluate_workspace_rules(&w.rules, tool).map(|r| r.level) {
-                    Some(ApprovalLevel::Deny) => Some(false),
-                    Some(ApprovalLevel::AutoAllow) if s.rules.workspace_rules() => Some(true),
-                    _ => None,
-                },
+            let Some(rule) = crate::policy::evaluate_workspace_rules(&w.rules, tool) else {
+                return Ok(None);
+            };
+            let allowed = match rule.level {
+                ApprovalLevel::Deny => false,
+                ApprovalLevel::AutoAllow if s.rules.workspace_rules() => true,
+                _ => return Ok(None),
+            };
+            let action = if allowed { "Allowed" } else { "Denied" };
+            let explanation = crate::policy::workspace_rule_decision(
+                w,
+                format!("{action} by workspace rule ‘{}’", rule.pattern_label()),
             );
+            return Ok(Some((allowed, explanation)));
         }
         if !s.rules.workspace_rules() {
             return Ok(None);
@@ -2245,29 +2367,41 @@ impl Daemon {
         if !crate::daemon::learn::enabled(store)? {
             return Ok(None);
         }
-        use crate::daemon::learn::{linked_worktree_of, rule_matches};
+        use crate::daemon::learn::{
+            learned_explanation, linked_worktree_of, repo_name, rule_matches,
+        };
         let folder = s.folder.to_string_lossy();
         let rules = store.allow_rules()?;
-        if rules
+        let matched = if let Some(rule) = rules
             .iter()
-            .any(|r| r.repo == folder && rule_matches(&r.kind, &r.key, tool, &s.worktree))
+            .find(|r| r.repo == folder && rule_matches(&r.kind, &r.key, tool, &s.worktree))
         {
-            return Ok(Some(true));
-        }
-        if !rules.iter().any(|r| r.worktrees) {
-            return Ok(None);
-        }
-        let Some((main, _)) = linked_worktree_of(&s.folder) else {
-            return Ok(None);
-        };
-        Ok(rules
-            .iter()
-            .any(|r| {
+            Some(rule)
+        } else {
+            if !rules.iter().any(|r| r.worktrees) {
+                return Ok(None);
+            }
+            let Some((main, _)) = linked_worktree_of(&s.folder) else {
+                return Ok(None);
+            };
+            rules.iter().find(|r| {
                 r.worktrees
                     && Path::new(&r.repo) == main
                     && rule_matches(&r.kind, &r.key, tool, &s.worktree)
             })
-            .then_some(true))
+        };
+        Ok(matched.map(|rule| {
+            let repo = repo_name(&rule.repo);
+            (
+                true,
+                learned_explanation(
+                    &rule.kind,
+                    &rule.key,
+                    &repo,
+                    repo_name(&s.folder.to_string_lossy()),
+                ),
+            )
+        }))
     }
 
     /// Requests the agent shows in its terminal (not through a hook): answered
@@ -2300,7 +2434,7 @@ impl Daemon {
                 let g = self.lock();
                 self.night_verdict(&g.store, session, tool)
             };
-            let Ok(Some((s, allowed, why))) = verdict else {
+            let Ok(Some((s, allowed, why, decided_by))) = verdict else {
                 continue;
             };
             let action = action_text(tool);
@@ -2308,7 +2442,7 @@ impl Daemon {
                 continue;
             };
             let answered = self
-                .answer_permission_only_for_night(session, request, &option)
+                .answer_permission_only_for_night(session, request, &option, decided_by)
                 .await;
             let g = self.lock();
             match answered {
@@ -2337,16 +2471,25 @@ impl Daemon {
         session: &SessionId,
         request: &styr_core::ids::RequestId,
         option: &str,
+        decided_by: PermissionDecision,
     ) -> std::result::Result<(), String> {
         let device = DeviceId::from(DEVICE);
         if let Some(r) = self
-            .resolve_screen_permission(session, request, option, device.clone(), false, None)
+            .resolve_screen_permission(
+                session,
+                request,
+                option,
+                device,
+                false,
+                None,
+                Some(decided_by.clone()),
+            )
             .await
         {
             return r.map(|_| ()).map_err(|e| format!("{e:#}"));
         }
         self.broker
-            .resolve(session, request, option, device)
+            .resolve_automatic(session, request, option, decided_by)
             .map_err(|e| e.to_string())
     }
 

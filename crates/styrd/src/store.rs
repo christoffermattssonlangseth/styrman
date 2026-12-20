@@ -1725,6 +1725,7 @@ impl Store {
                     request: request.clone(),
                     outcome: styr_core::event::PermissionOutcome::Cancelled,
                     by: styr_core::event::Resolver::Daemon,
+                    decided_by: None,
                 },
                 at_ms,
             )?);

@@ -44,6 +44,7 @@ fn perm(id: &str) -> EventKind {
         reason: None,
         options: vec![],
         expires_at_ms: None,
+        decided_by: None,
     }
 }
 
@@ -52,6 +53,7 @@ fn resolved(id: &str) -> EventKind {
         request: id.into(),
         outcome: PermissionOutcome::Cancelled,
         by: Resolver::Terminal,
+        decided_by: None,
     }
 }
 

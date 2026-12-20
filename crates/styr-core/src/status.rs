@@ -280,12 +280,14 @@ mod tests {
             reason: None,
             options: vec![],
             expires_at_ms: None,
+            decided_by: None,
         });
         assert_eq!(t.status(), SessionStatus::NeedsApproval);
         t.apply(&EventKind::PermissionResolved {
             request: RequestId("d".into()),
             outcome: PermissionOutcome::Cancelled,
             by: Resolver::Daemon,
+            decided_by: None,
         });
         assert_eq!(t.status(), SessionStatus::Waiting);
     }
@@ -301,11 +303,13 @@ mod tests {
             reason: None,
             options: vec![],
             expires_at_ms: None,
+            decided_by: None,
         });
         t.apply(&EventKind::PermissionResolved {
             request: RequestId("q".into()),
             outcome: PermissionOutcome::TimedOut,
             by: Resolver::Daemon,
+            decided_by: None,
         });
         assert_eq!(t.status(), SessionStatus::NeedsApproval);
         assert_eq!(
@@ -344,12 +348,14 @@ mod tests {
             reason: None,
             options: vec![],
             expires_at_ms: None,
+            decided_by: None,
         });
         assert_eq!(t.activity().as_deref(), Some("Run `rm -rf build`"));
         t.apply(&EventKind::PermissionResolved {
             request: RequestId("r".into()),
             outcome: serde_json::from_value(serde_json::json!({"outcome": "cancelled"})).unwrap(),
             by: serde_json::from_value(serde_json::json!({"by": "terminal"})).unwrap(),
+            decided_by: None,
         });
         assert_eq!(t.activity().as_deref(), Some("Run `cargo test`"));
         t.apply(&EventKind::TurnEnded {

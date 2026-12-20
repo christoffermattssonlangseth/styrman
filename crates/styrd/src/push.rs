@@ -1195,6 +1195,7 @@ mod tests {
             reason: None,
             options: vec![],
             expires_at_ms: None,
+            decided_by: None,
         }
     }
 
@@ -1378,6 +1379,7 @@ mod tests {
             reason: Some(p.title.clone()),
             options: vec![],
             expires_at_ms: None,
+            decided_by: None,
         };
         let n = notification_for(&ev, &s, "Claude", "repo", false, None).unwrap();
         assert_eq!(n.body, "Is waiting: Claude asks to trust the folder");
@@ -1407,6 +1409,7 @@ mod tests {
             reason: None,
             options: vec![],
             expires_at_ms: None,
+            decided_by: None,
         };
         let n = notification_for(&ev, &s, "Claude", "reCORD", true, None).unwrap();
         assert_eq!(

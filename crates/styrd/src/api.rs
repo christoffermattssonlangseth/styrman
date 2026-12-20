@@ -2206,7 +2206,7 @@ impl Connection {
                     }
                 }
                 b = bus.recv() => match b {
-                    Ok(BusMsg::Event(ev)) => {
+                    Ok(BusMsg::Event(mut ev)) => {
                         if let Some(&last) = self.subs.get(&ev.session)
                             && ev.seq > last
                         {
@@ -2218,6 +2218,7 @@ impl Connection {
                             } else if ev.seq == last + 1 {
                                 let session = ev.session.clone();
                                 let seq = ev.seq;
+                                self.daemon.redact_permission_explanations(&self.device, std::slice::from_mut(&mut ev));
                                 send(tx, &ServerMsg::Event { event: ev }).await?;
                                 self.subs.insert(session, seq);
                             } else {
@@ -2707,6 +2708,8 @@ impl Connection {
                 return Ok(());
             };
             events.truncate(events.partition_point(|event| event.seq <= through));
+            self.daemon
+                .redact_permission_explanations(&self.device, &mut events);
             let complete = events.len() < PAGE as usize;
             if let Some(event) = events.last() {
                 last = event.seq;
@@ -2767,7 +2770,7 @@ impl Connection {
                 self.subs.remove(session);
                 return Ok(());
             };
-            let (events, next, window) = if let Some((from, requests)) = window {
+            let (mut events, next, window) = if let Some((from, requests)) = window {
                 let sparse = requests.len().min(HISTORY_PAGE as usize);
                 let len = history_frame_len(requests.iter().take(sparse).chain(events.iter()));
                 let kept_sparse = len.min(sparse);
@@ -2801,6 +2804,8 @@ impl Connection {
                 events.truncate(len);
                 (events, next, None)
             };
+            self.daemon
+                .redact_permission_explanations(&self.device, &mut events);
             self.subs.insert(session.clone(), next);
             if let Some((window_from_seq, complete)) = window {
                 send(
@@ -2855,6 +2860,8 @@ impl Connection {
                 events[events.len() - len].seq
             };
             events.drain(..events.len() - len);
+            self.daemon
+                .redact_permission_explanations(&self.device, &mut events);
             send(
                 tx,
                 &ServerMsg::HistoryPage {

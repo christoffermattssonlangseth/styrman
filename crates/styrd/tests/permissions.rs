@@ -112,6 +112,7 @@ async fn next_resolved_request(ws: &mut Ws) -> (String, PermissionOutcome, Resol
                 request,
                 outcome,
                 by,
+                ..
             } = event.kind
         {
             return (request.to_string(), outcome, by);

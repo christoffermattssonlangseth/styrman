@@ -175,9 +175,15 @@ struct AlwaysAllowWorkspaceSheet: View {
 /// Standalone / embedded per-workspace approval rules view with audit trail.
 struct WorkspaceRulesView: View {
     let connection: DaemonConnection
+    var workspaceID: String? = nil
     @State private var addingFor: TeamWorkspace?
     @State private var notice: String?
     @State private var error: String?
+
+    private var workspaces: [TeamWorkspace] {
+        guard let workspaceID else { return connection.teamWorkspaces }
+        return connection.teamWorkspaces.filter { $0.id == workspaceID }
+    }
 
     var body: some View {
         ScrollView {
@@ -207,7 +213,7 @@ struct WorkspaceRulesView: View {
                     .styrmanCard(accentBar: Theme.error)
                 }
 
-                if connection.teamWorkspaces.isEmpty {
+                if workspaces.isEmpty {
                     ContentUnavailableView(
                         "No workspaces",
                         systemImage: "folder.badge.gearshape",
@@ -215,7 +221,7 @@ struct WorkspaceRulesView: View {
                     )
                     .padding(.top, 32)
                 } else {
-                    ForEach(connection.teamWorkspaces) { ws in
+                    ForEach(workspaces) { ws in
                         workspaceCard(ws)
                     }
                 }

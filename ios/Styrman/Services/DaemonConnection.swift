@@ -2162,7 +2162,7 @@ final class DaemonConnection {
         let after = tl.lastSeq
         if !permissionAnswers.isEmpty {
             for event in events where event.seq > before {
-                if case .permissionResolved(let request, _, _) = event.kind {
+                if case .permissionResolved(let request, _, _, _) = event.kind {
                     permissionAnswers.removeValue(forKey: .init(session: id, request: request))
                 }
             }

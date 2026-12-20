@@ -212,6 +212,33 @@ impl WorkspaceAccess {
     }
 }
 
+pub(crate) fn workspace_visible(
+    workspace: &styr_core::ipc::WorkspaceInfo,
+    person: &Person,
+) -> bool {
+    person.role == Role::Owner || WorkspaceAccess::for_person(Some(workspace), person).member
+}
+
+pub(crate) fn workspace_rule_decision(
+    workspace: &styr_core::ipc::WorkspaceInfo,
+    text: String,
+) -> styr_core::event::PermissionDecision {
+    use styr_core::event::{
+        PermissionDecision, PermissionDecisionDestination, PermissionDecisionKind,
+        PermissionDecisionScope,
+    };
+    PermissionDecision {
+        kind: PermissionDecisionKind::WorkspaceRule,
+        text,
+        scope: PermissionDecisionScope::Workspace,
+        scope_name: workspace.name.clone(),
+        workspace_id: Some(workspace.id.clone()),
+        change_at: "Settings › Notes & rules › Approval rules".into(),
+        changed_by: "a team owner".into(),
+        destination: Some(PermissionDecisionDestination::WorkspaceRules),
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum WorkspaceAction {
     Start,
@@ -266,20 +293,26 @@ pub(crate) use styr_core::team::{has_shell_chaining, normalize_prefix};
 /// A shell prefix covers a single command and ends at an argument boundary.
 /// Compound shell syntax requires a workspace approver.
 pub(crate) fn permission_allowed(prefixes: &[String], tool: &styr_core::event::ToolInfo) -> bool {
+    matching_permission_prefix(prefixes, tool).is_some()
+}
+
+pub(crate) fn matching_permission_prefix<'a>(
+    prefixes: &'a [String],
+    tool: &styr_core::event::ToolInfo,
+) -> Option<&'a str> {
     use styr_core::event::ToolKind;
     if tool.kind != ToolKind::Execute {
-        return prefixes.iter().any(|prefix| prefix == &tool.name);
+        return prefixes
+            .iter()
+            .find(|prefix| *prefix == &tool.name)
+            .map(String::as_str);
     }
-    let Some(command) = extract_command(tool) else {
-        return false;
-    };
+    let command = extract_command(tool)?;
     if has_shell_chaining(command) || command.contains(['$', '\\', '(', ')', '#']) {
-        return false;
+        return None;
     }
-    let Some(command) = normalize_prefix(command) else {
-        return false;
-    };
-    prefixes.iter().any(|prefix| {
+    let command = normalize_prefix(command)?;
+    prefixes.iter().map(String::as_str).find(|prefix| {
         !prefix.is_empty()
             && command
                 .strip_prefix(prefix)

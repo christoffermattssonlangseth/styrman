@@ -196,7 +196,8 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
          "options":[{"id":"allow","kind":"allow_once","label":"Allow once"},{"id":"deny","kind":"reject_once","label":"Deny"}],
          "expires_at_ms":1000}
         """#)
-        guard case .permissionRequested(_, let tool, _, let options, let exp) = req else { Issue.record("wrong kind"); return }
+        guard case .permissionRequested(_, let tool, _, let options, let exp, let decidedBy) = req else { Issue.record("wrong kind"); return }
+        #expect(decidedBy == nil)
         #expect(options.map(\.kind) == [.allowOnce, .rejectOnce])
         #expect(exp == 1000)
 
@@ -208,7 +209,8 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(term == .permissionResolved(request: "r1", outcome: .cancelled, by: .terminal))
         let legacy = try decode(EventKind.self, #"{"type":"permission_resolved","request":"r1","outcome":{"outcome":"sent_unconfirmed","option":"allow"},"by":{"by":"phone","device":"iphone"}}"#)
         #expect(legacy == .permissionResolved(request: "r1", outcome: .sentUnconfirmed(option: "allow"), by: .phone("iphone")))
-        if case .permissionResolved(let request, let outcome, let by) = legacy {
+        if case .permissionResolved(let request, let outcome, let by, let decidedBy) = legacy {
+            #expect(decidedBy == nil)
             let card = PermissionItem(request: request, tool: tool, reason: nil, options: options, expiresAt: nil, resolution: (outcome, by))
             #expect(card.resolutionText == "Answer sent · Unconfirmed")
         }
@@ -676,6 +678,39 @@ private final class RecallTestDaemon: LocalDaemon {
 @Suite @MainActor struct TimelineTests {
     private func events(_ kinds: [String]) throws -> [Event] {
         try kinds.enumerated().map { i, k in try decode(Event.self, event(UInt64(i + 1), k)) }
+    }
+
+    @Test func permissionDecisionMovesFromOpenCardToResolution() throws {
+        let tool = #"{"name":"Bash","kind":"execute","title":"Run cargo test","input":{"command":"cargo test"}}"#
+        func rule(_ text: String) -> String {
+            #"""
+            {"kind":"workspace_rule","text":"\#(text)","scope":"workspace","scope_name":"styrman","workspace_id":"W1",
+             "change_at":"Settings › Notes & rules › Approval rules","changed_by":"a team owner","destination":"workspace_rules"}
+            """#
+        }
+        let openRule = rule("Requires an approver under workspace rule ‘cargo test’")
+        let resolvedRule = rule("Allowed by workspace rule ‘cargo test’")
+        let full = try events([
+            #"{"type":"permission_requested","request":"r","tool":\#(tool),"options":[],"decided_by":\#(openRule)}"#,
+            #"{"type":"permission_resolved","request":"r","outcome":{"outcome":"selected","option":"allow","kind":"allow_once"},"by":{"by":"daemon"},"decided_by":\#(resolvedRule)}"#,
+            #"{"type":"notice","level":"info","text":"Allowed by workspace rules"}"#,
+        ])
+        let timeline = SessionTimeline(sessionId: "S")
+        timeline.apply(full.prefix(1))
+        let open = try #require(timeline.openPermissions.first?.decision)
+        #expect(open.text == "Requires an approver under workspace rule ‘cargo test’")
+        #expect(open.workspaceID == "W1")
+        #expect(open.destination == .workspaceRules)
+
+        timeline.apply(full.dropFirst())
+        #expect(timeline.openPermissions.isEmpty)
+        #expect(timeline.items.count == 1)
+        guard case .permission(_, let closed) = timeline.items.first else {
+            Issue.record("Expected permission row")
+            return
+        }
+        #expect(closed.decision?.displayText == "Allowed by workspace rule ‘cargo test’ in styrman · change in Settings › Notes & rules › Approval rules (a team owner)")
+        #expect(closed.decision?.destination == .workspaceRules)
     }
 
     @Test func windowAndOlderPagesProduceTheSameTimelineAsForwardReplay() async throws {

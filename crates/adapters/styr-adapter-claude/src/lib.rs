@@ -105,6 +105,7 @@ fn close_open_requests(view: &SessionView, events: &mut Vec<EventKind>) {
             request: request.clone(),
             outcome: PermissionOutcome::Cancelled,
             by: Resolver::Daemon,
+            decided_by: None,
         });
     }
 }
@@ -369,6 +370,7 @@ impl AgentAdapter for ClaudeAdapter {
                     reason: None,
                     options: permission_options(p),
                     expires_at_ms: Some(now_ms() + timeout.as_millis() as i64),
+                    decided_by: None,
                 });
                 plan.wait = Some(WaitFor::Permission { request, timeout });
             }

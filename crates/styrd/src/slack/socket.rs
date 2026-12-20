@@ -619,6 +619,7 @@ mod tests {
                         input: json!({}),
                         locations: vec![],
                     },
+                    decided_by: None,
                 }],
             )
             .unwrap();
@@ -715,6 +716,7 @@ mod tests {
                         input: json!({}),
                         locations: vec![],
                     },
+                    decided_by: None,
                 }],
             )
             .unwrap();
