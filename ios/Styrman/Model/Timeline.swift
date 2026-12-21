@@ -20,7 +20,15 @@ struct AgentTask: Identifiable, Hashable, Sendable {
     /// When and how it ended: "completed", "failed", "killed", …
     var ended: (at: Date, status: String, summary: String?)?
 
+    /// How long a task with no end on record counts as running.
+    static let staleAfter: TimeInterval = 12 * 3600
+
     var isAgent: Bool { tool.name != "Bash" }
+
+    /// No end on record, and started long enough ago that it has surely ended.
+    func isStale(at now: Date) -> Bool {
+        ended == nil && now.timeIntervalSince(started) > Self.staleAfter
+    }
     var title: String {
         tool.input["description"]?.string ?? tool.input["command"]?.string ?? tool.title
     }
@@ -222,7 +230,13 @@ final class SessionTimeline {
 
     /// Shell commands and agents left running in the background, oldest first.
     private(set) var tasks: [AgentTask] = []
-    var runningTasks: [AgentTask] { tasks.filter { $0.ended == nil } }
+    /// Running now. A task with no end on record that started over `AgentTask.staleAfter`
+    /// ago has ended without a `task_ended` (stopped, or cut off across a compaction).
+    var runningTasks: [AgentTask] { running(at: .now) }
+
+    func running(at now: Date) -> [AgentTask] {
+        tasks.filter { $0.ended == nil && !$0.isStale(at: now) }
+    }
 
     private func trackTask(_ e: Event, into tasks: inout [AgentTask]) -> Bool {
         switch e.kind {

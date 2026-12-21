@@ -4544,8 +4544,10 @@ struct BackgroundTasksSheet: View {
     @State private var showDone = false
 
     var body: some View {
-        let running = timeline.runningTasks
-        let done = Array(timeline.tasks.filter { $0.ended != nil }.reversed().prefix(30))
+        let now = Date.now
+        let running = timeline.running(at: now)
+        // Stale tasks (no end on record, long ago) are listed here as finished, marked.
+        let done = Array(timeline.tasks.filter { $0.ended != nil || $0.isStale(at: now) }.reversed().prefix(30))
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -4605,7 +4607,7 @@ struct TaskCard: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
                 VStack(alignment: .leading, spacing: 4) {
-                    if task.ended == nil {
+                    if task.ended == nil, !task.isStale(at: .now) {
                         Shimmer(text: task.title, color: .primary).lineLimit(2)
                     } else {
                         Text(task.title).lineLimit(2)
@@ -4617,6 +4619,8 @@ struct TaskCard: View {
                                 .foregroundStyle(.secondary)
                             if let end = task.ended, end.status != "completed" {
                                 Text(end.status).foregroundStyle(.orange)
+                            } else if task.isStale(at: ctx.date) {
+                                Text("no end seen").foregroundStyle(.orange)
                             }
                         }
                         .font(.footnote)

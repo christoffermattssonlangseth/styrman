@@ -449,3 +449,30 @@ fn the_phone_can_answer_as_long_as_the_hook_waits() {
         Duration::from_secs(540)
     );
 }
+
+#[test]
+fn background_shell_start_and_stop_are_recorded() {
+    let hooks = fixture("background_tasks.jsonl");
+    let adapter = ClaudeAdapter::default();
+    let v = view(&hooks[0], false, &[]);
+    let started = adapter.on_hook(&hooks[1], &v).unwrap().events;
+    assert!(started.contains(&EventKind::TaskStarted {
+        call: ToolCallId("toolu_bg1".into()),
+        shell: "bs9ysk70y".into(),
+    }));
+    // A foreground command gets no task id.
+    let foreground = adapter.on_hook(&hooks[3], &v).unwrap().events;
+    assert!(
+        !foreground
+            .iter()
+            .any(|k| matches!(k, EventKind::TaskStarted { .. }))
+    );
+    // The stop itself is an ordinary completed tool call, with the id it names.
+    let stop = adapter.on_hook(&hooks[2], &v).unwrap().events;
+    assert!(matches!(
+        &stop[0],
+        EventKind::ToolCall { tool, status: ToolStatus::Completed, .. }
+            if tool.name == "TaskStop" && tool.input["task_id"] == "bs9ysk70y"
+    ));
+    // Ending it is the daemon's job (`with_stopped_tasks`), tested in the unit tests.
+}

@@ -142,6 +142,12 @@ pub enum EventKind {
         status: String,
         summary: Option<String>,
     },
+    /// A shell command left running in the background, with the task id Claude
+    /// Code gave it (what `TaskStop` names). styrd ends the task when that stop runs.
+    TaskStarted {
+        call: ToolCallId,
+        shell: String,
+    },
     Error {
         message: String,
         fatal: bool,
@@ -221,6 +227,7 @@ impl EventKind {
             Self::Notice { .. } => "notice",
             Self::FileShared { .. } => "file_shared",
             Self::TaskEnded { .. } => "task_ended",
+            Self::TaskStarted { .. } => "task_started",
             Self::Error { .. } => "error",
             Self::Checks { .. } => "checks",
         }

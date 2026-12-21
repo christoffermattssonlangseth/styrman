@@ -1711,6 +1711,17 @@ impl Daemon {
             return Ok((previous.id.clone(), vec![], None));
         }
         let (rec, _) = inner.store.upsert_session(update, now)?;
+        // A stopped background task ends with its own `task_ended` (see
+        // `with_stopped_tasks`); the shell it started is in the stored history.
+        let events = if events
+            .iter()
+            .any(|kind| matches!(kind, EventKind::ToolCall { tool, .. } if tool.name == "TaskStop"))
+        {
+            let history = inner.store.event_kinds(&rec.id)?;
+            styr_adapter_claude::with_stopped_tasks(&history, events)
+        } else {
+            events
+        };
         let mut seqs = Vec::new();
         let mut published = Vec::new();
         // Check/notice events don't change a tracker's state. In particular,
