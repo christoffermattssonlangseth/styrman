@@ -58,6 +58,25 @@ final class DemoConnection: LocalDaemon {
                              .init(stage: .checks, atMs: now - 900_000), .init(stage: .ready, atMs: now - 300_000)],
                      latest: .init(text: "Checks: 12 tests pass", atMs: now - 300_000)),
         ]))
+        // The session list's Work row and list: these items, a job waiting for
+        // review and a night run under way.
+        let demoWork = connection.work(for: "demo-lead").items
+        connection.receiveLocal(.workOverview(WorkOverview(
+            counts: .init(needsYou: 1, active: 2, ready: 1),
+            entries: [
+                WorkEntry(group: .needsYou, kind: .job(.init(
+                    run: "demo-run-deps", repo: Self.harbor, repoName: "harbor", job: "Weekly dependency bump",
+                    outcome: "ready", waiting: "Waiting for your review", summary: "Bumped 4 crates")),
+                    repo: "harbor", atMs: now - 600_000),
+            ] + demoWork.filter { $0.stage == .writing }.map {
+                WorkEntry(group: .active, kind: .feature($0), repo: "harbor", atMs: $0.updatedMs)
+            } + [
+                WorkEntry(group: .active, kind: .night(.init(
+                    id: "demo-night", title: "Faster cold start", state: "building", folder: Self.beacon)),
+                    repo: "beacon", atMs: now - 1_800_000),
+            ] + demoWork.filter { $0.stage == .ready }.map {
+                WorkEntry(group: .recent, kind: .feature($0), repo: "harbor", atMs: $0.updatedMs)
+            })))
         for (id, text) in [
             ("demo-lead", "Cap upload retries at five attempts and check that the delays stay below 15 seconds."),
             ("demo-approval", "Run the reconnect tests once the heartbeat change is ready."),

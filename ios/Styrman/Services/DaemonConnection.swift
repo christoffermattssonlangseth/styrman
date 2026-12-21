@@ -316,6 +316,9 @@ final class DaemonConnection {
     private(set) var branchErrors: [String: String] = [:]
     private(set) var jobsSupported = true
     private(set) var workloadSupported = false
+    /// The Work list from this Mac (`work_overview`), for the session list's Work
+    /// row. Not observed: `Machines` folds every machine's into `workIndex`.
+    @ObservationIgnored private(set) var workOverview: WorkOverview?
     private(set) var typeNowSupported = false
     let workload = WorkloadModel()
     private(set) var jobRunDiff: JobRunDiff?
@@ -931,6 +934,17 @@ final class DaemonConnection {
         return greeted
     }
 
+    /// A `hello` flag this app reads from the frame itself.
+    static func helloSays(_ flag: String, in frame: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: frame) as? [String: Any])?[flag] as? Bool ?? false
+    }
+
+    func setWorkOverview(_ overview: WorkOverview?) {
+        guard overview != workOverview else { return }
+        workOverview = overview
+        machines?.workOverviewChanged()
+    }
+
     private func applyHelloExtras(from frame: Data) {
         struct Extra: Decodable {
             let tailscale_urls: [String]?
@@ -1134,6 +1148,12 @@ final class DaemonConnection {
             resetOlderClosedTasks()
             state = .connected
             self.workloadSupported = workloadSupported
+            if Self.helloSays("work_overview_supported", in: frame) {
+                // The daemon answers at once; that list replaces this one.
+                send(.workOverviewSubscribe)
+            } else {
+                setWorkOverview(nil)
+            }
             workload.reset()
             if workload.isOpen && workloadSupported { subscribeWorkload() }
             for key in Array(pendingRecalls.keys) { transmitRecall(key) }
@@ -1282,6 +1302,8 @@ final class DaemonConnection {
                 if recalled && saved && outboxDefaults.synchronize() { recallDrafts.forgetRestoredRecall(uuid) }
                 releaseSubscriptionIfIdle(sid)
             }
+        case .workOverview(let overview):
+            setWorkOverview(overview)
         case .workItems(let sid, let items):
             let work = work(for: sid)
             work.awaitingSubscription = false

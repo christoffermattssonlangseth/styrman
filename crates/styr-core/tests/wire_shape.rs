@@ -1486,3 +1486,63 @@ fn work_items_wire_shape() {
         json!({"op":"work", "action":{"action":"set","item":"2","stage":"ready","commit":"abc"}, "launch_id":"L"})
     );
 }
+
+#[test]
+fn work_overview_wire_shape() {
+    use styr_core::work::{WorkCounts, WorkEntry, WorkGroup, WorkOverview};
+    let msg = ServerMsg::WorkOverview {
+        overview: WorkOverview {
+            counts: WorkCounts {
+                needs_you: 1,
+                active: 1,
+                ready: 0,
+            },
+            entries: vec![
+                WorkEntry::Job {
+                    group: WorkGroup::NeedsYou,
+                    run: "R".into(),
+                    repo: "/r".into(),
+                    repo_name: "r".into(),
+                    job: "nightly".into(),
+                    outcome: "ready".into(),
+                    waiting: Some("Waiting for your review".into()),
+                    summary: None,
+                    at_ms: 2,
+                },
+                WorkEntry::Night {
+                    group: WorkGroup::Active,
+                    id: "N".into(),
+                    title: "Speed".into(),
+                    state: "building".into(),
+                    folder: "/r".into(),
+                    error: None,
+                    at_ms: 1,
+                },
+            ],
+            more: 3,
+        },
+    };
+    let value = serde_json::to_value(&msg).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "type": "work_overview",
+            "counts": {"needs_you": 1, "active": 1, "ready": 0},
+            "entries": [
+                {"kind":"job", "group":"needs_you", "run":"R", "repo":"/r", "repo_name":"r", "job":"nightly",
+                 "outcome":"ready", "waiting":"Waiting for your review", "at_ms":2},
+                {"kind":"night", "group":"active", "id":"N", "title":"Speed", "state":"building", "folder":"/r", "at_ms":1}
+            ],
+            "more": 3
+        })
+    );
+    assert_eq!(serde_json::from_value::<ServerMsg>(value).unwrap(), msg);
+    assert_eq!(
+        serde_json::from_value::<ServerMsg>(json!({"type":"work_overview"})).unwrap(),
+        ServerMsg::WorkOverview { overview: WorkOverview::default() }
+    );
+    assert_eq!(
+        serde_json::to_value(ClientMsg::WorkOverviewSubscribe).unwrap(),
+        json!({"type":"work_overview_subscribe"})
+    );
+}

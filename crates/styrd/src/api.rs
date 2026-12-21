@@ -1931,6 +1931,8 @@ struct Connection {
     shown_prompt_reviews: HashSet<SessionId>,
     /// Work items last sent per subscribed session (none: nothing shown).
     shown_work: HashMap<SessionId, Vec<styr_core::work::WorkItem>>,
+    /// The Work list feed, while the phone wants it (`work_overview_subscribe`).
+    work_feed: Option<WorkFeed>,
     paged: HashMap<SessionId, PagedHistory>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, KnownSession>,
@@ -1950,6 +1952,35 @@ enum InitialHistory {
         older_requests: std::collections::VecDeque<Event>,
     },
     Resume(Vec<styr_core::phone::PendingRequest>),
+}
+
+/// The Work list feed of one connection: the last list sent, the job and night
+/// rows (recomputed less often), and the sessions whose changes redraw it.
+struct WorkFeed {
+    last: Option<styr_core::work::WorkOverview>,
+    jobs: Vec<styr_core::work::WorkEntry>,
+    nights: Vec<styr_core::work::WorkEntry>,
+    related: HashSet<SessionId>,
+    features_dirty: bool,
+    jobs_dirty: bool,
+    next: tokio::time::Instant,
+    full_at: tokio::time::Instant,
+}
+
+impl WorkFeed {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            last: None,
+            jobs: vec![],
+            nights: vec![],
+            related: HashSet::new(),
+            features_dirty: true,
+            jobs_dirty: true,
+            next: now,
+            full_at: now,
+        }
+    }
 }
 
 struct PagedHistory {
@@ -2096,6 +2127,7 @@ impl Connection {
             subs: HashMap::new(),
             shown_prompt_reviews: HashSet::new(),
             shown_work: HashMap::new(),
+            work_feed: None,
             paged: HashMap::new(),
             known: HashMap::new(),
             checkout_inputs: HashMap::new(),
@@ -2256,6 +2288,7 @@ impl Connection {
                 prompt_recall_supported: true,
                 type_now_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
+                work_overview_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -2330,6 +2363,9 @@ impl Connection {
                         }
                     }
                     Ok(BusMsg::WorkItemsChanged(session)) => {
+                        if let Some(feed) = &mut self.work_feed {
+                            feed.features_dirty = true;
+                        }
                         if self.subs.contains_key(&session) {
                             self.send_work_items(tx, &session, true).await?;
                         }
@@ -2342,6 +2378,11 @@ impl Connection {
                         }
                     }
                     Ok(BusMsg::SessionChanged(change)) => {
+                        if let Some(feed) = &mut self.work_feed
+                            && feed.related.contains(&change.id)
+                        {
+                            feed.features_dirty = true;
+                        }
                         self.refresh_work_of_helper(tx, &change.id).await?;
                         self.on_session_changed(tx, &change, checkout.is_some()).await?
                     }
@@ -2359,6 +2400,9 @@ impl Connection {
                         }
                     }
                     Ok(BusMsg::JobsChanged) => {
+                        if let Some(feed) = &mut self.work_feed {
+                            feed.jobs_dirty = true;
+                        }
                         let (d, device) = (self.daemon.clone(), self.device.as_str().to_owned());
                         self.spawn_job(move || match d.check(&device, Need::Read, None) {
                             Ok(person) => d.jobs_message(None, person.as_ref()).into_iter().collect(),
@@ -2479,6 +2523,9 @@ impl Connection {
                         send(tx, &m).await?;
                     }
                 }
+                _ = tokio::time::sleep_until(
+                    self.work_feed.as_ref().map_or_else(tokio::time::Instant::now, |f| f.next)
+                ), if self.work_feed.is_some() => self.tick_work_feed(tx).await?,
                 _ = tokio::time::sleep_until(self.next_workload), if self.workload_subscribed => {
                     self.next_workload = tokio::time::Instant::now() + Duration::from_secs(1);
                     if self.daemon.check(&self.device, Need::Manage, None).is_err() {
@@ -3041,6 +3088,67 @@ impl Connection {
         Ok(())
     }
 
+    /// Recompute the Work list when something it shows changed (at most every two
+    /// seconds), and all of it every 30 (nights, and rows ageing out); send it if
+    /// it differs from the last one.
+    async fn tick_work_feed(&mut self, tx: &mut Tx) -> anyhow::Result<()> {
+        let now = tokio::time::Instant::now();
+        let Some(feed) = self.work_feed.as_mut() else {
+            return Ok(());
+        };
+        feed.next = now + Duration::from_secs(2);
+        let full = now >= feed.full_at;
+        if !(full || feed.features_dirty || feed.jobs_dirty) {
+            return Ok(());
+        }
+        if full {
+            feed.full_at = now + Duration::from_secs(30);
+        }
+        let jobs = full || feed.jobs_dirty;
+        feed.features_dirty = false;
+        feed.jobs_dirty = false;
+        // Jobs and nights only for a phone that may read them (Jobs, Night Runs).
+        let reader = self.daemon.check(&self.device, Need::Read, None);
+        if jobs {
+            let (job_rows, night_rows) = match reader {
+                Ok(person) => {
+                    let d = self.daemon.clone();
+                    tokio::task::spawn_blocking(move || {
+                        (d.work_job_entries(person.as_ref()), d.work_night_entries())
+                    })
+                    .await?
+                }
+                Err(_) => (vec![], vec![]),
+            };
+            let feed = self.work_feed.as_mut().expect("still subscribed");
+            feed.jobs = job_rows;
+            feed.nights = night_rows;
+        }
+        let features = self.daemon.work_feature_entries(self.device.as_str())?;
+        let Some(feed) = self.work_feed.as_mut() else {
+            return Ok(());
+        };
+        let mut related = HashSet::new();
+        for entry in &features {
+            if let styr_core::work::WorkEntry::Feature { item, .. } = entry {
+                related.insert(item.session.clone());
+                related.extend(item.helpers.iter().cloned());
+            }
+        }
+        feed.related = related;
+        let entries = features
+            .into_iter()
+            .chain(feed.jobs.iter().cloned())
+            .chain(feed.nights.iter().cloned())
+            .collect();
+        let overview = crate::daemon::work_items::overview_of(entries);
+        if feed.last.as_ref() != Some(&overview) {
+            feed.last = Some(overview.clone());
+            send(tx, &ServerMsg::WorkOverview { overview }).await?;
+        }
+        Ok(())
+    }
+
     /// A subscribed session's Work strip: sent when it has items, or when it had
     /// some before (an empty list clears it), or when asked to (`always`).
     async fn send_work_items(
@@ -3359,6 +3467,15 @@ impl Connection {
             };
         }
         match msg {
+            ClientMsg::WorkOverviewSubscribe => {
+                // Sent at once, empty too: it replaces what an earlier connection showed.
+                self.work_feed = Some(WorkFeed::new());
+                Ok(())
+            }
+            ClientMsg::WorkOverviewUnsubscribe => {
+                self.work_feed = None;
+                Ok(())
+            }
             ClientMsg::WorkloadSubscribe => {
                 self.workload_subscribed = true;
                 self.last_workload = None;
@@ -4931,6 +5048,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. } => (Need::Manage, None, ""),
         ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions
+        | ClientMsg::WorkOverviewSubscribe | ClientMsg::WorkOverviewUnsubscribe
         | ClientMsg::Projects
         | ClientMsg::GetUsage
         | ClientMsg::GetUsageQueue

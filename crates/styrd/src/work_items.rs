@@ -16,7 +16,11 @@ use styr_core::checks::ChecksBrief;
 use styr_core::event::now_ms;
 use styr_core::ids::SessionId;
 use styr_core::ipc::Response;
-use styr_core::work::{self, WorkAction, WorkDerived, WorkItem, WorkLatest, WorkStage};
+use styr_core::night::NightState;
+use styr_core::work::{
+    self, WorkAction, WorkCounts, WorkDerived, WorkEntry, WorkGroup, WorkItem, WorkLatest,
+    WorkOverview, WorkStage,
+};
 
 /// Longest title or note an agent can set (notes are one line).
 const TITLE_MAX: usize = 120;
@@ -28,6 +32,40 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 /// styrd stops sending them a while later, so the list doesn't grow for ever.
 const PHONE_KEEPS_DROPPED_MS: i64 = 24 * HOUR_MS;
 const PHONE_KEEPS_INSTALLED_MS: i64 = 48 * HOUR_MS;
+/// The Work list across sessions: at most this many rows.
+const OVERVIEW_MAX: usize = 40;
+/// Finished things (installed items, job and night runs) stay this long.
+const RECENT_MS: i64 = 24 * HOUR_MS;
+/// An open item nobody touched for this long leaves the list (not its strip).
+const STALE_MS: i64 = 72 * HOUR_MS;
+
+/// Ordered, counted and bounded (see `WorkOverview`).
+pub(crate) fn overview_of(mut entries: Vec<WorkEntry>) -> WorkOverview {
+    let mut counts = WorkCounts::default();
+    for entry in &entries {
+        match entry.group() {
+            WorkGroup::NeedsYou => counts.needs_you += 1,
+            WorkGroup::Active => counts.active += 1,
+            WorkGroup::Recent => {}
+        }
+        let ready = match entry {
+            WorkEntry::Feature { item, .. } => item.shown_stage() == WorkStage::Ready,
+            WorkEntry::Night { state, group, .. } => {
+                *group == WorkGroup::Recent && state == NightState::Reported.as_str()
+            }
+            WorkEntry::Job { .. } => false,
+        };
+        counts.ready += u32::from(ready);
+    }
+    entries.sort_by(|a, b| a.group().cmp(&b.group()).then(b.at_ms().cmp(&a.at_ms())));
+    let more = entries.len().saturating_sub(OVERVIEW_MAX) as u32;
+    entries.truncate(OVERVIEW_MAX);
+    WorkOverview {
+        counts,
+        entries,
+        more,
+    }
+}
 
 fn one_line(text: &str, max: usize) -> Option<String> {
     let line = work::shorten(text, max);
@@ -173,6 +211,132 @@ impl Daemon {
                 _ => true,
             })
             .collect())
+    }
+
+    /// Feature rows across every session `device` may read.
+    pub(crate) fn work_feature_entries(&self, device: &str) -> Result<Vec<WorkEntry>> {
+        let now = now_ms();
+        let items: Vec<(WorkItem, Option<String>)> = {
+            let g = self.lock();
+            let mut out = vec![];
+            for mut item in g.store.all_work_items()? {
+                // Items of sessions this styrd forgot go with them.
+                let Some(record) = g.store.session(&item.session)? else {
+                    continue;
+                };
+                derive(&g, &mut item);
+                let repo = record
+                    .cwd
+                    .as_deref()
+                    .and_then(|c| c.file_name())
+                    .map(|n| n.to_string_lossy().into_owned());
+                out.push((item, repo));
+            }
+            out
+        };
+        Ok(items
+            .into_iter()
+            .filter_map(|(item, repo)| {
+                let touched = item
+                    .derived
+                    .latest
+                    .as_ref()
+                    .map_or(item.updated_ms, |l| l.at_ms.max(item.updated_ms));
+                let group = match item.shown_stage() {
+                    WorkStage::Dropped => return None,
+                    WorkStage::NeedsYou => WorkGroup::NeedsYou,
+                    WorkStage::Installed if now - item.updated_ms < RECENT_MS => WorkGroup::Recent,
+                    WorkStage::Installed => return None,
+                    _ if now - touched > STALE_MS => return None,
+                    WorkStage::Ready => WorkGroup::Recent,
+                    _ => WorkGroup::Active,
+                };
+                Some((item, repo, group))
+            })
+            .filter(|(item, _, _)| {
+                self.check(device, crate::api::Need::Read, Some(&item.session))
+                    .is_ok()
+            })
+            .map(|(item, repo, group)| WorkEntry::Feature { group, item, repo })
+            .collect())
+    }
+
+    /// Job runs running, waiting for review, or finished today, as `person` may
+    /// see them in Jobs.
+    pub(crate) fn work_job_entries(
+        &self,
+        person: Option<&crate::policy::Person>,
+    ) -> Vec<WorkEntry> {
+        let Ok(styr_core::phone::ServerMsg::Jobs { runs, .. }) = self.jobs_message(None, person)
+        else {
+            return vec![];
+        };
+        let now = now_ms();
+        runs.into_iter()
+            .filter_map(|run| {
+                use styr_core::jobs::JobOutcome;
+                let at = run.finished_ms.unwrap_or(run.started_ms);
+                let (group, waiting) = match run.outcome {
+                    JobOutcome::Running | JobOutcome::Queued => match &run.waiting {
+                        Some(w) => (WorkGroup::NeedsYou, Some(w.clone())),
+                        None => (WorkGroup::Active, None),
+                    },
+                    _ if run.waiting() => {
+                        (WorkGroup::NeedsYou, Some("Waiting for your review".into()))
+                    }
+                    _ if now - at < RECENT_MS => (WorkGroup::Recent, None),
+                    _ => return None,
+                };
+                Some(WorkEntry::Job {
+                    group,
+                    run: run.id,
+                    repo: run.repo,
+                    repo_name: run.repo_name,
+                    job: run.job,
+                    outcome: run.outcome.as_str().into(),
+                    waiting,
+                    summary: run.summary,
+                    at_ms: at,
+                })
+            })
+            .collect()
+    }
+
+    /// Night runs under way, or finished today.
+    pub(crate) fn work_night_entries(&self) -> Vec<WorkEntry> {
+        let now = now_ms();
+        let Ok(nights) = self.night_list(None) else {
+            return vec![];
+        };
+        nights
+            .into_iter()
+            .filter_map(|n| {
+                let at = n.finished_ms.or(n.started_ms).or(n.locked_ms).unwrap_or(0);
+                let group = match n.state {
+                    NightState::Planned => return None,
+                    NightState::Locked
+                    | NightState::Building
+                    | NightState::Frozen
+                    | NightState::Evaluating
+                    | NightState::Analysing => WorkGroup::Active,
+                    NightState::Reported | NightState::Stopped | NightState::Failed
+                        if now - at < RECENT_MS =>
+                    {
+                        WorkGroup::Recent
+                    }
+                    _ => return None,
+                };
+                Some(WorkEntry::Night {
+                    group,
+                    id: n.id,
+                    title: n.title,
+                    state: n.state.as_str().into(),
+                    folder: n.folder,
+                    error: n.error,
+                    at_ms: at,
+                })
+            })
+            .collect()
     }
 
     fn work_changed(&self, session: &SessionId) {
@@ -843,6 +1007,108 @@ mod tests {
             1
         );
         let _ = other;
+    }
+
+    #[test]
+    fn the_work_list_groups_counts_and_bounds() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_device("fake-phone", "Phone", b"h", 1).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let lead = session(&d, "lead", "/tmp/harbor");
+        let now = now_ms();
+        let save = |id: &str, stage, age: i64| {
+            d.lock()
+                .store
+                .save_work_item(&WorkItem {
+                    id: id.into(),
+                    session: lead.clone(),
+                    title: id.into(),
+                    stage,
+                    note: None,
+                    helpers: vec![],
+                    commit: None,
+                    updated_ms: now - age,
+                    derived: Default::default(),
+                })
+                .unwrap();
+        };
+        save("writing", WorkStage::Writing, 5 * 60_000);
+        save("fixing-newer", WorkStage::Fixing, 60_000);
+        save("ready", WorkStage::Ready, 30 * 60_000);
+        save("needs", WorkStage::NeedsYou, 2 * HOUR_MS);
+        save("installed-today", WorkStage::Installed, HOUR_MS);
+        save("installed-old", WorkStage::Installed, 30 * HOUR_MS);
+        save("dropped", WorkStage::Dropped, 0);
+        save("stale", WorkStage::Writing, 80 * HOUR_MS);
+        // An item of a session this styrd no longer knows.
+        d.lock()
+            .store
+            .save_work_item(&WorkItem {
+                id: "orphan".into(),
+                session: "GONE".into(),
+                title: "orphan".into(),
+                stage: WorkStage::Writing,
+                note: None,
+                helpers: vec![],
+                commit: None,
+                updated_ms: now,
+                derived: Default::default(),
+            })
+            .unwrap();
+        let entries = d.work_feature_entries("fake-phone").unwrap();
+        let overview = overview_of(entries);
+        let rows: Vec<_> = overview
+            .entries
+            .iter()
+            .map(|e| match e {
+                WorkEntry::Feature { item, group, repo } => {
+                    assert_eq!(repo.as_deref(), Some("harbor"));
+                    (item.id.as_str(), *group)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("needs", WorkGroup::NeedsYou),
+                ("fixing-newer", WorkGroup::Active),
+                ("writing", WorkGroup::Active),
+                ("ready", WorkGroup::Recent),
+                ("installed-today", WorkGroup::Recent),
+            ],
+            "needs you, active, then ready and recent; newest first in each"
+        );
+        assert_eq!(
+            overview.counts,
+            WorkCounts {
+                needs_you: 1,
+                active: 2,
+                ready: 1
+            }
+        );
+        assert_eq!(overview.more, 0);
+
+        // Bounded: the rest is counted, never sent.
+        let many: Vec<_> = (0..OVERVIEW_MAX + 5)
+            .map(|n| WorkEntry::Night {
+                group: WorkGroup::Active,
+                id: n.to_string(),
+                title: "night".into(),
+                state: "building".into(),
+                folder: "/tmp".into(),
+                error: None,
+                at_ms: n as i64,
+            })
+            .collect();
+        let bounded = overview_of(many);
+        assert_eq!(bounded.entries.len(), OVERVIEW_MAX);
+        assert_eq!(bounded.more, 5);
+        assert_eq!(
+            bounded.counts.active,
+            (OVERVIEW_MAX + 5) as u32,
+            "counts cover everything"
+        );
     }
 
     #[test]

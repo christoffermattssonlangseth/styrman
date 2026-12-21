@@ -546,6 +546,10 @@ styr work set "mail caller check" --title "Mail: caller check"
 
 An agent can only change its own session's items. From your own terminal, `--session <id>` reaches any session. Installed items leave the strip after midnight, dropped ones at once.
 
+### Work list
+
+While something needs you or is under way, the session list has a **Work** row under the Lead row (or where it would be), on the phone and in both Mac apps: one line such as "1 needs you · 3 active · 1 ready". Tap it for the Work list across every session and Mac, in three parts: needs you, active, then ready and recent. Feature rows are the same items as in the Work strips, with their step ("Fixing · step 3 of 6"); tap one for its progress, helpers, checks and commit. The list also shows job runs that are running, waiting for your review or finished today (tap: Jobs) and night runs under way or finished today (tap: Night runs). Items nobody touched for three days leave the list but stay in their session's strip.
+
 ### Messages between agents
 
 Agent sessions can reach each other with `styr ask` or `styr send`. A pair can exchange up to eight messages total, counting both directions. Further messages are refused until someone replies in either session from the terminal, phone, or Mac app. Each sender can send ten messages and start three helpers per ten minutes. The daily limits are 60 messages per sending session and 200 across all agent sessions in a rolling 24 hours. Daily capacity returns as messages age out. The first refusal for an exchange or daily limit adds a warning to the sessions involved and sends a push to the owner.

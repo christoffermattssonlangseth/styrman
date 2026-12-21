@@ -171,4 +171,76 @@ import Testing
         connection.receiveLocal(.subscribed(session: "S", lastSeq: 0))
         #expect(work.items.isEmpty)
     }
+
+    // MARK: Work list (session list Work row), `work_overview_wire_shape` in Rust
+
+    @Test func decodesTheWorkOverviewAndSkipsUnknownRows() throws {
+        let frame = #"""
+        {"type":"work_overview","counts":{"needs_you":1,"active":1,"ready":0},"more":3,"entries":[
+          {"kind":"job","group":"needs_you","run":"R","repo":"/r","repo_name":"r","job":"nightly",
+           "outcome":"ready","waiting":"Waiting for your review","at_ms":2},
+          {"kind":"night","group":"active","id":"N","title":"Speed","state":"building","folder":"/x/beacon","at_ms":1},
+          {"kind":"feature","group":"recent","repo":"harbor","item":
+            {"id":"w1","session":"S","title":"Work list","stage":"ready","updated_ms":5}},
+          {"kind":"deploy","group":"active","at_ms":9},
+          {"kind":"feature","group":"active"}
+        ]}
+        """#
+        guard case .workOverview(let overview) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
+            Issue.record("Expected a work overview")
+            return
+        }
+        #expect(overview.counts == .init(needsYou: 1, active: 1, ready: 0))
+        #expect(overview.more == 3)
+        #expect(overview.entries.map(\.id) == ["job:R", "night:N", "feature:S:w1"], "unknown or broken rows are skipped")
+        #expect(overview.entries[1].repo == "beacon")
+        guard case .feature(let item) = overview.entries[2].kind else { Issue.record("feature"); return }
+        #expect(item.stage == .ready && overview.entries[2].atMs == 5)
+
+        guard case .workOverview(let empty) = try JSONDecoder().decode(ServerMsg.self, from: Data(#"{"type":"work_overview"}"#.utf8)) else {
+            Issue.record("Expected a work overview")
+            return
+        }
+        #expect(empty == WorkOverview())
+    }
+
+    @Test func theWorkIndexMergesMachinesInOrderAndFoldsToOneLine() {
+        func feature(_ id: String, _ group: WorkEntry.Group, at: Int64) -> WorkEntry {
+            WorkEntry(group: group, kind: .feature(item(id, .writing)), repo: "harbor", atMs: at)
+        }
+        let a = WorkOverview(counts: .init(needsYou: 0, active: 2, ready: 1),
+                             entries: [feature("a-old", .active, at: 1), feature("a-ready", .recent, at: 9),
+                                       feature("a-new", .active, at: 5)])
+        let b = WorkOverview(counts: .init(needsYou: 1, active: 0, ready: 0),
+                             entries: [WorkEntry(group: .needsYou, kind: .night(.init(
+                                 id: "n", title: "Night", state: "failed", folder: "/b")), atMs: 2)], more: 4)
+        let index = WorkIndex.build([(machine: "A", host: "studio", overview: a), (machine: "B", host: "laptop", overview: b)])
+        #expect(index.rows.map(\.entry.id) == ["night:n", "feature:S:a-new", "feature:S:a-old", "feature:S:a-ready"],
+                "needs you, then active, then recent; newest first")
+        #expect(index.rows.map(\.machine) == ["B", "A", "A", "A"])
+        #expect(index.rows[0].host == "laptop", "machine names only with several")
+        #expect(index.line == "1 needs you · 2 active · 1 ready")
+        #expect(index.shown && index.more == 4)
+
+        let one = WorkIndex.build([(machine: "A", host: "studio", overview: a)])
+        #expect(one.rows.allSatisfy { $0.host == nil })
+        let onlyFinished = WorkIndex.build([(machine: "A", host: "studio",
+                                             overview: WorkOverview(counts: .init(ready: 1), entries: [feature("x", .recent, at: 1)]))])
+        #expect(!onlyFinished.shown, "hidden when nothing needs you or is under way")
+        #expect(WorkIndex.none.line.isEmpty && !WorkIndex.none.shown)
+        #expect(WorkListText.jobOutcome("no_change") == "No change")
+        #expect(WorkListText.nightState("reported") == "Report ready")
+    }
+
+    @Test func aNewOverviewReplacesTheOldOneAndReachesTheIndex() {
+        let machines = DemoConnection.machines()
+        let connection = machines.all[0]
+        connection.receiveLocal(.workOverview(WorkOverview(counts: .init(active: 1),
+            entries: [WorkEntry(group: .active, kind: .feature(item("old", .writing)), atMs: 1)])))
+        #expect(machines.workIndex.rows.map(\.entry.id) == ["feature:S:old"])
+        // Reconnected: the daemon's first list replaces the earlier one, empty too.
+        connection.receiveLocal(.workOverview(WorkOverview()))
+        #expect(machines.workIndex == .none)
+        #expect(machines.machine(machines.workIndex.rows.first?.machine ?? "local") === connection)
+    }
 }

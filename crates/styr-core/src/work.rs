@@ -135,6 +135,110 @@ impl WorkItem {
     }
 }
 
+/// Where a row of the Work list goes: needs you first, then what's running, then
+/// ready and recently finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkGroup {
+    NeedsYou,
+    Active,
+    Recent,
+}
+
+/// One row of the Work list across sessions (`ServerMsg::WorkOverview`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkEntry {
+    /// A session's work item (as in its Work strip).
+    Feature {
+        group: WorkGroup,
+        item: WorkItem,
+        /// The repository folder's name, for the row.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
+    /// A recurring job's run (opens in Jobs).
+    Job {
+        group: WorkGroup,
+        run: String,
+        repo: String,
+        repo_name: String,
+        job: String,
+        /// `JobOutcome` as text: running, queued, ready, failed, no_change, skipped.
+        outcome: String,
+        /// Waiting for you to review it (or, while running, for an answer in its terminal).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waiting: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        at_ms: TimestampMs,
+    },
+    /// A night run (opens in Night Runs).
+    Night {
+        group: WorkGroup,
+        id: String,
+        title: String,
+        /// `NightState` as text.
+        state: String,
+        folder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        at_ms: TimestampMs,
+    },
+}
+
+impl WorkEntry {
+    pub fn group(&self) -> WorkGroup {
+        match self {
+            Self::Feature { group, .. } | Self::Job { group, .. } | Self::Night { group, .. } => {
+                *group
+            }
+        }
+    }
+
+    /// When it last changed, newest first within a group.
+    pub fn at_ms(&self) -> TimestampMs {
+        match self {
+            Self::Feature { item, .. } => item
+                .derived
+                .latest
+                .as_ref()
+                .map_or(item.updated_ms, |l| l.at_ms.max(item.updated_ms)),
+            Self::Job { at_ms, .. } | Self::Night { at_ms, .. } => *at_ms,
+        }
+    }
+}
+
+/// Counts for the session list's one Work line ("1 needs you · 3 active · 1 ready").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCounts {
+    #[serde(default)]
+    pub needs_you: u32,
+    #[serde(default)]
+    pub active: u32,
+    /// Features marked ready to install, and night runs with a fresh report.
+    #[serde(default)]
+    pub ready: u32,
+}
+
+/// The Work list across this machine's sessions, jobs and nights, as one device
+/// may see it: bounded, ordered by group then newest, and complete each time
+/// (it replaces the previous one).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkOverview {
+    #[serde(default)]
+    pub counts: WorkCounts,
+    #[serde(default)]
+    pub entries: Vec<WorkEntry>,
+    /// Rows left out past the bound.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// `styr work …` (`Request::Work`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]

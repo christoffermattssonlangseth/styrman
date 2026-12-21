@@ -8112,3 +8112,84 @@ async fn work_items_reach_a_subscribed_phone_and_follow_changes() {
         }
     }
 }
+
+/// The Work list feed: sent at once on subscribe (empty too, replacing what an
+/// earlier connection showed), again when an item changes, and in full to a new
+/// connection, where cleared items are gone.
+#[tokio::test]
+async fn work_overview_is_sent_on_subscribe_follows_changes_and_replaces_on_reconnect() {
+    use styr_core::work::{WorkAction, WorkEntry, WorkGroup, WorkOverview, WorkStage};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (_script, session) = share(&server, "work-list", home.path()).await;
+    async fn overview(phone: &mut Phone) -> WorkOverview {
+        loop {
+            if let ServerMsg::WorkOverview { overview } = phone.recv().await {
+                return overview;
+            }
+        }
+    }
+    let mut phone = server.connect().await;
+    assert!(matches!(
+        phone.recv().await,
+        ServerMsg::Hello {
+            work_overview_supported: true,
+            ..
+        }
+    ));
+    phone.send(json!({"type": "work_overview_subscribe"})).await;
+    assert_eq!(overview(&mut phone).await, WorkOverview::default(), "empty, at once");
+
+    let work = |action| Request::Work {
+        action,
+        session: Some(session.clone()),
+        launch_id: None,
+    };
+    server
+        .daemon
+        .handle_as_test_owner(work(WorkAction::Add {
+            title: "Work list".into(),
+            stage: None,
+            note: None,
+        }))
+        .await;
+    let shown = overview(&mut phone).await;
+    assert_eq!(shown.counts.active, 1);
+    let [WorkEntry::Feature { group, item, .. }] = shown.entries.as_slice() else {
+        panic!("one feature row: {shown:?}");
+    };
+    assert_eq!((*group, item.title.as_str()), (WorkGroup::Active, "Work list"));
+
+    server
+        .daemon
+        .handle_as_test_owner(work(WorkAction::Set {
+            item: "work list".into(),
+            stage: Some(WorkStage::Ready),
+            note: None,
+            title: None,
+            commit: None,
+        }))
+        .await;
+    let shown = overview(&mut phone).await;
+    assert_eq!((shown.counts.active, shown.counts.ready), (0, 1));
+    assert_eq!(shown.entries[0].group(), WorkGroup::Recent);
+
+    // Dropped while this phone is away: the new connection's list replaces the
+    // old one, without the item.
+    drop(phone);
+    server
+        .daemon
+        .handle_as_test_owner(work(WorkAction::Set {
+            item: "work list".into(),
+            stage: Some(WorkStage::Dropped),
+            note: None,
+            title: None,
+            commit: None,
+        }))
+        .await;
+    let mut again = server.connect().await;
+    again.hello().await;
+    again.send(json!({"type": "work_overview_subscribe"})).await;
+    assert_eq!(overview(&mut again).await, WorkOverview::default());
+}
