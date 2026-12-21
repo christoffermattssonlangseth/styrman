@@ -4003,9 +4003,7 @@ struct ConversationWorkingFooter: View {
     var body: some View {
         TimelineView(.explicit(timeline.staleDates(after: .now))) { ctx in
             let count = timeline.running(at: ctx.date).count
-            // Still reachable at zero when the session had background tasks.
-            let hasTasks = !timeline.tasks.isEmpty
-            if working || count > 0 || hasTasks {
+            if working || count > 0 {
                 // Code's wide monospaced text left the working phrase a narrow, wrapped
                 // column beside the link; there the link goes on its own line instead.
                 let layout = Theme.selected.isCode
@@ -4017,7 +4015,7 @@ struct ConversationWorkingFooter: View {
                                    thinkingSince: timeline.thinkingSince, agent: agent,
                                    timeline: timeline, cwd: cwd).id("status")
                     }
-                    if count > 0 || hasTasks {
+                    if count > 0 {
                         RunningTasksLink(timeline: timeline, cwd: cwd, count: count)
                             .layoutPriority(1)
                             .id("tasks")
@@ -4528,7 +4526,7 @@ struct RunningTasksLink: View {
 
     var body: some View {
         Button { open = true } label: {
-            Text(count == 0 ? "Background tasks" : count == 1 ? "1 running task" : "\(count) running tasks")
+            Text(count == 1 ? "1 running task" : "\(count) running tasks")
                 .underline()
                 .lineLimit(1)
         }
