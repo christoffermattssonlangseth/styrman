@@ -70,9 +70,9 @@ struct WorkloadTests {
         #expect(connection.workload.snapshot == nil)
         #expect(workloadMessages.last == "workload_subscribe")
         connection.closeWorkload()
-        #expect(peer.messages.last == "workload_subscribe")
+        #expect(workloadMessages.last == "workload_subscribe")
         connection.closeWorkload()
-        #expect(peer.messages.last == "workload_unsubscribe")
+        #expect(workloadMessages.last == "workload_unsubscribe")
         connection.receiveLocal(snapshot)
         #expect(connection.workload.snapshot == nil)
     }
