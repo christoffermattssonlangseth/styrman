@@ -5835,6 +5835,20 @@ impl Daemon {
             })
     }
 
+    /// Local IPC writes to pairings, people, roles, team mode and workspaces
+    /// come only from the owner's own terminal. Agents can still read them.
+    fn owner_terminal<T>(
+        &self,
+        peer_pid: Option<u32>,
+        change: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        anyhow::ensure!(
+            self.caller_is_owner(peer_pid),
+            "Only the owner can do this from their own terminal."
+        );
+        change()
+    }
+
     async fn handle_request(
         self: &Arc<Self>,
         req: Request,
@@ -6122,40 +6136,48 @@ impl Daemon {
                     .and_then(|result| result)
                     .map(|result| Response::Resumed { resumed: result })
             }
-            Request::CreatePairing => self.create_pairing(None),
-            Request::CreatePairingFor { person } => self.create_pairing(Some(&person)),
+            Request::CreatePairing => self.owner_terminal(peer_pid, || self.create_pairing(None)),
+            Request::CreatePairingFor { person } => {
+                self.owner_terminal(peer_pid, || self.create_pairing(Some(&person)))
+            }
             Request::ListPeople => self.list_ipc_people(),
-            Request::AddPerson { name, role } => {
+            Request::AddPerson { name, role } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
                     name,
                     role,
                     email: None,
                 })
-            }
+            }),
             Request::AddPersonWithEmail { name, role, email } => {
-                self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
-                    name,
-                    role,
-                    email: Some(email),
+                self.owner_terminal(peer_pid, || {
+                    self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
+                        name,
+                        role,
+                        email: Some(email),
+                    })
                 })
             }
-            Request::SetPersonRole { person, role } => self
-                .apply_admin_direct(styr_core::team::AdminChange::SetPersonRole { person, role }),
-            Request::RemovePerson { person } => {
+            Request::SetPersonRole { person, role } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::SetPersonRole {
+                    person,
+                    role,
+                })
+            }),
+            Request::RemovePerson { person } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::RemovePerson { person })
-            }
-            Request::LinkDevice { device, person } => {
+            }),
+            Request::LinkDevice { device, person } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::LinkDevice { device, person })
-            }
+            }),
             Request::GetTeamMode => Ok(Response::TeamMode {
                 mode: self.mode().as_str().to_owned(),
             }),
-            Request::SetTeamMode { mode } => {
+            Request::SetTeamMode { mode } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::SetTeamMode { mode })
-            }
+            }),
             Request::TeamShell { allow } => (|| {
                 if let Some(allow) = allow {
-                    self.set_team_shell_audited(allow)?;
+                    self.owner_terminal(peer_pid, || self.set_team_shell_audited(allow))?;
                 }
                 Ok(Response::TeamShell {
                     allow: self.team_shell_allowed(),
@@ -6166,31 +6188,35 @@ impl Daemon {
                 .store
                 .workspaces()
                 .map(|workspaces| Response::Workspaces { workspaces }),
-            Request::AddWorkspace { path, name } => {
+            Request::AddWorkspace { path, name } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspace { path, name })
-            }
-            Request::RemoveWorkspace { workspace } => {
+            }),
+            Request::RemoveWorkspace { workspace } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspace { workspace })
-            }
+            }),
             Request::SetWorkspacePerson {
                 workspace,
                 person,
                 approver,
                 remove,
-            } => self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspacePerson {
-                workspace,
-                person,
-                approver,
-                remove,
+            } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspacePerson {
+                    workspace,
+                    person,
+                    approver,
+                    remove,
+                })
             }),
             Request::SetWorkspaceAllow {
                 workspace,
                 prefix,
                 remove,
-            } => self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspaceAllow {
-                workspace,
-                prefix,
-                remove,
+            } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspaceAllow {
+                    workspace,
+                    prefix,
+                    remove,
+                })
             }),
             Request::ListWorkspaceRules { workspace } => {
                 let g = self.lock();
@@ -6206,17 +6232,21 @@ impl Daemon {
                 prefix,
                 level,
                 allow_shell_chaining,
-            } => self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspaceRule {
-                workspace,
-                tool_kind,
-                prefix,
-                level,
-                allow_shell_chaining,
+            } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspaceRule {
+                    workspace,
+                    tool_kind,
+                    prefix,
+                    level,
+                    allow_shell_chaining,
+                })
             }),
             Request::RemoveWorkspaceRule { workspace, rule_id } => {
-                self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspaceRule {
-                    workspace,
-                    rule_id,
+                self.owner_terminal(peer_pid, || {
+                    self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspaceRule {
+                        workspace,
+                        rule_id,
+                    })
                 })
             }
             Request::GetSignInConfig => self
@@ -7291,7 +7321,7 @@ mod tests {
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         d.lock().store.set_team_mode(policy::Mode::Team).unwrap();
         assert_eq!(
-            d.handle(Request::AddWorkspace {
+            d.handle_as_test_owner(Request::AddWorkspace {
                 path: home.path().to_path_buf(),
                 name: Some("review".into()),
             })
@@ -7299,7 +7329,7 @@ mod tests {
             Response::Ok
         );
         assert_eq!(
-            d.handle(Request::AddWorkspaceRule {
+            d.handle_as_test_owner(Request::AddWorkspaceRule {
                 workspace: "review".into(),
                 tool_kind: "any".into(),
                 prefix: None,
@@ -8158,7 +8188,7 @@ mod tests {
 
         // Cannot turn team mode on without an owner.
         let err = d
-            .handle(Request::SetTeamMode {
+            .handle_as_test_owner(Request::SetTeamMode {
                 mode: "team".into(),
             })
             .await;
@@ -8166,7 +8196,7 @@ mod tests {
 
         // Add an owner and a member.
         let Response::PersonAdded { person: owner } = d
-            .handle(Request::AddPerson {
+            .handle_as_test_owner(Request::AddPerson {
                 name: "Alice".into(),
                 role: "owner".into(),
             })
@@ -8175,7 +8205,7 @@ mod tests {
             panic!("expected PersonAdded")
         };
         let Response::PersonAdded { person: member } = d
-            .handle(Request::AddPerson {
+            .handle_as_test_owner(Request::AddPerson {
                 name: "Bob".into(),
                 role: "member".into(),
             })
@@ -8186,7 +8216,7 @@ mod tests {
 
         // Turn team mode on now that an owner exists.
         let Response::TeamMode { mode } = d
-            .handle(Request::SetTeamMode {
+            .handle_as_test_owner(Request::SetTeamMode {
                 mode: "team".into(),
             })
             .await
@@ -8201,7 +8231,7 @@ mod tests {
 
         // Pair with --person links the new device on redemption.
         let Response::Pairing { code, .. } = d
-            .handle(Request::CreatePairingFor {
+            .handle_as_test_owner(Request::CreatePairingFor {
                 person: "Bob".into(),
             })
             .await
@@ -8243,7 +8273,7 @@ mod tests {
 
         // Promote Bob to owner and verify Manage is now allowed.
         let Response::Ok = d
-            .handle(Request::SetPersonRole {
+            .handle_as_test_owner(Request::SetPersonRole {
                 person: "Bob".into(),
                 role: "owner".into(),
             })
@@ -8259,7 +8289,7 @@ mod tests {
         // Link device to Alice using device id prefix.
         let prefix: String = paired.device_id.chars().take(8).collect();
         let Response::Ok = d
-            .handle(Request::LinkDevice {
+            .handle_as_test_owner(Request::LinkDevice {
                 device: prefix,
                 person: "Alice".into(),
             })

@@ -174,7 +174,7 @@ fn slack_notifications_and_phone_push_are_independent() {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
 
-            let mut daemon = TestDaemon::start_with_adapters(vec![]);
+            let mut daemon = TestDaemon::start_as_owner_with_adapters(vec![]);
             let (code, ws_url) = timeout(Duration::from_secs(10), async {
                 loop {
                     if let Ok(Response::Pairing { code, urls, .. }) =

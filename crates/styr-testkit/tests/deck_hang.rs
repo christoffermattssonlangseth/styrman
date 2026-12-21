@@ -28,7 +28,7 @@ impl Drop for BlockedRead {
 
 #[tokio::test]
 async fn deck_lists_and_detail_survive_blocked_answer_read() {
-    let d = TestDaemon::start();
+    let d = TestDaemon::start_as_owner();
     let client = d.client();
     // TestDaemon starts as soon as the socket appears; wait for the API too.
     let deadline = Instant::now() + Duration::from_secs(5);

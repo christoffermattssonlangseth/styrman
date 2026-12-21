@@ -151,12 +151,12 @@ async fn check_mentioned_documents(home: &Path) {
     let daemon = Daemon::open(store, vec![]).unwrap();
     for path in [workspace, restricted.clone()] {
         let response = daemon
-            .handle(Request::AddWorkspace { path, name: None })
+            .handle_as_test_owner(Request::AddWorkspace { path, name: None })
             .await;
         assert!(matches!(response, Response::Ok), "{response:?}");
     }
     let response = daemon
-        .handle(Request::SetWorkspacePerson {
+        .handle_as_test_owner(Request::SetWorkspacePerson {
             workspace: "projects".into(),
             person: "viewer".into(),
             approver: false,

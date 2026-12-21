@@ -51,6 +51,15 @@ impl TestDaemon {
         daemon
     }
 
+    /// Like `start_with_adapters`, but the test process is the owner over IPC.
+    pub fn start_as_owner_with_adapters(adapters: Vec<Arc<dyn AgentAdapter>>) -> Self {
+        let mut daemon = Self::stopped();
+        daemon.adapters = Some(adapters);
+        daemon.owner_ipc = true;
+        daemon.spawn();
+        daemon
+    }
+
     /// A home directory for a daemon that is not running (for fail-open tests).
     pub fn stopped() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
