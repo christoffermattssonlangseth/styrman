@@ -198,68 +198,71 @@ pub fn task_notifications(text: &str) -> Vec<EventKind> {
 }
 
 /// The task id Claude Code gives a shell command it started in the background
-/// (`TaskStop` names it). Its result carries it as `backgroundTaskId`; older or
-/// other shapes say "…in background with ID: <id>" in the text.
+/// (`TaskStop` names it). Its tool result carries it as `backgroundTaskId`, and
+/// only there: other output may mention another shell's id.
 pub fn background_shell_id(response: &Value) -> Option<String> {
-    if let Some(id) = response.get("backgroundTaskId").and_then(Value::as_str) {
-        return (!id.is_empty()).then(|| id.to_owned());
-    }
-    let text = match response {
-        Value::String(text) => text.as_str(),
-        Value::Object(o) => o.get("stdout").and_then(Value::as_str)?,
-        _ => return None,
-    };
-    let rest = text.split("with ID: ").nth(1)?;
-    let id: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric())
-        .collect();
-    (!id.is_empty()).then_some(id)
+    let id = response.get("backgroundTaskId")?.as_str()?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
-/// A `TaskStop` that completed ends the background shell it names: its
-/// `task_ended` (status `killed`) follows that call, so no task stays "running"
-/// after it was stopped. `history` is what is already recorded for the session;
-/// `events` the new batch, in order. Only a stop whose task was started is ended,
-/// and a task is ended once.
-pub fn with_stopped_tasks(history: &[EventKind], events: Vec<EventKind>) -> Vec<EventKind> {
+/// The shells that completed `TaskStop` calls in `events` name.
+pub fn stopped_shells(events: &[EventKind]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(stopped_shell)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What a `task_ended` says when styrd ends a task that a stop ended. A real
+/// `task_ended` that comes later replaces it (the app keeps the real one).
+pub const STOPPED_SUMMARY: &str = "Stopped with TaskStop";
+
+fn stopped_shell(kind: &EventKind) -> Option<&str> {
+    match kind {
+        EventKind::ToolCall {
+            tool,
+            status: ToolStatus::Completed,
+            ..
+        } if tool.name == "TaskStop" => tool.input.get("task_id").and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// A completed `TaskStop` ends the background shell it names: a `task_ended`
+/// (status `killed`, summary `STOPPED_SUMMARY`) follows that call. A shell started
+/// in this batch is found first, otherwise `lookup` finds it in the stored history
+/// (only for shells that have no end there yet). A task ends once.
+pub fn with_stopped_tasks(
+    events: Vec<EventKind>,
+    lookup: impl Fn(&str) -> Option<ToolCallId>,
+) -> Vec<EventKind> {
     let mut shells = std::collections::HashMap::<String, ToolCallId>::new();
     let mut ended = std::collections::HashSet::<String>::new();
-    let index = |kind: &EventKind,
-                 shells: &mut std::collections::HashMap<String, ToolCallId>,
-                 ended: &mut std::collections::HashSet<String>| match kind {
-        EventKind::TaskStarted { call, shell } => {
-            shells.insert(shell.clone(), call.clone());
-        }
-        EventKind::TaskEnded { call, .. } => {
-            ended.insert(call.0.clone());
-        }
-        _ => {}
-    };
-    for kind in history {
-        index(kind, &mut shells, &mut ended);
-    }
     let mut out = Vec::with_capacity(events.len());
     for kind in events {
-        index(&kind, &mut shells, &mut ended);
-        let stopped = match &kind {
-            EventKind::ToolCall {
-                tool,
-                status: ToolStatus::Completed,
-                ..
-            } if tool.name == "TaskStop" => tool.input.get("task_id").and_then(Value::as_str),
-            _ => None,
+        match &kind {
+            EventKind::TaskStarted { call, shell } => {
+                shells.insert(shell.clone(), call.clone());
+            }
+            EventKind::TaskEnded { call, .. } => {
+                ended.insert(call.0.clone());
+            }
+            _ => {}
         }
-        .map(str::to_owned);
+        let stopped = stopped_shell(&kind).map(str::to_owned);
         out.push(kind);
-        if let Some(call) = stopped.and_then(|shell| shells.get(&shell).cloned())
-            && ended.insert(call.0.clone())
-        {
-            out.push(EventKind::TaskEnded {
-                call,
-                status: "killed".into(),
-                summary: Some("Stopped with TaskStop".into()),
-            });
+        if let Some(shell) = stopped {
+            let call = shells.get(&shell).cloned().or_else(|| lookup(&shell));
+            if let Some(call) = call
+                && ended.insert(call.0.clone())
+            {
+                out.push(EventKind::TaskEnded {
+                    call,
+                    status: "killed".into(),
+                    summary: Some(STOPPED_SUMMARY.into()),
+                });
+            }
         }
     }
     out
@@ -458,18 +461,13 @@ impl AgentAdapter for ClaudeAdapter {
                 let call = ToolCallId(s(p, "tool_use_id").unwrap_or_default());
                 let input = p.get("tool_input").cloned().unwrap_or(Value::Null);
                 let name = s(p, "tool_name").unwrap_or_default();
-                if !failed
+                let shell = (!failed
                     && name == "Bash"
-                    && input.get("run_in_background").and_then(Value::as_bool) == Some(true)
-                    && let Some(shell) = p.get("tool_response").and_then(background_shell_id)
-                {
-                    ev.push(EventKind::TaskStarted {
-                        call: call.clone(),
-                        shell,
-                    });
-                }
+                    && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
+                .then(|| p.get("tool_response").and_then(background_shell_id))
+                .flatten();
                 ev.push(EventKind::ToolCall {
-                    call,
+                    call: call.clone(),
                     tool: tool_info(&name, input),
                     status: if failed {
                         ToolStatus::Failed
@@ -478,6 +476,9 @@ impl AgentAdapter for ClaudeAdapter {
                     },
                     output,
                 });
+                if let Some(shell) = shell {
+                    ev.push(EventKind::TaskStarted { call, shell });
+                }
             }
             "Notification" => {
                 // "Waiting for your input" and "needs your permission" are already
@@ -693,40 +694,29 @@ mod task_tests {
     }
 
     #[test]
-    fn background_shell_id_from_the_result() {
+    fn background_shell_id_comes_only_from_the_result_field() {
         assert_eq!(
             background_shell_id(&json!({"stdout": "", "backgroundTaskId": "bs9ysk70y"})),
             Some("bs9ysk70y".into())
         );
+        // Output that names another shell does not bind this call to it.
         assert_eq!(
             background_shell_id(
-                &json!({"stdout": "Command running in background with ID: b8x2q1, output: /tmp/o"})
+                &json!({"stdout": "bs9ysk70y is running", "backgroundTaskId": "own1"})
             ),
-            Some("b8x2q1".into())
+            Some("own1".into())
+        );
+        assert_eq!(
+            background_shell_id(
+                &json!({"stdout": "Command running in background with ID: b8x2q1"})
+            ),
+            None
         );
         assert_eq!(
             background_shell_id(&json!({"stdout": "a\nb", "stderr": ""})),
             None
         );
         assert_eq!(background_shell_id(&json!({"backgroundTaskId": ""})), None);
-    }
-
-    fn bg_call(call: &str, shell: &str) -> Vec<EventKind> {
-        vec![
-            EventKind::TaskStarted {
-                call: ToolCallId(call.into()),
-                shell: shell.into(),
-            },
-            EventKind::ToolCall {
-                call: ToolCallId(call.into()),
-                tool: tool_info(
-                    "Bash",
-                    json!({"command": "watch", "run_in_background": true}),
-                ),
-                status: ToolStatus::Completed,
-                output: None,
-            },
-        ]
     }
 
     fn stop_call(call: &str, shell: &str, status: ToolStatus) -> EventKind {
@@ -738,55 +728,80 @@ mod task_tests {
         }
     }
 
-    #[test]
-    fn a_completed_task_stop_ends_the_named_task_once() {
-        let history = bg_call("toolu_bg", "bs9");
-        let mut batch = vec![stop_call("toolu_stop", "bs9", ToolStatus::Completed)];
-        batch.push(stop_call("toolu_stop2", "bs9", ToolStatus::Completed));
-        let out = with_stopped_tasks(&history, batch.clone());
-        let ends: Vec<_> = out
-            .iter()
+    fn started(call: &str, shell: &str) -> EventKind {
+        EventKind::TaskStarted {
+            call: ToolCallId(call.into()),
+            shell: shell.into(),
+        }
+    }
+
+    fn ends(out: &[EventKind]) -> Vec<&EventKind> {
+        out.iter()
             .filter(|k| matches!(k, EventKind::TaskEnded { .. }))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn a_completed_task_stop_ends_the_stored_task_once() {
+        let lookup = |shell: &str| (shell == "bs9").then(|| ToolCallId("toolu_bg".into()));
+        let batch = vec![
+            stop_call("toolu_stop", "bs9", ToolStatus::Completed),
+            stop_call("toolu_stop2", "bs9", ToolStatus::Completed),
+        ];
+        let out = with_stopped_tasks(batch, lookup);
         assert_eq!(
-            ends,
+            ends(&out),
             vec![&EventKind::TaskEnded {
                 call: ToolCallId("toolu_bg".into()),
                 status: "killed".into(),
-                summary: Some("Stopped with TaskStop".into()),
+                summary: Some(STOPPED_SUMMARY.into()),
             }]
         );
         // The end follows the stop that caused it.
         assert!(matches!(out[0], EventKind::ToolCall { .. }));
         assert!(matches!(out[1], EventKind::TaskEnded { .. }));
-
-        // Already ended in the history: nothing new.
-        let mut ended = history.clone();
-        ended.push(EventKind::TaskEnded {
-            call: ToolCallId("toolu_bg".into()),
-            status: "completed".into(),
-            summary: None,
-        });
-        assert_eq!(with_stopped_tasks(&ended, batch.clone()), batch);
     }
 
     #[test]
-    fn stops_of_unknown_or_failed_tasks_end_nothing() {
-        let history = bg_call("toolu_bg", "bs9");
-        // A stop of a shell that was never recorded, and a stop that failed.
+    fn a_task_started_in_the_same_batch_is_ended_too() {
+        let batch = vec![
+            started("toolu_new", "q7"),
+            stop_call("toolu_d", "q7", ToolStatus::Completed),
+        ];
+        let out = with_stopped_tasks(batch, |_| None);
+        assert!(matches!(
+            ends(&out).as_slice(),
+            [EventKind::TaskEnded { call, .. }] if call.0 == "toolu_new"
+        ));
+    }
+
+    #[test]
+    fn stops_that_end_nothing() {
+        // Unknown shell, a failed or still pending stop, and a task that already
+        // ended in the same batch.
         let batch = vec![
             stop_call("toolu_a", "zz1", ToolStatus::Completed),
             stop_call("toolu_b", "bs9", ToolStatus::Failed),
             stop_call("toolu_c", "bs9", ToolStatus::Pending),
+            EventKind::TaskEnded {
+                call: ToolCallId("toolu_bg".into()),
+                status: "completed".into(),
+                summary: None,
+            },
+            stop_call("toolu_e", "bs9", ToolStatus::Completed),
         ];
-        assert_eq!(with_stopped_tasks(&history, batch.clone()), batch);
-        // A task started in the same batch counts too.
-        let mut same = bg_call("toolu_new", "q7");
-        same.push(stop_call("toolu_d", "q7", ToolStatus::Completed));
-        let out = with_stopped_tasks(&[], same);
-        assert!(
-            out.iter()
-                .any(|k| matches!(k, EventKind::TaskEnded { call, .. } if call.0 == "toolu_new"))
-        );
+        let lookup = |shell: &str| (shell == "bs9").then(|| ToolCallId("toolu_bg".into()));
+        let out = with_stopped_tasks(batch.clone(), lookup);
+        assert_eq!(out, batch);
+    }
+
+    #[test]
+    fn stopped_shells_lists_only_completed_stops() {
+        let batch = vec![
+            stop_call("a", "one", ToolStatus::Completed),
+            stop_call("b", "two", ToolStatus::Pending),
+            stop_call("c", "three", ToolStatus::Failed),
+        ];
+        assert_eq!(stopped_shells(&batch), vec!["one".to_owned()]);
     }
 }
