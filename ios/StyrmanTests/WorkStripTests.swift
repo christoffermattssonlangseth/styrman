@@ -243,4 +243,52 @@ import Testing
         #expect(machines.workIndex == .none)
         #expect(machines.machine(machines.workIndex.rows.first?.machine ?? "local") === connection)
     }
+
+    // MARK: Review fixes
+
+    private func pairedConnection(_ device: String, host: String) throws -> DaemonConnection {
+        DaemonConnection(fixtureCredentials: Credentials(
+            wsURL: try #require(URL(string: "ws://localhost/v1/ws")),
+            token: "test", deviceId: device, host: host
+        ))
+    }
+
+    @Test func aHelperTappedInTheWorkListOpensOnTheMacThatSentTheRow() throws {
+        let studio = try pairedConnection("studio-id", host: "Studio")
+        let laptop = try pairedConnection("laptop-id", host: "Laptop")
+        let machines = Machines(offline: [studio, laptop])
+        laptop.setWorkOverview(WorkOverview(counts: .init(active: 1),
+            entries: [WorkEntry(group: .active, kind: .feature(item("x", .writing)), atMs: 1)]))
+        let row = try #require(machines.workIndex.rows.first)
+        #expect(row.machine == "laptop-id")
+        var fallback: WorkListTarget?
+        WorkListTarget.open(.session(machine: row.machine, id: "helper-1"), in: machines) { fallback = $0 }
+        #expect(fallback == nil)
+        #expect(machines.requestedSession == "helper-1")
+        #expect(machines.connection(for: "helper-1") === laptop, "on the Mac the row came from")
+        // Jobs and nights, and a Mac that's gone, go to the host.
+        WorkListTarget.open(.jobs, in: machines) { fallback = $0 }
+        #expect(fallback == .jobs)
+        WorkListTarget.open(.session(machine: "gone", id: "h"), in: machines) { fallback = $0 }
+        #expect(fallback == .session(machine: "gone", id: "h"))
+    }
+
+    @Test func aStripClearsWhenItsSessionGoesAway() {
+        let connection = DaemonConnection(local: DemoConnection(replyDelay: .milliseconds(1)))
+        let work = connection.work(for: "demo-lead")
+        #expect(!work.items.isEmpty)
+        connection.receiveLocal(.sessionRemoved(id: "demo-lead"))
+        #expect(work.items.isEmpty)
+    }
+
+    @Test func theOpenStripShowsAFewRowsNeedingYouFirst() {
+        var items = (0..<9).map { n in
+            item("i\(n)", .writing, updated: Date(timeIntervalSince1970: TimeInterval(1_000 + n)))
+        }
+        items[0] = WorkItem(id: "asks", session: "S", title: "asks", stage: .writing, updatedMs: 1, asking: "H")
+        let rows = WorkSummary.expandedRows(items)
+        #expect(rows.count == WorkSummary.expandedMax)
+        #expect(rows.map(\.id) == ["asks", "i8", "i7", "i6", "i5", "i4"])
+        #expect(WorkSummary.expandedRows(Array(items.prefix(3))).map(\.id) == ["asks", "i1", "i2"], "few rows: as they are")
+    }
 }

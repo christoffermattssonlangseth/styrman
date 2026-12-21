@@ -424,6 +424,20 @@ impl Store {
         Ok(decode(rows).pop())
     }
 
+    /// For the Work list: live runs, ones that may wait for review, and ones
+    /// finished since `since_ms`; newest first, at most `limit`.
+    pub(crate) fn work_job_runs(&self, since_ms: i64, limit: usize) -> Result<Vec<JobRun>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT data, worktree, budget_min, tip, id FROM job_runs
+             WHERE outcome IN ('running', 'queued', 'ready', 'failed') OR finished_ms >= ?1
+             ORDER BY started_ms DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![since_ms, limit as i64], row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(decode(rows).into_iter().map(|r| r.run).collect())
+    }
+
     /// Runs that finished at or after `since_ms` (not skipped or still
     /// running ones), newest first.
     pub(crate) fn job_runs_since(&self, since_ms: i64) -> Result<Vec<JobRun>> {

@@ -53,12 +53,20 @@ struct WorkStrip: View {
                 .accessibilityHint(expanded ? "Hides the work items" : "Shows the work items")
                 if expanded {
                     VStack(spacing: 0) {
-                        ForEach(items) { item in
+                        // A few rows at most: this sits above the conversation.
+                        ForEach(WorkSummary.expandedRows(items)) { item in
                             Button { selected = item } label: { WorkItemRow(item: item) }
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("work-item")
                                 .accessibilityLabel("\(item.title), \(WorkSummary.stageText(item))")
                                 .accessibilityHint("Shows its details")
+                        }
+                        if items.count > WorkSummary.expandedMax {
+                            Text("\(items.count - WorkSummary.expandedMax) more in the Work list")
+                                .font(.caption2)
+                                .foregroundStyle(Theme.textSecondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
                         }
                     }
                     .padding(.bottom, 4)
@@ -85,6 +93,17 @@ struct WorkStrip: View {
 
 /// What the strip shows, apart from the views (tested in WorkStripTests).
 enum WorkSummary {
+    /// Rows the open strip shows at most.
+    static let expandedMax = 6
+
+    /// The open strip's rows: needing you first, then the newest.
+    static func expandedRows(_ items: [WorkItem]) -> [WorkItem] {
+        guard items.count > expandedMax else { return items }
+        let needs = items.filter { $0.shownStage == .needsYou }
+        let rest = items.filter { $0.shownStage != .needsYou }.sorted { $0.updatedMs > $1.updatedMs }
+        return Array((needs + rest).prefix(expandedMax))
+    }
+
     /// Dropped items go at once; installed ones after the local midnight that
     /// follows (the strip is for today's work).
     static func visible(_ items: [WorkItem], now: Date = .now, calendar: Calendar = .current) -> [WorkItem] {

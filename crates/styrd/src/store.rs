@@ -1807,6 +1807,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", [id.as_str()])? > 0;
         Self::clear_prompt_queues(&tx, id)?;
+        Self::delete_work_of(&tx, id)?;
         tx.commit()?;
         self.summary_token_totals.sessions.remove(id);
         Ok(deleted)

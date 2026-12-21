@@ -586,7 +586,14 @@ impl Daemon {
 
     /// The repos `person` may see jobs of: `None` for all (personal mode, owners).
     pub(crate) fn jobs_scope(&self, person: Option<&Person>) -> Result<Option<Vec<PathBuf>>> {
-        let g = self.lock();
+        Self::jobs_scope_in(&self.lock(), person)
+    }
+
+    /// `jobs_scope` under a lock the caller holds.
+    pub(super) fn jobs_scope_in(
+        g: &super::Inner,
+        person: Option<&Person>,
+    ) -> Result<Option<Vec<PathBuf>>> {
         if g.store.team_mode()? == Mode::Personal || person.is_some_and(|p| p.role == Role::Owner) {
             return Ok(None);
         }

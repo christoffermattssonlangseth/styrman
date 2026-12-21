@@ -2252,6 +2252,8 @@ final class DaemonConnection {
         recent.removeAll { $0 == id }
         subscriptions.removeValue(forKey: id)
         incomingWindows.removeValue(forKey: id)
+        // No longer shared (or gone): its Work strip goes with it.
+        if let work = workBySession[id], !work.items.isEmpty { work.items = [] }
         if backgroundSubscription == id { backgroundSubscription = nil }
         cacheLoads.removeValue(forKey: id)?.cancel()
         if let timeline = timelines[id] {

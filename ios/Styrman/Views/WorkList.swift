@@ -39,6 +39,17 @@ enum WorkListTarget: Equatable {
     case session(machine: String, id: String)
     case jobs
     case nights
+
+    /// A session opens on the Mac that sent the row (`Machines.request`); the
+    /// rest, and a machine that's gone meanwhile, go to `other`.
+    @MainActor
+    static func open(_ target: WorkListTarget, in machines: Machines, else other: (WorkListTarget) -> Void) {
+        if case .session(let machine, let id) = target, let connection = machines.machine(machine) {
+            machines.request(id, on: connection)
+        } else {
+            other(target)
+        }
+    }
 }
 
 /// The Work list across sessions and machines: needs you, then active, then

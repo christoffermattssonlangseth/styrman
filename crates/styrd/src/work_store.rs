@@ -50,7 +50,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
 }
 
 impl Store {
-    /// A session's items, oldest first.
+    /// A session's items, oldest first (`styr work`; numbers count from here).
     pub(crate) fn work_items(&self, session: &SessionId) -> Result<Vec<WorkItem>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {COLUMNS} FROM work_items WHERE session = ?1 ORDER BY created_ms, id"
@@ -59,12 +59,49 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Every session's items, oldest first.
-    pub(crate) fn all_work_items(&self) -> Result<Vec<WorkItem>> {
+    /// What a session's strip shows: its newest `limit` items, oldest first,
+    /// without the ones closed before `closed_since_ms`.
+    pub(crate) fn strip_work_items(
+        &self,
+        session: &SessionId,
+        closed_since_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<WorkItem>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM work_items ORDER BY session, created_ms, id"
+            "SELECT {COLUMNS} FROM (
+                 SELECT * FROM work_items
+                 WHERE session = ?1 AND (stage NOT IN ('dropped', 'installed') OR updated_ms >= ?2)
+                 ORDER BY created_ms DESC, id DESC LIMIT ?3
+             ) ORDER BY created_ms, id"
         ))?;
-        let rows = stmt.query_map([], row)?;
+        let rows = stmt.query_map(
+            params![session.as_str(), closed_since_ms, limit as i64],
+            row,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Candidates for the Work list: items touched since `since_ms`, not dropped,
+    /// newest first, at most `limit`.
+    pub(crate) fn recent_work_items(&self, since_ms: i64, limit: usize) -> Result<Vec<WorkItem>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM work_items
+             WHERE stage != 'dropped' AND updated_ms >= ?1
+             ORDER BY updated_ms DESC, id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![since_ms, limit as i64], row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every session's items, oldest first, at most `limit` (the owner's
+    /// `styr work list` outside a session).
+    pub(crate) fn all_work_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM (
+                 SELECT * FROM work_items ORDER BY updated_ms DESC, id DESC LIMIT ?1
+             ) ORDER BY session, created_ms, id"
+        ))?;
+        let rows = stmt.query_map([limit as i64], row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -79,12 +116,15 @@ impl Store {
             .optional()?)
     }
 
-    /// Every stage `item` entered, oldest first.
-    pub(crate) fn work_steps(&self, item: &str) -> Result<Vec<WorkStep>> {
+    /// The last `limit` stages `item` entered, oldest first.
+    pub(crate) fn work_steps(&self, item: &str, limit: usize) -> Result<Vec<WorkStep>> {
         let mut stmt = self.conn.prepare(
-            "SELECT stage, at_ms FROM work_item_steps WHERE item = ?1 ORDER BY at_ms, rowid",
+            "SELECT stage, at_ms FROM (
+                 SELECT stage, at_ms, rowid AS r FROM work_item_steps WHERE item = ?1
+                 ORDER BY at_ms DESC, rowid DESC LIMIT ?2
+             ) ORDER BY at_ms, r",
         )?;
-        let rows = stmt.query_map([item], |r| {
+        let rows = stmt.query_map(params![item, limit as i64], |r| {
             let stage: String = r.get(0)?;
             Ok(WorkStep {
                 stage: WorkStage::parse(&stage).unwrap_or(WorkStage::Writing),
@@ -96,10 +136,10 @@ impl Store {
 
     /// Insert or replace `item`; `created_ms` is kept for an existing one. A
     /// stage other than the last one recorded goes into its history, at
-    /// `updated_ms`.
+    /// `updated_ms`: both in one transaction.
     pub(crate) fn save_work_item(&self, item: &WorkItem) -> Result<()> {
-        let last: Option<String> = self
-            .conn
+        let tx = self.conn.unchecked_transaction()?;
+        let last: Option<String> = tx
             .query_row(
                 "SELECT stage FROM work_item_steps WHERE item = ?1 ORDER BY at_ms DESC, rowid DESC LIMIT 1",
                 [&item.id],
@@ -107,12 +147,12 @@ impl Store {
             )
             .optional()?;
         if last.as_deref() != Some(item.stage.as_str()) {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO work_item_steps (item, stage, at_ms) VALUES (?1, ?2, ?3)",
                 params![item.id, item.stage.as_str(), item.updated_ms],
             )?;
         }
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO work_items (id, session, title, stage, note, helpers, commit_sha, created_ms, updated_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT(id) DO UPDATE SET session = excluded.session, title = excluded.title,
@@ -128,6 +168,20 @@ impl Store {
                 item.commit,
                 item.updated_ms,
             ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A deleted session's items and their history (in its delete transaction).
+    pub(crate) fn delete_work_of(tx: &rusqlite::Connection, session: &SessionId) -> Result<()> {
+        tx.execute(
+            "DELETE FROM work_item_steps WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
+            [session.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM work_items WHERE session = ?1",
+            [session.as_str()],
         )?;
         Ok(())
     }
@@ -173,14 +227,14 @@ mod tests {
         );
         assert_eq!(items[0], a);
         assert!(store.work_items(&"T".into()).unwrap().is_empty());
-        assert_eq!(store.all_work_items().unwrap().len(), 2);
+        assert_eq!(store.all_work_items(100).unwrap().len(), 2);
         assert_eq!(store.work_item("b").unwrap().unwrap().title, "Second");
         // A changed stage is recorded with its time; a save without one isn't.
         a.note = Some("still ready".into());
         a.updated_ms = 40;
         store.save_work_item(&a).unwrap();
         assert_eq!(
-            store.work_steps("a").unwrap(),
+            store.work_steps("a", 20).unwrap(),
             [
                 WorkStep {
                     stage: WorkStage::Writing,
@@ -191,6 +245,71 @@ mod tests {
                     at_ms: 30
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn strips_and_the_work_list_read_bounded_rows_and_deleting_a_session_takes_its_work() {
+        let mut store = Store::open_in_memory().unwrap();
+        let item = |id: &str, session: &str, stage, at: i64| WorkItem {
+            id: id.into(),
+            session: session.into(),
+            title: id.into(),
+            stage,
+            note: None,
+            helpers: vec![],
+            commit: None,
+            updated_ms: at,
+            derived: Default::default(),
+        };
+        for n in 0..5 {
+            store
+                .save_work_item(&item(&format!("w{n}"), "S", WorkStage::Writing, 100 + n))
+                .unwrap();
+        }
+        store
+            .save_work_item(&item("old-drop", "S", WorkStage::Dropped, 1))
+            .unwrap();
+        store
+            .save_work_item(&item("t", "T", WorkStage::Review, 50))
+            .unwrap();
+        let strip = store.strip_work_items(&"S".into(), 10, 3).unwrap();
+        assert_eq!(
+            strip.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["w2", "w3", "w4"],
+            "the newest three, oldest first, without the long-dropped one"
+        );
+        let list = store.recent_work_items(60, 4).unwrap();
+        assert_eq!(
+            list.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["w4", "w3", "w2", "w1"]
+        );
+        // History is bounded too: the last steps only.
+        let mut w0 = item("w0", "S", WorkStage::Writing, 100);
+        for (n, stage) in [WorkStage::Review, WorkStage::Fixing, WorkStage::Checks]
+            .into_iter()
+            .enumerate()
+        {
+            w0.stage = stage;
+            w0.updated_ms = 200 + n as i64;
+            store.save_work_item(&w0).unwrap();
+        }
+        let steps = store.work_steps("w0", 2).unwrap();
+        assert_eq!(
+            steps.iter().map(|s| s.stage).collect::<Vec<_>>(),
+            [WorkStage::Fixing, WorkStage::Checks]
+        );
+
+        store.delete_session(&"S".into()).unwrap();
+        assert!(store.work_items(&"S".into()).unwrap().is_empty());
+        assert!(
+            store.work_steps("w0", 20).unwrap().is_empty(),
+            "history goes too"
+        );
+        assert_eq!(
+            store.work_items(&"T".into()).unwrap().len(),
+            1,
+            "others stay"
         );
     }
 }

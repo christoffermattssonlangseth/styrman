@@ -567,9 +567,10 @@ struct SessionListView: View {
                 withAnimation { leadRepo = repo }
             }
             // Under the Lead row (or where it would be): what's being worked on.
-            WorkSection(index: machines.workIndex, machines: machines) { target in
+            // The section reads the Work index itself, so this list doesn't.
+            WorkSection(machines: machines) { target in
                 switch target {
-                case .session(_, let id): show(id)
+                case .session(_, let id): show(id) // its Mac is gone: wherever it is now
                 case .jobs: showJobs = true
                 case .nights: showNights = true
                 }
@@ -2717,15 +2718,16 @@ private struct LeadSection: View {
 }
 
 /// The Work row, and the Work list it opens (its sheet lives here, not on the
-/// list). Hidden while nothing needs you or is under way.
+/// list). Hidden while nothing needs you or is under way. Reads `workIndex`
+/// here, so a Work update redraws this row only.
 private struct WorkSection: View {
-    let index: WorkIndex
     let machines: Machines
     let go: (WorkListTarget) -> Void
     @State private var showList = false
     @State private var pending: WorkListTarget?
 
     var body: some View {
+        let index = machines.workIndex
         // Kept while its list is open, so the sheet doesn't vanish when the last
         // active item finishes.
         if index.shown || showList {
@@ -2734,7 +2736,7 @@ private struct WorkSection: View {
                 .sheet(isPresented: $showList, onDismiss: {
                     if let target = pending {
                         pending = nil
-                        go(target)
+                        WorkListTarget.open(target, in: machines, else: go)
                     }
                 }) {
                     WorkListView(index: index, connection: { machines.machine($0) }) { target in
