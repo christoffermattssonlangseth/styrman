@@ -1287,21 +1287,29 @@ impl Daemon {
         let agent = old.agent;
         let lead_name = s.name.as_deref().map(super::repos::normalize_lead_name);
         let replacement = tokio::task::spawn_blocking(move || -> Result<SessionId> {
-            let new = d.launch_at_with_role(
-                agent,
-                cwd,
-                Some(first),
-                "cli".into(),
-                None,
-                owner.as_deref(),
-                crate::launcher::random_hex(),
-                size,
-                None,
-                None,
-                false,
-                role,
-                lead_name.as_deref(),
-                open,
+            // The replacement takes over the old session's goal slot.
+            let new = super::goal_limits::scoped(
+                super::goal_limits::LaunchOrigin::Replaces {
+                    old: old_id.clone(),
+                },
+                || {
+                    d.launch_at_with_role(
+                        agent,
+                        cwd,
+                        Some(first),
+                        "cli".into(),
+                        None,
+                        owner.as_deref(),
+                        crate::launcher::random_hex(),
+                        size,
+                        None,
+                        None,
+                        false,
+                        role,
+                        lead_name.as_deref(),
+                        open,
+                    )
+                },
             )?;
             let setup = || -> Result<()> {
                 if let Some((repo, area)) = area {

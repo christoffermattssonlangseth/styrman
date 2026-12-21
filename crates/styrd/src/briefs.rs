@@ -4,8 +4,8 @@
 //! so the phone can show who works from an older goal.
 
 use super::{BusMsg, Daemon, now_ms};
-use anyhow::{Context, Result, bail, ensure};
-use std::collections::{HashMap, HashSet};
+use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use styr_core::SessionStatus;
@@ -22,12 +22,6 @@ use styr_core::usage::TokenUsage;
 pub(crate) use styr_core::event::GOAL_RESERVE_TOOL as RESERVE_TOOL;
 type ReserveWait = std::pin::Pin<Box<dyn Future<Output = PermissionOutcome> + Send>>;
 const RESERVE_WAIT: Duration = Duration::from_secs(90);
-/// Helpers a goal may have running at once (the Lead does not count).
-pub(crate) const GOAL_ACTIVE_HELPERS: usize = 2;
-/// Sessions a goal may start through agents without the owner.
-pub(crate) const GOAL_TOTAL_HELPERS: usize = 8;
-/// An idle helper still counts as running for this long after its last update.
-const GOAL_IDLE_ACTIVE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Default)]
 pub(super) struct BriefGates(Mutex<HashMap<SessionId, Weak<Mutex<()>>>>);
@@ -307,94 +301,6 @@ impl Daemon {
         let sessions = self.summary_list(false, false, false)?.0;
         let parents = Self::goal_parents(&sessions);
         Self::goal_lead_in(&self.lock().store, &parent, &parents)
-    }
-
-    /// Refuse an agent-started helper that would break the goal's limits: at most
-    /// `GOAL_ACTIVE_HELPERS` helpers running at once and `GOAL_TOTAL_HELPERS`
-    /// started in all. Sessions outside a goal are never limited. A helper is
-    /// running when it is working or needs approval, or is idle and was updated
-    /// within `GOAL_IDLE_ACTIVE_MS`; ended and failed ones are not. The Lead (and
-    /// earlier Leads of the goal) never count. Total counts every session the goal
-    /// descends into, ended or not.
-    pub(super) fn check_goal_helper_limits(self: &Arc<Self>, parent: &SessionId) -> Result<()> {
-        let parent = self.fresh_successor(parent);
-        let sessions = self.summary_list(true, false, false)?.0;
-        let parents = Self::goal_parents(&sessions);
-        let (lead, mut skip, added) = {
-            let g = self.lock();
-            let Some(lead) = Self::goal_lead_in(&g.store, &parent, &parents)? else {
-                return Ok(());
-            };
-            let mut skip: HashSet<SessionId> =
-                g.store.goal_prior_leads(&lead)?.into_iter().collect();
-            skip.insert(lead.clone());
-            let added = g.store.goal_added_members(&lead)?;
-            (lead, skip, added)
-        };
-        skip.insert(lead.clone());
-        let now = now_ms();
-        let (mut total, mut active) = (0usize, 0usize);
-        for s in &sessions {
-            if skip.contains(&s.id) {
-                continue;
-            }
-            let descends = Self::goal_ancestry(&s.id, &parents)
-                .iter()
-                .any(|id| skip.contains(*id));
-            if descends {
-                total += 1;
-            }
-            if !(descends || added.contains(&s.id)) {
-                continue;
-            }
-            use styr_core::SessionStatus::*;
-            let running = match s.status {
-                Working | NeedsApproval => true,
-                Waiting => now - s.updated_ms <= GOAL_IDLE_ACTIVE_MS,
-                Error | Done => false,
-            };
-            active += usize::from(running);
-        }
-        if total >= GOAL_TOTAL_HELPERS {
-            self.notify_goal_runaway(&lead);
-            bail!("This goal reached {GOAL_TOTAL_HELPERS} helpers; ask the owner.");
-        }
-        if active >= GOAL_ACTIVE_HELPERS {
-            bail!(
-                "This goal already has {GOAL_ACTIVE_HELPERS} helpers running. Wait for one to finish, or ask the owner."
-            );
-        }
-        Ok(())
-    }
-
-    /// One push per goal, however many launches are refused afterwards.
-    fn notify_goal_runaway(self: &Arc<Self>, lead: &SessionId) {
-        let key = format!("goal_runaway_notice.{lead}");
-        {
-            let mut g = self.lock();
-            if g.store.meta(&key).ok().flatten().is_some() {
-                return;
-            }
-            if g.store.set_meta(&key, "1").is_err() {
-                return;
-            }
-        }
-        let note = crate::push::Notification {
-            title: "Goal stopped starting helpers".into(),
-            body: format!(
-                "The goal has started {GOAL_TOTAL_HELPERS} helpers. Further helpers are refused until you step in."
-            ),
-            session: Some(lead.clone()),
-            category: Some("GOAL_LIMIT"),
-            collapse_id: Some(key),
-            request: None,
-        };
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let daemon = self.clone();
-            runtime.spawn(async move {
-                daemon.push_to_devices(&note, true).await;
-            });
-        }
     }
 
     fn goal_parents(sessions: &[styr_core::ipc::SessionSummary]) -> HashMap<SessionId, SessionId> {
@@ -1020,115 +926,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    fn helper_launch(
-        parent: &SessionId,
-        device: &str,
-    ) -> crate::daemon::usage_queue::SessionLaunch {
-        let mut launch = crate::daemon::context_packs::pack_launch(
-            AgentKind::Claude,
-            std::path::Path::new("/nonexistent-goal-limit-test"),
-            "task",
-        );
-        launch.parent = Some(parent.clone());
-        launch.device = device.into();
-        launch
-    }
-
-    fn goal_with_helpers(
-        d: &Arc<Daemon>,
-        n: usize,
-    ) -> (SessionId, Vec<(NativeSessionRef, SessionId)>) {
-        let (_, lead) = goal_budget_session(d, "cap-lead", 0);
-        d.brief_from_start(&lead, "Ship it", std::slice::from_ref(&lead))
-            .unwrap();
-        let helpers = (0..n)
-            .map(|i| {
-                let (native, id) = goal_budget_session(d, &format!("cap-helper-{i}"), 0);
-                d.remember_helper(&lead, AgentKind::Claude, &id);
-                (native, id)
-            })
-            .collect();
-        (lead, helpers)
-    }
-
-    fn end(d: &Daemon, native: &NativeSessionRef) {
-        d.ingest(
-            &SessionUpdate::for_native(native.clone()),
-            EventSource::Hook,
-            vec![EventKind::SessionEnded { reason: None }],
-        )
-        .unwrap();
-    }
-
-    fn refusal(d: &Arc<Daemon>, lead: &SessionId, device: &str) -> Option<String> {
-        d.submit_usage_session(helper_launch(lead, device), false, false)
-            .err()
-            .map(|e| format!("{e:#}"))
-            .filter(|m| m.contains("This goal"))
-    }
-
-    #[tokio::test]
-    async fn third_concurrent_agent_helper_is_refused_until_one_ends() {
-        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        let (lead, helpers) = goal_with_helpers(&d, 2);
-        let device = format!("{}{lead}", crate::peers::AGENT_DEVICE_PREFIX);
-        let msg = refusal(&d, &lead, &device).expect("refused");
-        assert_eq!(
-            msg,
-            "This goal already has 2 helpers running. Wait for one to finish, or ask the owner."
-        );
-        // A helper may not get around the cap by launching from another helper.
-        assert!(refusal(&d, &helpers[0].1, &device).is_some());
-        end(&d, &helpers[0].0);
-        assert!(d.check_goal_helper_limits(&lead).is_ok());
-        assert!(refusal(&d, &lead, &device).is_none());
-    }
-
-    #[tokio::test]
-    async fn owner_launches_ignore_the_goal_limits() {
-        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        let (lead, _) = goal_with_helpers(&d, 8);
-        for device in ["cli", "phone-1"] {
-            assert!(refusal(&d, &lead, device).is_none(), "{device}");
-        }
-    }
-
-    #[tokio::test]
-    async fn ninth_agent_launch_is_refused_with_one_notice() {
-        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        let (lead, helpers) = goal_with_helpers(&d, 8);
-        for (native, _) in &helpers {
-            end(&d, native);
-        }
-        let device = format!("{}{lead}", crate::peers::AGENT_DEVICE_PREFIX);
-        let key = format!("goal_runaway_notice.{lead}");
-        assert!(d.lock().store.meta(&key).unwrap().is_none());
-        for _ in 0..3 {
-            let msg = refusal(&d, &lead, &device).expect("refused");
-            assert_eq!(msg, "This goal reached 8 helpers; ask the owner.");
-        }
-        assert!(d.lock().store.meta(&key).unwrap().is_some());
-        // Seven started: the eighth is still allowed.
-        let d2 = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        let (lead2, helpers2) = goal_with_helpers(&d2, 7);
-        for (native, _) in &helpers2 {
-            end(&d2, native);
-        }
-        assert!(d2.check_goal_helper_limits(&lead2).is_ok());
-    }
-
-    #[tokio::test]
-    async fn sessions_without_a_goal_are_not_limited() {
-        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
-        let (_, parent) = goal_budget_session(&d, "plain-parent", 0);
-        for i in 0..10 {
-            let (_, id) = goal_budget_session(&d, &format!("plain-{i}"), 0);
-            d.remember_helper(&parent, AgentKind::Claude, &id);
-        }
-        assert!(d.check_goal_helper_limits(&parent).is_ok());
-        let device = format!("{}{parent}", crate::peers::AGENT_DEVICE_PREFIX);
-        assert!(refusal(&d, &parent, &device).is_none());
     }
 }

@@ -72,6 +72,8 @@ pub mod audit;
 mod auto_helpers;
 #[path = "briefs.rs"]
 pub(crate) mod briefs;
+#[path = "goal_limits.rs"]
+pub(crate) mod goal_limits;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -187,6 +189,7 @@ pub struct Daemon {
     pub(crate) callers: caller::Peers,
     pub(crate) prompt_gate: Mutex<()>,
     brief_gates: briefs::BriefGates,
+    goal_gate: goal_limits::Gate,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -582,6 +585,7 @@ impl Daemon {
             callers: Default::default(),
             prompt_gate: Default::default(),
             brief_gates: Default::default(),
+            goal_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             shells: Default::default(),

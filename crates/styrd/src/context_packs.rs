@@ -125,6 +125,7 @@ pub(super) fn pack_launch(
         read_only: false,
         role: None,
         lead_name: None,
+        agent_origin: false,
     }
 }
 
@@ -168,6 +169,8 @@ impl Daemon {
         area: Option<&str>,
         source: Option<SessionId>,
     ) -> Result<String> {
+        // A pack requested from an agent session is that agent's launch.
+        let agent_caller = source.is_some();
         let parent = match source {
             Some(source) => self.goal_lead_for(&source)?,
             None => None,
@@ -190,6 +193,7 @@ impl Daemon {
                                 .context("no strong agent installed")?;
                             let mut launch = pack_launch(agent, &root, &message);
                             launch.parent = parent;
+                            launch.agent_origin = agent_caller;
                             launcher.submit_usage_session(launch, false, false)
                         })
                         .await?
