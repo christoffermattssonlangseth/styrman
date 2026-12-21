@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// The features a session is working on, above its conversation: one line ("3 in
 /// progress · 1 ready to install"), tap for a row per item, tap a row for its
@@ -17,8 +20,11 @@ struct WorkStrip: View {
     @SceneStorage("workStrip.open") private var openSessions = ""
     @State private var selected: WorkItem?
     @State private var pendingOpen: String?
+    /// The keyboard is up (a message is being typed): the strip folds so it never
+    /// squeezes the message box. Not remembered: it opens again when the keyboard goes.
+    @State private var keyboardUp = false
 
-    private var expanded: Bool { WorkSummary.isOpen(session, in: openSessions) }
+    private var expanded: Bool { WorkSummary.isOpen(session, in: openSessions) && !keyboardUp }
 
     var body: some View {
         let items = WorkSummary.visible(work.items)
@@ -52,30 +58,47 @@ struct WorkStrip: View {
                 .accessibilityLabel("Work: \(line)")
                 .accessibilityHint(expanded ? "Hides the work items" : "Shows the work items")
                 if expanded {
-                    VStack(spacing: 0) {
-                        // A few rows at most: this sits above the conversation.
-                        ForEach(WorkSummary.expandedRows(items)) { item in
-                            Button { selected = item } label: { WorkItemRow(item: item) }
+                    // At most about four rows tall; the rest scrolls inside.
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            let rows = WorkSummary.expandedRows(items)
+                            // The latest line only when there's room: few rows.
+                            ForEach(rows) { item in
+                                Button { selected = item } label: {
+                                    WorkStripRow(item: item, helperAgents: helperAgents(item),
+                                                 showsDetail: rows.count <= WorkSummary.detailMaxRows)
+                                }
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("work-item")
                                 .accessibilityLabel("\(item.title), \(WorkSummary.stageText(item))")
                                 .accessibilityHint("Shows its details")
+                            }
+                            if items.count > WorkSummary.expandedMax {
+                                Text("\(items.count - WorkSummary.expandedMax) more in the Work list")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
+                            }
                         }
-                        if items.count > WorkSummary.expandedMax {
-                            Text("\(items.count - WorkSummary.expandedMax) more in the Work list")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.textSecondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
-                        }
+                        .padding(.bottom, 4)
                     }
-                    .padding(.bottom, 4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxHeight: WorkSummary.openMaxHeight)
                     .transition(.opacity)
                 }
             }
             .frame(maxWidth: Theme.readingWidth)
             .frame(maxWidth: .infinity)
             .background(Theme.canvas)
+            #if os(iOS)
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                if !keyboardUp { withAnimation(.snappy(duration: 0.2)) { keyboardUp = true } }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                withAnimation(.snappy(duration: 0.2)) { keyboardUp = false }
+            }
+            #endif
             .sheet(item: $selected, onDismiss: {
                 if let target = pendingOpen {
                     pendingOpen = nil
@@ -91,10 +114,21 @@ struct WorkStrip: View {
     }
 }
 
+extension WorkStrip {
+    /// The agents of an item's helpers, for their coloured dots (up to four).
+    fileprivate func helperAgents(_ item: WorkItem) -> [AgentKind] {
+        item.helpers.prefix(4).compactMap { connection.session($0)?.agent }
+    }
+}
+
 /// What the strip shows, apart from the views (tested in WorkStripTests).
 enum WorkSummary {
     /// Rows the open strip shows at most.
     static let expandedMax = 6
+    /// The open strip's height cap: about four rows; the rest scrolls inside.
+    static let openMaxHeight: CGFloat = 4 * 36
+    /// Latest lines show only while the open strip has this many rows or fewer.
+    static let detailMaxRows = 3
 
     /// The open strip's rows: needing you first, then the newest.
     static func expandedRows(_ items: [WorkItem]) -> [WorkItem] {
@@ -300,6 +334,46 @@ struct WorkItemRow: View {
             Spacer(minLength: 4)
             WorkDots(item: item)
             WorkStageChip(item: item)
+        }
+        .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}
+
+/// One strip row, dense: helper dots in their agents' colours, the title, the
+/// progress dots, a "Needs you" badge when it is needed, and the latest line
+/// under it when there's room. The stage name is in the dots, so no chip.
+/// (The Work list keeps `WorkItemRow`.)
+struct WorkStripRow: View {
+    let item: WorkItem
+    /// The agents of the item's helpers, one coloured dot each.
+    let helperAgents: [AgentKind]
+    var showsDetail = true
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    ForEach(Array(helperAgents.enumerated()), id: \.offset) { _, agent in
+                        Circle().fill(Theme.color(for: agent)).frame(width: 6, height: 6)
+                    }
+                    Text(item.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                if showsDetail, let line = WorkProgress.latestText(item) {
+                    Text(line)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 4)
+            if item.shownStage == .needsYou {
+                WorkStageChip(item: item)
+            }
+            WorkDots(item: item)
         }
         .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
         .contentShape(Rectangle())

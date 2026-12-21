@@ -138,6 +138,17 @@ impl Viewer {
 
 /// Every helper has stopped: its session ended, or its turn ended after it said
 /// something (a helper that hasn't started yet also waits, with nothing said).
+/// A brief with a "GOAL:" (or "Objective:") line: the goal is a sentence, not a
+/// title, so an item made from it takes the helper's folder name.
+fn brief_names_goal(brief: &str) -> bool {
+    brief.lines().any(|line| {
+        let line = line.trim().trim_start_matches(['#', '*', '-', '>', '`', ' ']);
+        ["goal:", "objective:"]
+            .iter()
+            .any(|label| line.get(..label.len()).is_some_and(|s| s.eq_ignore_ascii_case(label)))
+    })
+}
+
 fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
     !helpers.is_empty()
         && helpers.iter().all(|h| {
@@ -449,19 +460,36 @@ impl Daemon {
                     .any(|h| cwd_of(h).as_ref() == Some(tree))
             })
         };
+        // A helper's folder (its worktree) names it: "menufix".
+        let folder_of = |id: &SessionId| -> Option<String> {
+            let name = cwd_of(id)?.file_name()?.to_string_lossy().into_owned();
+            (!name.is_empty()).then_some(name)
+        };
+        // A review helper in "rev-<name>" reviews the item named <name>.
+        let reviewed = folder_of(helper)
+            .and_then(|f| f.strip_prefix("rev-").map(str::to_owned))
+            .filter(|name| !name.is_empty());
+        let names_review = |item: &WorkItem| {
+            reviewed.as_deref().is_some_and(|name| {
+                item.title.eq_ignore_ascii_case(name)
+                    || item
+                        .helpers
+                        .iter()
+                        .any(|h| folder_of(h).is_some_and(|f| f.eq_ignore_ascii_case(name)))
+            })
+        };
         let brief = brief.unwrap_or_default();
         let index = if read_only {
-            // A reviewer: of an item's worktree or of its commit. Anything else
-            // (a question, another review) isn't work of its own.
+            // A reviewer: of an item's worktree, of its commit or of the work it
+            // names. Anything else (a question, another review) isn't work of its own.
             let names_commit = |item: &WorkItem| {
                 item.commit
                     .as_deref()
                     .is_some_and(|c| c.len() >= 7 && brief.contains(c))
             };
-            let Some(index) = items
-                .iter()
-                .rposition(|i| !i.stage.is_closed() && (same_tree(i) || names_commit(i)))
-            else {
+            let Some(index) = items.iter().rposition(|i| {
+                !i.stage.is_closed() && (same_tree(i) || names_commit(i) || names_review(i))
+            }) else {
                 return Ok(None);
             };
             let item = &mut items[index];
@@ -470,13 +498,20 @@ impl Daemon {
             }
             index
         } else {
-            let title = work::title_from_brief(brief);
+            // A brief whose GOAL is its first words doesn't title the item: the
+            // helper's folder does ("menufix").
+            let title = if brief_names_goal(brief) {
+                folder_of(helper)
+            } else {
+                work::title_from_brief(brief)
+            };
             let lower_brief = brief.to_lowercase();
             let continues = |item: &WorkItem| {
                 title
                     .as_deref()
                     .is_some_and(|t| t.eq_ignore_ascii_case(&item.title))
                     || same_tree(item)
+                    || names_review(item)
                     || (item.title.chars().count() >= NAMED_TITLE_MIN
                         && lower_brief.contains(&item.title.to_lowercase()))
             };
@@ -485,8 +520,11 @@ impl Daemon {
                 .rposition(|i| !i.stage.is_closed() && continues(i))
             {
                 Some(index) => {
+                    let reviewing = names_review(&items[index]);
                     let item = &mut items[index];
-                    if matches!(
+                    if reviewing && matches!(item.stage, WorkStage::Writing | WorkStage::Fixing) {
+                        item.stage = WorkStage::Review;
+                    } else if matches!(
                         item.stage,
                         WorkStage::Review
                             | WorkStage::Checks
@@ -760,13 +798,16 @@ mod tests {
         let d = daemon();
         let repo = tempfile::tempdir().unwrap();
         let tree = tempfile::tempdir().unwrap();
+        // The helpers' own worktree: its folder names the item a GOAL brief starts.
+        let menu = repo.path().join("menufix");
+        std::fs::create_dir_all(&menu).unwrap();
         let lead = session(&d, "lead", &repo.path().to_string_lossy());
         let mut bus = d.subscribe();
 
         let first = start_helper(
             &d,
             &lead,
-            repo.path(),
+            &menu,
             "GOAL: A Work strip in the session's conversation view\n\nFILES: …",
             false,
         );
@@ -783,8 +824,8 @@ mod tests {
         let list = d.work_items(&lead).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(
-            list[0].title,
-            "A Work strip in the session's conversation view"
+            list[0].title, "menufix",
+            "a GOAL brief names the item by its folder, not by its goal"
         );
         assert_eq!(list[0].stage, WorkStage::Writing);
         assert_eq!(list[0].helpers, vec![first.clone()]);
@@ -797,7 +838,7 @@ mod tests {
         let again = start_helper(
             &d,
             &lead,
-            repo.path(),
+            &menu,
             "Fix the review findings in: A Work strip in the session's conversation view",
             false,
         );
@@ -951,6 +992,31 @@ mod tests {
         assert!(list[1].derived.steps[0].at_ms <= list[1].derived.steps[1].at_ms);
         let latest = list[1].derived.latest.as_ref().unwrap();
         assert!(latest.text.contains("Which colour?"), "{latest:?}");
+    }
+
+    /// A "rev-<name>" review helper joins the item named <name> (not a new item),
+    /// and a GOAL brief in a folder takes the folder's name as its title.
+    #[tokio::test]
+    async fn a_review_helper_joins_the_item_it_reviews() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let menu = base.path().join("menufix");
+        let review = base.path().join("rev-menufix");
+        std::fs::create_dir_all(&menu).unwrap();
+        std::fs::create_dir_all(&review).unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+
+        let fixer = start_helper(&d, &lead, &menu, "GOAL: Make the menu fit the screen\n\nFILES: …", false);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "menufix");
+
+        let reviewer = start_helper(&d, &lead, &review, "Review the change for bugs", false);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 1, "the review joins the item it reviews, no item of its own");
+        assert_eq!(list[0].helpers, vec![fixer, reviewer]);
+        assert_eq!(list[0].stage, WorkStage::Review);
     }
 
     #[tokio::test]
@@ -1435,7 +1501,7 @@ mod tests {
                     d.note_helper_work(
                         &lead,
                         &format!("H{n}").as_str().into(),
-                        Some("GOAL: Busy item"),
+                        Some("Busy item"),
                         false,
                     );
                 }
