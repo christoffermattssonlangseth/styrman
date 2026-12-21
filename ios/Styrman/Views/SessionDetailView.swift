@@ -1584,7 +1584,7 @@ struct SelectableText: UIViewRepresentable {
                        terminalSize: TerminalLook.Size? = nil, theme: AppTheme = .defaultValue,
                        ownPrompt: Bool = false, codeAgentTint: Color? = nil,
                        typeSize: DynamicTypeSize? = nil) -> NSAttributedString {
-        let body = terminalSize?.uiFont ?? replyFont.uiFont(in: theme, typeSize: typeSize)
+        let body = terminalSize?.uiFont(typeSize: typeSize) ?? replyFont.uiFont(in: theme, typeSize: typeSize)
         let textColor = (ownPrompt ? Theme.Palette.ownMessage : Theme.Palette.textPrimary).color(in: theme)
         let proseTint = theme.isCode && !ownPrompt ? codeAgentTint : nil
         let baseColor = UIColor(textColor)

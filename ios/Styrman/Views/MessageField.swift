@@ -238,9 +238,16 @@ private struct MacMessageText: UIViewRepresentable {
         }
     }
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.terminalTextSize) private var terminalSize
+
+    /// At the size the SwiftUI field is drawn at: the conversation size when terminal,
+    /// the app's step on top of the system's otherwise.
     private var inputFont: UIFont {
-        let base = UIFont.preferredFont(forTextStyle: uiStyle)
-        return terminal || theme.isCode ? UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular) : base
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        if terminal { return terminalSize.uiFont(typeSize: typeSize) }
+        let base = UIFont.preferredFont(forTextStyle: uiStyle, compatibleWith: traits)
+        return theme.isCode ? UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular) : base
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }

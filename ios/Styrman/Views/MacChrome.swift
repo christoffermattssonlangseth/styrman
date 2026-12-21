@@ -144,6 +144,7 @@ enum MacDesktopActions {
 struct WaitingPresentation: ViewModifier {
     /// Optional: a presentation that lost its environment shows no bar instead of crashing.
     @Environment(Machines.self) private var machines: Machines?
+    @Environment(\.textSizing) private var textSizing
     var sessionId: String? = nil
     var presented = false
     var onDismiss: (() -> Void)? = nil
@@ -167,6 +168,7 @@ struct WaitingPresentation: ViewModifier {
                         }
                 }
                 .carrying(machines)
+                .carryingTextSize(textSizing)
             }
             .sheet(isPresented: $showInbox, onDismiss: onDismiss) {
                 NavigationStack(path: $inboxPath) {
@@ -182,6 +184,7 @@ struct WaitingPresentation: ViewModifier {
                     }
                 }
                 .carrying(machines)
+                .carryingTextSize(textSizing)
             }
     }
 

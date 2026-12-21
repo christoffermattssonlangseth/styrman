@@ -360,6 +360,7 @@ struct MacConversationView: View {
         }
         .environment(\.terminalLook, terminalLook)
         .environment(\.terminalFont, terminalSize.font)
+        .environment(\.terminalTextSize, terminalSize)
         .onAppear { syncWatch() }
         .onChange(of: sessionId) { _, _ in
             openingMention = nil
@@ -1213,9 +1214,14 @@ private struct MacComposerTextView: NSViewRepresentable {
     @Binding var inputFocused: Bool
     let onPasteImages: ([NSImage]) -> Void
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.terminalTextSize) private var terminalSize
+
+    /// The conversation size when terminal, the app's step on the system size otherwise.
     private var inputFont: NSFont {
-        let size = NSFont.systemFontSize
-        return terminal || theme.isCode ? .monospacedSystemFont(ofSize: size, weight: .regular) : .systemFont(ofSize: size)
+        if terminal { return terminalSize.nsFont(typeSize: typeSize) }
+        let size = NSFont.systemFontSize * typeSize.macScale
+        return theme.isCode ? .monospacedSystemFont(ofSize: size, weight: .regular) : .systemFont(ofSize: size)
     }
 
     private var inputColor: NSColor {

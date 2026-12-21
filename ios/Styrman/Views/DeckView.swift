@@ -1213,6 +1213,7 @@ final class DeckSharing {
 }
 
 struct DeckSharingPresentation: ViewModifier {
+    @Environment(\.textSizing) private var textSizing
     @Bindable var sharing: DeckSharing
     let deckId: String
     let connection: DaemonConnection
@@ -1221,6 +1222,7 @@ struct DeckSharingPresentation: ViewModifier {
         content
             .sheet(item: $sharing.link) { link in
                 DeckShareSheet(deckId: deckId, connection: connection, link: link)
+                    .carryingTextSize(textSizing)
             }
             .alert("Stop sharing?", isPresented: $sharing.confirmStop) {
                 Button("Cancel", role: .cancel) {}

@@ -57,6 +57,7 @@ enum WorkListTarget: Equatable {
 /// night rows open Jobs and Night runs. Takes the precomputed `WorkIndex` and
 /// looks a machine up only on a tap.
 struct WorkListView: View {
+    @Environment(\.textSizing) private var textSizing
     let index: WorkIndex
     let connection: (String) -> DaemonConnection?
     /// Close the list and open this.
@@ -115,6 +116,7 @@ struct WorkListView: View {
                     pending = .session(machine: row.machine, id: helper)
                     selected = nil
                 }
+                .carryingTextSize(textSizing)
             }
         }
     }

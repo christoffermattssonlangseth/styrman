@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Main window of the native macOS Styrman app.
 struct MacMainView: View {
+    @Environment(\.textSizing) private var textSizing
     @Environment(Machines.self) private var machines
     @Environment(MacAppState.self) private var appState
     /// Offline night runs used by the native window snapshot tests.
@@ -170,6 +171,7 @@ struct MacMainView: View {
                 newSessionAfterTerminal = true
                 showTerminal = false
             })
+            .carryingTextSize(textSizing)
         }
         .waitingSheet(isPresented: $state.showNewSession) {
             MacNewSessionSheet()

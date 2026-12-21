@@ -6,6 +6,17 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct StyrmanMacTests {
+    @Test func nativeMacFontsFollowTheConversationSizeAndAppTypeSize() {
+        let size = TerminalLook.Size.smallest   // not the Mac default (large)
+        #expect(DynamicTypeSize.large.macScale == 1)
+        #expect(DynamicTypeSize.xxLarge.macScale > 1)
+        let base = size.nsFont(typeSize: .large)
+        let stepped = size.nsFont(typeSize: .xxLarge)
+        #expect(stepped.pointSize > base.pointSize)
+        #expect(stepped.isFixedPitch)
+        #expect(size.nsFont(typeSize: .large).pointSize < TerminalLook.Size.large.nsFont(typeSize: .large).pointSize)
+    }
+
     @Test func macHelpersFamilyOrdersLeadThenHelpers() {
         let machines = fixtureMachines()
         let sessions = machines.current.sessions

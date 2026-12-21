@@ -5,6 +5,7 @@ import SwiftUI
 /// away (with "Show older"), and the sheets that open a task or hand it off. The
 /// queue refreshes on `tasks_changed` in `DaemonConnection`, as on iOS.
 struct MacTaskSection: View {
+    @Environment(\.textSizing) private var textSizing
     @Environment(Machines.self) private var machines
     @State private var opened: ActiveTask?
     @State private var handoff: ActiveTask?
@@ -62,11 +63,13 @@ struct MacTaskSection: View {
         .sheet(item: $opened) { active in
             MacTaskSheet(task: active.task, initialDetail: active.initialDetail)
                 .environment(active.connection)
+                .carryingTextSize(textSizing)
                 .frame(minWidth: 520, idealWidth: 600, minHeight: 560, idealHeight: 680)
         }
         .sheet(item: $handoff) { active in
             TaskHandoffSheet(task: active.task)
                 .environment(active.connection)
+                .carryingTextSize(textSizing)
                 .frame(minWidth: 420, idealWidth: 460, minHeight: 420, idealHeight: 520)
         }
     }
@@ -119,6 +122,7 @@ enum MacSwipeChoices {
 /// A swipe task as a list of cards with the same answers as the deck screen: tap a
 /// label to answer, tap it again (or Clear) to undo. Answers post per card.
 struct MacSwipeTaskView: View {
+    @Environment(\.textSizing) private var textSizing
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dismiss) private var dismiss
     let taskId: String
@@ -150,6 +154,7 @@ struct MacSwipeTaskView: View {
             if let summary = detail?.summary {
                 TaskHandoffSheet(task: summary) { claim in self.detail?.summary.claim = claim }
                     .environment(connection)
+                    .carryingTextSize(textSizing)
                     .macSheet(width: 460, height: 520)
             }
         }
