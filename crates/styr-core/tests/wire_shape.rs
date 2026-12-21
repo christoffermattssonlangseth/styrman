@@ -317,6 +317,17 @@ fn allow_rule_worktrees_wire_shape() {
     );
 }
 
+#[test]
+fn task_started_shape() {
+    roundtrip(
+        &EventKind::TaskStarted {
+            call: ToolCallId("toolu_bg".into()),
+            shell: "bs9ysk70y".into(),
+        },
+        json!({"type": "task_started", "call": "toolu_bg", "shell": "bs9ysk70y"}),
+    );
+}
+
 fn roundtrip(kind: &EventKind, expected: serde_json::Value) {
     let v = serde_json::to_value(kind).unwrap();
     assert_eq!(v, expected, "serialized shape changed");

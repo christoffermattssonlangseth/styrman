@@ -175,6 +175,7 @@ impl StatusTracker {
             Error { fatal: false, .. }
             | Notice { .. }
             | TaskEnded { .. }
+            | TaskStarted { .. }
             | FileShared { .. }
             | Checks { .. } => {}
         }

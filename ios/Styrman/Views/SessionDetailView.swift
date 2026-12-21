@@ -3807,27 +3807,29 @@ struct ConversationWorkingFooter: View {
     let working: Bool
 
     var body: some View {
-        let count = timeline.runningTasks.count
-        if working || count > 0 {
-            // Code's wide monospaced text left the working phrase a narrow, wrapped
-            // column beside the link; there the link goes on its own line instead.
-            let layout = Theme.selected.isCode
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
-                : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-            layout {
-                if working {
-                    WorkingRow(status: timeline.status, since: timeline.statusAt,
-                               thinkingSince: timeline.thinkingSince, agent: agent,
-                               timeline: timeline, cwd: cwd).id("status")
+        TimelineView(.explicit(timeline.staleDates(after: .now))) { ctx in
+            let count = timeline.running(at: ctx.date).count
+            if working || count > 0 {
+                // Code's wide monospaced text left the working phrase a narrow, wrapped
+                // column beside the link; there the link goes on its own line instead.
+                let layout = Theme.selected.isCode
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                layout {
+                    if working {
+                        WorkingRow(status: timeline.status, since: timeline.statusAt,
+                                   thinkingSince: timeline.thinkingSince, agent: agent,
+                                   timeline: timeline, cwd: cwd).id("status")
+                    }
+                    if count > 0 {
+                        RunningTasksLink(timeline: timeline, cwd: cwd, count: count)
+                            .layoutPriority(1)
+                            .id("tasks")
+                    }
                 }
-                if count > 0 {
-                    RunningTasksLink(timeline: timeline, cwd: cwd, count: count)
-                        .layoutPriority(1)
-                        .id("tasks")
-                }
+                .padding(.top, working ? 0 : 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.top, working ? 0 : 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -4350,30 +4352,35 @@ struct BackgroundTasksSheet: View {
     @State private var showDone = false
 
     var body: some View {
-        let running = timeline.runningTasks
-        let done = Array(timeline.tasks.filter { $0.ended != nil }.reversed().prefix(30))
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    section("Running", count: running.count, open: $showRunning)
-                    if showRunning {
-                        if running.isEmpty {
-                            Text("Nothing running now.").font(.subheadline).foregroundStyle(.secondary)
+        // One clock for the whole sheet: counts, cards and the next expiry agree.
+        TimelineView(.explicit(timeline.staleDates(after: .now))) { ctx in
+            let now = ctx.date
+            let running = timeline.running(at: now)
+            // Stale tasks (no end on record, long ago) are listed here as finished, marked.
+            let done = Array(timeline.tasks.filter { $0.ended != nil || $0.isStale(at: now) }.reversed().prefix(30))
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        section("Running", count: running.count, open: $showRunning)
+                        if showRunning {
+                            if running.isEmpty {
+                                Text("Nothing running now.").font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            ForEach(running) { TaskCard(task: $0, cwd: cwd, now: now) }
                         }
-                        ForEach(running) { TaskCard(task: $0, cwd: cwd) }
+                        if !done.isEmpty {
+                            section("Finished", count: done.count, open: $showDone).padding(.top, 8)
+                            if showDone { ForEach(done) { TaskCard(task: $0, cwd: cwd, now: now) } }
+                        }
                     }
-                    if !done.isEmpty {
-                        section("Finished", count: done.count, open: $showDone).padding(.top, 8)
-                        if showDone { ForEach(done) { TaskCard(task: $0, cwd: cwd) } }
-                    }
+                    .padding(16)
                 }
-                .padding(16)
-            }
-            .navigationTitle("Background tasks")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("Close")
+                .navigationTitle("Background tasks")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("Close")
+                    }
                 }
             }
         }
@@ -4399,7 +4406,12 @@ struct BackgroundTasksSheet: View {
 struct TaskCard: View {
     let task: AgentTask
     let cwd: String?
+    /// The sheet's clock: a card is running or stale by the same reading as the list.
+    let now: Date
     @State private var open = false
+
+    /// No end on record, and not stale: still running.
+    private var live: Bool { task.ended == nil && !task.isStale(at: now) }
 
     var body: some View {
         Button { open = true } label: {
@@ -4411,7 +4423,7 @@ struct TaskCard: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
                 VStack(alignment: .leading, spacing: 4) {
-                    if task.ended == nil {
+                    if live {
                         Shimmer(text: task.title, color: .primary).lineLimit(2)
                     } else {
                         Text(task.title).lineLimit(2)
@@ -4419,10 +4431,12 @@ struct TaskCard: View {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
                         HStack(spacing: 8) {
                             Text(task.isAgent ? "Agent" : "Shell").fontWeight(.medium)
-                            Text(Self.duration((task.ended?.at ?? ctx.date).timeIntervalSince(task.started)))
+                            Text(Self.duration(endDate(ctx.date).timeIntervalSince(task.started)))
                                 .foregroundStyle(.secondary)
                             if let end = task.ended, end.status != "completed" {
                                 Text(end.status).foregroundStyle(.orange)
+                            } else if task.ended == nil {
+                                Text("no end seen").foregroundStyle(.orange)
                             }
                         }
                         .font(.footnote)
@@ -4441,9 +4455,15 @@ struct TaskCard: View {
         .buttonStyle(.plain)
         .conversationSheet(isPresented: $open) {
             ToolDetailView(item: ToolItem(call: task.id, tool: task.tool,
-                                          status: task.ended == nil ? .running : .completed, output: nil),
+                                          status: live ? .running : .completed, output: nil),
                            title: displayTitle(task.tool, cwd: cwd))
         }
+    }
+
+    /// When the task ended, or for a stale one, when it went stale; else `clock`.
+    private func endDate(_ clock: Date) -> Date {
+        if let end = task.ended?.at { return end }
+        return task.isStale(at: now) ? task.started.addingTimeInterval(AgentTask.staleAfter) : clock
     }
 
     /// "28s", "4m 2s", "1h 11m", like the Claude app's.

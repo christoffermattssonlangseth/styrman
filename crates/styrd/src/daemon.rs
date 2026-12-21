@@ -1711,6 +1711,23 @@ impl Daemon {
             return Ok((previous.id.clone(), vec![], None));
         }
         let (rec, _) = inner.store.upsert_session(update, now)?;
+        // A stopped background task ends with its own `task_ended` (see
+        // `with_stopped_tasks`). Only a stop with a task id looks anything up, and
+        // each lookup is one indexed query for that session and shell.
+        let events = {
+            let shells = styr_adapter_claude::stopped_shells(&events);
+            if shells.is_empty() {
+                events
+            } else {
+                let mut started = std::collections::HashMap::new();
+                for shell in shells {
+                    if let Some(call) = inner.store.unended_task_for_shell(&rec.id, &shell)? {
+                        started.insert(shell, call);
+                    }
+                }
+                styr_adapter_claude::with_stopped_tasks(events, |shell| started.get(shell).cloned())
+            }
+        };
         let mut seqs = Vec::new();
         let mut published = Vec::new();
         // Check/notice events don't change a tracker's state. In particular,

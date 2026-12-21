@@ -601,6 +601,8 @@ enum EventKind: Sendable, Hashable {
     case notice(text: String, warning: Bool)
     /// A tool call left running in the background finished.
     case taskEnded(call: String, status: String, summary: String?)
+    /// A background shell started; `shell` is the id `TaskStop` names.
+    case taskStarted(call: String, shell: String)
     /// The agent showed you a file (`styr show`).
     case fileShared(SharedFile)
     /// styrd ran the project's checks after the turn ("Done, checked").
@@ -612,7 +614,7 @@ enum EventKind: Sendable, Hashable {
 extension EventKind: Decodable {
     private enum K: String, CodingKey {
         case type, cwd, model, start, reason, shared, text, origin, from, message, mode, entries
-        case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary
+        case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary, shell
         case file, name, mime, bytes, caption
         case expiresAtMs = "expires_at_ms", lastMessage = "last_message", promptId = "prompt_id"
         case decidedBy = "decided_by"
@@ -685,6 +687,8 @@ extension EventKind: Decodable {
         case "task_ended":
             self = .taskEnded(call: try c.decode(String.self, forKey: .call), status: s(.status) ?? "completed",
                               summary: s(.summary))
+        case "task_started":
+            self = .taskStarted(call: try c.decode(String.self, forKey: .call), shell: try c.decode(String.self, forKey: .shell))
         case "file_shared":
             self = .fileShared(SharedFile(file: try c.decode(String.self, forKey: .file),
                                           name: s(.name) ?? "file", mime: s(.mime) ?? "",

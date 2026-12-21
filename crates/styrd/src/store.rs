@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use styr_core::event::{Event, EventKind, EventSource, Level, TimestampMs};
-use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
+use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId, ToolCallId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{GoalBudget, Task, TaskState};
 
@@ -126,6 +126,12 @@ CREATE INDEX IF NOT EXISTS events_catch_up_time ON events(
 CREATE INDEX IF NOT EXISTS events_resolution_request ON events(
     session_id, (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END), seq
 ) WHERE kind = 'permission_resolved';
+CREATE INDEX IF NOT EXISTS events_task_shells ON events(
+    session_id, json_extract(body, '$.shell')
+) WHERE kind = 'task_started';
+CREATE INDEX IF NOT EXISTS events_task_ends ON events(
+    session_id, json_extract(body, '$.call')
+) WHERE kind = 'task_ended';
 "#;
 
 /// v2: paired phones. Only a SHA-256 of each device secret is stored.
@@ -2526,6 +2532,26 @@ impl Store {
         .transpose()
     }
 
+    /// The call of the background shell `shell` in this session, when nothing has
+    /// ended it yet. Indexed by session and shell: a stop never loads the history.
+    pub fn unended_task_for_shell(&self, session: &SessionId, shell: &str) -> Result<Option<ToolCallId>> {
+        let call: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(s.body, '$.call') FROM events s
+                 WHERE s.session_id = ?1 AND s.kind = 'task_started'
+                   AND json_extract(s.body, '$.shell') = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM events e WHERE e.session_id = ?1 AND e.kind = 'task_ended'
+                         AND json_extract(e.body, '$.call') = json_extract(s.body, '$.call'))
+                 ORDER BY s.seq DESC LIMIT 1",
+                params![session.as_str(), shell],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(call.map(ToolCallId))
+    }
+
     pub fn event_kinds(&self, session: &SessionId) -> Result<Vec<EventKind>> {
         let mut st = self
             .conn
@@ -3654,6 +3680,36 @@ mod tests {
         s.set_notify("d", true, false).unwrap();
         let d = s.device("d").unwrap().unwrap();
         assert!(d.notify && !d.notify_finished);
+    }
+
+    #[test]
+    fn a_stop_finds_only_the_unended_shell_of_its_own_session() {
+        let mut s = Store::open_in_memory().unwrap();
+        let (a, _) = s.upsert_session(&upd("x"), 1).unwrap();
+        let (b, _) = s.upsert_session(&upd("y"), 1).unwrap();
+        let started = |call: &str| EventKind::TaskStarted {
+            call: ToolCallId(call.into()),
+            shell: "bs9".into(),
+        };
+        s.append(&a.id, EventSource::Hook, started("c1"), 10).unwrap();
+        s.append(&b.id, EventSource::Hook, started("other"), 10).unwrap();
+        assert_eq!(
+            s.unended_task_for_shell(&a.id, "bs9").unwrap(),
+            Some(ToolCallId("c1".into()))
+        );
+        assert_eq!(s.unended_task_for_shell(&a.id, "nope").unwrap(), None);
+        s.append(
+            &a.id,
+            EventSource::Hook,
+            EventKind::TaskEnded {
+                call: ToolCallId("c1".into()),
+                status: "completed".into(),
+                summary: None,
+            },
+            11,
+        )
+        .unwrap();
+        assert_eq!(s.unended_task_for_shell(&a.id, "bs9").unwrap(), None);
     }
 
     #[test]
