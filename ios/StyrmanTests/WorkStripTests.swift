@@ -305,4 +305,12 @@ import Testing
         #expect(WorkSummary.helperTitle(nil, id: "abcdefgh12345678") == "Session 12345678", "not loaded yet")
         #expect(WorkSummary.helperDetail(helper("")) == "Codex · done")
     }
+
+    /// The header's hint says what the tap does, also while the keyboard folds the strip.
+    @Test func headerHintMatchesTheTap() {
+        #expect(WorkSummary.headerHint(open: true, keyboardUp: false) == "Hides the work items")
+        #expect(WorkSummary.headerHint(open: false, keyboardUp: false) == "Shows the work items")
+        #expect(WorkSummary.headerHint(open: false, keyboardUp: true) == "Opens the work items after the keyboard hides")
+        #expect(WorkSummary.headerHint(open: true, keyboardUp: true) == "Keeps the work items folded after the keyboard hides")
+    }
 }

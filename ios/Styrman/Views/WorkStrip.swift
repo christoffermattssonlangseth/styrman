@@ -27,6 +27,21 @@ struct WorkStrip: View {
     private var expanded: Bool { WorkSummary.isOpen(session, in: openSessions) && !keyboardUp }
 
     var body: some View {
+        // The keyboard listeners sit on this always-present wrapper, not inside the
+        // `if`: they are mounted with the conversation, before any item arrives, so
+        // a keyboard that is already up is known when the first items show.
+        Group { content }
+        #if os(iOS)
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                if !keyboardUp { withAnimation(.snappy(duration: 0.2)) { keyboardUp = true } }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                if keyboardUp { withAnimation(.snappy(duration: 0.2)) { keyboardUp = false } }
+            }
+        #endif
+    }
+
+    @ViewBuilder private var content: some View {
         let items = WorkSummary.visible(work.items)
         if !items.isEmpty {
             let line = WorkSummary.line(items)
@@ -56,7 +71,7 @@ struct WorkStrip: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("work-strip")
                 .accessibilityLabel("Work: \(line)")
-                .accessibilityHint(expanded ? "Hides the work items" : "Shows the work items")
+                .accessibilityHint(WorkSummary.headerHint(open: WorkSummary.isOpen(session, in: openSessions), keyboardUp: keyboardUp))
                 if expanded {
                     // At most about four rows tall; the rest scrolls inside.
                     ScrollView {
@@ -91,14 +106,6 @@ struct WorkStrip: View {
             .frame(maxWidth: Theme.readingWidth)
             .frame(maxWidth: .infinity)
             .background(Theme.canvas)
-            #if os(iOS)
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                if !keyboardUp { withAnimation(.snappy(duration: 0.2)) { keyboardUp = true } }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-                withAnimation(.snappy(duration: 0.2)) { keyboardUp = false }
-            }
-            #endif
             .sheet(item: $selected, onDismiss: {
                 if let target = pendingOpen {
                     pendingOpen = nil
@@ -129,6 +136,17 @@ enum WorkSummary {
     static let openMaxHeight: CGFloat = 4 * 36
     /// Latest lines show only while the open strip has this many rows or fewer.
     static let detailMaxRows = 3
+
+    /// What tapping the header does. While the keyboard is up the strip stays folded
+    /// whatever the tap, which only changes whether it opens once the keyboard goes.
+    static func headerHint(open: Bool, keyboardUp: Bool) -> String {
+        switch (open, keyboardUp) {
+        case (true, false): return "Hides the work items"
+        case (false, false): return "Shows the work items"
+        case (true, true): return "Keeps the work items folded after the keyboard hides"
+        case (false, true): return "Opens the work items after the keyboard hides"
+        }
+    }
 
     /// The open strip's rows: needing you first, then the newest.
     static func expandedRows(_ items: [WorkItem]) -> [WorkItem] {

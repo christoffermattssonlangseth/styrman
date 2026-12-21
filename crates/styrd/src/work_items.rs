@@ -48,6 +48,8 @@ const OVERVIEW_JOBS: usize = 60;
 const OVERVIEW_NIGHTS: usize = 30;
 const STRIP_MAX: usize = 30;
 const HELPERS_SHOWN: usize = 8;
+/// The title shown instead of a folder name the viewer may not see.
+const NEUTRAL_TITLE: &str = "Helper task";
 const STEPS_SHOWN: usize = 16;
 /// Helpers remembered per item (the oldest go first).
 const HELPERS_KEPT: usize = 50;
@@ -165,6 +167,12 @@ fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
 /// latest checks run of a helper's session or of its own worktree (not the lead's
 /// folder, which every item shares). Never touches the stage.
 fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
+    // A title that is a helper's folder name goes only to those who see that helper.
+    if let Ok(Some(source)) = g.store.work_title_source(&item.id)
+        && viewer.session(g, &source).is_none()
+    {
+        item.title = NEUTRAL_TITLE.into();
+    }
     let mut helpers: Vec<(SessionId, SessionRecord)> = item
         .helpers
         .iter()
@@ -460,36 +468,73 @@ impl Daemon {
                     .any(|h| cwd_of(h).as_ref() == Some(tree))
             })
         };
-        // A helper's folder (its worktree) names it: "menufix".
+        // A helper's folder (its worktree) is a display name only ("menufix"): it
+        // titles an item but never says which item a helper belongs to.
         let folder_of = |id: &SessionId| -> Option<String> {
             let name = cwd_of(id)?.file_name()?.to_string_lossy().into_owned();
             (!name.is_empty()).then_some(name)
         };
-        // A review helper in "rev-<name>" reviews the item named <name>.
+        // The repository a checkout belongs to: the git dir its worktrees share
+        // (else its parent folder).
+        let family_of = |id: &SessionId| -> Option<PathBuf> {
+            let cwd = cwd_of(id)?;
+            let dot_git = cwd.join(".git");
+            if dot_git.is_dir() {
+                return Some(dot_git);
+            }
+            if let Ok(text) = std::fs::read_to_string(&dot_git)
+                && let Some(dir) = text.trim().strip_prefix("gitdir:")
+            {
+                let dir = PathBuf::from(dir.trim());
+                // <repo>/.git/worktrees/<name> -> <repo>/.git
+                return Some(
+                    dir.parent()
+                        .and_then(Path::parent)
+                        .map(Path::to_path_buf)
+                        .unwrap_or(dir),
+                );
+            }
+            cwd.parent().map(Path::to_path_buf)
+        };
+        // A reviewer in "rev-<name>" joins the one item that has a helper in <name>
+        // of the same repository; if that isn't exactly one item, it joins none.
         let reviewed = folder_of(helper)
             .and_then(|f| f.strip_prefix("rev-").map(str::to_owned))
             .filter(|name| !name.is_empty());
-        let names_review = |item: &WorkItem| {
-            reviewed.as_deref().is_some_and(|name| {
-                item.title.eq_ignore_ascii_case(name)
-                    || item
-                        .helpers
-                        .iter()
-                        .any(|h| folder_of(h).is_some_and(|f| f.eq_ignore_ascii_case(name)))
-            })
+        let review_target = || -> Option<usize> {
+            let name = reviewed.as_deref()?;
+            let family = family_of(helper)?;
+            let mut hits = items.iter().enumerate().filter(|(_, i)| {
+                !i.stage.is_closed()
+                    && i.helpers.iter().any(|h| {
+                        folder_of(h).is_some_and(|f| f.eq_ignore_ascii_case(name))
+                            && family_of(h).as_ref() == Some(&family)
+                    })
+            });
+            let first = hits.next()?.0;
+            hits.next().is_none().then_some(first)
         };
+        // An item titled by a folder name isn't matched by its title.
+        let by_folder_title: std::collections::HashSet<String> = items
+            .iter()
+            .filter(|i| g.store.work_title_source(&i.id).ok().flatten().is_some())
+            .map(|i| i.id.clone())
+            .collect();
         let brief = brief.unwrap_or_default();
         let index = if read_only {
-            // A reviewer: of an item's worktree, of its commit or of the work it
-            // names. Anything else (a question, another review) isn't work of its own.
+            // A reviewer: of an item's worktree, of its commit or (rev-<name>) of
+            // the one item it names. Anything else (a question, another review)
+            // isn't work of its own.
             let names_commit = |item: &WorkItem| {
                 item.commit
                     .as_deref()
                     .is_some_and(|c| c.len() >= 7 && brief.contains(c))
             };
-            let Some(index) = items.iter().rposition(|i| {
-                !i.stage.is_closed() && (same_tree(i) || names_commit(i) || names_review(i))
-            }) else {
+            let Some(index) = items
+                .iter()
+                .rposition(|i| !i.stage.is_closed() && (same_tree(i) || names_commit(i)))
+                .or_else(review_target)
+            else {
                 return Ok(None);
             };
             let item = &mut items[index];
@@ -499,31 +544,37 @@ impl Daemon {
             index
         } else {
             // A brief whose GOAL is its first words doesn't title the item: the
-            // helper's folder does ("menufix").
+            // helper's folder does ("menufix"), for display only.
+            let folder_title = brief_names_goal(brief)
+                .then(|| folder_of(helper))
+                .flatten();
             let title = if brief_names_goal(brief) {
-                folder_of(helper)
+                None
             } else {
                 work::title_from_brief(brief)
             };
             let lower_brief = brief.to_lowercase();
             let continues = |item: &WorkItem| {
-                title
-                    .as_deref()
-                    .is_some_and(|t| t.eq_ignore_ascii_case(&item.title))
-                    || same_tree(item)
-                    || names_review(item)
-                    || (item.title.chars().count() >= NAMED_TITLE_MIN
-                        && lower_brief.contains(&item.title.to_lowercase()))
+                same_tree(item)
+                    || (!by_folder_title.contains(&item.id)
+                        && (title
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(&item.title))
+                            || (item.title.chars().count() >= NAMED_TITLE_MIN
+                                && lower_brief.contains(&item.title.to_lowercase()))))
             };
-            match items
+            let found = items
                 .iter()
                 .rposition(|i| !i.stage.is_closed() && continues(i))
-            {
+                .or_else(review_target);
+            match found {
                 Some(index) => {
-                    let reviewing = names_review(&items[index]);
                     let item = &mut items[index];
-                    if reviewing && matches!(item.stage, WorkStage::Writing | WorkStage::Fixing) {
-                        item.stage = WorkStage::Review;
+                    if reviewed.is_some() {
+                        // A reviewer never sends an item back to fixing.
+                        if matches!(item.stage, WorkStage::Writing | WorkStage::Fixing) {
+                            item.stage = WorkStage::Review;
+                        }
                     } else if matches!(
                         item.stage,
                         WorkStage::Review
@@ -536,17 +587,28 @@ impl Daemon {
                     index
                 }
                 None => {
-                    items.push(WorkItem {
+                    // A "rev-<name>" reviewer that names nothing unique stays unattached.
+                    if reviewed.is_some() {
+                        return Ok(None);
+                    }
+                    let item = WorkItem {
                         id: new_id(),
                         session: parent.clone(),
-                        title: title.unwrap_or_else(|| "Helper work".into()),
+                        title: title
+                            .or_else(|| folder_title.clone())
+                            .unwrap_or_else(|| "Helper work".into()),
                         stage: WorkStage::Writing,
                         note: None,
                         helpers: vec![],
                         commit: None,
                         updated_ms: now,
                         derived: Default::default(),
-                    });
+                    };
+                    if folder_title.is_some() {
+                        g.store.save_work_item(&item)?;
+                        g.store.set_work_title_source(&item.id, Some(helper))?;
+                    }
+                    items.push(item);
                     items.len() - 1
                 }
             }
@@ -666,6 +728,7 @@ impl Daemon {
                     }
                     if let Some(title) = title {
                         found.title = title;
+                        g.store.set_work_title_source(&found.id, None)?;
                     }
                     if let Some(commit) = commit {
                         found.commit = one_line(&commit, 64);
@@ -1017,6 +1080,132 @@ mod tests {
         assert_eq!(list.len(), 1, "the review joins the item it reviews, no item of its own");
         assert_eq!(list[0].helpers, vec![fixer, reviewer]);
         assert_eq!(list[0].stage, WorkStage::Review);
+    }
+
+    /// Folder names are display only: the same folder name in two repositories is
+    /// two items, and a reviewer joins only a unique target in its own repository.
+    #[tokio::test]
+    async fn folder_names_are_not_identity() {
+        let d = daemon();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let (menu_a, menu_b) = (a.path().join("menu"), b.path().join("menu"));
+        std::fs::create_dir_all(&menu_a).unwrap();
+        std::fs::create_dir_all(&menu_b).unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+
+        start_helper(&d, &lead, &menu_a, "GOAL: Fix the menu\n", false);
+        start_helper(&d, &lead, &menu_b, "GOAL: Fix the other menu\n", false);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 2, "/a/menu and /b/menu are two items");
+
+        // A reviewer next to /b/menu joins that one only.
+        let rev_b = b.path().join("rev-menu");
+        std::fs::create_dir_all(&rev_b).unwrap();
+        let reviewer = start_helper(&d, &lead, &rev_b, "Review it", true);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[1].helpers.contains(&reviewer) && !list[0].helpers.contains(&reviewer));
+        assert_eq!(list[1].stage, WorkStage::Review);
+
+        // A reviewer whose <name> matches nothing in its repository stays unattached,
+        // and makes no item of its own (a writer-style launch too).
+        let c = tempfile::tempdir().unwrap();
+        let rev_c = c.path().join("rev-menu");
+        std::fs::create_dir_all(&rev_c).unwrap();
+        start_helper(&d, &lead, &rev_c, "Review it", true);
+        let rev_c2 = c.path().join("rev-menu2");
+        std::fs::create_dir_all(&rev_c2).unwrap();
+        start_helper(&d, &lead, &rev_c2, "Check the menu", false);
+        assert_eq!(d.work_items(&lead).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_reviewer_stays_unattached() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        // Two open items, each with a helper in a folder called "menu" of the same
+        // repository (two checkouts nested one level apart share a parent here).
+        let one = base.path().join("menu");
+        std::fs::create_dir_all(&one).unwrap();
+        start_helper(&d, &lead, &one, "GOAL: First\n", false);
+        // Same folder name and parent, so the same checkout: one item, not ambiguous.
+        // Make a second item in the same parent with another folder, then give it a
+        // second helper named menu through the item's own tree.
+        let two = base.path().join("menu2");
+        std::fs::create_dir_all(&two).unwrap();
+        start_helper(&d, &lead, &two, "GOAL: Second\n", false);
+        let rev = base.path().join("rev-menu2");
+        std::fs::create_dir_all(&rev).unwrap();
+        let r = start_helper(&d, &lead, &rev, "Review", true);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[1].helpers.contains(&r), "unique: joins menu2");
+        // Now "menu" exists twice among open items: make item 2 also hold a "menu".
+        let item2 = list[1].clone();
+        {
+            let g = d.lock();
+            let mut it = item2.clone();
+            it.helpers.push(list[0].helpers[0].clone());
+            g.store.save_work_item(&it).unwrap();
+        }
+        let rev_menu = base.path().join("rev-menu");
+        std::fs::create_dir_all(&rev_menu).unwrap();
+        let amb = start_helper(&d, &lead, &rev_menu, "Review", true);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|i| !i.helpers.contains(&amb)), "two targets: unattached");
+    }
+
+    #[tokio::test]
+    async fn a_matched_reviewer_never_moves_review_to_fixing() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let menu = base.path().join("menufix");
+        let review = base.path().join("rev-menufix");
+        std::fs::create_dir_all(&menu).unwrap();
+        std::fs::create_dir_all(&review).unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        start_helper(&d, &lead, &menu, "GOAL: Fix\n", false);
+        start_helper(&d, &lead, &review, "Review the change", true);
+        assert_eq!(d.work_items(&lead).unwrap()[0].stage, WorkStage::Review);
+        // A second reviewer without the read-only flag leaves it in Review.
+        let again = base.path().join("rev-menufix");
+        start_helper(&d, &lead, &again, "Review again", false);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].stage, WorkStage::Review);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_helpers_folder_is_not_the_title_for_phones() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let secret = base.path().join("secret-project");
+        std::fs::create_dir_all(&secret).unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let helper = start_helper(&d, &lead, &secret, "GOAL: Do it\n", false);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list[0].title, "secret-project", "the owner sees the folder");
+        // Shared, a phone sees the folder too; unshared, it gets the neutral title.
+        let native = d.lock().store.session(&helper).unwrap().unwrap().native;
+        d.set_sharing(&native, true).unwrap();
+        {
+            let g = d.lock();
+            let mut item = g.store.work_items(&lead).unwrap().remove(0);
+            derive(&g, &Viewer { scope: None, phone: true }, &mut item);
+            assert_eq!(item.title, "secret-project");
+        }
+        d.set_sharing(&native, false).unwrap();
+        let g = d.lock();
+        let mut item = g.store.work_items(&lead).unwrap().remove(0);
+        derive(&g, &Viewer { scope: None, phone: true }, &mut item);
+        assert_eq!(item.title, NEUTRAL_TITLE);
     }
 
     #[tokio::test]
