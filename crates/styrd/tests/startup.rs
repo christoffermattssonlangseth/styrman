@@ -267,7 +267,7 @@ async fn large_history_listeners_and_status_are_ready_promptly() {
     let p = paths.clone();
     let started = Instant::now();
     let mut server = tokio::spawn(async move {
-        styrd::run_with_adapters(
+        styrd::run_with_test_owner(
             p,
             styrd::api::ApiConfig::loopback_ephemeral(),
             vec![],
