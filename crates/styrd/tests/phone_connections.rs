@@ -678,7 +678,7 @@ async fn edit_overlaps_scope_team_notices_and_badges() {
         approver: false,
         remove,
     };
-    assert_eq!(daemon.handle(workspace_access(false)).await, Response::Ok);
+    assert_eq!(daemon.handle_as_test_owner(workspace_access(false)).await, Response::Ok);
 
     let mut member = server.connect().await;
     member.hello().await;
@@ -730,7 +730,7 @@ async fn edit_overlaps_scope_team_notices_and_badges() {
             .iter()
             .any(|session| session.id == a && session.edit_overlap)
     );
-    assert_eq!(daemon.handle(workspace_access(true)).await, Response::Ok);
+    assert_eq!(daemon.handle_as_test_owner(workspace_access(true)).await, Response::Ok);
     drop(other);
     let mut other = server.connect_device("other-phone", true, false).await;
     assert!(matches!(other.recv().await, ServerMsg::Hello { .. }));
@@ -1866,7 +1866,7 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
     assert_eq!(
         server
             .daemon
-            .handle(Request::RevokeDevice { id: DEVICE.into() })
+            .handle_as_test_owner(Request::RevokeDevice { id: DEVICE.into() })
             .await,
         Response::Ok
     );
@@ -2660,7 +2660,7 @@ async fn pre_upgrade_goal_recovers_launch_pickup_and_resends_only_to_known_permi
     assert_eq!(
         server
             .daemon
-            .handle(Request::AddWorkspace {
+            .handle_as_test_owner(Request::AddWorkspace {
                 path: home.path().to_path_buf(),
                 name: Some("legacy goal".into()),
             })
@@ -2670,7 +2670,7 @@ async fn pre_upgrade_goal_recovers_launch_pickup_and_resends_only_to_known_permi
     assert_eq!(
         server
             .daemon
-            .handle(Request::SetWorkspacePerson {
+            .handle_as_test_owner(Request::SetWorkspacePerson {
                 workspace: "legacy goal".into(),
                 person: "member".into(),
                 approver: false,
@@ -2717,7 +2717,7 @@ async fn legacy_rules_refresh_does_not_authorize_an_older_draft() {
     let server = Server::open(&db);
     server
         .daemon
-        .handle(Request::SetRule {
+        .handle_as_test_owner(Request::SetRule {
             scope: "".into(),
             text: "Rule A".into(),
         })
@@ -3942,7 +3942,7 @@ async fn type_now_requires_the_owner_and_confirmation_then_hands_off_once() {
     assert_eq!(
         server
             .daemon
-            .handle(Request::AddWorkspace {
+            .handle_as_test_owner(Request::AddWorkspace {
                 path: home.path().to_path_buf(),
                 name: Some("review".into()),
             })
@@ -3952,7 +3952,7 @@ async fn type_now_requires_the_owner_and_confirmation_then_hands_off_once() {
     assert_eq!(
         server
             .daemon
-            .handle(Request::SetWorkspacePerson {
+            .handle_as_test_owner(Request::SetWorkspacePerson {
                 workspace: "review".into(),
                 person: "approver".into(),
                 approver: true,
@@ -5209,14 +5209,14 @@ async fn catch_up_waiting_requires_permission_for_each_request() {
     drop(store);
     server
         .daemon
-        .handle(Request::AddWorkspace {
+        .handle_as_test_owner(Request::AddWorkspace {
             path: home.path().to_path_buf(),
             name: Some("review".into()),
         })
         .await;
     server
         .daemon
-        .handle(Request::SetWorkspacePerson {
+        .handle_as_test_owner(Request::SetWorkspacePerson {
             workspace: "review".into(),
             person: "member".into(),
             approver: false,
@@ -5564,7 +5564,7 @@ async fn permission_regression_automation_respects_sharing_and_questions() {
     drop(store);
     assert_eq!(
         daemon
-            .handle(Request::AddWorkspace {
+            .handle_as_test_owner(Request::AddWorkspace {
                 path: home.path().to_path_buf(),
                 name: Some("review".into()),
             })
@@ -5573,7 +5573,7 @@ async fn permission_regression_automation_respects_sharing_and_questions() {
     );
     assert_eq!(
         daemon
-            .handle(Request::AddWorkspaceRule {
+            .handle_as_test_owner(Request::AddWorkspaceRule {
                 workspace: "review".into(),
                 tool_kind: "any".into(),
                 prefix: None,
@@ -5633,7 +5633,7 @@ async fn permission_regression_automation_respects_sharing_and_questions() {
         if level == ApprovalLevel::Deny {
             assert_eq!(
                 daemon
-                    .handle(Request::AddWorkspaceRule {
+                    .handle_as_test_owner(Request::AddWorkspaceRule {
                         workspace: "review".into(),
                         tool_kind: "other".into(),
                         prefix: Some("AskUserQuestion".into()),
@@ -5712,7 +5712,7 @@ async fn permission_regression_team_terminal_controls_require_an_approver() {
     assert_eq!(
         server
             .daemon
-            .handle(Request::AddWorkspace {
+            .handle_as_test_owner(Request::AddWorkspace {
                 path: home.path().to_path_buf(),
                 name: Some("review".into()),
             })
@@ -5723,7 +5723,7 @@ async fn permission_regression_team_terminal_controls_require_an_approver() {
         assert_eq!(
             server
                 .daemon
-                .handle(Request::SetWorkspacePerson {
+                .handle_as_test_owner(Request::SetWorkspacePerson {
                     workspace: "review".into(),
                     person: device.into(),
                     approver: device == "approver",
@@ -6042,7 +6042,7 @@ async fn review_team_member(server: &Server, db: &Path, cwd: &Path) {
             remove: false,
         },
     ] {
-        assert_eq!(server.daemon.handle(request).await, Response::Ok);
+        assert_eq!(server.daemon.handle_as_test_owner(request).await, Response::Ok);
     }
 }
 
@@ -6123,7 +6123,7 @@ async fn permission_decision_workspace_rule_stays_in_its_workspace() {
         assert_eq!(
             server
                 .daemon
-                .handle(Request::AddWorkspaceRule {
+                .handle_as_test_owner(Request::AddWorkspaceRule {
                     workspace: "review".into(),
                     tool_kind: "execute".into(),
                     prefix: Some(prefix.into()),
@@ -6227,7 +6227,7 @@ async fn permission_decision_open_explains_the_effective_workspace_gate() {
     assert_eq!(
         server
             .daemon
-            .handle(Request::AddWorkspaceRule {
+            .handle_as_test_owner(Request::AddWorkspaceRule {
                 workspace: "review".into(),
                 tool_kind: "execute".into(),
                 prefix: Some("cargo fmt".into()),
@@ -6242,7 +6242,7 @@ async fn permission_decision_open_explains_the_effective_workspace_gate() {
     let nested = home.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
     assert_eq!(
-        server.daemon.handle(Request::AddWorkspace {
+        server.daemon.handle_as_test_owner(Request::AddWorkspace {
             path: nested.clone(), name: Some("nested".into()),
         }).await,
         Response::Ok
@@ -6538,7 +6538,7 @@ async fn review_perms_ambiguous_menus_require_an_approver_in_both_wrapper_versio
     assert_eq!(
         server
             .daemon
-            .handle(Request::AddWorkspaceRule {
+            .handle_as_test_owner(Request::AddWorkspaceRule {
                 workspace: "review".into(),
                 tool_kind: "any".into(),
                 prefix: None,
@@ -7447,7 +7447,7 @@ async fn events_policy_refusal_correlates_to_the_phone_prompt() {
         assert_eq!(
             server
                 .daemon
-                .handle(Request::SetWorkspacePerson {
+                .handle_as_test_owner(Request::SetWorkspacePerson {
                     workspace: "review".into(),
                     person: "member".into(),
                     approver: false,
@@ -7618,7 +7618,7 @@ async fn events_review_automatic_permission_is_atomic_and_survives_notice_failur
     assert_eq!(
         server
             .daemon
-            .handle(Request::AddWorkspaceRule {
+            .handle_as_test_owner(Request::AddWorkspaceRule {
                 workspace: "review".into(),
                 tool_kind: "execute".into(),
                 prefix: Some("pwd".into()),
@@ -7846,7 +7846,7 @@ async fn claim_coverage_allows_the_cover_to_answer_and_audits_both_people() {
             remove: false,
         },
     ] {
-        assert_eq!(server.daemon.handle(request).await, Response::Ok);
+        assert_eq!(server.daemon.handle_as_test_owner(request).await, Response::Ok);
     }
     let (script, session) = share(&server, "covered-approval", home.path()).await;
     let (mut phone, _) = ready_permission_phone(&server, DEVICE, &session).await;

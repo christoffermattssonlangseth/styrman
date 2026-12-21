@@ -52,9 +52,26 @@ pub(crate) struct SessionLaunch {
     pub role: Option<styr_core::ipc::SessionRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_name: Option<String>,
+    /// An agent session verifiably caused this start (not the owner): it takes a
+    /// goal helper slot. Set by the entry point, never inferred from `device`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_origin: bool,
 }
 
 impl SessionLaunch {
+    fn origin(&self) -> super::goal_limits::LaunchOrigin {
+        match &self.parent {
+            Some(parent)
+                if self.agent_origin && self.role != Some(styr_core::ipc::SessionRole::Lead) =>
+            {
+                super::goal_limits::LaunchOrigin::Agent {
+                    parent: parent.clone(),
+                }
+            }
+            _ => super::goal_limits::LaunchOrigin::Owner,
+        }
+    }
+
     fn is_helper(&self) -> bool {
         self.device
             .as_str()
@@ -229,6 +246,21 @@ impl Daemon {
 
     fn starts(&self) -> Result<BTreeMap<String, Entry>> {
         Self::read_starts(&self.lock().store)
+    }
+
+    /// Whether a launch for `lead`'s goal, or for one of its `members`, is
+    /// waiting in the usage queue.
+    pub(crate) fn goal_launch_pending(
+        &self,
+        lead: &super::SessionId,
+        members: &std::collections::HashSet<super::SessionId>,
+    ) -> Result<bool> {
+        Ok(self.starts()?.values().any(|e| {
+            (e.start.state.pending() || e.start.state == StartState::Launching)
+                && (e.goal_gate.as_ref().is_some_and(|g| g.lead == *lead)
+                    || matches!(&e.target, Target::Session(l)
+                        if l.parent.as_ref().is_some_and(|p| members.contains(p))))
+        }))
     }
 
     pub(crate) fn job_start_pending(&self, repo: &str, name: &str) -> Result<bool> {
@@ -467,6 +499,8 @@ impl Daemon {
         wait_ok: bool,
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
+        // Early, friendly refusal; the launcher reserves the slot at dispatch.
+        self.admit_goal_launch(&launch.origin(), false)?;
         let cwd = if launch.role == Some(styr_core::ipc::SessionRole::Lead) {
             self.lead_start_folder(Path::new(&launch.cwd))?
         } else {
@@ -650,6 +684,23 @@ impl Daemon {
     }
 
     pub(super) fn launch_usage_session_with(
+        self: &Arc<Self>,
+        launch: SessionLaunch,
+        approved: Option<(AgentKind, &str)>,
+        open: impl FnOnce(
+            AgentKind,
+            &SessionLaunch,
+            Option<String>,
+            Option<SizeChoice>,
+            bool,
+        ) -> Result<SessionId>,
+    ) -> Result<SessionId> {
+        super::goal_limits::scoped(launch.origin(), || {
+            self.launch_usage_session_scoped(launch, approved, open)
+        })
+    }
+
+    fn launch_usage_session_scoped(
         self: &Arc<Self>,
         mut launch: SessionLaunch,
         approved: Option<(AgentKind, &str)>,
@@ -1474,6 +1525,7 @@ mod tests {
                 read_only: false,
                 role: None,
                 lead_name: None,
+                agent_origin: false,
             }),
             false,
             wait_ok,

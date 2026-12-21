@@ -74,6 +74,8 @@ pub mod audit;
 mod auto_helpers;
 #[path = "briefs.rs"]
 pub(crate) mod briefs;
+#[path = "goal_limits.rs"]
+pub(crate) mod goal_limits;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -191,6 +193,7 @@ pub struct Daemon {
     pub(crate) callers: caller::Peers,
     pub(crate) prompt_gate: Mutex<()>,
     brief_gates: briefs::BriefGates,
+    goal_gate: goal_limits::Gate,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -586,6 +589,7 @@ impl Daemon {
             callers: Default::default(),
             prompt_gate: Default::default(),
             brief_gates: Default::default(),
+            goal_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             shells: Default::default(),
@@ -2165,6 +2169,11 @@ impl Daemon {
                 if reason != styr_core::event::TurnEndReason::Interrupted)
             .then_some(ev.seq)
         });
+        // A stop (interrupt) is the owner's own turn end: never answer it with a reminder.
+        let turn_ended = published.iter().any(|ev| {
+            matches!(ev.kind, EventKind::TurnEnded { reason, .. }
+                if reason != styr_core::event::TurnEndReason::Interrupted)
+        });
         let finished_turn = rec.cwd.as_ref().and_then(|_| {
             let end = finished_turn_end?;
             let checkpoint = inner.store.finish_checkpoint_seq(&rec.id, end).ok().flatten()?;
@@ -2235,6 +2244,9 @@ impl Daemon {
         }
         if let Some(ready) = publication {
             self.publish_ingests(&rec.id, ready);
+        }
+        if turn_ended {
+            self.daily_restart_turn_ended(&rec.id);
         }
         if usage_ended
             && self
@@ -3332,7 +3344,7 @@ impl Daemon {
                 .unwrap_or(true)
     }
 
-    fn has_pending_prompt_work(&self, session: &SessionId) -> bool {
+    pub(crate) fn has_pending_prompt_work(&self, session: &SessionId) -> bool {
         self.prompts.queued(session) != 0
             || self.terminals.has_pending_prompt(session)
             || self.prompts.has_offered(session)
@@ -4441,7 +4453,7 @@ impl Daemon {
 
     /// A new session id from the agent in terminal `launch`: the session that ran
     /// there (the most recent of that agent) takes it, keeping its history and sharing.
-    fn continue_in_terminal(
+    pub(crate) fn continue_in_terminal(
         &self,
         agent: AgentKind,
         launch: &str,
@@ -4463,6 +4475,11 @@ impl Daemon {
             return Ok(false);
         };
         g.store.rename_native(&rec.id, &native.native_id)?;
+        // A new conversation counts as a restart for the daily Lead restart.
+        g.store.set_meta(
+            &format!("{}{}", self::long_sessions::DAILY_SINCE_KEY, rec.id),
+            &styr_core::event::now_ms().to_string(),
+        )?;
         tracing::info!(session = %rec.id, native = %native.native_id, "same terminal, new conversation id: the session goes on");
         Ok(true)
     }
@@ -5822,6 +5839,26 @@ impl Daemon {
             })
     }
 
+    /// Local IPC writes to pairings, people, roles, team mode and workspaces
+    /// come only from the owner's own terminal. Agents can still read them.
+    fn owner_terminal<T>(
+        &self,
+        peer_pid: Option<u32>,
+        change: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.require_owner_terminal(peer_pid)?;
+        change()
+    }
+
+    /// For writes that must `.await` or only sometimes write (a read is open).
+    fn require_owner_terminal(&self, peer_pid: Option<u32>) -> Result<()> {
+        anyhow::ensure!(
+            self.caller_is_owner(peer_pid),
+            "Only the owner can do this from their own terminal."
+        );
+        Ok(())
+    }
+
     async fn handle_request(
         self: &Arc<Self>,
         req: Request,
@@ -5840,13 +5877,21 @@ impl Daemon {
             Request::RulesFor { cwd } => self
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
-            Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::SetRule { scope, text } => self.owner_terminal(peer_pid, || {
+                self.set_rule(&scope, &text).map(|_| Response::Ok)
+            }),
             Request::SetAutoFresh {
                 session,
                 enabled,
                 state_folder,
             } => {
-                self.lead_fresh_is_self(&session, peer_pid)?;
+                // The owner, or the Lead itself (it may set its own auto-fresh).
+                if !self.caller_is_owner(peer_pid) {
+                    anyhow::ensure!(
+                        self.lead_fresh_is_self(&session, peer_pid)?,
+                        "Only the owner can do this from their own terminal."
+                    );
+                }
                 self.set_auto_fresh(&session, enabled, state_folder)
                     .map(|_| Response::Ok)
             }
@@ -6117,40 +6162,48 @@ impl Daemon {
                     .and_then(|result| result)
                     .map(|result| Response::Resumed { resumed: result })
             }
-            Request::CreatePairing => self.create_pairing(None),
-            Request::CreatePairingFor { person } => self.create_pairing(Some(&person)),
+            Request::CreatePairing => self.owner_terminal(peer_pid, || self.create_pairing(None)),
+            Request::CreatePairingFor { person } => {
+                self.owner_terminal(peer_pid, || self.create_pairing(Some(&person)))
+            }
             Request::ListPeople => self.list_ipc_people(),
-            Request::AddPerson { name, role } => {
+            Request::AddPerson { name, role } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
                     name,
                     role,
                     email: None,
                 })
-            }
+            }),
             Request::AddPersonWithEmail { name, role, email } => {
-                self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
-                    name,
-                    role,
-                    email: Some(email),
+                self.owner_terminal(peer_pid, || {
+                    self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
+                        name,
+                        role,
+                        email: Some(email),
+                    })
                 })
             }
-            Request::SetPersonRole { person, role } => self
-                .apply_admin_direct(styr_core::team::AdminChange::SetPersonRole { person, role }),
-            Request::RemovePerson { person } => {
+            Request::SetPersonRole { person, role } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::SetPersonRole {
+                    person,
+                    role,
+                })
+            }),
+            Request::RemovePerson { person } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::RemovePerson { person })
-            }
-            Request::LinkDevice { device, person } => {
+            }),
+            Request::LinkDevice { device, person } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::LinkDevice { device, person })
-            }
+            }),
             Request::GetTeamMode => Ok(Response::TeamMode {
                 mode: self.mode().as_str().to_owned(),
             }),
-            Request::SetTeamMode { mode } => {
+            Request::SetTeamMode { mode } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::SetTeamMode { mode })
-            }
+            }),
             Request::TeamShell { allow } => (|| {
                 if let Some(allow) = allow {
-                    self.set_team_shell_audited(allow)?;
+                    self.owner_terminal(peer_pid, || self.set_team_shell_audited(allow))?;
                 }
                 Ok(Response::TeamShell {
                     allow: self.team_shell_allowed(),
@@ -6161,31 +6214,35 @@ impl Daemon {
                 .store
                 .workspaces()
                 .map(|workspaces| Response::Workspaces { workspaces }),
-            Request::AddWorkspace { path, name } => {
+            Request::AddWorkspace { path, name } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspace { path, name })
-            }
-            Request::RemoveWorkspace { workspace } => {
+            }),
+            Request::RemoveWorkspace { workspace } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspace { workspace })
-            }
+            }),
             Request::SetWorkspacePerson {
                 workspace,
                 person,
                 approver,
                 remove,
-            } => self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspacePerson {
-                workspace,
-                person,
-                approver,
-                remove,
+            } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspacePerson {
+                    workspace,
+                    person,
+                    approver,
+                    remove,
+                })
             }),
             Request::SetWorkspaceAllow {
                 workspace,
                 prefix,
                 remove,
-            } => self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspaceAllow {
-                workspace,
-                prefix,
-                remove,
+            } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::SetWorkspaceAllow {
+                    workspace,
+                    prefix,
+                    remove,
+                })
             }),
             Request::ListWorkspaceRules { workspace } => {
                 let g = self.lock();
@@ -6201,17 +6258,21 @@ impl Daemon {
                 prefix,
                 level,
                 allow_shell_chaining,
-            } => self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspaceRule {
-                workspace,
-                tool_kind,
-                prefix,
-                level,
-                allow_shell_chaining,
+            } => self.owner_terminal(peer_pid, || {
+                self.apply_admin_direct(styr_core::team::AdminChange::AddWorkspaceRule {
+                    workspace,
+                    tool_kind,
+                    prefix,
+                    level,
+                    allow_shell_chaining,
+                })
             }),
             Request::RemoveWorkspaceRule { workspace, rule_id } => {
-                self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspaceRule {
-                    workspace,
-                    rule_id,
+                self.owner_terminal(peer_pid, || {
+                    self.apply_admin_direct(styr_core::team::AdminChange::RemoveWorkspaceRule {
+                        workspace,
+                        rule_id,
+                    })
                 })
             }
             Request::GetSignInConfig => self
@@ -6224,12 +6285,16 @@ impl Daemon {
                 client_id,
                 allow_personal,
                 trusted_tenants,
-            } => self.configure_signin(&provider, client_id, allow_personal, trusted_tenants),
+            } => self.owner_terminal(peer_pid, || {
+                self.configure_signin(&provider, client_id, allow_personal, trusted_tenants)
+            }),
             Request::SetPersonIdentity {
                 person,
                 provider,
                 subject,
-            } => self.set_person_identity(&person, &provider, &subject),
+            } => self.owner_terminal(peer_pid, || {
+                self.set_person_identity(&person, &provider, &subject)
+            }),
             Request::StartWorktreeSession {
                 ladder_minutes,
                 agent,
@@ -6769,13 +6834,16 @@ impl Daemon {
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)
             }
-            Request::PushRelay { url } => match self.data_dir() {
-                Some(dir) => match crate::push::register_relay(&dir, &url).await {
-                    Ok(()) => self.reload_push(None).map(|_| self.push_status()),
-                    Err(e) => Err(e),
-                },
-                None => Err(anyhow::anyhow!("no data directory")),
-            },
+            Request::PushRelay { url } => {
+                self.require_owner_terminal(peer_pid)?;
+                match self.data_dir() {
+                    Some(dir) => match crate::push::register_relay(&dir, &url).await {
+                        Ok(()) => self.reload_push(None).map(|_| self.push_status()),
+                        Err(e) => Err(e),
+                    },
+                    None => Err(anyhow::anyhow!("no data directory")),
+                }
+            }
             Request::PushTest => {
                 let n = crate::push::Notification {
                     title: "Styrman".into(),
@@ -6983,11 +7051,15 @@ impl Daemon {
             Request::DecideStart { id, choice } => self
                 .decide_start(&id, None, choice, now_ms())
                 .map(|start| Response::QueuedStart { start }),
-            Request::UsageConfig { set } => set
-                .map_or(Ok(()), |(key, value)| self.set_usage_setting(&key, value))
-                .map(|()| Response::UsageConfig {
-                    settings: self.usage_settings(),
-                }),
+            Request::UsageConfig { set } => {
+                if set.is_some() {
+                    self.require_owner_terminal(peer_pid)?;
+                }
+                set.map_or(Ok(()), |(key, value)| self.set_usage_setting(&key, value))
+                    .map(|()| Response::UsageConfig {
+                        settings: self.usage_settings(),
+                    })
+            }
             Request::GoalBudgetConfig { edit } => {
                 anyhow::ensure!(
                     edit.is_none() || self.caller_is_owner(peer_pid),
@@ -7019,7 +7091,9 @@ impl Daemon {
                 checking: self.agent_checking(),
             }),
             Request::SetAgentWatch { mode } => {
-                self.set_agent_watch_mode(mode).map(|()| Response::Ok)
+                self.owner_terminal(peer_pid, || {
+                    self.set_agent_watch_mode(mode).map(|()| Response::Ok)
+                })
             }
             Request::AutoHelpers { enabled } => self
                 .auto_helpers_config(enabled, peer_pid)
@@ -7049,10 +7123,14 @@ impl Daemon {
                     })
             }
             Request::SizeStats => self.size_stats().map(|stats| Response::SizeStats { stats }),
-            Request::BriefTime { time } => time
-                .map_or(Ok(()), |t| self.set_brief_time(&t))
-                .and_then(|()| self.brief_time())
-                .map(|time| Response::BriefTime { time }),
+            Request::BriefTime { time } => {
+                if time.is_some() {
+                    self.require_owner_terminal(peer_pid)?;
+                }
+                time.map_or(Ok(()), |t| self.set_brief_time(&t))
+                    .and_then(|()| self.brief_time())
+                    .map(|time| Response::BriefTime { time })
+            }
             Request::MyName { name } => (|| {
                 if let Some(name) = name {
                     anyhow::ensure!(
@@ -7137,6 +7215,7 @@ impl Daemon {
             }
             Request::ListDevices => self.devices().map(|devices| Response::Devices { devices }),
             Request::RevokeDevice { id } => {
+                self.require_owner_terminal(peer_pid)?;
                 let review_roots = {
                     let mut inner = self.lock();
                     let roots = inner.store.review_roots(Some(&id), None)?;
@@ -7286,7 +7365,7 @@ mod tests {
         let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
         d.lock().store.set_team_mode(policy::Mode::Team).unwrap();
         assert_eq!(
-            d.handle(Request::AddWorkspace {
+            d.handle_as_test_owner(Request::AddWorkspace {
                 path: home.path().to_path_buf(),
                 name: Some("review".into()),
             })
@@ -7294,7 +7373,7 @@ mod tests {
             Response::Ok
         );
         assert_eq!(
-            d.handle(Request::AddWorkspaceRule {
+            d.handle_as_test_owner(Request::AddWorkspaceRule {
                 workspace: "review".into(),
                 tool_kind: "any".into(),
                 prefix: None,
@@ -8153,7 +8232,7 @@ mod tests {
 
         // Cannot turn team mode on without an owner.
         let err = d
-            .handle(Request::SetTeamMode {
+            .handle_as_test_owner(Request::SetTeamMode {
                 mode: "team".into(),
             })
             .await;
@@ -8161,7 +8240,7 @@ mod tests {
 
         // Add an owner and a member.
         let Response::PersonAdded { person: owner } = d
-            .handle(Request::AddPerson {
+            .handle_as_test_owner(Request::AddPerson {
                 name: "Alice".into(),
                 role: "owner".into(),
             })
@@ -8170,7 +8249,7 @@ mod tests {
             panic!("expected PersonAdded")
         };
         let Response::PersonAdded { person: member } = d
-            .handle(Request::AddPerson {
+            .handle_as_test_owner(Request::AddPerson {
                 name: "Bob".into(),
                 role: "member".into(),
             })
@@ -8181,7 +8260,7 @@ mod tests {
 
         // Turn team mode on now that an owner exists.
         let Response::TeamMode { mode } = d
-            .handle(Request::SetTeamMode {
+            .handle_as_test_owner(Request::SetTeamMode {
                 mode: "team".into(),
             })
             .await
@@ -8196,7 +8275,7 @@ mod tests {
 
         // Pair with --person links the new device on redemption.
         let Response::Pairing { code, .. } = d
-            .handle(Request::CreatePairingFor {
+            .handle_as_test_owner(Request::CreatePairingFor {
                 person: "Bob".into(),
             })
             .await
@@ -8238,7 +8317,7 @@ mod tests {
 
         // Promote Bob to owner and verify Manage is now allowed.
         let Response::Ok = d
-            .handle(Request::SetPersonRole {
+            .handle_as_test_owner(Request::SetPersonRole {
                 person: "Bob".into(),
                 role: "owner".into(),
             })
@@ -8254,7 +8333,7 @@ mod tests {
         // Link device to Alice using device id prefix.
         let prefix: String = paired.device_id.chars().take(8).collect();
         let Response::Ok = d
-            .handle(Request::LinkDevice {
+            .handle_as_test_owner(Request::LinkDevice {
                 device: prefix,
                 person: "Alice".into(),
             })

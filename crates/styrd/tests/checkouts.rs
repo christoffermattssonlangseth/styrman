@@ -216,7 +216,7 @@ async fn checkout_groups_resolve_canonical_worktrees() {
 
 #[tokio::test]
 async fn checkout_activity_tracks_live_peers_and_canonical_worktrees() {
-    let daemon = TestDaemon::start();
+    let daemon = TestDaemon::start_as_owner();
     let [repo, src, linked, nested, alias] = checkout_layout(&daemon.paths.data_dir);
 
     let share = || EventKind::SharingChanged { shared: true };
@@ -357,7 +357,7 @@ async fn checkout_activity_tracks_live_peers_and_canonical_worktrees() {
 
 #[tokio::test]
 async fn checkout_activity_respects_nested_workspace_membership_and_revocation() {
-    let daemon = TestDaemon::start();
+    let daemon = TestDaemon::start_as_owner();
     let repo = daemon.paths.data_dir.join("repo");
     let restricted = repo.join("restricted");
     std::fs::create_dir_all(&restricted).unwrap();

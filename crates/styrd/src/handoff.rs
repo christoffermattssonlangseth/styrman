@@ -192,13 +192,22 @@ impl Daemon {
                 Some(&format!("handed over from {from}")),
             )
         });
-        let id = self.start_session_in(
-            agent,
-            &cwd.to_string_lossy(),
-            Some(text),
-            device,
-            None,
-            size,
+        // A handoff replaces the old session: it takes over that session's goal
+        // slot, if it had one, and never consumes a new one.
+        let id = super::goal_limits::scoped(
+            super::goal_limits::LaunchOrigin::Replaces {
+                old: session.clone(),
+            },
+            || {
+                self.start_session_in(
+                    agent,
+                    &cwd.to_string_lossy(),
+                    Some(text),
+                    device,
+                    None,
+                    size,
+                )
+            },
         )?;
         tracing::info!(%session, new = %id, %agent, "handed off");
         Ok((id, agent, why))

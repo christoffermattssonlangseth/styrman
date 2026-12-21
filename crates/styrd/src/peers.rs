@@ -306,6 +306,7 @@ impl Daemon {
                     read_only: false,
                     role: None,
                     lead_name: None,
+                    agent_origin: from.is_some(),
                 };
                 let daemon = self.clone();
                 let sender = from.clone();
@@ -861,6 +862,7 @@ impl Daemon {
                     |id| DeviceId::from(format!("{AGENT_DEVICE_PREFIX}{id}").as_str()),
                 ),
             };
+            let parent_is_agent = parent.is_some() && lead.is_none();
             let owner = if worktree { d.job_owner(None)? } else { None };
             let launch = crate::daemon::usage_queue::SessionLaunch {
                 agent,
@@ -886,6 +888,7 @@ impl Daemon {
                 detached: false,
                 read_only,
                 role: lead.as_ref().map(|_| styr_core::ipc::SessionRole::Lead),
+                agent_origin: parent_is_agent,
                 lead_name: lead.and_then(|(_, _, name)| name),
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {
