@@ -100,7 +100,11 @@ enum UsageCmd {
 enum Cmd {
     /// Start fresh in the same folder with an explicit handoff note.
     Fresh {
-        session: String,
+        #[arg(required_unless_present = "auto_default")]
+        session: Option<String>,
+        /// Owner only: hand off automatically in sessions with no setting of their own.
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"], conflicts_with_all = ["session", "confirm", "auto", "state"])]
+        auto_default: Option<String>,
         /// Opt this session into automatic handoff after a long turn.
         #[arg(long, conflicts_with = "confirm", requires = "mode")]
         auto: bool,
@@ -1348,8 +1352,13 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Fresh { session, confirm, auto, mode, state } => {
-            let session = resolve_session(&session)?;
+        Cmd::Fresh { auto_default: Some(mode), .. } => {
+            let enabled = mode == "on";
+            ensure!(matches!(call(Request::SetAutoFreshDefault { enabled })?, Response::Ok), "unexpected response");
+            println!("Automatic handoff in new sessions: {}", if enabled { "on" } else { "off" });
+        }
+        Cmd::Fresh { session, confirm, auto, mode, state, .. } => {
+            let session = resolve_session(&session.expect("session is required"))?;
             if auto {
                 let enabled = mode.as_deref() == Some("on");
                 ensure!(enabled || state.is_none(), "--state requires auto fresh on");
@@ -3726,10 +3735,10 @@ mod tests {
 
     #[test]
     fn fresh_cli_and_auto_state_folder() {
-        let Cmd::Fresh { session, auto, mode, state, confirm } =
+        let Cmd::Fresh { session, auto, mode, state, confirm, .. } =
             Cli::try_parse_from(["styr", "fresh", "--auto", "S", "on", "--state", "/tmp/state"]).unwrap().cmd
         else { panic!("fresh command") };
-        assert_eq!(session, "S");
+        assert_eq!(session.as_deref(), Some("S"));
         assert!(auto);
         assert_eq!(mode.as_deref(), Some("on"));
         assert_eq!(state, Some("/tmp/state".into()));
@@ -3738,6 +3747,13 @@ mod tests {
         assert!(Cli::try_parse_from(["styr", "fresh", "S", "--confirm", "N"]).is_ok());
         assert!(Cli::try_parse_from(["styr", "fresh", "--auto", "S", "off"]).is_ok());
         assert!(Cli::try_parse_from(["styr", "fresh", "--auto", "S"]).is_err());
+        let Cmd::Fresh { auto_default, session, .. } =
+            Cli::try_parse_from(["styr", "fresh", "--auto-default", "on"]).unwrap().cmd
+        else { panic!("fresh command") };
+        assert_eq!(auto_default.as_deref(), Some("on"));
+        assert!(session.is_none());
+        assert!(Cli::try_parse_from(["styr", "fresh", "--auto-default", "maybe"]).is_err());
+        assert!(Cli::try_parse_from(["styr", "fresh"]).is_err());
     }
 
     #[test]

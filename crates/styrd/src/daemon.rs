@@ -2475,6 +2475,12 @@ impl Daemon {
                 Some((id, serde_json::from_str(&v).ok()?))
             })
             .collect();
+        let default_auto_fresh = g
+            .store
+            .meta("auto_fresh.default")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true");
         let notify_replies: HashSet<SessionId> = g
             .store
             .meta_with_prefix("notify_replies.")
@@ -2559,7 +2565,12 @@ impl Daemon {
                 }
                 s.name = r.name;
                 s.notify_replies = notify_replies.contains(&s.id);
-                autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
+                autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_else(|| {
+                    long_sessions::AutoFresh {
+                        enabled: default_auto_fresh,
+                        state_folder: None,
+                    }
+                }));
                 s.checks = checks.remove(&s.id);
                 s.ladder = r.ladder;
                 if let Some(prices) = &prices {
@@ -5891,6 +5902,9 @@ impl Daemon {
                 self.set_auto_fresh(&session, enabled, state_folder)
                     .map(|_| Response::Ok)
             }
+            Request::SetAutoFreshDefault { enabled } => self.owner_terminal(peer_pid, || {
+                self.set_auto_fresh_default(enabled).map(|_| Response::Ok)
+            }),
             Request::FreshSession { session } => {
                 if self.lead_fresh_is_self(&session, peer_pid)? {
                     self.queue_lead_fresh(session)?;

@@ -968,6 +968,16 @@ struct SessionDetailView: View {
                         }
                     }
                     Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
+                    if connection.state == .connected, connection.autoFreshSettingsSupported, !connection.isDemo, summary.status != .done {
+                        let handoff = connection.autoHandoff(for: summary)
+                        Toggle(isOn: Binding(get: { handoff.isOn }, set: { on in
+                            connection.setAutoFresh(sessionId, enabled: on)
+                        })) {
+                            Label("Hand off when context gets full", systemImage: "arrow.triangle.2.circlepath")
+                            Text(handoff.note)
+                        }
+                        .disabled(handoff.locked)
+                    }
                     if connection.state == .connected, connection.notifyRepliesSupported, !connection.isDemo {
                         Toggle(isOn: Binding(get: { summary.notifyReplies }, set: { on in
                             connection.setNotifyReplies(sessionId, on: on)

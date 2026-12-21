@@ -160,6 +160,8 @@ struct Dismissed {
     cost: bool,
 }
 
+const AUTO_FRESH_DEFAULT_KEY: &str = "auto_fresh.default";
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct AutoFresh {
     pub enabled: bool,
@@ -210,14 +212,47 @@ impl Drop for Preparing<'_> {
 }
 
 impl Daemon {
-    pub(super) fn auto_fresh_setting(&self, id: &SessionId) -> AutoFresh {
+    /// The owner's default for sessions with no record of their own (`auto_fresh.default`).
+    pub(crate) fn auto_fresh_default(&self) -> bool {
         self.lock()
+            .store
+            .meta(AUTO_FRESH_DEFAULT_KEY)
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "true")
+    }
+
+    pub(crate) fn set_auto_fresh_default(&self, enabled: bool) -> Result<()> {
+        self.lock()
+            .store
+            .set_meta(AUTO_FRESH_DEFAULT_KEY, if enabled { "true" } else { "false" })?;
+        // Sessions that follow the default change with it.
+        for s in self.summaries(false)? {
+            if s.status != SessionStatus::Done {
+                self.notify_session_changed(&s.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The context percent where a long session warns and (when allowed) hands off.
+    pub(crate) fn long_context_percent(&self) -> f64 {
+        self.long_config().map_or(Config::default().context_percent, |c| c.context_percent)
+    }
+
+    pub(super) fn auto_fresh_setting(&self, id: &SessionId) -> AutoFresh {
+        // Read under one short lock; the default takes the lock again.
+        let own = self
+            .lock()
             .store
             .meta(&format!("auto_fresh.{id}"))
             .ok()
             .flatten()
-            .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default()
+            .and_then(|v| serde_json::from_str(&v).ok());
+        own.unwrap_or_else(|| AutoFresh {
+            enabled: self.auto_fresh_default(),
+            state_folder: None,
+        })
     }
 
     pub(crate) fn set_auto_fresh(
@@ -2573,6 +2608,34 @@ mod tests {
         );
         assert!(d.terminals.queued(&helper).is_empty());
         assert!(d.summary(&helper).unwrap().unwrap().shared);
+    }
+
+    #[tokio::test]
+    async fn the_default_applies_to_sessions_without_their_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let a = fake_session(&d, dir.path(), "default-a", false);
+        assert!(!d.auto_fresh_default());
+        assert!(!d.can_auto_fresh(&a));
+        d.set_auto_fresh_default(true).unwrap();
+        assert!(d.auto_fresh_default());
+        // A session started after the switch follows it, one by one and in the list.
+        let b = fake_session(&d, dir.path(), "default-b", false);
+        for id in [&a, &b] {
+            assert!(d.can_auto_fresh(id));
+            assert!(d.summary(id).unwrap().unwrap().auto_fresh);
+        }
+        assert!(d.summaries(false).unwrap().iter().all(|s| s.auto_fresh));
+        // Its own record wins, off as well as on.
+        d.set_auto_fresh(&a, false, None).unwrap();
+        assert!(!d.can_auto_fresh(&a));
+        assert!(!d.summary(&a).unwrap().unwrap().auto_fresh);
+        assert!(!d.summaries(false).unwrap().iter().find(|s| s.id == a).unwrap().auto_fresh);
+        assert!(d.summaries(false).unwrap().iter().find(|s| s.id == b).unwrap().auto_fresh);
+        d.set_auto_fresh_default(false).unwrap();
+        d.set_auto_fresh(&b, true, None).unwrap();
+        assert!(d.can_auto_fresh(&b));
+        assert_eq!(d.long_context_percent(), 60.);
     }
 
     #[tokio::test]

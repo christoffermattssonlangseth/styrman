@@ -80,6 +80,15 @@ struct MacSettingsView: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                             }
+                            if conn.state == .connected, conn.autoFreshSettingsSupported {
+                                Toggle("Hand off automatically in new sessions", isOn: Binding(
+                                    get: { conn.autoFreshDefault },
+                                    set: { conn.setAutoFreshDefault($0) }))
+                                    .onAppear { conn.getAutoFreshDefault() }
+                                Text("At \(Int(conn.autoFreshContextPercent.rounded()))% context, when idle. A session's own menu can override it.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }

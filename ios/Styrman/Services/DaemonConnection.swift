@@ -325,6 +325,12 @@ final class DaemonConnection {
     private(set) var learnApprovals = true
     /// False for a Mac whose Styrman predates always-allow rules.
     private(set) var allowRulesSupported = true
+    /// Whether sessions with no setting of their own hand off when context gets full (daemon-side).
+    private(set) var autoFreshDefault = false
+    /// The context percent where that happens; the daemon's long-session setting (60 until it says).
+    private(set) var autoFreshContextPercent: Double = 60
+    /// False for a Mac whose Styrman predates automatic handoff settings.
+    private(set) var autoFreshSettingsSupported = true
     /// Offers to always allow what you just approved, newest last (one per kind).
     private(set) var allowSuggestions: [PendingAllowSuggestion] = []
     /// Pipeline tasks on this machine, and whether dispatch is paused.
@@ -1329,6 +1335,10 @@ final class DaemonConnection {
             notesSupported = true
         case .sailBoard(let board):
             sailBoards[board.session] = board
+        case .autoFreshDefault(let enabled, let percent):
+            autoFreshDefault = enabled
+            autoFreshContextPercent = percent
+            autoFreshSettingsSupported = true
         case .allowRules(let list, let enabled):
             allowRules = list
             allowRulesLoaded = true
@@ -1480,6 +1490,10 @@ final class DaemonConnection {
                 shellError = message
                 break
             }
+            if Self.autoFreshMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                autoFreshSettingsSupported = false
+                break
+            }
             // A Mac whose Styrman predates always-allow rules: say so in Rules, no alert.
             if Self.allowRuleMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
                 allowRulesSupported = false
@@ -1627,6 +1641,8 @@ final class DaemonConnection {
                                        "accept_note", "dismiss_note", "propose_note"]
     private static let allowRuleMessages = ["get_allow_rules", "add_allow_rule", "delete_allow_rule",
                                             "snooze_allow_suggestion", "set_learn_approvals"]
+
+    private static let autoFreshMessages = ["get_auto_fresh_default", "set_auto_fresh_default"]
 
     private static let jobMessages = ["get_jobs", "run_job_now", "pause_job", "approve_job_run",
                                       "discard_job_run", "get_job_run_diff"]
@@ -2548,6 +2564,23 @@ final class DaemonConnection {
         send(.freshSession(session: session))
     }
 
+    func getAutoFreshDefault() {
+        guard state == .connected, autoFreshSettingsSupported else { return }
+        send(.getAutoFreshDefault)
+    }
+
+    func setAutoFreshDefault(_ on: Bool) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        autoFreshDefault = on
+        send(.setAutoFreshDefault(enabled: on))
+    }
+
+    /// Turn automatic handoff on or off for one session.
+    func setAutoFresh(_ session: String, enabled: Bool) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.setAutoFresh(session: session, enabled: enabled, stateFolder: nil))
+    }
+
     func dismissLongSession(_ session: String) {
         guard state == .connected else { lastError = "Not connected to your Mac."; return }
         send(.dismissLongSession(session: session))
@@ -3450,5 +3483,28 @@ final class LanPinner: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     static func fingerprint(_ der: Data) -> String {
         SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// What a session's "Hand off when context gets full" row shows: the effective
+/// state (the daemon already applies the machine default), whether it can be
+/// changed, and the line under it.
+struct AutoHandoffState: Equatable {
+    var isOn: Bool
+    /// Sessions an agent started always hand off; the switch is shown on and disabled.
+    var locked: Bool
+    var note: String
+
+    static func make(_ summary: SessionSummary, contextPercent: Double) -> AutoHandoffState {
+        let locked = summary.helperOf != nil
+        let at = "at \(Int(contextPercent.rounded()))% context"
+        return AutoHandoffState(isOn: locked || summary.autoFresh, locked: locked,
+                                note: locked ? "Always on for helpers, \(at)" : at)
+    }
+}
+
+extension DaemonConnection {
+    func autoHandoff(for summary: SessionSummary) -> AutoHandoffState {
+        AutoHandoffState.make(summary, contextPercent: autoFreshContextPercent)
     }
 }

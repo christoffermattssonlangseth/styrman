@@ -1244,6 +1244,8 @@ fn long_session_commands_are_additive() {
         (ClientMsg::ConfirmFresh { session: "S".into(), replacement: "N".into() }, json!({"type":"confirm_fresh","session":"S","replacement":"N"})),
         (ClientMsg::DecideCache { session: "S".into(), offer: "C".into(), fresh: true }, json!({"type":"decide_cache","session":"S","offer":"C","fresh":true})),
         (ClientMsg::SetAutoFresh { session: "S".into(), enabled: true, state_folder: None }, json!({"type":"set_auto_fresh","session":"S","enabled":true})),
+        (ClientMsg::SetAutoFreshDefault { enabled: true }, json!({"type":"set_auto_fresh_default","enabled":true})),
+        (ClientMsg::GetAutoFreshDefault, json!({"type":"get_auto_fresh_default"})),
     ] {
         assert_eq!(serde_json::to_value(msg).unwrap(), shape);
         assert!(serde_json::from_value::<ClientMsg>(shape).is_ok());

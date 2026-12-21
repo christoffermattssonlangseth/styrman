@@ -269,6 +269,11 @@ private struct MachineSettings: View {
             Toggle("When a turn finishes", isOn: $notifyFinished)
                 .onChange(of: notifyFinished) { _, on in connection.notifyFinished = on }
                 .disabled(!notify)
+            if connection.autoFreshSettingsSupported {
+                Toggle("Hand off automatically in new sessions", isOn: Binding(
+                    get: { connection.autoFreshDefault },
+                    set: { connection.setAutoFreshDefault($0) }))
+            }
             Button(several ? "Forget \(connection.host)" : "Forget this Mac", role: .destructive) {
                 confirmForget = true
             }
@@ -287,6 +292,9 @@ private struct MachineSettings: View {
                         ? "Approvals, errors, finished turns and newly shared sessions. Not for turns one agent asked of another."
                         : "Only when an agent needs your approval or stops with an error.")
                      : "No notifications from this Mac. Open the app to see what your agents are doing.")
+                if connection.autoFreshSettingsSupported {
+                    Text("A session whose context gets full (at \(Int(connection.autoFreshContextPercent.rounded()))%) hands off to a fresh agent by itself when idle. Each session can override this in its menu.")
+                }
                 Text("To revoke this phone from the Mac side, run `styr devices revoke`.")
             }
         }
@@ -294,6 +302,7 @@ private struct MachineSettings: View {
             notify = connection.notify
             notifyFinished = connection.notifyFinished
             connection.getSizes()
+            connection.getAutoFreshDefault()
         }
     }
 

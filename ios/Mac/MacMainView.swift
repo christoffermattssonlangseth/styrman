@@ -451,6 +451,16 @@ struct MacMainView: View {
                     Label("Notify on every reply", systemImage: "bell")
                 }
             }
+            if conn.state == .connected, conn.autoFreshSettingsSupported, !conn.isDemo, s.status != .done {
+                let handoff = conn.autoHandoff(for: s)
+                Toggle(isOn: Binding(get: { handoff.isOn }, set: { on in
+                    conn.setAutoFresh(s.id, enabled: on)
+                })) {
+                    Label("Hand off when context gets full", systemImage: "arrow.triangle.2.circlepath")
+                    Text(handoff.note)
+                }
+                .disabled(handoff.locked)
+            }
             PinProjectButton(path: s.cwd, connection: conn)
             if let cwd = s.cwd, MacHelpers.localFolderExists(cwd) {
                 Divider()

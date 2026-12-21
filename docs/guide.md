@@ -952,5 +952,10 @@ while you choose Resume or Start fresh. If the warning comes too often, tap
 window (a cost warning stays quiet for that session). Styrman-started helpers handle these
 decisions automatically; a lead can opt in with
 `styr fresh --auto <session> on` (optionally `--state <dir>` for its persistent
-handoff/log folder). See [Usage balancing](usage.md#long-sessions-and-fresh-handoffs)
+handoff/log folder). From the app, a session's ⋯ menu has **Hand off when
+context gets full** (always on, and greyed out, for helpers), and Settings has
+**Hand off automatically in new sessions** (off by default). The default is kept
+on the Mac, so sessions started from any device follow it; a session's own
+choice wins. On the Mac, the owner sets it with `styr fresh --auto-default on|off`.
+See [Usage balancing](usage.md#long-sessions-and-fresh-handoffs)
 for the thresholds, model-window table and cache settings.

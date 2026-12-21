@@ -117,6 +117,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state_folder: Option<std::path::PathBuf>,
     },
+    /// Owner only: whether sessions without their own setting hand off when context gets full.
+    SetAutoFreshDefault {
+        enabled: bool,
+    },
     FreshSession {
         session: SessionId,
     },

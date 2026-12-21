@@ -189,6 +189,7 @@ async fn agents_cannot_revoke_devices_change_rules_sign_in_or_settings() {
             enabled: true,
             state_folder: None,
         },
+        Request::SetAutoFreshDefault { enabled: true },
         Request::SetSignInProvider {
             provider: "microsoft".into(),
             client_id: None,
