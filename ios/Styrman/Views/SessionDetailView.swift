@@ -925,222 +925,18 @@ struct SessionDetailView: View {
             }
             #endif
             ToolbarItem(placement: Self.menuPlacement) {
-                Menu {
-                    if summary.status != .done, let mode = summary.mode.flatMap(PermissionMode.init) {
-                        Picker(selection: Binding(get: { mode }, set: { connection.setMode(sessionId, to: $0) })) {
-                            ForEach(PermissionMode.choices(current: mode)) { m in
-                                Label {
-                                    Text(m.label)
-                                    Text(m.detail)
-                                } icon: {
-                                    Image(systemName: m.symbol)
-                                }
-                                .tag(m)
-                            }
-                        } label: {
-                            Label("Mode: \(mode.label)", systemImage: mode.symbol)
-                        }
-                        .pickerStyle(.menu)
-                        Divider()
-                    }
-                    if summary.hasLiveControls, summary.status != .done {
-                        Button { showModel = true } label: {
-                            Label("Model: \(ModelText.current(summary, in: connection.models[sessionId] ?? []))", systemImage: "cpu")
-                        }
-                    }
-                    if let why = summary.size?.why, !why.isEmpty {
-                        // Why it got that model: "small task → haiku (low effort)".
-                        Section("Started as") {
-                            Label(why, systemImage: "ruler")
-                        }
-                    }
-                    let goal = briefLead == sessionId ? connection.briefs[sessionId] : nil
-                    if summary.tokenUsage?.estimateLabel != nil || goal != nil {
-                        // Quiet, and said to be a guess: API rates, not a bill.
-                        Section("Cost so far") {
-                            if let cost = summary.tokenUsage?.estimateLabel {
-                                Label("\(cost) estimated", systemImage: "dollarsign.circle")
-                            }
-                            if let brief = goal {
-                                GoalSpendRow(brief: brief, connection: connection)
-                            }
-                        }
-                    }
-                    if let escalation = summary.ladder?.label {
-                        Section("Escalation ladder") {
-                            Label(escalation, systemImage: "arrow.up.right")
-                        }
-                    }
-                    Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
-                    if connection.state == .connected, connection.autoFreshSettingsSupported, !connection.isDemo, summary.status != .done {
-                        let handoff = connection.autoHandoff(for: summary)
-                        Toggle(isOn: Binding(get: { handoff.isOn }, set: { on in
-                            connection.setAutoFresh(sessionId, enabled: on)
-                        })) {
-                            Label("Hand off when context gets full", systemImage: "arrow.triangle.2.circlepath")
-                            Text(handoff.note)
-                        }
-                        .disabled(!handoff.canChange)
-                    }
-                    if connection.state == .connected, connection.notifyRepliesSupported, !connection.isDemo {
-                        Toggle(isOn: Binding(get: { summary.notifyReplies }, set: { on in
-                            connection.setNotifyReplies(sessionId, on: on)
-                        })) {
-                            Label("Notify on every reply", systemImage: "bell")
-                        }
-                    }
-                    if !connection.isDemo {
-                        Toggle(isOn: Binding(get: { speaker.autoRead }, set: { on in
-                            speaker.autoRead = on
-                            if !on { speaker.stop() }
-                        })) {
-                            Label("Read replies aloud", systemImage: "speaker.wave.2")
-                        }
-                    }
-                    if !connection.isDemo, summary.acceptsPrompts, summary.status != .done {
-                        Toggle(isOn: Binding(get: { summary.worker }, set: { on in
-                            connection.setWorker(sessionId, on: on)
-                        })) {
-                            Label("Takes tasks from the pipeline", systemImage: "checklist")
-                        }
-                        Toggle(isOn: Binding(get: { walk?.isOn == true }, set: { on in
-                            if on { startWalk(connection.timeline(for: sessionId), summary: summary) } else { walk?.turnOff() }
-                        })) {
-                            Label {
-                                Text("Walk mode")
-                                Text("Hear replies, answer by voice")
-                            } icon: {
-                                Image(systemName: "figure.walk")
-                            }
-                        }
-                    }
-                    #if !targetEnvironment(macCatalyst)
-                    if connection.usage?.contains(where: { $0.agent == summary.agent }) == true {
-                        Button { showUsage = true } label: { Label("Usage limits", systemImage: "gauge.with.dots.needle.33percent") }
-                    }
-                    if summary.cwd != nil {
-                        Button { showChanges = true } label: { Label("Changes", systemImage: "plusminus") }
-                    }
-                    #endif
-                    Button { showFiles = true } label: { Label("Files", systemImage: "doc.on.doc") }
-                    if connection.shellSupported, summary.cwd != nil {
-                        Button { showOwnTerminal = true } label: {
-                            Label("Open terminal here", systemImage: "apple.terminal")
-                        }
-                    }
-                    #if !targetEnvironment(macCatalyst)
-                    let others = AskAnother.agents(for: summary)
-                    // Agents in other repos are listed in a sheet, not here: reading every
-                    // session in this menu redrew it whenever any agent's status changed,
-                    // and a menu redrawn under your finger closes or never opens.
-                    if !others.isEmpty || connection.hasMultipleSessions {
-                        Menu {
-                            ForEach(others, id: \.self) { a in
-                                Section(a.displayName) {
-                                    Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(a)) } label: {
-                                        Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
-                                    }
-                                }
-                            }
-                            if summary.cwd != nil {
-                                Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(session: sessionId)) } label: {
-                                    Label("Review the changes", systemImage: "plusminus")
-                                }
-                            }
-                            Section {
-                                Button { showAskPeers = true } label: {
-                                    Label("In other repos…", systemImage: "folder.badge.person.crop")
-                                }
-                            }
-                        } label: {
-                            Label("Ask another agent", systemImage: "person.2")
-                        }
-                    }
-                    #endif
-                    if connection.resumeSupported, summary.cwd != nil,
-                       machines.all.contains(where: { $0 !== connection && $0.state == .connected && $0.resumeSupported }) {
-                        Button { showResume = true } label: {
-                            Label("Continue on another Mac…", systemImage: "arrow.right.arrow.left")
-                        }
-                    }
-                    #if !targetEnvironment(macCatalyst)
-                    Button { showBrief = true } label: { Label("Goal brief", systemImage: "scope") }
-                    if summary.hasLiveControls {
-                        Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
-                    }
-                    #endif
-                    #if targetEnvironment(macCatalyst)
-                    if let cwd = summary.cwd, MacDesktopActions.localFolderExists(cwd) {
-                        Divider()
-                        Button { MacDesktopActions.openInFinder(cwd) } label: {
-                            Label("Open folder in Finder", systemImage: "folder")
-                        }
-                        Button { MacDesktopActions.openInTerminal(cwd) } label: {
-                            Label("Open folder in Terminal", systemImage: "terminal")
-                        }
-                    }
-                    #endif
-                    if summary.behind && summary.inTerminalWrapper {
-                        // A wrapper from before an update: the same conversation in a new one.
-                        Button { connection.reopenSession(sessionId) } label: {
-                            Label {
-                                Text("Restart with live terminal")
-                                Text(summary.status == .working || summary.status == .needsApproval
-                                     ? "Once it's done: it's working now."
-                                     : "Resumes this conversation in an up-to-date terminal.")
-                            } icon: {
-                                Image(systemName: "arrow.clockwise.circle")
-                            }
-                        }
-                        .disabled(summary.status == .working || summary.status == .needsApproval)
-                    }
-                    if summary.agentUpdated && summary.inTerminalWrapper {
-                        // The agent was upgraded under this session: the same conversation on the new one.
-                        Button { connection.reopenSession(sessionId) } label: {
-                            Label {
-                                Text("Restart: \(summary.agent.displayName) was updated")
-                                Text(summary.status == .working || summary.status == .needsApproval
-                                     ? "Once it's done: it's working now."
-                                     : "Resumes this conversation on the new version.")
-                            } icon: {
-                                Image(systemName: "arrow.clockwise.circle")
-                            }
-                        }
-                        .disabled(summary.status == .working || summary.status == .needsApproval)
-                    }
-                    if summary.outdated && summary.inTerminalWrapper {
-                        // Explains why Stop, Terminal and Model are missing here.
-                        Button {} label: {
-                            Label {
-                                Text("Started before an update")
-                                Text("End it and start it again for Stop, Terminal and Model.")
-                            } icon: {
-                                Image(systemName: "arrow.clockwise.circle")
-                            }
-                        }
-                        .disabled(true)
-                    }
-                    Divider()
-                    if summary.canEnd {
-                        Button(role: .destructive) { confirmEnd = true } label: {
-                            Label("End session", systemImage: "stop.circle")
-                        }
-                    }
-                    Button(role: .destructive) {
-                        connection.stopSharing(sessionId)
-                        dismiss()
-                    } label: {
-                        Label(summary.status == .done ? "Remove" : "Stop sharing", systemImage: "eye.slash")
-                    }
-                } label: {
-                    #if targetEnvironment(macCatalyst)
-                    Image(systemName: walk?.isOn == true ? "figure.walk" : speaker.autoRead ? "speaker.wave.2" : "ellipsis")
-                    #else
-                    Image(systemName: walk?.isOn == true ? "figure.walk.circle" : speaker.autoRead ? "speaker.wave.2.circle" : "ellipsis.circle")
-                    #endif
-                }
-                .help("Session actions")
-                .accessibilityLabel("More")
+                SessionActionsMenu(
+                    sessionId: sessionId, summary: summary, briefLead: briefLead,
+                    speaker: speaker, walk: walk,
+                    renaming: $renaming, showModel: $showModel, showUsage: $showUsage,
+                    showChanges: $showChanges, showFiles: $showFiles,
+                    showOwnTerminal: $showOwnTerminal, showAskPeers: $showAskPeers,
+                    showResume: $showResume, showBrief: $showBrief,
+                    showTerminal: $showTerminal, confirmEnd: $confirmEnd,
+                    startWalk: { startWalk(connection.timeline(for: sessionId), summary: summary) },
+                    leave: { dismiss() }
+                )
+                .equatable()
             }
     }
 
@@ -5372,4 +5168,274 @@ private extension View {
 final class ConversationFocusRestorer {
     var action: () -> Void = {}
     func callAsFunction() { action() }
+}
+
+/// The ⋯ menu of a session. It is its own view, compared by `==` on only what its
+/// items show: the conversation above it redraws on every event and token, and a
+/// UIMenu rebuilt while open flickers and closes. The sheet flags are bindings to
+/// the parent's state, so skipping a redraw never leaves them stale.
+struct SessionActionsMenu: View, Equatable {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(Machines.self) private var machines
+    let sessionId: String
+    let summary: SessionSummary
+    let briefLead: String
+    let speaker: Speaker
+    let walk: WalkMode?
+    @Binding var renaming: SessionSummary?
+    @Binding var showModel: Bool
+    @Binding var showUsage: Bool
+    @Binding var showChanges: Bool
+    @Binding var showFiles: Bool
+    @Binding var showOwnTerminal: Bool
+    @Binding var showAskPeers: Bool
+    @Binding var showResume: Bool
+    @Binding var showBrief: Bool
+    @Binding var showTerminal: Bool
+    @Binding var confirmEnd: Bool
+    let startWalk: () -> Void
+    let leave: () -> Void
+
+    /// The summary fields the menu reads. Everything else (last activity, ticking
+    /// counters, the preview line) changes without changing the menu.
+    struct Key: Equatable {
+        var id: String, agent: AgentKind, status: SessionStatus, mode: String?
+        var hasLiveControls: Bool, why: String?, cost: String?, ladder: String?
+        var cwd: String?, notifyReplies: Bool, worker: Bool, acceptsPrompts: Bool
+        var canEnd: Bool, behind: Bool, inTerminalWrapper: Bool, agentUpdated: Bool, outdated: Bool
+        init(_ s: SessionSummary) {
+            id = s.id; agent = s.agent; status = s.status; mode = s.mode
+            hasLiveControls = s.hasLiveControls; why = s.size?.why
+            cost = s.tokenUsage?.estimateLabel; ladder = s.ladder?.label
+            cwd = s.cwd; notifyReplies = s.notifyReplies
+            worker = s.worker; acceptsPrompts = s.acceptsPrompts; canEnd = s.canEnd
+            behind = s.behind; inTerminalWrapper = s.inTerminalWrapper
+            agentUpdated = s.agentUpdated; outdated = s.outdated
+        }
+    }
+
+    nonisolated static func == (a: SessionActionsMenu, b: SessionActionsMenu) -> Bool {
+        a.sessionId == b.sessionId && a.briefLead == b.briefLead
+            && a.walk.map(ObjectIdentifier.init) == b.walk.map(ObjectIdentifier.init)
+            && Key(a.summary) == Key(b.summary)
+    }
+
+    var body: some View {
+            Menu {
+                if summary.status != .done, let mode = summary.mode.flatMap(PermissionMode.init) {
+                    Picker(selection: Binding(get: { mode }, set: { connection.setMode(sessionId, to: $0) })) {
+                        ForEach(PermissionMode.choices(current: mode)) { m in
+                            Label {
+                                Text(m.label)
+                                Text(m.detail)
+                            } icon: {
+                                Image(systemName: m.symbol)
+                            }
+                            .tag(m)
+                        }
+                    } label: {
+                        Label("Mode: \(mode.label)", systemImage: mode.symbol)
+                    }
+                    .pickerStyle(.menu)
+                    Divider()
+                }
+                if summary.hasLiveControls, summary.status != .done {
+                    Button { showModel = true } label: {
+                        Label("Model: \(ModelText.current(summary, in: connection.models[sessionId] ?? []))", systemImage: "cpu")
+                    }
+                }
+                if let why = summary.size?.why, !why.isEmpty {
+                    // Why it got that model: "small task → haiku (low effort)".
+                    Section("Started as") {
+                        Label(why, systemImage: "ruler")
+                    }
+                }
+                let goal = briefLead == sessionId ? connection.briefs[sessionId] : nil
+                if summary.tokenUsage?.estimateLabel != nil || goal != nil {
+                    // Quiet, and said to be a guess: API rates, not a bill.
+                    Section("Cost so far") {
+                        if let cost = summary.tokenUsage?.estimateLabel {
+                            Label("\(cost) estimated", systemImage: "dollarsign.circle")
+                        }
+                        if let brief = goal {
+                            GoalSpendRow(brief: brief, connection: connection)
+                        }
+                    }
+                }
+                if let escalation = summary.ladder?.label {
+                    Section("Escalation ladder") {
+                        Label(escalation, systemImage: "arrow.up.right")
+                    }
+                }
+                Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
+                if connection.state == .connected, connection.autoFreshSettingsSupported, !connection.isDemo, summary.status != .done {
+                    let handoff = connection.autoHandoff(for: summary)
+                    Toggle(isOn: Binding(get: { handoff.isOn }, set: { on in
+                        connection.setAutoFresh(sessionId, enabled: on)
+                    })) {
+                        Label("Hand off when context gets full", systemImage: "arrow.triangle.2.circlepath")
+                        Text(handoff.note)
+                    }
+                    .disabled(!handoff.canChange)
+                }
+                if connection.state == .connected, connection.notifyRepliesSupported, !connection.isDemo {
+                    Toggle(isOn: Binding(get: { summary.notifyReplies }, set: { on in
+                        connection.setNotifyReplies(sessionId, on: on)
+                    })) {
+                        Label("Notify on every reply", systemImage: "bell")
+                    }
+                }
+                if !connection.isDemo {
+                    Toggle(isOn: Binding(get: { speaker.autoRead }, set: { on in
+                        speaker.autoRead = on
+                        if !on { speaker.stop() }
+                    })) {
+                        Label("Read replies aloud", systemImage: "speaker.wave.2")
+                    }
+                }
+                if !connection.isDemo, summary.acceptsPrompts, summary.status != .done {
+                    Toggle(isOn: Binding(get: { summary.worker }, set: { on in
+                        connection.setWorker(sessionId, on: on)
+                    })) {
+                        Label("Takes tasks from the pipeline", systemImage: "checklist")
+                    }
+                    Toggle(isOn: Binding(get: { walk?.isOn == true }, set: { on in
+                        if on { startWalk() } else { walk?.turnOff() }
+                    })) {
+                        Label {
+                            Text("Walk mode")
+                            Text("Hear replies, answer by voice")
+                        } icon: {
+                            Image(systemName: "figure.walk")
+                        }
+                    }
+                }
+                #if !targetEnvironment(macCatalyst)
+                if connection.usage?.contains(where: { $0.agent == summary.agent }) == true {
+                    Button { showUsage = true } label: { Label("Usage limits", systemImage: "gauge.with.dots.needle.33percent") }
+                }
+                if summary.cwd != nil {
+                    Button { showChanges = true } label: { Label("Changes", systemImage: "plusminus") }
+                }
+                #endif
+                Button { showFiles = true } label: { Label("Files", systemImage: "doc.on.doc") }
+                if connection.shellSupported, summary.cwd != nil {
+                    Button { showOwnTerminal = true } label: {
+                        Label("Open terminal here", systemImage: "apple.terminal")
+                    }
+                }
+                #if !targetEnvironment(macCatalyst)
+                let others = AskAnother.agents(for: summary)
+                // Agents in other repos are listed in a sheet, not here: reading every
+                // session in this menu redrew it whenever any agent's status changed,
+                // and a menu redrawn under your finger closes or never opens.
+                if !others.isEmpty || connection.hasMultipleSessions {
+                    Menu {
+                        ForEach(others, id: \.self) { a in
+                            Section(a.displayName) {
+                                Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.secondOpinion(a)) } label: {
+                                    Label("Second opinion", systemImage: "bubble.left.and.bubble.right")
+                                }
+                            }
+                        }
+                        if summary.cwd != nil {
+                            Button { _ = connection.sendPrompt(session: sessionId, text: AskAnother.review(session: sessionId)) } label: {
+                                Label("Review the changes", systemImage: "plusminus")
+                            }
+                        }
+                        Section {
+                            Button { showAskPeers = true } label: {
+                                Label("In other repos…", systemImage: "folder.badge.person.crop")
+                            }
+                        }
+                    } label: {
+                        Label("Ask another agent", systemImage: "person.2")
+                    }
+                }
+                #endif
+                if connection.resumeSupported, summary.cwd != nil,
+                   machines.all.contains(where: { $0 !== connection && $0.state == .connected && $0.resumeSupported }) {
+                    Button { showResume = true } label: {
+                        Label("Continue on another Mac…", systemImage: "arrow.right.arrow.left")
+                    }
+                }
+                #if !targetEnvironment(macCatalyst)
+                Button { showBrief = true } label: { Label("Goal brief", systemImage: "scope") }
+                if summary.hasLiveControls {
+                    Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
+                }
+                #endif
+                #if targetEnvironment(macCatalyst)
+                if let cwd = summary.cwd, MacDesktopActions.localFolderExists(cwd) {
+                    Divider()
+                    Button { MacDesktopActions.openInFinder(cwd) } label: {
+                        Label("Open folder in Finder", systemImage: "folder")
+                    }
+                    Button { MacDesktopActions.openInTerminal(cwd) } label: {
+                        Label("Open folder in Terminal", systemImage: "terminal")
+                    }
+                }
+                #endif
+                if summary.behind && summary.inTerminalWrapper {
+                    // A wrapper from before an update: the same conversation in a new one.
+                    Button { connection.reopenSession(sessionId) } label: {
+                        Label {
+                            Text("Restart with live terminal")
+                            Text(summary.status == .working || summary.status == .needsApproval
+                                 ? "Once it's done: it's working now."
+                                 : "Resumes this conversation in an up-to-date terminal.")
+                        } icon: {
+                            Image(systemName: "arrow.clockwise.circle")
+                        }
+                    }
+                    .disabled(summary.status == .working || summary.status == .needsApproval)
+                }
+                if summary.agentUpdated && summary.inTerminalWrapper {
+                    // The agent was upgraded under this session: the same conversation on the new one.
+                    Button { connection.reopenSession(sessionId) } label: {
+                        Label {
+                            Text("Restart: \(summary.agent.displayName) was updated")
+                            Text(summary.status == .working || summary.status == .needsApproval
+                                 ? "Once it's done: it's working now."
+                                 : "Resumes this conversation on the new version.")
+                        } icon: {
+                            Image(systemName: "arrow.clockwise.circle")
+                        }
+                    }
+                    .disabled(summary.status == .working || summary.status == .needsApproval)
+                }
+                if summary.outdated && summary.inTerminalWrapper {
+                    // Explains why Stop, Terminal and Model are missing here.
+                    Button {} label: {
+                        Label {
+                            Text("Started before an update")
+                            Text("End it and start it again for Stop, Terminal and Model.")
+                        } icon: {
+                            Image(systemName: "arrow.clockwise.circle")
+                        }
+                    }
+                    .disabled(true)
+                }
+                Divider()
+                if summary.canEnd {
+                    Button(role: .destructive) { confirmEnd = true } label: {
+                        Label("End session", systemImage: "stop.circle")
+                    }
+                }
+                Button(role: .destructive) {
+                    connection.stopSharing(sessionId)
+                    leave()
+                } label: {
+                    Label(summary.status == .done ? "Remove" : "Stop sharing", systemImage: "eye.slash")
+                }
+            } label: {
+                #if targetEnvironment(macCatalyst)
+                Image(systemName: walk?.isOn == true ? "figure.walk" : speaker.autoRead ? "speaker.wave.2" : "ellipsis")
+                #else
+                Image(systemName: walk?.isOn == true ? "figure.walk.circle" : speaker.autoRead ? "speaker.wave.2.circle" : "ellipsis.circle")
+                #endif
+            }
+            .help("Session actions")
+            .accessibilityLabel("More")
+    }
 }
