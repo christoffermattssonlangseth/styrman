@@ -5203,6 +5203,7 @@ struct SessionActionsMenu: View, Equatable {
         var hasLiveControls: Bool, why: String?, cost: String?, ladder: String?
         var cwd: String?, notifyReplies: Bool, worker: Bool, acceptsPrompts: Bool
         var canEnd: Bool, behind: Bool, inTerminalWrapper: Bool, agentUpdated: Bool, outdated: Bool
+        var model: String?, effort: String?, autoFresh: Bool, autoFreshLocked: Bool
         init(_ s: SessionSummary) {
             id = s.id; agent = s.agent; status = s.status; mode = s.mode
             hasLiveControls = s.hasLiveControls; why = s.size?.why
@@ -5211,6 +5212,7 @@ struct SessionActionsMenu: View, Equatable {
             worker = s.worker; acceptsPrompts = s.acceptsPrompts; canEnd = s.canEnd
             behind = s.behind; inTerminalWrapper = s.inTerminalWrapper
             agentUpdated = s.agentUpdated; outdated = s.outdated
+            model = s.model; effort = s.effort; autoFresh = s.autoFresh; autoFreshLocked = s.autoFreshLocked
         }
     }
 
@@ -5267,7 +5269,7 @@ struct SessionActionsMenu: View, Equatable {
                         Label(escalation, systemImage: "arrow.up.right")
                     }
                 }
-                Button { renaming = summary } label: { Label("Rename…", systemImage: "pencil") }
+                Button { renaming = connection.session(sessionId) ?? summary } label: { Label("Rename…", systemImage: "pencil") }
                 if connection.state == .connected, connection.autoFreshSettingsSupported, !connection.isDemo, summary.status != .done {
                     let handoff = connection.autoHandoff(for: summary)
                     Toggle(isOn: Binding(get: { handoff.isOn }, set: { on in
