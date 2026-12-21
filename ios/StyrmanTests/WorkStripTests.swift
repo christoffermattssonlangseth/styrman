@@ -291,4 +291,18 @@ import Testing
         #expect(rows.map(\.id) == ["asks", "i8", "i7", "i6", "i5", "i4"])
         #expect(WorkSummary.expandedRows(Array(items.prefix(3))).map(\.id) == ["asks", "i1", "i2"], "few rows: as they are")
     }
+
+    /// A helper row: its name, else its worktree folder, never the prompt (its title).
+    @Test func helperRowsNameTheFolderNotThePrompt() {
+        func helper(_ extra: String, cwd: String? = "/Users/x/work/rev-autohandoff") -> SessionSummary {
+            let c = cwd.map { #""cwd":"\#($0)","# } ?? ""
+            let json = #"{"id":"h1","agent":"codex",\#(c)"native_id":"n","title":"GOAL: Read-only review of the change","shared":true,"status":"done","created_ms":1,"updated_ms":1,"last_seq":1\#(extra)}"#
+            return try! JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+        }
+        #expect(WorkSummary.helperTitle(helper(",\"role\":\"review\""), id: "h1") == "rev-autohandoff · review")
+        #expect(WorkSummary.helperTitle(helper(",\"name\":\"Auth fix\""), id: "h1") == "Auth fix", "a name wins")
+        #expect(WorkSummary.helperTitle(helper("", cwd: nil), id: "h1") == "Codex", "no folder: the agent")
+        #expect(WorkSummary.helperTitle(nil, id: "abcdefgh12345678") == "Session 12345678", "not loaded yet")
+        #expect(WorkSummary.helperDetail(helper("")) == "Codex · done")
+    }
 }

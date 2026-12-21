@@ -147,6 +147,37 @@ enum WorkSummary {
         return stage.label
     }
 
+    /// A helper's name for the sheet: its name, else its folder or worktree name
+    /// ("rev-autohandoff"), else its agent. Never the prompt (its title is that).
+    /// A role word follows when the session has one ("review").
+    static func helperTitle(_ session: SessionSummary?, id: String) -> String {
+        guard let session else { return "Session \(id.suffix(8))" }
+        var base = session.agent.displayName
+        if let name = session.name, !name.isEmpty {
+            base = name
+        } else if let cwd = session.cwd, !cwd.isEmpty, !URL(fileURLWithPath: cwd).lastPathComponent.isEmpty {
+            base = URL(fileURLWithPath: cwd).lastPathComponent
+        }
+        if let role = session.role, !role.isEmpty, role != "lead" {
+            return "\(base) · \(role)"
+        }
+        return base
+    }
+
+    /// "Codex · done": the agent and the session's status.
+    static func helperDetail(_ session: SessionSummary) -> String {
+        let status: String
+        switch session.status {
+        case .working: status = "working"
+        case .needsApproval: status = "needs approval"
+        case .waiting: status = "waiting"
+        case .error: status = "error"
+        case .done: status = "done"
+        case .unknown: status = ""
+        }
+        return status.isEmpty ? session.agent.displayName : "\(session.agent.displayName) · \(status)"
+    }
+
     static func isOpen(_ session: String, in list: String) -> Bool {
         list.split(separator: " ").contains { $0 == session }
     }
@@ -282,8 +313,9 @@ private extension Array where Element == String {
     }
 }
 
-/// Writing → Review → … with the current step highlighted and when each step
-/// it reached began.
+/// Writing → Review → … as a vertical list, one row per step: a check for the
+/// steps passed (with when each began), the current step highlighted, the
+/// steps still to come dimmed. Always fits the width.
 private struct WorkStepLine: View {
     let item: WorkItem
 
@@ -291,24 +323,30 @@ private struct WorkStepLine: View {
         let current = WorkProgress.index(item)
         let dropped = item.stage == .dropped
         let tint = WorkSummary.color(item)
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(Array(WorkProgress.path.enumerated()), id: \.offset) { i, stage in
-                    if i > 0 {
-                        Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                    let isCurrent = i == current && !dropped
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(stage.label)
-                            .font(.caption.weight(isCurrent ? .semibold : .regular))
-                            .foregroundStyle(isCurrent ? tint : i < current ? Theme.textPrimary : Theme.textSecondary)
-                        Text(i <= current ? WorkProgress.reached(stage, in: item).map { WorkProgress.time($0) } ?? " " : " ")
-                            .font(.caption2.monospacedDigit())
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(WorkProgress.path.enumerated()), id: \.offset) { i, stage in
+                let isCurrent = i == current && !dropped
+                let isPassed = i < current
+                let reached = i <= current ? WorkProgress.reached(stage, in: item) : nil
+                HStack(spacing: 8) {
+                    Image(systemName: isCurrent ? "circle.inset.filled" : isPassed ? "checkmark.circle.fill" : "circle")
+                        .font(.caption)
+                        .foregroundStyle(isCurrent ? tint : isPassed ? Theme.textSecondary : Theme.hairline)
+                        .frame(width: 16)
+                    Text(stage.label)
+                        .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                        .foregroundStyle(isCurrent ? tint : isPassed ? Theme.textPrimary : Theme.textSecondary)
+                    Spacer(minLength: 8)
+                    if let reached {
+                        Text(WorkProgress.time(reached))
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 3)
-                    .background(isCurrent ? tint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
                 }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(isCurrent ? tint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .opacity(!isCurrent && !isPassed ? 0.55 : 1)
             }
         }
         .accessibilityElement(children: .combine)
@@ -331,7 +369,9 @@ struct WorkItemSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(item.title).font(.headline).foregroundStyle(Theme.textPrimary)
                         WorkStepLine(item: item)
-                        if item.shownStage == .needsYou || item.stage == .dropped || item.helpersFinished {
+                        // A badge only when it says something the step line doesn't
+                        // (Needs you, Dropped, Helper finished), never the current step again.
+                        if showsBadge {
                             WorkStageChip(item: item)
                         }
                         if let latest = item.latest, !latest.text.isEmpty {
@@ -339,6 +379,10 @@ struct WorkItemSheet: View {
                                 .font(.subheadline)
                                 .foregroundStyle(Theme.textPrimary)
                                 .accessibilityIdentifier("work-latest")
+                        } else {
+                            Text("Updated \(item.updated.formatted(.relative(presentation: .named)))")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textSecondary)
                         }
                         if let note = item.note, !note.isEmpty, note != item.latest?.text {
                             Text(note).font(.subheadline).foregroundStyle(Theme.textSecondary)
@@ -372,11 +416,6 @@ struct WorkItemSheet: View {
                             .textSelection(.enabled)
                     }
                 }
-                Section {
-                    Text("Updated \(item.updated.formatted(.relative(presentation: .named)))")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.textSecondary)
-                }
             }
             .navigationTitle("Work")
             .toolbar {
@@ -390,16 +429,22 @@ struct WorkItemSheet: View {
         #endif
     }
 
+    /// Needs you (Needs you, Dropped, Helper finished) differs from the current step.
+    private var showsBadge: Bool {
+        if item.shownStage == .needsYou || item.stage == .dropped { return true }
+        return item.helpersFinished && WorkSummary.stageText(item) != WorkProgress.current(item).label
+    }
+
     @ViewBuilder private func helperRow(_ id: String) -> some View {
         let summary = connection.session(id)
         HStack(spacing: 8) {
             Image(systemName: "arrow.turn.down.right").font(.caption).foregroundStyle(Theme.textSecondary)
             VStack(alignment: .leading, spacing: 1) {
-                Text(summary.map { $0.name ?? $0.title ?? $0.agent.displayName } ?? "Session \(id.suffix(8))")
+                Text(WorkSummary.helperTitle(summary, id: id))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 if let summary {
-                    Text("\(summary.agent.displayName) · \(summary.repoName)")
+                    Text(WorkSummary.helperDetail(summary))
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
