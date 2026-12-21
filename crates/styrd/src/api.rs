@@ -3317,6 +3317,14 @@ impl Connection {
         send(tx, &reply).await
     }
 
+    fn auto_fresh_default_msg(&self) -> ServerMsg {
+        ServerMsg::AutoFreshDefault {
+            enabled: self.daemon.auto_fresh_default(),
+            context_percent: self.daemon.long_context_percent(),
+            can_edit: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
+        }
+    }
+
     fn routing_msg(&self) -> ServerMsg {
         ServerMsg::Routing {
             routing: self.daemon.routing_table().view(&self.daemon.size_table()),
@@ -4283,6 +4291,17 @@ impl Connection {
                     .await
                 }
             },
+            ClientMsg::SetAutoFreshDefault { enabled } => {
+                let reply = self
+                    .daemon
+                    .set_auto_fresh_default(enabled)
+                    .map(|()| self.auto_fresh_default_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::GetAutoFreshDefault => {
+                self.orchestration_reply(tx, Ok(self.auto_fresh_default_msg()))
+                    .await
+            }
             ClientMsg::FreshSession { session } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
                 tokio::spawn(async move {
@@ -5118,6 +5137,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetAllowRules
         | ClientMsg::GetIdeas
         | ClientMsg::GetBriefs
+        | ClientMsg::GetAutoFreshDefault
         | ClientMsg::GetDigest { .. }
         | ClientMsg::GetMorningBrief { .. }
         | ClientMsg::MarkBriefSeen
@@ -5184,6 +5204,9 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetAllowRuleWorktrees { .. }
         | ClientMsg::SnoozeAllowSuggestion { .. }
         | ClientMsg::SetLearnApprovals { .. } => (Need::Approve, None, ""),
+        // Applies to every session started afterwards: owner only (team: Manage; a
+        // personal-mode device is the owner's own).
+        ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),
         // Notes too (they are rules now); members may only propose one.
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }
@@ -5379,6 +5402,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
             AuditKind::Prompt,
             format!("auto fresh: {enabled}"),
             Some(session),
+        ),
+        ClientMsg::SetAutoFreshDefault { enabled } => (
+            AuditKind::Prompt,
+            format!("auto fresh default: {enabled}"),
+            None,
         ),
         ClientMsg::FreshSession { session } => (
             AuditKind::StartSession,

@@ -1711,6 +1711,23 @@ impl Daemon {
             return Ok((previous.id.clone(), vec![], None));
         }
         let (rec, _) = inner.store.upsert_session(update, now)?;
+        // A stopped background task ends with its own `task_ended` (see
+        // `with_stopped_tasks`). Only a stop with a task id looks anything up, and
+        // each lookup is one indexed query for that session and shell.
+        let events = {
+            let shells = styr_adapter_claude::stopped_shells(&events);
+            if shells.is_empty() {
+                events
+            } else {
+                let mut started = std::collections::HashMap::new();
+                for shell in shells {
+                    if let Some(call) = inner.store.unended_task_for_shell(&rec.id, &shell)? {
+                        started.insert(shell, call);
+                    }
+                }
+                styr_adapter_claude::with_stopped_tasks(events, |shell| started.get(shell).cloned())
+            }
+        };
         let mut seqs = Vec::new();
         let mut published = Vec::new();
         // Check/notice events don't change a tracker's state. In particular,
@@ -2399,6 +2416,7 @@ impl Daemon {
             ladder: None,
             long_session: None,
             auto_fresh: false,
+            auto_fresh_locked: false,
             fresh_state_folder: None,
             size: None,
         }
@@ -2432,6 +2450,7 @@ impl Daemon {
         s.agent_updated = self.agent_replaced.is_flagged(&s.id);
         s.long_session = self.long_session_state(&s);
         s.auto_fresh = auto.enabled;
+        s.auto_fresh_locked = self.started_by_agent(&s.id).is_some();
         s.fresh_state_folder = auto.state_folder;
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
@@ -5895,6 +5914,9 @@ impl Daemon {
                 self.set_auto_fresh(&session, enabled, state_folder)
                     .map(|_| Response::Ok)
             }
+            Request::SetAutoFreshDefault { enabled } => self.owner_terminal(peer_pid, || {
+                self.set_auto_fresh_default(enabled).map(|_| Response::Ok)
+            }),
             Request::FreshSession { session } => {
                 if self.lead_fresh_is_self(&session, peer_pid)? {
                     self.queue_lead_fresh(session)?;

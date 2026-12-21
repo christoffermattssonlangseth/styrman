@@ -742,6 +742,11 @@ pub enum ClientMsg {
     FreshSession {
         session: SessionId,
     },
+    /// Default for sessions with no setting of their own (daemon meta `auto_fresh.default`).
+    SetAutoFreshDefault {
+        enabled: bool,
+    },
+    GetAutoFreshDefault,
     /// Hide the long-session warning until the context grows 20 points further.
     DismissLongSession {
         session: SessionId,
@@ -1059,6 +1064,15 @@ pub enum ServerMsg {
         diff: String,
         #[serde(default)]
         truncated: bool,
+    },
+    /// Reply to `GetAutoFreshDefault` and after `SetAutoFreshDefault`.
+    AutoFreshDefault {
+        enabled: bool,
+        /// Where long sessions warn and hand off (the daemon's long-session setting).
+        context_percent: f64,
+        /// This device may change the default (owner only).
+        #[serde(default)]
+        can_edit: bool,
     },
     AllowRules {
         rules: Vec<AllowRule>,

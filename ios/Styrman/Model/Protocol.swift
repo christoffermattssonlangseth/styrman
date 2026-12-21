@@ -154,6 +154,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var ladder: LadderHistory? = nil
     var longSession: LongSessionState? = nil
     var autoFresh = false
+    /// An agent started this session: it always hands off.
+    var autoFreshLocked = false
     var freshStateFolder: String? = nil
     /// "lead" for the master lead session (`styr lead`); nil for every other session.
     var role: String? = nil
@@ -184,7 +186,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case tokenUsage = "token_usage"
         case ladder
         case longSession = "long_session"
-        case autoFresh = "auto_fresh", freshStateFolder = "fresh_state_folder"
+        case autoFresh = "auto_fresh", autoFreshLocked = "auto_fresh_locked", freshStateFolder = "fresh_state_folder"
     }
 
     init(from decoder: Decoder) throws {
@@ -229,6 +231,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         formTitle = try c.decodeIfPresent(String.self, forKey: .formTitle)
         longSession = try? c.decodeIfPresent(LongSessionState.self, forKey: .longSession)
         autoFresh = (try? c.decodeIfPresent(Bool.self, forKey: .autoFresh)) ?? false
+        autoFreshLocked = (try? c.decodeIfPresent(Bool.self, forKey: .autoFreshLocked)) ?? false
         freshStateFolder = try? c.decodeIfPresent(String.self, forKey: .freshStateFolder)
         role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? nil
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
@@ -598,6 +601,8 @@ enum EventKind: Sendable, Hashable {
     case notice(text: String, warning: Bool)
     /// A tool call left running in the background finished.
     case taskEnded(call: String, status: String, summary: String?)
+    /// A background shell started; `shell` is the id `TaskStop` names.
+    case taskStarted(call: String, shell: String)
     /// The agent showed you a file (`styr show`).
     case fileShared(SharedFile)
     /// styrd ran the project's checks after the turn ("Done, checked").
@@ -609,7 +614,7 @@ enum EventKind: Sendable, Hashable {
 extension EventKind: Decodable {
     private enum K: String, CodingKey {
         case type, cwd, model, start, reason, shared, text, origin, from, message, mode, entries
-        case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary
+        case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary, shell
         case file, name, mime, bytes, caption
         case expiresAtMs = "expires_at_ms", lastMessage = "last_message", promptId = "prompt_id"
         case decidedBy = "decided_by"
@@ -682,6 +687,8 @@ extension EventKind: Decodable {
         case "task_ended":
             self = .taskEnded(call: try c.decode(String.self, forKey: .call), status: s(.status) ?? "completed",
                               summary: s(.summary))
+        case "task_started":
+            self = .taskStarted(call: try c.decode(String.self, forKey: .call), shell: try c.decode(String.self, forKey: .shell))
         case "file_shared":
             self = .fileShared(SharedFile(file: try c.decode(String.self, forKey: .file),
                                           name: s(.name) ?? "file", mime: s(.mime) ?? "",
@@ -1216,6 +1223,8 @@ enum ServerMsg: Decodable, Sendable {
     case sailBoard(SailBoard)
     /// Your always-allow rules on this machine, and whether they're on.
     case allowRules([AllowRule], enabled: Bool)
+    /// Whether sessions without their own setting hand off when context gets full, and at what percent.
+    case autoFreshDefault(enabled: Bool, contextPercent: Double, canEdit: Bool)
     /// After you allowed `request`: the offer to always allow its kind.
     case allowSuggestion(session: String, request: String, suggestion: AllowSuggestion)
     /// The task pipeline for this machine, and whether dispatch is paused.
@@ -1261,6 +1270,7 @@ enum ServerMsg: Decodable, Sendable {
         case ids, rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing, reviews
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
+        case contextPercent = "context_percent", canEdit = "can_edit"
         case sinceMs = "since_ms", items
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
@@ -1425,6 +1435,10 @@ enum ServerMsg: Decodable, Sendable {
                 place: try? c.decodeIfPresent(Int.self, forKey: .place)))
         case "allow_rules": self = .allowRules(try c.decode(Lossy<AllowRule>.self, forKey: .rules).values,
                                                enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true)
+        case "auto_fresh_default":
+            self = .autoFreshDefault(enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false,
+                                     contextPercent: (try? c.decodeIfPresent(Double.self, forKey: .contextPercent)) ?? 60,
+                                     canEdit: (try? c.decodeIfPresent(Bool.self, forKey: .canEdit)) ?? false)
         case "allow_suggestion":
             self = .allowSuggestion(session: try c.decode(String.self, forKey: .session),
                                     request: try c.decode(String.self, forKey: .request),
@@ -1595,6 +1609,8 @@ enum ClientMsg: Encodable, Sendable {
     case handoff(session: String, to: AgentKind?)
     case setAutoFresh(session: String, enabled: Bool, stateFolder: String?)
     case freshSession(session: String)
+    case setAutoFreshDefault(enabled: Bool)
+    case getAutoFreshDefault
     case dismissLongSession(session: String)
     case confirmFresh(session: String, replacement: String)
     case decideCache(session: String, offer: String, fresh: Bool)
@@ -1706,6 +1722,10 @@ enum ClientMsg: Encodable, Sendable {
         case .setAutoFresh(let s, let enabled, let stateFolder):
             try c.encode("set_auto_fresh", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(enabled, forKey: .enabled); try c.encodeIfPresent(stateFolder, forKey: .stateFolder)
+        case .setAutoFreshDefault(let enabled):
+            try c.encode("set_auto_fresh_default", forKey: .type); try c.encode(enabled, forKey: .enabled)
+        case .getAutoFreshDefault:
+            try c.encode("get_auto_fresh_default", forKey: .type)
         case .freshSession(let s):
             try c.encode("fresh_session", forKey: .type); try c.encode(s, forKey: .session)
         case .dismissLongSession(let s):

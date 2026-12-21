@@ -194,6 +194,7 @@ private struct CostReportSections: View {
 /// The work-kind rules (kind → agent, model, effort) and the bias. Only an owner may change
 /// them; the Mac's reason for refusing an edit is shown as it is.
 struct RoutingContent: View {
+    @Environment(\.textSizing) private var textSizing
     let connection: DaemonConnection
     @State private var editing: RoutingRow?
     @State private var confirmReset = false
@@ -258,6 +259,7 @@ struct RoutingContent: View {
         }
         .sheet(item: $editing) { row in
             RoutingRuleEditor(connection: connection, row: row)
+                .carryingTextSize(textSizing)
         }
         .confirmationDialog("Put every rule back to its default?", isPresented: $confirmReset, titleVisibility: .visible) {
             Button("Reset rules", role: .destructive) { connection.resetRouting() }

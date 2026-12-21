@@ -153,6 +153,7 @@ struct CrewEdgeLine: View {
 // MARK: - 1. Crew web
 
 struct CrewStripView: View {
+    @Environment(\.textSizing) private var textSizing
     let graph: CrewGraph
     /// Optional fixed phase (0...1) for deterministic snapshot rendering.
     var fixturePhase: Double? = nil
@@ -191,6 +192,7 @@ struct CrewStripView: View {
             } onClose: {
                 expanded = false
             }
+            .carryingTextSize(textSizing)
             .waitingPresentation(presented: true)
         }
         // The standalone detail uses the same destination as the original strip.
@@ -301,6 +303,7 @@ struct CrewStripView: View {
 /// Both sizes use the same geometry, ink threads, and accessible, real buttons.
 /// Only the single clock drives the ink and the node halos.
 private struct CrewWeb: View {
+    @Environment(\.textSizing) private var textSizing
     let graph: CrewGraph
     var fixturePhase: Double? = nil
     var expanded = false
@@ -362,6 +365,7 @@ private struct CrewWeb: View {
             }
             .padding(20)
             .frame(idealWidth: 260)
+            .carryingTextSize(textSizing)
             .presentationCompactAdaptation(.popover)
         }
     }

@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Main window of the native macOS Styrman app.
 struct MacMainView: View {
+    @Environment(\.textSizing) private var textSizing
     @Environment(Machines.self) private var machines
     @Environment(MacAppState.self) private var appState
     /// Offline night runs used by the native window snapshot tests.
@@ -170,6 +171,7 @@ struct MacMainView: View {
                 newSessionAfterTerminal = true
                 showTerminal = false
             })
+            .carryingTextSize(textSizing)
         }
         .waitingSheet(isPresented: $state.showNewSession) {
             MacNewSessionSheet()
@@ -460,6 +462,16 @@ struct MacMainView: View {
                 })) {
                     Label("Notify on every reply", systemImage: "bell")
                 }
+            }
+            if conn.state == .connected, conn.autoFreshSettingsSupported, !conn.isDemo, s.status != .done {
+                let handoff = conn.autoHandoff(for: s)
+                Toggle(isOn: Binding(get: { handoff.isOn }, set: { on in
+                    conn.setAutoFresh(s.id, enabled: on)
+                })) {
+                    Label("Hand off when context gets full", systemImage: "arrow.triangle.2.circlepath")
+                    Text(handoff.note)
+                }
+                .disabled(!handoff.canChange)
             }
             PinProjectButton(path: s.cwd, connection: conn)
             if let cwd = s.cwd, MacHelpers.localFolderExists(cwd) {

@@ -135,29 +135,6 @@ struct AppThemePicker: View {
     }
 }
 
-extension View {
-    func appThemeAppearance() -> some View {
-        modifier(AppThemeAppearance())
-    }
-}
-
-private struct AppThemeAppearance: ViewModifier {
-    @Environment(\.dynamicTypeSize) private var typeSize
-    @AppStorage(AppTextSize.key) private var textSize = AppTextSize.defaultValue
-
-    func body(content: Content) -> some View {
-        let theme = Theme.selected
-        content
-            .dynamicTypeSize(AppTheme.typeSize(typeSize, code: theme.isCode, phone: AppTheme.isPhone,
-                                               step: textSize.rawValue))
-            .fontDesign(theme.isCode ? .monospaced : nil)
-            .preferredColorScheme(theme.isCode ? .dark : nil)
-            .background {
-                if theme.isCode { Theme.canvas.ignoresSafeArea() }
-            }
-    }
-}
-
 /// Modern bridge logbook theme: warm paper neutrals, ink interactive chrome,
 /// amber for attention, red for errors/destructive, green for live.
 enum Theme {

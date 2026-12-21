@@ -27,6 +27,12 @@ CREATE TABLE IF NOT EXISTS work_item_steps (
     at_ms  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS work_item_steps_item ON work_item_steps(item, at_ms);
+-- An item titled by a helper's folder name: that helper, so the title is shown only
+-- to those who can see it (a display name, never matched on).
+CREATE TABLE IF NOT EXISTS work_item_title_from (
+    item    TEXT PRIMARY KEY,
+    helper  TEXT NOT NULL
+);
 "#;
 
 const COLUMNS: &str = "id, session, title, stage, note, helpers, commit_sha, updated_ms";
@@ -114,6 +120,38 @@ impl Store {
                 row,
             )
             .optional()?)
+    }
+
+    /// The helper whose folder name titles `item`, if one does.
+    pub(crate) fn work_title_source(&self, item: &str) -> Result<Option<SessionId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT helper FROM work_item_title_from WHERE item = ?1",
+                [item],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|h| SessionId::from(h.as_str())))
+    }
+
+    /// Record (or, with `None`, forget) the helper whose folder name titles `item`.
+    pub(crate) fn set_work_title_source(
+        &self,
+        item: &str,
+        helper: Option<&SessionId>,
+    ) -> Result<()> {
+        match helper {
+            Some(h) => self.conn.execute(
+                "INSERT INTO work_item_title_from (item, helper) VALUES (?1, ?2)
+                 ON CONFLICT(item) DO UPDATE SET helper = excluded.helper",
+                params![item, h.as_str()],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM work_item_title_from WHERE item = ?1", [item])?,
+        };
+        Ok(())
     }
 
     /// The last `limit` stages `item` entered, oldest first.

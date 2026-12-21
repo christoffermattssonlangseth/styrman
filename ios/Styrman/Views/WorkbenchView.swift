@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 struct WorkbenchView: View {
     @Environment(Machines.self) private var machines
+    /// The base text, 12 pt at the default size, following the app text size.
+    @ScaledMetric(relativeTo: .footnote) private var baseFont: CGFloat = 12
     @SceneStorage("workbench.tabs") private var savedTabs = ""
     @State private var tabs = WorkbenchTabs()
     @State private var restored = false
@@ -70,7 +72,7 @@ struct WorkbenchView: View {
         }
         .background(Theme.canvas)
         .foregroundStyle(Theme.textPrimary)
-        .font(.system(size: 12))
+        .font(.system(size: baseFont))
         .overlay(alignment: .top) {
             if palette { paletteOverlay }
         }

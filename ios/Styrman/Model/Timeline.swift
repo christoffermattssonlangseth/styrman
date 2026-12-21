@@ -19,14 +19,29 @@ struct AgentTask: Identifiable, Hashable, Sendable {
     let started: Date
     /// When and how it ended: "completed", "failed", "killed", …
     var ended: (at: Date, status: String, summary: String?)?
+    /// Styrman saw the shell start (`task_started`): a Bash task is only counted
+    /// as running once confirmed, when its session has confirmed shells at all.
+    var confirmed = false
+
+    /// How long a task with no end on record counts as running.
+    static let staleAfter: TimeInterval = 12 * 3600
+    /// The summary of the end styrd writes when a `TaskStop` ends a task; a real
+    /// `task_ended` that comes later replaces it.
+    static let stoppedSummary = "Stopped with TaskStop"
+    var stopped: Bool { ended?.summary == Self.stoppedSummary }
 
     var isAgent: Bool { tool.name != "Bash" }
+
+    /// No end on record, and started long enough ago that it has surely ended.
+    func isStale(at now: Date) -> Bool {
+        ended == nil && now.timeIntervalSince(started) > Self.staleAfter
+    }
     var title: String {
         tool.input["description"]?.string ?? tool.input["command"]?.string ?? tool.title
     }
 
     static func == (a: Self, b: Self) -> Bool {
-        a.id == b.id && a.tool == b.tool && a.started == b.started
+        a.id == b.id && a.tool == b.tool && a.started == b.started && a.confirmed == b.confirmed
             && a.ended?.at == b.ended?.at && a.ended?.status == b.ended?.status
     }
     func hash(into h: inout Hasher) { h.combine(id) }
@@ -222,12 +237,31 @@ final class SessionTimeline {
 
     /// Shell commands and agents left running in the background, oldest first.
     private(set) var tasks: [AgentTask] = []
-    var runningTasks: [AgentTask] { tasks.filter { $0.ended == nil } }
+    /// Running now. A task with no end on record that started over `AgentTask.staleAfter`
+    /// ago has ended without a `task_ended` (stopped, or cut off across a compaction).
+    var runningTasks: [AgentTask] { running(at: .now) }
+
+    /// Shells count once their start is confirmed. Sessions recorded before starts were
+    /// (no confirmed shell at all) keep counting their completed background calls.
+    func running(at now: Date) -> [AgentTask] {
+        let confirmedShells = tasks.contains { $0.confirmed }
+        return tasks.filter {
+            $0.ended == nil && !$0.isStale(at: now) && ($0.isAgent || $0.confirmed || !confirmedShells)
+        }
+    }
+
+    /// When a task with no end goes stale, after `now`: the footer and sheet refresh then.
+    func staleDates(after now: Date) -> [Date] {
+        tasks.compactMap { $0.ended == nil ? $0.started.addingTimeInterval(AgentTask.staleAfter) : nil }
+            .filter { $0 > now }
+    }
 
     private func trackTask(_ e: Event, into tasks: inout [AgentTask]) -> Bool {
         switch e.kind {
         case .toolCall(let call, let tool, let status, _)
-            where tool.input["run_in_background"]?.bool == true && !call.isEmpty && e.at >= Self.tasksRecordedSince:
+            where tool.input["run_in_background"]?.bool == true && !call.isEmpty && e.at >= Self.tasksRecordedSince
+                // Pending calls may still be waiting for permission, and never started.
+                && (status == .completed || status == .failed):
             if let i = tasks.firstIndex(where: { $0.id == call }) {
                 tasks[i].tool = tool
                 if status == .failed, tasks[i].ended == nil { tasks[i].ended = (e.at, "failed", nil) }
@@ -236,8 +270,15 @@ final class SessionTimeline {
                                             ended: status == .failed ? (e.at, "failed", nil) : nil))
             }
             return true
+        case .taskStarted(let call, _):
+            if let i = tasks.firstIndex(where: { $0.id == call }), !tasks[i].confirmed {
+                tasks[i].confirmed = true
+                return true
+            }
+            return false
         case .taskEnded(let call, let status, let summary):
-            if let i = tasks.firstIndex(where: { $0.id == call }), tasks[i].ended == nil {
+            // The first real end counts; one styrd wrote for a stop gives way to it.
+            if let i = tasks.firstIndex(where: { $0.id == call }), tasks[i].ended == nil || tasks[i].stopped {
                 tasks[i].ended = (e.at, status, summary)
                 return true
             }
@@ -1473,7 +1514,7 @@ final class SessionTimeline {
         case .error(let message, _):
             append(.notice(id: key, text: message, warning: true), to: &items)
             return true
-        case .turnStarted, .turnEnded, .unknown, .taskEnded:
+        case .turnStarted, .turnEnded, .unknown, .taskEnded, .taskStarted:
             return false
         }
     }

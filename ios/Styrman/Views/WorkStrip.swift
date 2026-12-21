@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// The features a session is working on, above its conversation: one line ("3 in
 /// progress · 1 ready to install"), tap for a row per item, tap a row for its
@@ -6,6 +9,7 @@ import SwiftUI
 /// has items: helpers it started, or `styr work add`. Observes this session's
 /// items only (`SessionWork`), never the session list.
 struct WorkStrip: View {
+    @Environment(\.textSizing) private var textSizing
     let session: String
     let work: SessionWork
     let connection: DaemonConnection
@@ -17,10 +21,28 @@ struct WorkStrip: View {
     @SceneStorage("workStrip.open") private var openSessions = ""
     @State private var selected: WorkItem?
     @State private var pendingOpen: String?
+    /// The keyboard is up (a message is being typed): the strip folds so it never
+    /// squeezes the message box. Not remembered: it opens again when the keyboard goes.
+    @State private var keyboardUp = false
 
-    private var expanded: Bool { WorkSummary.isOpen(session, in: openSessions) }
+    private var expanded: Bool { WorkSummary.isOpen(session, in: openSessions) && !keyboardUp }
 
     var body: some View {
+        // The keyboard listeners sit on this always-present wrapper, not inside the
+        // `if`: they are mounted with the conversation, before any item arrives, so
+        // a keyboard that is already up is known when the first items show.
+        Group { content }
+        #if os(iOS)
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                if !keyboardUp { withAnimation(.snappy(duration: 0.2)) { keyboardUp = true } }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                if keyboardUp { withAnimation(.snappy(duration: 0.2)) { keyboardUp = false } }
+            }
+        #endif
+    }
+
+    @ViewBuilder private var content: some View {
         let items = WorkSummary.visible(work.items)
         if !items.isEmpty {
             let line = WorkSummary.line(items)
@@ -50,26 +72,35 @@ struct WorkStrip: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("work-strip")
                 .accessibilityLabel("Work: \(line)")
-                .accessibilityHint(expanded ? "Hides the work items" : "Shows the work items")
+                .accessibilityHint(WorkSummary.headerHint(open: WorkSummary.isOpen(session, in: openSessions), keyboardUp: keyboardUp))
                 if expanded {
-                    VStack(spacing: 0) {
-                        // A few rows at most: this sits above the conversation.
-                        ForEach(WorkSummary.expandedRows(items)) { item in
-                            Button { selected = item } label: { WorkItemRow(item: item) }
+                    // At most about four rows tall; the rest scrolls inside.
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            let rows = WorkSummary.expandedRows(items)
+                            // The latest line only when there's room: few rows.
+                            ForEach(rows) { item in
+                                Button { selected = item } label: {
+                                    WorkStripRow(item: item, helperAgents: helperAgents(item),
+                                                 showsDetail: rows.count <= WorkSummary.detailMaxRows)
+                                }
                                 .buttonStyle(.plain)
                                 .accessibilityIdentifier("work-item")
                                 .accessibilityLabel("\(item.title), \(WorkSummary.stageText(item))")
                                 .accessibilityHint("Shows its details")
+                            }
+                            if items.count > WorkSummary.expandedMax {
+                                Text("\(items.count - WorkSummary.expandedMax) more in the Work list")
+                                    .font(.caption2)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
+                            }
                         }
-                        if items.count > WorkSummary.expandedMax {
-                            Text("\(items.count - WorkSummary.expandedMax) more in the Work list")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.textSecondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
-                        }
+                        .padding(.bottom, 4)
                     }
-                    .padding(.bottom, 4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxHeight: WorkSummary.openMaxHeight)
                     .transition(.opacity)
                 }
             }
@@ -86,8 +117,16 @@ struct WorkStrip: View {
                     pendingOpen = helper
                     selected = nil
                 }
+                .carryingTextSize(textSizing)
             }
         }
+    }
+}
+
+extension WorkStrip {
+    /// The agents of an item's helpers, for their coloured dots (up to four).
+    fileprivate func helperAgents(_ item: WorkItem) -> [AgentKind] {
+        item.helpers.prefix(4).compactMap { connection.session($0)?.agent }
     }
 }
 
@@ -95,6 +134,21 @@ struct WorkStrip: View {
 enum WorkSummary {
     /// Rows the open strip shows at most.
     static let expandedMax = 6
+    /// The open strip's height cap: about four rows; the rest scrolls inside.
+    static let openMaxHeight: CGFloat = 4 * 36
+    /// Latest lines show only while the open strip has this many rows or fewer.
+    static let detailMaxRows = 3
+
+    /// What tapping the header does. While the keyboard is up the strip stays folded
+    /// whatever the tap, which only changes whether it opens once the keyboard goes.
+    static func headerHint(open: Bool, keyboardUp: Bool) -> String {
+        switch (open, keyboardUp) {
+        case (true, false): return "Hides the work items"
+        case (false, false): return "Shows the work items"
+        case (true, true): return "Keeps the work items folded after the keyboard hides"
+        case (false, true): return "Opens the work items after the keyboard hides"
+        }
+    }
 
     /// The open strip's rows: needing you first, then the newest.
     static func expandedRows(_ items: [WorkItem]) -> [WorkItem] {
@@ -145,6 +199,37 @@ enum WorkSummary {
             return "Helper finished"
         }
         return stage.label
+    }
+
+    /// A helper's name for the sheet: its name, else its folder or worktree name
+    /// ("rev-autohandoff"), else its agent. Never the prompt (its title is that).
+    /// A role word follows when the session has one ("review").
+    static func helperTitle(_ session: SessionSummary?, id: String) -> String {
+        guard let session else { return "Session \(id.suffix(8))" }
+        var base = session.agent.displayName
+        if let name = session.name, !name.isEmpty {
+            base = name
+        } else if let cwd = session.cwd, !cwd.isEmpty, !URL(fileURLWithPath: cwd).lastPathComponent.isEmpty {
+            base = URL(fileURLWithPath: cwd).lastPathComponent
+        }
+        if let role = session.role, !role.isEmpty, role != "lead" {
+            return "\(base) · \(role)"
+        }
+        return base
+    }
+
+    /// "Codex · done": the agent and the session's status.
+    static func helperDetail(_ session: SessionSummary) -> String {
+        let status: String
+        switch session.status {
+        case .working: status = "working"
+        case .needsApproval: status = "needs approval"
+        case .waiting: status = "waiting"
+        case .error: status = "error"
+        case .done: status = "done"
+        case .unknown: status = ""
+        }
+        return status.isEmpty ? session.agent.displayName : "\(session.agent.displayName) · \(status)"
     }
 
     static func isOpen(_ session: String, in list: String) -> Bool {
@@ -275,6 +360,46 @@ struct WorkItemRow: View {
     }
 }
 
+/// One strip row, dense: helper dots in their agents' colours, the title, the
+/// progress dots, a "Needs you" badge when it is needed, and the latest line
+/// under it when there's room. The stage name is in the dots, so no chip.
+/// (The Work list keeps `WorkItemRow`.)
+struct WorkStripRow: View {
+    let item: WorkItem
+    /// The agents of the item's helpers, one coloured dot each.
+    let helperAgents: [AgentKind]
+    var showsDetail = true
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    ForEach(Array(helperAgents.enumerated()), id: \.offset) { _, agent in
+                        Circle().fill(Theme.color(for: agent)).frame(width: 6, height: 6)
+                    }
+                    Text(item.title)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                if showsDetail, let line = WorkProgress.latestText(item) {
+                    Text(line)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 4)
+            if item.shownStage == .needsYou {
+                WorkStageChip(item: item)
+            }
+            WorkDots(item: item)
+        }
+        .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}
+
 private extension Array where Element == String {
     var nonEmptyJoined: String? {
         let parts = filter { !$0.isEmpty }
@@ -282,8 +407,9 @@ private extension Array where Element == String {
     }
 }
 
-/// Writing → Review → … with the current step highlighted and when each step
-/// it reached began.
+/// Writing → Review → … as a vertical list, one row per step: a check for the
+/// steps passed (with when each began), the current step highlighted, the
+/// steps still to come dimmed. Always fits the width.
 private struct WorkStepLine: View {
     let item: WorkItem
 
@@ -291,24 +417,30 @@ private struct WorkStepLine: View {
         let current = WorkProgress.index(item)
         let dropped = item.stage == .dropped
         let tint = WorkSummary.color(item)
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(Array(WorkProgress.path.enumerated()), id: \.offset) { i, stage in
-                    if i > 0 {
-                        Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                    let isCurrent = i == current && !dropped
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(stage.label)
-                            .font(.caption.weight(isCurrent ? .semibold : .regular))
-                            .foregroundStyle(isCurrent ? tint : i < current ? Theme.textPrimary : Theme.textSecondary)
-                        Text(i <= current ? WorkProgress.reached(stage, in: item).map { WorkProgress.time($0) } ?? " " : " ")
-                            .font(.caption2.monospacedDigit())
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(WorkProgress.path.enumerated()), id: \.offset) { i, stage in
+                let isCurrent = i == current && !dropped
+                let isPassed = i < current
+                let reached = i <= current ? WorkProgress.reached(stage, in: item) : nil
+                HStack(spacing: 8) {
+                    Image(systemName: isCurrent ? "circle.inset.filled" : isPassed ? "checkmark.circle.fill" : "circle")
+                        .font(.caption)
+                        .foregroundStyle(isCurrent ? tint : isPassed ? Theme.textSecondary : Theme.hairline)
+                        .frame(width: 16)
+                    Text(stage.label)
+                        .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                        .foregroundStyle(isCurrent ? tint : isPassed ? Theme.textPrimary : Theme.textSecondary)
+                    Spacer(minLength: 8)
+                    if let reached {
+                        Text(WorkProgress.time(reached))
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(Theme.textSecondary)
                     }
-                    .padding(.horizontal, 6).padding(.vertical, 3)
-                    .background(isCurrent ? tint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
                 }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(isCurrent ? tint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .opacity(!isCurrent && !isPassed ? 0.55 : 1)
             }
         }
         .accessibilityElement(children: .combine)
@@ -331,7 +463,9 @@ struct WorkItemSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(item.title).font(.headline).foregroundStyle(Theme.textPrimary)
                         WorkStepLine(item: item)
-                        if item.shownStage == .needsYou || item.stage == .dropped || item.helpersFinished {
+                        // A badge only when it says something the step line doesn't
+                        // (Needs you, Dropped, Helper finished), never the current step again.
+                        if showsBadge {
                             WorkStageChip(item: item)
                         }
                         if let latest = item.latest, !latest.text.isEmpty {
@@ -339,6 +473,10 @@ struct WorkItemSheet: View {
                                 .font(.subheadline)
                                 .foregroundStyle(Theme.textPrimary)
                                 .accessibilityIdentifier("work-latest")
+                        } else {
+                            Text("Updated \(item.updated.formatted(.relative(presentation: .named)))")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textSecondary)
                         }
                         if let note = item.note, !note.isEmpty, note != item.latest?.text {
                             Text(note).font(.subheadline).foregroundStyle(Theme.textSecondary)
@@ -372,11 +510,6 @@ struct WorkItemSheet: View {
                             .textSelection(.enabled)
                     }
                 }
-                Section {
-                    Text("Updated \(item.updated.formatted(.relative(presentation: .named)))")
-                        .font(.footnote)
-                        .foregroundStyle(Theme.textSecondary)
-                }
             }
             .navigationTitle("Work")
             .toolbar {
@@ -390,16 +523,22 @@ struct WorkItemSheet: View {
         #endif
     }
 
+    /// Needs you (Needs you, Dropped, Helper finished) differs from the current step.
+    private var showsBadge: Bool {
+        if item.shownStage == .needsYou || item.stage == .dropped { return true }
+        return item.helpersFinished && WorkSummary.stageText(item) != WorkProgress.current(item).label
+    }
+
     @ViewBuilder private func helperRow(_ id: String) -> some View {
         let summary = connection.session(id)
         HStack(spacing: 8) {
             Image(systemName: "arrow.turn.down.right").font(.caption).foregroundStyle(Theme.textSecondary)
             VStack(alignment: .leading, spacing: 1) {
-                Text(summary.map { $0.name ?? $0.title ?? $0.agent.displayName } ?? "Session \(id.suffix(8))")
+                Text(WorkSummary.helperTitle(summary, id: id))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 if let summary {
-                    Text("\(summary.agent.displayName) · \(summary.repoName)")
+                    Text(WorkSummary.helperDetail(summary))
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)

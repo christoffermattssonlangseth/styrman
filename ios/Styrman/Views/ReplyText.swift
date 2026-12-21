@@ -754,6 +754,11 @@ private struct ReplyQuoteMenu<Content: View>: View {
     let text: () -> String
     let onQuote: ((String) -> Void)?
     let capture: ReplyCapture?
+    /// What this reply is drawn at, carried into the sheet (not inherited).
+    @Environment(\.textSizing) private var textSizing
+    @Environment(\.terminalLook) private var terminal
+    @Environment(\.terminalTextSize) private var terminalSize
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var choosingQuote = false
 
     var body: some View {
@@ -768,7 +773,9 @@ private struct ReplyQuoteMenu<Content: View>: View {
                 if let capture { capture.buttons(text: text) }
             }
             .sheet(isPresented: $choosingQuote) {
-                ReplyQuoteSelection(text: text(), onQuote: onQuote, capture: capture)
+                ReplyQuoteSelection(text: text(), onQuote: onQuote, capture: capture,
+                                    terminalSize: terminal ? terminalSize : nil, typeSize: typeSize)
+                    .carryingTextSize(textSizing)
             }
     }
 }
@@ -779,13 +786,16 @@ private struct ReplyQuoteSelection: View {
     let text: String
     let onQuote: ((String) -> Void)?
     let capture: ReplyCapture?
+    /// The conversation size when the reply is drawn as a terminal; the body size otherwise.
+    var terminalSize: TerminalLook.Size? = nil
+    var typeSize: DynamicTypeSize = .large
     @Environment(\.dismiss) private var dismiss
     @State private var selection: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(onQuote == nil ? "Select text to save" : "Select text to quote").font(.headline)
-            QuoteSelectionText(text: text) { selection = $0 }
+            QuoteSelectionText(text: text, terminalSize: terminalSize, typeSize: typeSize) { selection = $0 }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
@@ -817,21 +827,28 @@ private struct ReplyQuoteSelection: View {
 #if os(macOS)
 private struct QuoteSelectionText: NSViewRepresentable {
     let text: String
+    let terminalSize: TerminalLook.Size?
+    let typeSize: DynamicTypeSize
     let onSelection: (String?) -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
         guard let view = scroll.documentView as? NSTextView else { return scroll }
         view.string = text
-        view.font = .systemFont(ofSize: NSFont.systemFontSize)
+        view.font = font
         view.isEditable = false
         view.textContainerInset = NSSize(width: 4, height: 6)
         view.delegate = context.coordinator
         return scroll
     }
 
+    private var font: NSFont {
+        terminalSize?.nsFont(typeSize: typeSize) ?? .systemFont(ofSize: NSFont.systemFontSize * typeSize.macScale)
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.onSelection = onSelection
+        if let view = scroll.documentView as? NSTextView, view.font != font { view.font = font }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelection: onSelection) }
@@ -850,20 +867,28 @@ private struct QuoteSelectionText: NSViewRepresentable {
 #else
 private struct QuoteSelectionText: UIViewRepresentable {
     let text: String
+    let terminalSize: TerminalLook.Size?
+    let typeSize: DynamicTypeSize
     let onSelection: (String?) -> Void
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
         view.text = text
-        view.font = .preferredFont(forTextStyle: .body)
-        view.adjustsFontForContentSizeCategory = true
+        view.font = font
         view.isEditable = false
         view.delegate = context.coordinator
         return view
     }
 
+    private var font: UIFont {
+        if let terminalSize { return terminalSize.uiFont(typeSize: typeSize) }
+        return .preferredFont(forTextStyle: .body,
+                              compatibleWith: UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize)))
+    }
+
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.onSelection = onSelection
+        if view.font != font { view.font = font }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(onSelection: onSelection) }

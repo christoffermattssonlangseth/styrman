@@ -52,25 +52,27 @@ struct WorkloadTests {
         let supportedHello = hello.dropLast() + #","workload_supported":true}"#
         let greeting = try JSONDecoder().decode(ServerMsg.self, from: Data(supportedHello.utf8))
         let snapshot = try JSONDecoder().decode(ServerMsg.self, from: Data(queue.utf8))
+        // Other per-connection requests (e.g. the hand-off default) aren't part of this.
+        var workloadMessages: [String] { peer.messages.filter { $0.hasPrefix("workload") } }
         connection.receiveLocal(greeting)
         #expect(connection.workloadSupported)
-        #expect(peer.messages.isEmpty)
+        #expect(workloadMessages.isEmpty)
 
         connection.openWorkload()
         connection.openWorkload()
-        #expect(peer.messages == ["workload_subscribe"])
+        #expect(workloadMessages == ["workload_subscribe"])
         connection.receiveLocal(snapshot)
         #expect(connection.workload.snapshot?.waiting.first?.id == "job")
         connection.sendWorkloadAction(.workloadMoveFirst(id: "night"))
-        #expect(peer.messages.last == "workload_move_first")
+        #expect(workloadMessages.last == "workload_move_first")
 
         connection.receiveLocal(greeting)
         #expect(connection.workload.snapshot == nil)
-        #expect(peer.messages.last == "workload_subscribe")
+        #expect(workloadMessages.last == "workload_subscribe")
         connection.closeWorkload()
-        #expect(peer.messages.last == "workload_subscribe")
+        #expect(workloadMessages.last == "workload_subscribe")
         connection.closeWorkload()
-        #expect(peer.messages.last == "workload_unsubscribe")
+        #expect(workloadMessages.last == "workload_unsubscribe")
         connection.receiveLocal(snapshot)
         #expect(connection.workload.snapshot == nil)
     }

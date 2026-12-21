@@ -513,6 +513,8 @@ struct SessionListView: View {
         List {
             AnyView(listTopRows)
             AnyView(listSessionRows)
+            // Open tasks sit under the sessions (after Quiet and Done).
+            AnyView(listBottomRows)
         }
         .onAppear {
             folded = machines.isDemo ? [] : SessionSection.migrateFolded(folded)
@@ -588,8 +590,13 @@ struct SessionListView: View {
                     activeDeck = ActiveDeck(id: entry.deck.id, titleHint: entry.deck.title, connection: entry.connection)
                 }
             )
-            taskRows
             MachineNoticeRows(connections: machines.all, several: machines.several) { reauthMachine = $0 }
+    }
+
+    /// The open tasks, after the sessions (Quiet and Done included).
+    @ViewBuilder
+    private var listBottomRows: some View {
+            taskRows
     }
 
     @ViewBuilder

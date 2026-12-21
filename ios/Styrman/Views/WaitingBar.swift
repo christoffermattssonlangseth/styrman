@@ -178,13 +178,14 @@ extension View {
 /// `waitingSheet(isPresented:)`: reads `Machines` where the sheet is attached and passes it on.
 private struct WaitingSheetPresented<Sheet: View>: ViewModifier {
     @Environment(Machines.self) private var machines: Machines?
+    @Environment(\.textSizing) private var textSizing
     @Binding var isPresented: Bool
     let onDismiss: (() -> Void)?
     @ViewBuilder let sheet: () -> Sheet
 
     func body(content: Content) -> some View {
         content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
-            sheet().carrying(machines)
+            sheet().carrying(machines).carryingTextSize(textSizing)
         }
     }
 }
@@ -192,13 +193,14 @@ private struct WaitingSheetPresented<Sheet: View>: ViewModifier {
 /// `waitingSheet(item:)`: reads `Machines` where the sheet is attached and passes it on.
 private struct WaitingSheetItem<Item: Identifiable, Sheet: View>: ViewModifier {
     @Environment(Machines.self) private var machines: Machines?
+    @Environment(\.textSizing) private var textSizing
     @Binding var item: Item?
     let onDismiss: (() -> Void)?
     @ViewBuilder let sheet: (Item) -> Sheet
 
     func body(content: Content) -> some View {
         content.sheet(item: $item, onDismiss: onDismiss) { item in
-            sheet(item).carrying(machines)
+            sheet(item).carrying(machines).carryingTextSize(textSizing)
         }
     }
 }

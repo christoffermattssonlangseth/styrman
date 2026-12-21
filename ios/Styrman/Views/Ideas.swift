@@ -129,6 +129,7 @@ final class IdeasStore {
 #if !os(macOS)
 /// The lightbulb beside the message box: how many ideas wait, and the list behind it.
 struct IdeasButton: View {
+    @Environment(\.textSizing) private var textSizing
     /// The folder new ideas are for (the open session's), if any.
     var folder: String?
     /// The Mac that folder is on.
@@ -165,6 +166,7 @@ struct IdeasButton: View {
             IdeasList(folder: folder, machine: machine,
                       use: use.map { use in { text in use(text); showing = false } })
                 .frame(minWidth: 360, idealWidth: 420, minHeight: 380, idealHeight: 520)
+                .carryingTextSize(textSizing)
                 .presentationCompactAdaptation(.sheet)
         }
     }

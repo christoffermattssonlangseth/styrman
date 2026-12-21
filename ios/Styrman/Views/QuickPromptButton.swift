@@ -6,6 +6,7 @@
 import SwiftUI
 
 struct QuickPromptButton: View {
+    @Environment(\.textSizing) private var textSizing
     var disabled: Bool
     var send: (String) -> Void
 
@@ -40,6 +41,7 @@ struct QuickPromptButton: View {
         }
         .sheet(isPresented: $editing) {
             QuickPromptEditor(stored: $stored)
+                .carryingTextSize(textSizing)
         }
         .accessibilityLabel("Send quick prompt: \(first)")
         .accessibilityAction(named: "Edit prompts") { editing = true }

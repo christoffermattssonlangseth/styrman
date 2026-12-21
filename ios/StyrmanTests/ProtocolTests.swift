@@ -1657,3 +1657,41 @@ private final class FreshDecisionPeer: LocalDaemon {
         })
     }
 }
+
+@Suite struct AutoHandoffTests {
+    private func summary(_ extra: String = "", wrapper: Bool = true) throws -> SessionSummary {
+        let json = #"{"id":"S","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":1,"updated_ms":2,"last_seq":3,"in_terminal_wrapper":\#(wrapper)\#(extra)}"#
+        return try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+    }
+
+    @Test func defaultMessagesEncodeAndDecode() throws {
+        let set = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.setAutoFreshDefault(enabled: true))) as! [String: Any]
+        #expect(set["type"] as? String == "set_auto_fresh_default")
+        #expect(set["enabled"] as? Bool == true)
+        let get = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.getAutoFreshDefault)) as! [String: Any]
+        #expect(get["type"] as? String == "get_auto_fresh_default")
+        let msg = try JSONDecoder().decode(ServerMsg.self, from: Data(#"{"type":"auto_fresh_default","enabled":true,"context_percent":70,"can_edit":true}"#.utf8))
+        guard case .autoFreshDefault(let enabled, let percent, let canEdit) = msg else { Issue.record("wrong case"); return }
+        #expect(enabled)
+        #expect(percent == 70)
+        #expect(canEdit)
+    }
+
+    @Test func menuStateShowsEffectiveSettingAndLocksHelpers() throws {
+        let own = AutoHandoffState.make(try summary(#","auto_fresh":true"#), contextPercent: 60)
+        #expect(own.isOn && !own.locked && own.note == "at 60% context")
+        let off = AutoHandoffState.make(try summary(), contextPercent: 60)
+        #expect(!off.isOn && !off.locked)
+        let helper = AutoHandoffState.make(try summary(#","auto_fresh_locked":true"#), contextPercent: 45)
+        #expect(helper.isOn && helper.locked && !helper.canChange)
+        #expect(helper.note == "Always on for helpers, at 45% context")
+        // A same-folder reviewer answering an agent is not a helper.
+        let reviewer = AutoHandoffState.make(try summary(#","helper_of":"L""#), contextPercent: 60)
+        #expect(!reviewer.locked && !reviewer.isOn && reviewer.canChange)
+        // Without the terminal wrapper the daemon can't hand off: say so, no switch.
+        let bare = AutoHandoffState.make(try summary(wrapper: false), contextPercent: 60)
+        #expect(bare.needsWrapper && !bare.canChange)
+        #expect(bare.note.contains("terminal wrapper"))
+    }
+}
