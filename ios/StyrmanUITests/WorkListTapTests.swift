@@ -6,7 +6,7 @@ import XCTest
 final class WorkListTapTests: XCTestCase {
     func testWorkRowOpensTheListAndAnItem() throws {
         let app = XCUIApplication()
-        app.launchEnvironment = ["STYR_DEMO": "1", "STYR_NO_PUSH": "1", "STYR_NO_BANNER": "1"]
+        app.launchEnvironment = ["STYR_DEMO": "1", "STYR_DEMO_WORK": "1", "STYR_NO_PUSH": "1", "STYR_NO_BANNER": "1"]
         app.launch()
         let row = app.buttons["work-row"].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10), "the session list shows a Work row")
