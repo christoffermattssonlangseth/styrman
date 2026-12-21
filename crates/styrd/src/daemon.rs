@@ -5825,11 +5825,17 @@ impl Daemon {
         peer_pid: Option<u32>,
         change: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        self.require_owner_terminal(peer_pid)?;
+        change()
+    }
+
+    /// For writes that must `.await` or only sometimes write (a read is open).
+    fn require_owner_terminal(&self, peer_pid: Option<u32>) -> Result<()> {
         anyhow::ensure!(
             self.caller_is_owner(peer_pid),
             "Only the owner can do this from their own terminal."
         );
-        change()
+        Ok(())
     }
 
     async fn handle_request(
@@ -5850,13 +5856,21 @@ impl Daemon {
             Request::RulesFor { cwd } => self
                 .applicable_context(Some(&cwd))
                 .map(|text| Response::Rules { text }),
-            Request::SetRule { scope, text } => self.set_rule(&scope, &text).map(|_| Response::Ok),
+            Request::SetRule { scope, text } => self.owner_terminal(peer_pid, || {
+                self.set_rule(&scope, &text).map(|_| Response::Ok)
+            }),
             Request::SetAutoFresh {
                 session,
                 enabled,
                 state_folder,
             } => {
-                self.lead_fresh_is_self(&session, peer_pid)?;
+                // The owner, or the Lead itself (it may set its own auto-fresh).
+                if !self.caller_is_owner(peer_pid) {
+                    anyhow::ensure!(
+                        self.lead_fresh_is_self(&session, peer_pid)?,
+                        "Only the owner can do this from their own terminal."
+                    );
+                }
                 self.set_auto_fresh(&session, enabled, state_folder)
                     .map(|_| Response::Ok)
             }
@@ -6242,12 +6256,16 @@ impl Daemon {
                 client_id,
                 allow_personal,
                 trusted_tenants,
-            } => self.configure_signin(&provider, client_id, allow_personal, trusted_tenants),
+            } => self.owner_terminal(peer_pid, || {
+                self.configure_signin(&provider, client_id, allow_personal, trusted_tenants)
+            }),
             Request::SetPersonIdentity {
                 person,
                 provider,
                 subject,
-            } => self.set_person_identity(&person, &provider, &subject),
+            } => self.owner_terminal(peer_pid, || {
+                self.set_person_identity(&person, &provider, &subject)
+            }),
             Request::StartWorktreeSession {
                 ladder_minutes,
                 agent,
@@ -6787,13 +6805,16 @@ impl Daemon {
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)
             }
-            Request::PushRelay { url } => match self.data_dir() {
-                Some(dir) => match crate::push::register_relay(&dir, &url).await {
-                    Ok(()) => self.reload_push(None).map(|_| self.push_status()),
-                    Err(e) => Err(e),
-                },
-                None => Err(anyhow::anyhow!("no data directory")),
-            },
+            Request::PushRelay { url } => {
+                self.require_owner_terminal(peer_pid)?;
+                match self.data_dir() {
+                    Some(dir) => match crate::push::register_relay(&dir, &url).await {
+                        Ok(()) => self.reload_push(None).map(|_| self.push_status()),
+                        Err(e) => Err(e),
+                    },
+                    None => Err(anyhow::anyhow!("no data directory")),
+                }
+            }
             Request::PushTest => {
                 let n = crate::push::Notification {
                     title: "Styrman".into(),
@@ -7001,11 +7022,15 @@ impl Daemon {
             Request::DecideStart { id, choice } => self
                 .decide_start(&id, None, choice, now_ms())
                 .map(|start| Response::QueuedStart { start }),
-            Request::UsageConfig { set } => set
-                .map_or(Ok(()), |(key, value)| self.set_usage_setting(&key, value))
-                .map(|()| Response::UsageConfig {
-                    settings: self.usage_settings(),
-                }),
+            Request::UsageConfig { set } => {
+                if set.is_some() {
+                    self.require_owner_terminal(peer_pid)?;
+                }
+                set.map_or(Ok(()), |(key, value)| self.set_usage_setting(&key, value))
+                    .map(|()| Response::UsageConfig {
+                        settings: self.usage_settings(),
+                    })
+            }
             Request::GoalBudgetConfig { edit } => {
                 anyhow::ensure!(
                     edit.is_none() || self.caller_is_owner(peer_pid),
@@ -7037,7 +7062,9 @@ impl Daemon {
                 checking: self.agent_checking(),
             }),
             Request::SetAgentWatch { mode } => {
-                self.set_agent_watch_mode(mode).map(|()| Response::Ok)
+                self.owner_terminal(peer_pid, || {
+                    self.set_agent_watch_mode(mode).map(|()| Response::Ok)
+                })
             }
             Request::AutoHelpers { enabled } => self
                 .auto_helpers_config(enabled, peer_pid)
@@ -7067,10 +7094,14 @@ impl Daemon {
                     })
             }
             Request::SizeStats => self.size_stats().map(|stats| Response::SizeStats { stats }),
-            Request::BriefTime { time } => time
-                .map_or(Ok(()), |t| self.set_brief_time(&t))
-                .and_then(|()| self.brief_time())
-                .map(|time| Response::BriefTime { time }),
+            Request::BriefTime { time } => {
+                if time.is_some() {
+                    self.require_owner_terminal(peer_pid)?;
+                }
+                time.map_or(Ok(()), |t| self.set_brief_time(&t))
+                    .and_then(|()| self.brief_time())
+                    .map(|time| Response::BriefTime { time })
+            }
             Request::MyName { name } => (|| {
                 if let Some(name) = name {
                     anyhow::ensure!(
@@ -7155,6 +7186,7 @@ impl Daemon {
             }
             Request::ListDevices => self.devices().map(|devices| Response::Devices { devices }),
             Request::RevokeDevice { id } => {
+                self.require_owner_terminal(peer_pid)?;
                 let review_roots = {
                     let mut inner = self.lock();
                     let roots = inner.store.review_roots(Some(&id), None)?;

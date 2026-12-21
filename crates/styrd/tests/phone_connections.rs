@@ -1866,7 +1866,7 @@ async fn changes_review_persists_exact_worktree_hunks_per_device_and_session() {
     assert_eq!(
         server
             .daemon
-            .handle(Request::RevokeDevice { id: DEVICE.into() })
+            .handle_as_test_owner(Request::RevokeDevice { id: DEVICE.into() })
             .await,
         Response::Ok
     );
@@ -2717,7 +2717,7 @@ async fn legacy_rules_refresh_does_not_authorize_an_older_draft() {
     let server = Server::open(&db);
     server
         .daemon
-        .handle(Request::SetRule {
+        .handle_as_test_owner(Request::SetRule {
             scope: "".into(),
             text: "Rule A".into(),
         })
