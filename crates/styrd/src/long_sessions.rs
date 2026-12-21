@@ -24,6 +24,10 @@ const CONFIG_FILE: &str = "long-session.toml";
 const DISMISS_STEP_POINTS: f64 = 20.;
 /// A dismissal never silences context warnings past this share of the window.
 const DISMISS_MAX_PCT: f64 = 95.;
+/// A Lead restarts itself at least once a day (docs/lead.md rule 7). Fixed in
+/// code, not a setting.
+const DAILY_RESTART_MS: i64 = 24 * 60 * 60 * 1000;
+const DAILY_RESTART_PROMPT: &str = "Daily restart: update lead/notes.md, then run `styr fresh <your id>` and end your turn.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1043,6 +1047,80 @@ impl Daemon {
         .context("waiting for the replacement to take its first message")?
     }
 
+    /// Called from the ingest path after a batch with a turn end, once the
+    /// daemon lock is released.
+    pub(super) fn daily_restart_turn_ended(&self, id: &SessionId) {
+        if let Err(err) = self.daily_restart_at(id, now_ms()) {
+            tracing::debug!(%id, %err, "daily Lead restart check");
+        }
+    }
+
+    /// Sends the daily restart prompt to `id` when it is a shared, idle Lead
+    /// that has existed for a day, has no helper it started still working, and
+    /// was not sent the prompt within the last day. The Lead then restarts
+    /// itself with its own `styr fresh`; nothing here forces a fresh start.
+    /// Returns whether the prompt was sent.
+    fn daily_restart_at(&self, id: &SessionId, now: i64) -> Result<bool> {
+        let Some(s) = self.summary(id)? else {
+            return Ok(false);
+        };
+        if s.role != Some(styr_core::ipc::SessionRole::Lead)
+            || !s.shared
+            || !s.accepts_prompts
+            || s.status != SessionStatus::Waiting
+            || now.saturating_sub(s.created_ms) < DAILY_RESTART_MS
+        {
+            return Ok(false);
+        }
+        let busy = self.entries().get(id).is_some_and(|e| {
+            e.state.preparing
+                || e.state.replacement.is_some()
+                || e.lead_fresh_queued
+                || e.state.cache.is_some()
+                || e.restored
+        });
+        if busy || self.prompts.queued(id) != 0 || self.lead_helpers_working(id)? {
+            return Ok(false);
+        }
+        let key = format!("daily_restart.{id}");
+        let last = self
+            .lock()
+            .store
+            .meta(&key)?
+            .and_then(|v| v.parse::<i64>().ok());
+        if last.is_some_and(|last| now.saturating_sub(last) < DAILY_RESTART_MS) {
+            return Ok(false);
+        }
+        self.lock().store.set_meta(&key, &now.to_string())?;
+        if let Err(err) = self.send_prompt(id, DAILY_RESTART_PROMPT, "daemon".into(), None) {
+            // Nothing was sent: allow the next turn end to try again.
+            let _ = self.lock().store.delete_meta(&key);
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    /// Whether a helper this Lead started is still working on its turn.
+    fn lead_helpers_working(&self, lead: &SessionId) -> Result<bool> {
+        let g = self.lock();
+        let prefix = crate::peers::HELPER_OF_KEY;
+        for (key, asker) in g.store.meta_with_prefix(prefix)? {
+            if asker != lead.as_str() {
+                continue;
+            }
+            let helper = SessionId::from(&key[prefix.len()..]);
+            if g.trackers.get(&helper).is_some_and(|t| {
+                matches!(
+                    t.status(),
+                    SessionStatus::Working | SessionStatus::NeedsApproval
+                )
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn queued_lead_is_idle(&self, id: &SessionId) -> Result<bool> {
         let old = self.summary(id)?.context("original session vanished")?;
         ensure!(
@@ -1976,6 +2054,92 @@ mod tests {
             ["p1"]
         );
         assert!(d.summary(&old).unwrap().unwrap().shared);
+    }
+
+    /// Makes `id` look as old as `age_ms` to the daily restart check.
+    fn aged(d: &Daemon, id: &SessionId, age_ms: i64) {
+        d.lock()
+            .store
+            .set_session_created_for_test(id, now_ms() - age_ms)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn daily_restart_is_due_only_a_day_after_the_lead_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "timed-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        ingest(&d, &lead, vec![ended("first turn")]);
+        let born = d.summary(&lead).unwrap().unwrap().created_ms;
+        // Injected clock: one millisecond short is quiet, a full day sends.
+        assert!(!d.daily_restart_at(&lead, born + DAILY_RESTART_MS - 1).unwrap());
+        assert_eq!(d.prompts.queued(&lead), 0);
+        assert!(d.daily_restart_at(&lead, born + DAILY_RESTART_MS).unwrap());
+        assert_eq!(d.prompts.queued(&lead), 1);
+        // Delivered and answered; the next prompt waits a full day from the last one.
+        let sent = d
+            .wait_for_prompt(&lead, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(sent.text, DAILY_RESTART_PROMPT);
+        assert!(
+            !d.daily_restart_at(&lead, born + 2 * DAILY_RESTART_MS - 1)
+                .unwrap()
+        );
+        assert!(d.daily_restart_at(&lead, born + 2 * DAILY_RESTART_MS).unwrap());
+    }
+
+    #[tokio::test]
+    async fn daily_restart_is_sent_at_turn_end_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "wired-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        ingest(&d, &lead, vec![ended("young")]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+        aged(&d, &lead, DAILY_RESTART_MS + 60_000);
+        ingest(&d, &lead, vec![ended("old")]);
+        let sent = d
+            .wait_for_prompt(&lead, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(sent.text, DAILY_RESTART_PROMPT);
+        ingest(&d, &lead, vec![ended("again")]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+    }
+
+    #[tokio::test]
+    async fn daily_restart_waits_while_a_goal_helper_is_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "helped-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        let helper = fake_session(&d, dir.path(), "helped-child", false);
+        d.remember_helper(&lead, AgentKind::Claude, &helper);
+        aged(&d, &lead, DAILY_RESTART_MS + 60_000);
+        ingest(&d, &helper, vec![user("step", "cli")]);
+        ingest(&d, &lead, vec![ended("waiting on the helper")]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+        // Not recorded as sent, so the next turn end retries.
+        ingest(&d, &helper, vec![ended("helper done")]);
+        ingest(&d, &lead, vec![ended("retry")]);
+        let sent = d
+            .wait_for_prompt(&lead, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(sent.text, DAILY_RESTART_PROMPT);
+    }
+
+    #[tokio::test]
+    async fn daily_restart_never_goes_to_a_session_that_is_not_a_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let plain = fake_session(&d, dir.path(), "plain-old", false);
+        aged(&d, &plain, DAILY_RESTART_MS + 60_000);
+        ingest(&d, &plain, vec![ended("old but not a lead")]);
+        assert_eq!(d.prompts.queued(&plain), 0);
+        assert!(!d.daily_restart_at(&plain, now_ms()).unwrap());
     }
 
     #[tokio::test]

@@ -2161,6 +2161,9 @@ impl Daemon {
                 if reason != styr_core::event::TurnEndReason::Interrupted)
             .then_some(ev.seq)
         });
+        let turn_ended = published
+            .iter()
+            .any(|ev| matches!(ev.kind, EventKind::TurnEnded { .. }));
         let finished_turn = rec.cwd.as_ref().and_then(|_| {
             let end = finished_turn_end?;
             let checkpoint = inner.store.finish_checkpoint_seq(&rec.id, end).ok().flatten()?;
@@ -2231,6 +2234,9 @@ impl Daemon {
         }
         if let Some(ready) = publication {
             self.publish_ingests(&rec.id, ready);
+        }
+        if turn_ended {
+            self.daily_restart_turn_ended(&rec.id);
         }
         if usage_ended
             && self
