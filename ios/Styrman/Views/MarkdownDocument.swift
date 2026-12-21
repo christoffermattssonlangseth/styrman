@@ -191,6 +191,7 @@ enum FilePreviewRoute {
 }
 
 struct DocumentFilePreview: ViewModifier {
+    @Environment(\.textSizing) private var textSizing
     @Binding var file: URL?
 
     func body(content: Content) -> some View {
@@ -201,6 +202,7 @@ struct DocumentFilePreview: ViewModifier {
                 set: { selection(for: .markdown).wrappedValue = $0?.url }
             )) { file in
                 MarkdownFileSheet(url: file.url)
+                    .carryingTextSize(textSizing)
             }
     }
 

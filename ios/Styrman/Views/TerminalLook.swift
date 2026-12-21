@@ -2,6 +2,9 @@
 // shell-style tool lines and folded output.
 
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 extension EnvironmentValues {
     /// The conversation is drawn as a terminal (Settings → Conversation style).
@@ -12,21 +15,76 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// The conversation text size chosen in Settings, for any view that shows conversation
-    /// text (a helper's, a subagent's, a reply in a sheet). Applied at the app roots and at
-    /// shared presentation points, so sheets that lost the environment still get it.
-    func conversationTextSize() -> some View {
-        modifier(ConversationTextSize())
+    func appThemeAppearance() -> some View {
+        modifier(AppThemeAppearance())
     }
 }
 
-private struct ConversationTextSize: ViewModifier {
-    @AppStorage(TerminalLook.sizeKey) private var size = TerminalLook.Size.standard
+extension EnvironmentValues {
+    /// The text sizes the app resolved at its root (app size stepped into Dynamic Type, plus
+    /// the conversation size). A presenter reads this and hands it to what it presents
+    /// (`carryingTextSize`), so a sheet does not depend on inheriting the environment.
+    @Entry var textSizing: TextSizing? = nil
+}
+
+extension DynamicTypeSize {
+    /// AppKit has no Dynamic Type: the size's ratio to the default (`.large`), from UIKit's body sizes.
+    var macScale: CGFloat {
+        switch self {
+        case .xSmall: 14 / 17
+        case .small: 15 / 17
+        case .medium: 16 / 17
+        case .large: 1
+        case .xLarge: 19 / 17
+        case .xxLarge: 21 / 17
+        case .xxxLarge: 23 / 17
+        case .accessibility1: 28 / 17
+        case .accessibility2: 33 / 17
+        case .accessibility3: 40 / 17
+        case .accessibility4: 47 / 17
+        case .accessibility5: 53 / 17
+        @unknown default: 1
+        }
+    }
+}
+
+struct TextSizing: Equatable {
+    var type: DynamicTypeSize
+    var terminal: TerminalLook.Size
+}
+
+extension View {
+    /// Sizing only (no theme font design, colour scheme or background): for the content of
+    /// a sheet, popover or cover, with what its presenter resolved.
+    @ViewBuilder
+    func carryingTextSize(_ sizing: TextSizing?) -> some View {
+        if let sizing {
+            dynamicTypeSize(sizing.type)
+                .environment(\.textSizing, sizing)
+                .environment(\.terminalFont, sizing.terminal.font)
+                .environment(\.terminalTextSize, sizing.terminal)
+        } else {
+            self
+        }
+    }
+}
+
+private struct AppThemeAppearance: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage(AppTextSize.key) private var textSize = AppTextSize.defaultValue
+    @AppStorage(TerminalLook.sizeKey) private var terminalSize = TerminalLook.Size.standard
 
     func body(content: Content) -> some View {
+        let theme = Theme.selected
+        let stepped = AppTheme.typeSize(typeSize, code: theme.isCode, phone: AppTheme.isPhone,
+                                        step: textSize.rawValue)
         content
-            .environment(\.terminalFont, size.font)
-            .environment(\.terminalTextSize, size)
+            .carryingTextSize(TextSizing(type: stepped, terminal: terminalSize))
+            .fontDesign(theme.isCode ? .monospaced : nil)
+            .preferredColorScheme(theme.isCode ? .dark : nil)
+            .background {
+                if theme.isCode { Theme.canvas.ignoresSafeArea() }
+            }
     }
 }
 
@@ -87,15 +145,33 @@ enum TerminalLook {
         }
 
         #if canImport(UIKit)
-        var uiFont: UIFont {
+        var uiFont: UIFont { uiFont(typeSize: nil) }
+
+        /// At the text size the SwiftUI view is drawn at (the app's step on top of the system's).
+        func uiFont(typeSize: DynamicTypeSize?) -> UIFont {
+            let traits = typeSize.map { UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory($0)) }
             let style: UIFont.TextStyle = switch self {
             case .smallest: .caption1
             case .small: .footnote
             case .medium: .subheadline
             case .large: .callout
             }
-            let font = UIFont.preferredFont(forTextStyle: style)
+            let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: traits)
             return font.fontDescriptor.withDesign(.monospaced).map { UIFont(descriptor: $0, size: 0) } ?? font
+        }
+        #endif
+
+        #if os(macOS)
+        /// AppKit has no Dynamic Type: the style's size, scaled by the app's step.
+        func nsFont(typeSize: DynamicTypeSize?) -> NSFont {
+            let style: NSFont.TextStyle = switch self {
+            case .smallest: .caption1
+            case .small: .footnote
+            case .medium: .subheadline
+            case .large: .callout
+            }
+            let base = NSFont.preferredFont(forTextStyle: style)
+            return .monospacedSystemFont(ofSize: base.pointSize * (typeSize?.macScale ?? 1), weight: .regular)
         }
         #endif
     }

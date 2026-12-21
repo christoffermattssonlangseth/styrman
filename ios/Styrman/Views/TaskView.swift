@@ -222,6 +222,7 @@ final class TaskController {
 }
 
 struct TaskView: View {
+    @Environment(\.textSizing) private var textSizing
     @Environment(DaemonConnection.self) private var connection
     @Environment(\.dismiss) private var dismiss
     let taskId: String
@@ -264,7 +265,7 @@ struct TaskView: View {
             if let summary = ctrl?.detail?.summary {
                 TaskHandoffSheet(task: summary) { ctrl?.setClaim($0) }
                     .environment(connection)
-                    .appThemeAppearance()
+                    .carryingTextSize(textSizing)
                     .macSheet(width: 460, height: 520)
             }
         }
@@ -759,6 +760,7 @@ struct TaskFormView: View {
 // MARK: - Approve
 
 struct TaskApproveView: View {
+    @Environment(\.textSizing) private var textSizing
     let n: Int
     let file: String?
     let result: TaskResultRef?
@@ -855,7 +857,7 @@ struct TaskApproveView: View {
         .sheet(isPresented: $showPreview) {
             if let a = controller.attachment, a.item == n {
                 TaskAttachmentPreview(name: fileName, data: a.data, mime: a.mime)
-                    .appThemeAppearance()
+                    .carryingTextSize(textSizing)
                     .macSheet(width: 720, height: 760)
             }
         }

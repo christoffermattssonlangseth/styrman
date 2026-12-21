@@ -6,6 +6,7 @@ import SwiftUI
 /// has items: helpers it started, or `styr work add`. Observes this session's
 /// items only (`SessionWork`), never the session list.
 struct WorkStrip: View {
+    @Environment(\.textSizing) private var textSizing
     let session: String
     let work: SessionWork
     let connection: DaemonConnection
@@ -86,7 +87,7 @@ struct WorkStrip: View {
                     pendingOpen = helper
                     selected = nil
                 }
-                .appThemeAppearance()
+                .carryingTextSize(textSizing)
             }
         }
     }
