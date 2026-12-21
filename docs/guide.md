@@ -531,6 +531,21 @@ In your Lead session, send `Take this goal: …` with the outcome you want and t
 
 Goal Briefs adopted in Lead goal mode default to $2 for small, $8 for medium, and $20 for large, with 25% held for review. The Lead chooses a size and defaults to medium. Include the limit as a dollar amount, for example `$12.50`, in your goal message to override it. Use `styr config goal-budget` to view the defaults, `styr config goal-budget medium 12.50` to change a size limit, `styr config goal-budget reserve 30` to change the reserve, or `styr config goal-budget reset` to restore the defaults. Changes apply to newly adopted Lead goals. Helpers the Lead or its crew start through Styrman, and their ladder retries, cap at medium. Starts you make directly from the phone or your own terminal can still use large.
 
+### Work strip
+
+A session that starts helpers gets a **Work** strip above its conversation, one line such as "3 in progress · 1 ready to install". Tap it to see one row per feature, with its stage (writing, review, fixing, checks, ready, installed, needs you, dropped) and a note. Tap a row for its helper sessions (tap one to open it) and its commit. The strip is collapsed by default and only shown on sessions that have work items.
+
+Styrman adds an item when a session starts a helper, titled from the brief's `GOAL:` line or first line. A later helper whose brief names the same title, or that works in the same worktree, joins that item. A read-only reviewer of its worktree or commit moves it to review, and a new writing helper after that moves it to fixing. A helper waiting on a permission or question makes the item show **Needs you**, whatever its stage. The latest "Done, checked" run of a helper's session or worktree shows in the item's details. When every helper has stopped the row says "helper finished". Ready and Installed only appear when the agent or you set them: a finished helper or a passing run doesn't count. The agent moves items along from its own session:
+
+```sh
+styr work                                   # list, numbered
+styr work add "Mail caller check"
+styr work set 2 --stage ready --note "checks green" --commit 16fc9c29
+styr work set "mail caller check" --title "Mail: caller check"
+```
+
+An agent can only change its own session's items. From your own terminal, `--session <id>` reaches any session. Installed items leave the strip after midnight, dropped ones at once.
+
 ### Messages between agents
 
 Agent sessions can reach each other with `styr ask` or `styr send`. A pair can exchange up to eight messages total, counting both directions. Further messages are refused until someone replies in either session from the terminal, phone, or Mac app. Each sender can send ten messages and start three helpers per ten minutes. The daily limits are 60 messages per sending session and 200 across all agent sessions in a rolling 24 hours. Daily capacity returns as messages age out. The first refusal for an exchange or daily limit adds a warning to the sessions involved and sends a push to the owner.

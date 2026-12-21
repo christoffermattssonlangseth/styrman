@@ -79,6 +79,10 @@ struct MacConversationView: View {
                     else { appState.selection = .session(target) }
                 }
             }
+            WorkStrip(session: sessionId, work: connection.work(for: sessionId), connection: connection) { target in
+                if let openInFamily { openInFamily(target) }
+                else { appState.selection = .session(target) }
+            }
             // Goal brief strip if active
             if let brief = connection.briefs[briefLead], !brief.text.isEmpty {
                 Button {

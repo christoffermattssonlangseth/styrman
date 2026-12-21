@@ -719,6 +719,8 @@ impl Daemon {
                 include_handoffs,
                 ..launch.clone()
             });
+        let brief = first.clone();
+        let read_only = launch.read_only;
         let goal = first.filter(|_| launch.goal || comparison.is_some());
         let id = if let Some(minutes) = launch.ladder_minutes {
             let spec = super::ladder::Standalone {
@@ -803,6 +805,7 @@ impl Daemon {
         }
         if let Some(parent) = launch.parent {
             self.remember_helper(&parent, agent, &id);
+            self.note_helper_work(&parent, &id, brief.as_deref(), read_only);
             if capped {
                 self.record_launch_notice(&parent, sizes::GOAL_HELPER_CAP_NOTICE.into());
             }

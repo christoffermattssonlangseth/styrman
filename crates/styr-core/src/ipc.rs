@@ -190,6 +190,15 @@ pub enum Request {
         idea: String,
     },
     ListTasks,
+    /// `styr work`: the caller's own session's work items (the owner may name any
+    /// session, or list all of them).
+    Work {
+        action: crate::work::WorkAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     SetPipelinePaused {
         paused: bool,
     },
@@ -933,6 +942,9 @@ pub enum Response {
     },
     TaskAdded {
         id: String,
+    },
+    WorkItems {
+        items: Vec<crate::work::WorkItem>,
     },
     Hello {
         protocol: u32,

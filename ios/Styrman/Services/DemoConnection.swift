@@ -46,6 +46,18 @@ final class DemoConnection: LocalDaemon {
                                   acceptsPrompts: true)
         }))
         connection.decks = [deck.summary]
+        connection.receiveLocal(.workItems(session: "demo-lead", items: [
+            WorkItem(id: "demo-work-cap", session: "demo-lead", title: "Cap upload retries at five", stage: .writing,
+                     note: "Codex is testing the delay bounds", helpers: ["demo-tests"], updatedMs: now - 120_000,
+                     steps: [.init(stage: .writing, atMs: now - 1_200_000)],
+                     latest: .init(text: "Codex: Testing delay bounds", atMs: now - 60_000)),
+            WorkItem(id: "demo-work-counter", session: "demo-lead", title: "Counter for dropped uploads", stage: .ready,
+                     note: "Checks green", helpers: ["demo-metrics"], commit: "4f2c9e1", updatedMs: now - 300_000,
+                     helpersFinished: true,
+                     steps: [.init(stage: .writing, atMs: now - 2_400_000), .init(stage: .review, atMs: now - 1_500_000),
+                             .init(stage: .checks, atMs: now - 900_000), .init(stage: .ready, atMs: now - 300_000)],
+                     latest: .init(text: "Checks: 12 tests pass", atMs: now - 300_000)),
+        ]))
         for (id, text) in [
             ("demo-lead", "Cap upload retries at five attempts and check that the delays stay below 15 seconds."),
             ("demo-approval", "Run the reconnect tests once the heartbeat change is ready."),

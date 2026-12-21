@@ -1222,6 +1222,15 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at_ms: Option<TimestampMs>,
     },
+    /// The features a subscribed session is working on (its Work strip), sent on
+    /// subscribe when there are any (before `subscribed` or `history_window`) and
+    /// whenever they change. Replaces the previous list; an empty list means none.
+    /// Old apps ignore it.
+    WorkItems {
+        session: SessionId,
+        #[serde(default)]
+        items: Vec<crate::work::WorkItem>,
+    },
     /// Possibly dispatched prompts for a subscribed session. Replaces its previous list.
     PromptReviews {
         session: SessionId,

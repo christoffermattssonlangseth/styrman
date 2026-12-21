@@ -823,6 +823,131 @@ struct SessionEnrichment: Decodable, Sendable {
     }
 }
 
+/// A feature a session is working on, a row of its Work strip (`styr work`).
+struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
+    enum Stage: String, Sendable, CaseIterable {
+        case writing, review, fixing, checks, ready, installed
+        case needsYou = "needs_you"
+        case dropped
+        /// A stage from a newer daemon.
+        case unknown
+
+        var label: String {
+            switch self {
+            case .writing: "Writing"
+            case .review: "Review"
+            case .fixing: "Fixing"
+            case .checks: "Checks"
+            case .ready: "Ready"
+            case .installed: "Installed"
+            case .needsYou: "Needs you"
+            case .dropped: "Dropped"
+            case .unknown: "In progress"
+            }
+        }
+    }
+
+    let id: String
+    let session: String
+    let title: String
+    let stage: Stage
+    let note: String?
+    let helpers: [String]
+    let commit: String?
+    let updatedMs: Int64
+    /// Every helper stopped; styrd leaves the stage for the agent to set.
+    let helpersFinished: Bool
+    /// A helper waiting on an open permission or question.
+    let asking: String?
+    /// The latest checks run of a helper's session or own worktree.
+    let checks: ChecksBrief?
+    /// Every stage it entered, oldest first.
+    let steps: [Step]
+    /// The newest helper status, note or checks run.
+    let latest: Latest?
+
+    struct Step: Decodable, Sendable, Equatable {
+        let stage: Stage
+        let atMs: Int64
+        var at: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
+
+        init(stage: Stage, atMs: Int64) {
+            self.stage = stage
+            self.atMs = atMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            stage = Stage(rawValue: try c.decode(String.self, forKey: .stage)) ?? .unknown
+            atMs = try c.decode(Int64.self, forKey: .atMs)
+        }
+
+        private enum CodingKeys: String, CodingKey { case stage, atMs = "at_ms" }
+    }
+
+    struct Latest: Decodable, Sendable, Equatable {
+        let text: String
+        let atMs: Int64
+        var at: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
+
+        init(text: String, atMs: Int64) {
+            self.text = text
+            self.atMs = atMs
+        }
+
+        private enum CodingKeys: String, CodingKey { case text, atMs = "at_ms" }
+    }
+
+    init(id: String, session: String, title: String, stage: Stage, note: String? = nil,
+         helpers: [String] = [], commit: String? = nil, updatedMs: Int64 = 0, helpersFinished: Bool = false,
+         asking: String? = nil, checks: ChecksBrief? = nil, steps: [Step] = [], latest: Latest? = nil) {
+        self.id = id
+        self.session = session
+        self.title = title
+        self.stage = stage
+        self.note = note
+        self.helpers = helpers
+        self.commit = commit
+        self.updatedMs = updatedMs
+        self.helpersFinished = helpersFinished
+        self.asking = asking
+        self.checks = checks
+        self.steps = steps
+        self.latest = latest
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        session = try c.decode(String.self, forKey: .session)
+        title = try c.decode(String.self, forKey: .title)
+        stage = Stage(rawValue: try c.decode(String.self, forKey: .stage)) ?? .unknown
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        helpers = (try? c.decodeIfPresent([String].self, forKey: .helpers)) ?? []
+        commit = try c.decodeIfPresent(String.self, forKey: .commit)
+        updatedMs = try c.decodeIfPresent(Int64.self, forKey: .updatedMs) ?? 0
+        helpersFinished = try c.decodeIfPresent(Bool.self, forKey: .helpersFinished) ?? false
+        asking = try c.decodeIfPresent(String.self, forKey: .asking)
+        checks = try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)
+        steps = (try? c.decodeIfPresent(Lossy<Step>.self, forKey: .steps))?.values ?? []
+        latest = try? c.decodeIfPresent(Latest.self, forKey: .latest)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, session, title, stage, note, helpers, commit, asking, checks, steps, latest
+        case updatedMs = "updated_ms"
+        case helpersFinished = "helpers_finished"
+    }
+
+    var updated: Date { Date(timeIntervalSince1970: Double(updatedMs) / 1000) }
+
+    /// A helper waiting for an answer means needs you, whatever the stage (as
+    /// `WorkItem::shown_stage` in styr-core).
+    var shownStage: Stage {
+        asking != nil && stage != .installed && stage != .dropped ? .needsYou : stage
+    }
+}
+
 struct PromptReview: Decodable, Sendable {
     let batch: String
     let text: String
@@ -894,6 +1019,8 @@ enum ServerMsg: Decodable, Sendable {
     case promptRecalled(session: String, id: String, recalled: Bool, reason: String?, retryable: Bool = false)
     case promptStatus(session: String, id: String, PromptQueueStatus)
     case promptReviews(session: String, reviews: [PromptReview])
+    /// A session's work items (its Work strip); replaces the previous list.
+    case workItems(session: String, items: [WorkItem])
     /// `id`: the prompt it's about, if any.
     case error(String, id: String? = nil)
     case folders(FolderListing)
@@ -1084,6 +1211,9 @@ enum ServerMsg: Decodable, Sendable {
         case "prompt_reviews":
             self = .promptReviews(session: try c.decode(String.self, forKey: .session),
                                   reviews: try c.decode([PromptReview].self, forKey: .reviews))
+        case "work_items":
+            self = .workItems(session: try c.decode(String.self, forKey: .session),
+                              items: (try? c.decodeIfPresent(Lossy<WorkItem>.self, forKey: .items))?.values ?? [])
         case "error": self = .error(try c.decode(String.self, forKey: .message),
                                     id: try c.decodeIfPresent(String.self, forKey: .id))
         case "folders": self = .folders(try c.decode(FolderListing.self, forKey: .listing))

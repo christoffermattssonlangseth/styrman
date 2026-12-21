@@ -1051,6 +1051,7 @@ impl Daemon {
                 )?;
                 if goal_helper && let Some(parent) = parent {
                     d.remember_helper(&parent, agent, &id);
+                    d.note_helper_work(&parent, &id, Some(&s.prompt), false);
                 }
                 d.record_ladder_step(&id, &r.choice, minutes, Some(&r))?;
                 if let Some(record) = d.session_branch_record(&id)? {

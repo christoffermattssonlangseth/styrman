@@ -1929,6 +1929,8 @@ struct Connection {
     subs: HashMap<SessionId, u64>,
     /// Keep these across Unsubscribe so a later subscription can clear stale rows.
     shown_prompt_reviews: HashSet<SessionId>,
+    /// Work items last sent per subscribed session (none: nothing shown).
+    shown_work: HashMap<SessionId, Vec<styr_core::work::WorkItem>>,
     paged: HashMap<SessionId, PagedHistory>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, KnownSession>,
@@ -2093,6 +2095,7 @@ impl Connection {
             next_workload: tokio::time::Instant::now(),
             subs: HashMap::new(),
             shown_prompt_reviews: HashSet::new(),
+            shown_work: HashMap::new(),
             paged: HashMap::new(),
             known: HashMap::new(),
             checkout_inputs: HashMap::new(),
@@ -2326,6 +2329,11 @@ impl Connection {
                             self.send_prompt_reviews(tx, &session, true).await?;
                         }
                     }
+                    Ok(BusMsg::WorkItemsChanged(session)) => {
+                        if self.subs.contains_key(&session) {
+                            self.send_work_items(tx, &session, true).await?;
+                        }
+                    }
                     Ok(BusMsg::PromptHandedOff(session, device, id)) => {
                         if self.prompt_receipts && device.as_str() == self.device.as_str()
                             && self.daemon.check(&self.device, Need::Read, Some(&session)).is_ok()
@@ -2333,7 +2341,10 @@ impl Connection {
                             self.send_app_prompt_status(tx, &session, &id).await?;
                         }
                     }
-                    Ok(BusMsg::SessionChanged(change)) => self.on_session_changed(tx, &change, checkout.is_some()).await?,
+                    Ok(BusMsg::SessionChanged(change)) => {
+                        self.refresh_work_of_helper(tx, &change.id).await?;
+                        self.on_session_changed(tx, &change, checkout.is_some()).await?
+                    }
                     Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
@@ -3027,6 +3038,56 @@ impl Connection {
             .await?;
         }
         self.paged.insert(session.clone(), work);
+        Ok(())
+    }
+
+    /// A subscribed session's Work strip: sent when it has items, or when it had
+    /// some before (an empty list clears it), or when asked to (`always`).
+    async fn send_work_items(
+        &mut self,
+        tx: &mut Tx,
+        session: &SessionId,
+        always: bool,
+    ) -> anyhow::Result<()> {
+        let items = self.daemon.phone_work_items(session)?;
+        let shown = self.shown_work.get(session);
+        if !always && shown.map_or(items.is_empty(), |shown| *shown == items) {
+            return Ok(());
+        }
+        send(
+            tx,
+            &ServerMsg::WorkItems {
+                session: session.clone(),
+                items: items.clone(),
+            },
+        )
+        .await?;
+        if items.is_empty() {
+            self.shown_work.remove(session);
+        } else {
+            self.shown_work.insert(session.clone(), items);
+        }
+        Ok(())
+    }
+
+    /// A helper's status changed: the strips it appears on may now say "helper
+    /// finished" (sent only if that changed what the phone shows).
+    async fn refresh_work_of_helper(
+        &mut self,
+        tx: &mut Tx,
+        helper: &SessionId,
+    ) -> anyhow::Result<()> {
+        let owners: Vec<SessionId> = self
+            .shown_work
+            .iter()
+            .filter(|(owner, items)| {
+                self.subs.contains_key(*owner) && items.iter().any(|i| i.helpers.contains(helper))
+            })
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        for owner in owners {
+            self.send_work_items(tx, &owner, false).await?;
+        }
         Ok(())
     }
 
@@ -3872,6 +3933,11 @@ impl Connection {
                     }
                 }
                 self.send_prompt_reviews(tx, &session, false).await?;
+                // Only when there are some, ahead of the history: the app clears
+                // rows an earlier connection left when the subscription completes
+                // without them.
+                self.shown_work.remove(&session);
+                self.send_work_items(tx, &session, false).await?;
                 if let Some(tail) = tail.filter(|tail| *tail > 0 && since_seq == 0)
                     && let Some((head, from, older_requests)) =
                         self.daemon.phone_window(&self.device, &session, tail.min(HISTORY_PAGE))?
@@ -4183,6 +4249,7 @@ impl Connection {
             }
             ClientMsg::Unsubscribe { session } => {
                 self.subs.remove(&session);
+                self.shown_work.remove(&session);
                 self.paged.remove(&session);
                 Ok(())
             }

@@ -1,0 +1,398 @@
+import SwiftUI
+
+/// The features a session is working on, above its conversation: one line ("3 in
+/// progress · 1 ready to install"), tap for a row per item, tap a row for its
+/// details (stage, note, helper sessions, commit). Shown only when the session
+/// has items: helpers it started, or `styr work add`. Observes this session's
+/// items only (`SessionWork`), never the session list.
+struct WorkStrip: View {
+    let session: String
+    let work: SessionWork
+    let connection: DaemonConnection
+    /// Opens a session (a helper), the way the host navigates.
+    let open: (String) -> Void
+
+    /// Sessions whose strip is open, space-separated: collapsed by default,
+    /// remembered per session for this window. Not a setting.
+    @SceneStorage("workStrip.open") private var openSessions = ""
+    @State private var selected: WorkItem?
+    @State private var pendingOpen: String?
+
+    private var expanded: Bool { WorkSummary.isOpen(session, in: openSessions) }
+
+    var body: some View {
+        let items = WorkSummary.visible(work.items)
+        if !items.isEmpty {
+            let line = WorkSummary.line(items)
+            VStack(spacing: 0) {
+                Divider().overlay(Theme.hairline)
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        openSessions = WorkSummary.toggle(session, in: openSessions)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checklist").font(.caption.weight(.medium)).foregroundStyle(Theme.textSecondary)
+                        Text("Work").font(.caption.weight(.semibold)).foregroundStyle(Theme.textPrimary)
+                        Text(line)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1).truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.tertiary)
+                            .rotationEffect(.degrees(expanded ? 180 : 0))
+                    }
+                    .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("work-strip")
+                .accessibilityLabel("Work: \(line)")
+                .accessibilityHint(expanded ? "Hides the work items" : "Shows the work items")
+                if expanded {
+                    VStack(spacing: 0) {
+                        ForEach(items) { item in
+                            Button { selected = item } label: { WorkItemRow(item: item) }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("work-item")
+                                .accessibilityLabel("\(item.title), \(WorkSummary.stageText(item))")
+                                .accessibilityHint("Shows its details")
+                        }
+                    }
+                    .padding(.bottom, 4)
+                    .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: Theme.readingWidth)
+            .frame(maxWidth: .infinity)
+            .background(Theme.canvas)
+            .sheet(item: $selected, onDismiss: {
+                if let target = pendingOpen {
+                    pendingOpen = nil
+                    open(target)
+                }
+            }) { item in
+                WorkItemSheet(item: work.items.first { $0.id == item.id } ?? item, connection: connection) { helper in
+                    pendingOpen = helper
+                    selected = nil
+                }
+            }
+        }
+    }
+}
+
+/// What the strip shows, apart from the views (tested in WorkStripTests).
+enum WorkSummary {
+    /// Dropped items go at once; installed ones after the local midnight that
+    /// follows (the strip is for today's work).
+    static func visible(_ items: [WorkItem], now: Date = .now, calendar: Calendar = .current) -> [WorkItem] {
+        let today = calendar.startOfDay(for: now)
+        return items.filter { item in
+            switch item.stage {
+            case .dropped: false
+            case .installed: item.updated >= today
+            default: true
+            }
+        }
+    }
+
+    /// "1 needs you · 3 in progress · 1 ready to install".
+    static func line(_ items: [WorkItem]) -> String {
+        var needs = 0, progress = 0, ready = 0, installed = 0
+        for item in items {
+            switch item.shownStage {
+            case .needsYou: needs += 1
+            case .ready: ready += 1
+            case .installed: installed += 1
+            case .dropped: break
+            case .writing, .review, .fixing, .checks, .unknown: progress += 1
+            }
+        }
+        var parts: [String] = []
+        if needs > 0 { parts.append("\(needs) needs you") }
+        if progress > 0 { parts.append("\(progress) in progress") }
+        if ready > 0 { parts.append("\(ready) ready to install") }
+        if installed > 0 { parts.append("\(installed) installed") }
+        return parts.joined(separator: " · ")
+    }
+
+    /// The stage as the row says it: "Helper finished" while styrd leaves a
+    /// finished helper's item for the agent to mark.
+    static func stageText(_ item: WorkItem) -> String {
+        let stage = item.shownStage
+        if item.helpersFinished && (stage == .writing || stage == .fixing) {
+            return "Helper finished"
+        }
+        return stage.label
+    }
+
+    static func isOpen(_ session: String, in list: String) -> Bool {
+        list.split(separator: " ").contains { $0 == session }
+    }
+
+    /// Opens or closes `session`'s strip; keeps the last 30 open ones.
+    static func toggle(_ session: String, in list: String) -> String {
+        var ids = list.split(separator: " ").map(String.init)
+        if let index = ids.firstIndex(of: session) {
+            ids.remove(at: index)
+        } else {
+            ids.append(session)
+        }
+        return ids.suffix(30).joined(separator: " ")
+    }
+
+    /// Green only for an explicit Ready: a finished helper or a passing run isn't.
+    static func color(_ item: WorkItem) -> Color {
+        switch item.shownStage {
+        case .needsYou: Theme.attention
+        case .ready: Theme.live
+        case .installed, .dropped: Theme.textSecondary
+        case .writing, .review, .fixing, .checks, .unknown:
+            item.helpersFinished ? Theme.textSecondary : Theme.accent
+        }
+    }
+}
+
+struct WorkStageChip: View {
+    let item: WorkItem
+
+    var body: some View {
+        let color = WorkSummary.color(item)
+        Text(WorkSummary.stageText(item))
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(color.opacity(0.12), in: Capsule())
+            .lineLimit(1)
+            .fixedSize()
+    }
+}
+
+/// Where an item is on Writing → Review → Fixing → Checks → Ready → Installed.
+enum WorkProgress {
+    static let path: [WorkItem.Stage] = [.writing, .review, .fixing, .checks, .ready, .installed]
+
+    /// Its stage if that's on the path, else (needs you, dropped) the last step it
+    /// was on; Writing when there's no history.
+    static func current(_ item: WorkItem) -> WorkItem.Stage {
+        if path.contains(item.stage) { return item.stage }
+        return item.steps.last { path.contains($0.stage) }?.stage ?? .writing
+    }
+
+    static func index(_ item: WorkItem) -> Int { path.firstIndex(of: current(item)) ?? 0 }
+
+    /// When it last entered `stage`, if it did.
+    static func reached(_ stage: WorkItem.Stage, in item: WorkItem) -> Date? {
+        item.steps.last { $0.stage == stage }?.at
+    }
+
+    /// "Review · step 2 of 6".
+    static func hint(_ item: WorkItem) -> String {
+        "\(current(item).label) · step \(index(item) + 1) of \(path.count)"
+    }
+
+    /// The row's second line: the newest status, else the note.
+    static func latestText(_ item: WorkItem) -> String? {
+        if let latest = item.latest, !latest.text.isEmpty { return latest.text }
+        if let note = item.note, !note.isEmpty { return note }
+        return nil
+    }
+
+    /// "14:05" today, "Dec 19" before.
+    static func time(_ date: Date, calendar: Calendar = .current) -> String {
+        calendar.isDateInToday(date)
+            ? date.formatted(.dateTime.hour().minute())
+            : date.formatted(.dateTime.month(.abbreviated).day())
+    }
+}
+
+/// Six dots, filled up to the current step: the row's progress hint.
+struct WorkDots: View {
+    let item: WorkItem
+
+    var body: some View {
+        let current = WorkProgress.index(item)
+        let tint = WorkSummary.color(item)
+        HStack(spacing: 2) {
+            ForEach(0..<WorkProgress.path.count, id: \.self) { i in
+                Circle()
+                    .fill(i <= current ? tint : Theme.hairline)
+                    .frame(width: i == current ? 6 : 4, height: i == current ? 6 : 4)
+            }
+        }
+        .accessibilityElement()
+        .accessibilityLabel(WorkProgress.hint(item))
+    }
+}
+
+/// One feature: title, its progress dots and stage, and the newest status line.
+struct WorkItemRow: View {
+    let item: WorkItem
+    /// Shown before the title in the cross-session list ("harbor").
+    var context: String? = nil
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1).truncationMode(.tail)
+                if let line = [context, WorkProgress.latestText(item)].compactMap({ $0 }).nonEmptyJoined {
+                    Text(line)
+                        .font(.caption2)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 4)
+            WorkDots(item: item)
+            WorkStageChip(item: item)
+        }
+        .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}
+
+private extension Array where Element == String {
+    var nonEmptyJoined: String? {
+        let parts = filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// Writing → Review → … with the current step highlighted and when each step
+/// it reached began.
+private struct WorkStepLine: View {
+    let item: WorkItem
+
+    var body: some View {
+        let current = WorkProgress.index(item)
+        let dropped = item.stage == .dropped
+        let tint = WorkSummary.color(item)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(Array(WorkProgress.path.enumerated()), id: \.offset) { i, stage in
+                    if i > 0 {
+                        Image(systemName: "arrow.right").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                    let isCurrent = i == current && !dropped
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(stage.label)
+                            .font(.caption.weight(isCurrent ? .semibold : .regular))
+                            .foregroundStyle(isCurrent ? tint : i < current ? Theme.textPrimary : Theme.textSecondary)
+                        Text(i <= current ? WorkProgress.reached(stage, in: item).map { WorkProgress.time($0) } ?? " " : " ")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(isCurrent ? tint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(dropped ? "Dropped" : WorkProgress.hint(item))
+    }
+}
+
+/// One item, progress first: its steps and the newest status, then helpers
+/// (tap to open), checks and commit.
+struct WorkItemSheet: View {
+    let item: WorkItem
+    let connection: DaemonConnection
+    let openHelper: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.title).font(.headline).foregroundStyle(Theme.textPrimary)
+                        WorkStepLine(item: item)
+                        if item.shownStage == .needsYou || item.stage == .dropped || item.helpersFinished {
+                            WorkStageChip(item: item)
+                        }
+                        if let latest = item.latest, !latest.text.isEmpty {
+                            Text("Latest: \(latest.text) · \(latest.at.formatted(.relative(presentation: .named)))")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textPrimary)
+                                .accessibilityIdentifier("work-latest")
+                        }
+                        if let note = item.note, !note.isEmpty, note != item.latest?.text {
+                            Text(note).font(.subheadline).foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                if !item.helpers.isEmpty {
+                    Section("Helpers") {
+                        ForEach(item.helpers, id: \.self) { id in
+                            Button { openHelper(id) } label: { helperRow(id) }
+                                .accessibilityIdentifier("work-helper")
+                        }
+                    }
+                }
+                if let checks = item.checks {
+                    Section("Checks") {
+                        Label(checks.headline, systemImage: checks.isRunning ? "hourglass"
+                              : checks.isPassed ? "checkmark.seal" : "xmark.octagon")
+                            .foregroundStyle(checks.isBad ? Theme.error : Theme.textPrimary)
+                        Text(Date(timeIntervalSince1970: Double(checks.startedMs) / 1000)
+                                .formatted(.relative(presentation: .named)))
+                            .font(.footnote)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                if let commit = item.commit, !commit.isEmpty {
+                    Section("Commit") {
+                        Text(commit)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+                Section {
+                    Text("Updated \(item.updated.formatted(.relative(presentation: .named)))")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .navigationTitle("Work")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 360)
+        #endif
+    }
+
+    @ViewBuilder private func helperRow(_ id: String) -> some View {
+        let summary = connection.session(id)
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.turn.down.right").font(.caption).foregroundStyle(Theme.textSecondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(summary.map { $0.name ?? $0.title ?? $0.agent.displayName } ?? "Session \(id.suffix(8))")
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                if let summary {
+                    Text("\(summary.agent.displayName) · \(summary.repoName)")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            if item.asking == id {
+                Image(systemName: "hand.raised.fill").font(.caption).foregroundStyle(Theme.attention)
+                    .accessibilityLabel("Needs you")
+            }
+            Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
+        }
+        .contentShape(Rectangle())
+    }
+}

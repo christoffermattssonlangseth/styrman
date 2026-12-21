@@ -238,6 +238,15 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<AllowCmd>,
     },
+    /// This session's work items (the app's Work strip): list them, add one, or
+    /// set one's stage, note, title or commit.
+    Work {
+        #[command(subcommand)]
+        action: Option<WorkCmd>,
+        /// Another session's items (the owner's own terminal only).
+        #[arg(long, global = true)]
+        session: Option<String>,
+    },
     /// List this folder's ideas, add one, or mark one done.
     Ideas {
         #[command(subcommand)]
@@ -769,6 +778,111 @@ enum NotesCmd {
         #[arg(long)]
         session: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum WorkCmd {
+    /// List the items, numbered (the number works as a name for `set`).
+    List,
+    /// Add an item, e.g. `styr work add "Mail caller check"`.
+    Add {
+        title: String,
+        #[arg(long, value_parser = parse_work_stage)]
+        stage: Option<styr_core::work::WorkStage>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Change an item, named by id, number or title. Stages: writing, review,
+    /// fixing, checks, ready, installed, needs_you, dropped.
+    Set {
+        item: String,
+        #[arg(long, value_parser = parse_work_stage)]
+        stage: Option<styr_core::work::WorkStage>,
+        /// One line; "" clears it.
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        commit: Option<String>,
+    },
+}
+
+fn parse_work_stage(text: &str) -> Result<styr_core::work::WorkStage, String> {
+    styr_core::work::WorkStage::parse(text).ok_or_else(|| {
+        let all: Vec<_> = styr_core::work::WorkStage::ALL
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        format!("unknown stage {text:?}; one of {}", all.join(", "))
+    })
+}
+
+fn work(action: Option<WorkCmd>, session: Option<String>) -> Result<()> {
+    use styr_core::work::WorkAction;
+    let session = session.map(|s| resolve_session(&s)).transpose()?;
+    let action = match action.unwrap_or(WorkCmd::List) {
+        WorkCmd::List => WorkAction::List,
+        WorkCmd::Add { title, stage, note } => WorkAction::Add { title, stage, note },
+        WorkCmd::Set {
+            item,
+            stage,
+            note,
+            title,
+            commit,
+        } => WorkAction::Set {
+            item,
+            stage,
+            note,
+            title,
+            commit,
+        },
+    };
+    let listing = matches!(action, WorkAction::List);
+    let Response::WorkItems { items } = call(Request::Work {
+        action,
+        session,
+        launch_id: launch_id(),
+    })?
+    else {
+        bail!("unexpected response");
+    };
+    if listing && items.is_empty() {
+        println!("No work items. Add one with `styr work add \"<title>\"`.");
+    }
+    let mut last_session = None;
+    let mut number = 0;
+    for item in &items {
+        if last_session != Some(&item.session) {
+            number = 0;
+            last_session = Some(&item.session);
+        }
+        number += 1;
+        let writing = item.stage == styr_core::work::WorkStage::Writing;
+        let finished = if item.derived.asking.is_some() {
+            " (a helper needs you)"
+        } else if item.derived.helpers_finished && writing {
+            " (helper finished)"
+        } else {
+            ""
+        };
+        let prefix = if listing {
+            format!("{number}. ")
+        } else {
+            String::new()
+        };
+        println!(
+            "{prefix}{}  [{}{finished}]  {}",
+            item.title, item.stage, item.id
+        );
+        if let Some(note) = &item.note {
+            println!("   {note}");
+        }
+        if let Some(commit) = &item.commit {
+            println!("   commit {commit}");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -1372,6 +1486,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Notes { action } => notes(action)?,
+        Cmd::Work { action, session } => work(action, session)?,
         Cmd::Ideas { action } => match action {
             None => {
                 let Response::Ideas { ideas } = call(Request::IdeasFor {
@@ -4003,6 +4118,19 @@ mod tests {
 
     #[test]
     fn ideas_cli_accepts_a_folder_for_add_and_done() {
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "work", "set", "2", "--stage", "needs-you", "--note", "x"]).unwrap().cmd,
+            Cmd::Work {
+                action: Some(WorkCmd::Set { item, stage: Some(styr_core::work::WorkStage::NeedsYou), note: Some(note), .. }),
+                session: None,
+            } if item == "2" && note == "x"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "work", "add", "Feature", "--session", "01ABC"]).unwrap().cmd,
+            Cmd::Work { action: Some(WorkCmd::Add { title, .. }), session: Some(s) }
+                if title == "Feature" && s == "01ABC"
+        ));
+        assert!(Cli::try_parse_from(["styr", "work", "set", "1", "--stage", "done"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["styr", "ideas"]).unwrap().cmd,
             Cmd::Ideas { action: None }

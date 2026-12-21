@@ -8039,3 +8039,76 @@ async fn coverage_failed_reply_still_records_the_attempt() {
     );
     server.stop().await;
 }
+
+/// The Work strip: a subscribed phone gets the session's work items after each
+/// change, and on subscribe when there are some (ahead of the history).
+#[tokio::test]
+async fn work_items_reach_a_subscribed_phone_and_follow_changes() {
+    use styr_core::work::{WorkAction, WorkStage};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (_script, session) = share(&server, "work-strip", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    async fn next_items(phone: &mut Phone, session: &SessionId) -> Vec<styr_core::work::WorkItem> {
+        loop {
+            if let ServerMsg::WorkItems { session: id, items } = phone.recv().await {
+                assert_eq!(&id, session);
+                return items;
+            }
+        }
+    }
+    phone.backfill(&session).await;
+
+    let work = |action| Request::Work {
+        action,
+        session: Some(session.clone()),
+        launch_id: None,
+    };
+    let Response::WorkItems { items } = server
+        .daemon
+        .handle_as_test_owner(work(WorkAction::Add {
+            title: "Work strip".into(),
+            stage: None,
+            note: None,
+        }))
+        .await
+    else {
+        panic!("expected the new item");
+    };
+    let shown = next_items(&mut phone, &session).await;
+    assert_eq!(shown, items);
+    assert_eq!(shown[0].stage, WorkStage::Writing);
+
+    server
+        .daemon
+        .handle_as_test_owner(work(WorkAction::Set {
+            item: "work strip".into(),
+            stage: Some(WorkStage::Ready),
+            note: Some("checks green".into()),
+            title: None,
+            commit: None,
+        }))
+        .await;
+    let shown = next_items(&mut phone, &session).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].stage, WorkStage::Ready);
+    assert_eq!(shown[0].note.as_deref(), Some("checks green"));
+
+    // A new connection: the items come before the subscription completes.
+    let mut again = server.connect().await;
+    again.hello().await;
+    again.subscribe(&session, 0).await;
+    loop {
+        match again.recv().await {
+            ServerMsg::WorkItems { items, .. } => {
+                assert_eq!(items, shown);
+                break;
+            }
+            ServerMsg::Subscribed { .. } => panic!("work items should come first"),
+            _ => {}
+        }
+    }
+}
