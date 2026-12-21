@@ -86,6 +86,7 @@ struct WorkStrip: View {
                     pendingOpen = helper
                     selected = nil
                 }
+                .appThemeAppearance()
             }
         }
     }

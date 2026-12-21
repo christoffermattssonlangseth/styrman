@@ -184,7 +184,7 @@ private struct WaitingSheetPresented<Sheet: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content.sheet(isPresented: $isPresented, onDismiss: onDismiss) {
-            sheet().carrying(machines)
+            sheet().carrying(machines).appThemeAppearance()
         }
     }
 }
@@ -198,7 +198,7 @@ private struct WaitingSheetItem<Item: Identifiable, Sheet: View>: ViewModifier {
 
     func body(content: Content) -> some View {
         content.sheet(item: $item, onDismiss: onDismiss) { item in
-            sheet(item).carrying(machines)
+            sheet(item).carrying(machines).appThemeAppearance()
         }
     }
 }

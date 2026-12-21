@@ -153,6 +153,7 @@ struct WaitingPresentation: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .appThemeAppearance()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if let machines { bar(machines) }
             }
@@ -167,6 +168,7 @@ struct WaitingPresentation: ViewModifier {
                         }
                 }
                 .carrying(machines)
+                .appThemeAppearance()
             }
             .sheet(isPresented: $showInbox, onDismiss: onDismiss) {
                 NavigationStack(path: $inboxPath) {
@@ -182,6 +184,7 @@ struct WaitingPresentation: ViewModifier {
                     }
                 }
                 .carrying(machines)
+                .appThemeAppearance()
             }
     }
 

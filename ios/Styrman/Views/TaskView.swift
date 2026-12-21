@@ -264,6 +264,7 @@ struct TaskView: View {
             if let summary = ctrl?.detail?.summary {
                 TaskHandoffSheet(task: summary) { ctrl?.setClaim($0) }
                     .environment(connection)
+                    .appThemeAppearance()
                     .macSheet(width: 460, height: 520)
             }
         }
@@ -854,6 +855,7 @@ struct TaskApproveView: View {
         .sheet(isPresented: $showPreview) {
             if let a = controller.attachment, a.item == n {
                 TaskAttachmentPreview(name: fileName, data: a.data, mime: a.mime)
+                    .appThemeAppearance()
                     .macSheet(width: 720, height: 760)
             }
         }

@@ -11,6 +11,25 @@ extension EnvironmentValues {
     @Entry var terminalTextSize = TerminalLook.Size.standard
 }
 
+extension View {
+    /// The conversation text size chosen in Settings, for any view that shows conversation
+    /// text (a helper's, a subagent's, a reply in a sheet). Applied at the app roots and at
+    /// shared presentation points, so sheets that lost the environment still get it.
+    func conversationTextSize() -> some View {
+        modifier(ConversationTextSize())
+    }
+}
+
+private struct ConversationTextSize: ViewModifier {
+    @AppStorage(TerminalLook.sizeKey) private var size = TerminalLook.Size.standard
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.terminalFont, size.font)
+            .environment(\.terminalTextSize, size)
+    }
+}
+
 enum ConversationStyle: String, CaseIterable, Identifiable {
     case chat = "Chat", terminal = "Terminal"
     static let key = "conversationStyle"

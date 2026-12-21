@@ -115,6 +115,7 @@ struct WorkListView: View {
                     pending = .session(machine: row.machine, id: helper)
                     selected = nil
                 }
+                .appThemeAppearance()
             }
         }
     }

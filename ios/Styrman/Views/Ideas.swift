@@ -165,6 +165,7 @@ struct IdeasButton: View {
             IdeasList(folder: folder, machine: machine,
                       use: use.map { use in { text in use(text); showing = false } })
                 .frame(minWidth: 360, idealWidth: 420, minHeight: 380, idealHeight: 520)
+                .appThemeAppearance()
                 .presentationCompactAdaptation(.sheet)
         }
     }
