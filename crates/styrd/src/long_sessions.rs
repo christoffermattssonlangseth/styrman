@@ -24,6 +24,17 @@ const CONFIG_FILE: &str = "long-session.toml";
 const DISMISS_STEP_POINTS: f64 = 20.;
 /// A dismissal never silences context warnings past this share of the window.
 const DISMISS_MAX_PCT: f64 = 95.;
+/// A Lead restarts itself at least once a day (docs/lead.md rule 7). Fixed in
+/// code, not a setting.
+const DAILY_RESTART_MS: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const DAILY_SINCE_KEY: &str = "daily_restart_since.";
+const DAILY_RESTART_KEY: &str = "daily_restart.";
+const DAILY_RESTART_PROMPT: &str = "Daily restart: update lead/notes.md, then run `styr fresh <your id>` and end your turn.";
+
+/// The time a daily-restart marker was written: `<ms>-<nonce>`.
+fn marker_time(marker: &str) -> Option<i64> {
+    marker.split('-').next()?.parse().ok()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1043,6 +1054,162 @@ impl Daemon {
         .context("waiting for the replacement to take its first message")?
     }
 
+    /// Called from the ingest path after a batch with a turn end that was not
+    /// an interrupt, once the daemon lock is released.
+    pub(super) fn daily_restart_turn_ended(&self, id: &SessionId) {
+        if let Err(err) = self.daily_restart_at(id, now_ms()) {
+            tracing::debug!(%id, %err, "daily Lead restart check");
+        }
+    }
+
+    /// Sends the daily restart prompt to `id` when it is a shared, idle Lead
+    /// that has run for a day (or since its last same-terminal conversation),
+    /// has no owner prompt waiting, no live goal work, and was not sent the
+    /// prompt within the last day. The Lead then restarts itself with its own
+    /// `styr fresh`; nothing here forces a fresh start. Returns whether the
+    /// prompt was sent.
+    fn daily_restart_at(&self, id: &SessionId, now: i64) -> Result<bool> {
+        // Cheap gates first: one row read and one point meta, no summary.
+        let (role, shared, started) = {
+            let g = self.lock();
+            let Some(rec) = g.store.session(id)? else {
+                return Ok(false);
+            };
+            let since = g
+                .store
+                .meta(&format!("{DAILY_SINCE_KEY}{id}"))?
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(i64::MIN);
+            (rec.role, rec.shared, rec.created_ms.max(since))
+        };
+        if role != Some(styr_core::ipc::SessionRole::Lead)
+            || !shared
+            || now.saturating_sub(started) < DAILY_RESTART_MS
+        {
+            return Ok(false);
+        }
+        let idle = self
+            .lock()
+            .trackers
+            .get(id)
+            .is_some_and(|t| t.status() == SessionStatus::Waiting);
+        if !idle || self.daily_restart_cooling(id, now)? {
+            return Ok(false);
+        }
+        let busy = self.entries().get(id).is_some_and(|e| {
+            e.state.preparing
+                || e.state.replacement.is_some()
+                || e.lead_fresh_queued
+                || e.state.cache.is_some()
+                || e.restored
+        });
+        if busy || self.has_pending_prompt_work(id) {
+            return Ok(false);
+        }
+        let Some(s) = self.summary(id)?.filter(|s| s.accepts_prompts) else {
+            return Ok(false);
+        };
+        if self.lead_goal_work_active(&s.id)? {
+            return Ok(false);
+        }
+        let Some(marker) = self.claim_daily_restart(id, now)? else {
+            return Ok(false);
+        };
+        self.deliver_daily_restart(id, &marker)
+    }
+
+    /// Whether `id`'s last reminder is still inside its day.
+    fn daily_restart_cooling(&self, id: &SessionId, now: i64) -> Result<bool> {
+        let last = self.lock().store.meta(&format!("{DAILY_RESTART_KEY}{id}"))?;
+        Ok(last
+            .as_deref()
+            .and_then(marker_time)
+            .is_some_and(|last| now.saturating_sub(last) < DAILY_RESTART_MS))
+    }
+
+    /// Reads and writes the cooldown marker under one daemon lock. Returns the
+    /// marker this call wrote, or `None` when a reminder is still cooling.
+    fn claim_daily_restart(&self, id: &SessionId, now: i64) -> Result<Option<String>> {
+        let key = format!("{DAILY_RESTART_KEY}{id}");
+        let mut g = self.lock();
+        let cooling = g
+            .store
+            .meta(&key)?
+            .as_deref()
+            .and_then(marker_time)
+            .is_some_and(|last| now.saturating_sub(last) < DAILY_RESTART_MS);
+        if cooling {
+            return Ok(None);
+        }
+        let marker = format!("{now}-{}", crate::launcher::random_hex());
+        g.store.set_meta(&key, &marker)?;
+        Ok(Some(marker))
+    }
+
+    /// Clears the marker only if it is still the one this attempt wrote, so a
+    /// failed send never erases a newer reminder's cooldown.
+    fn release_daily_restart(&self, id: &SessionId, marker: &str) {
+        let key = format!("{DAILY_RESTART_KEY}{id}");
+        let mut g = self.lock();
+        if g.store.meta(&key).ok().flatten().as_deref() == Some(marker) {
+            let _ = g.store.delete_meta(&key);
+        }
+    }
+
+    /// Sends the reminder under `prompt_gate`, after checking again that no
+    /// owner prompt is waiting anywhere. Owner prompts take the same gate, so
+    /// one that arrives later queues behind the reminder instead of competing
+    /// with it. A reminder that loses the check releases its marker.
+    fn deliver_daily_restart(&self, id: &SessionId, marker: &str) -> Result<bool> {
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        if self.has_pending_prompt_work(id) {
+            self.release_daily_restart(id, marker);
+            return Ok(false);
+        }
+        let prompt = QueuedPrompt::new(DAILY_RESTART_PROMPT, "daemon".into(), None);
+        match self.send_user_prompt(id, prompt) {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                self.release_daily_restart(id, marker);
+                Err(err)
+            }
+        }
+    }
+
+    /// Whether this Lead still coordinates live work: a member or descendant
+    /// of its goal is Working or NeedsApproval, or a launch for one is waiting
+    /// in the usage queue.
+    fn lead_goal_work_active(&self, lead: &SessionId) -> Result<bool> {
+        let sessions = self.summary_list(false, false, false)?.0;
+        let parents = Self::goal_parents(&sessions);
+        let mut members = {
+            let g = self.lock();
+            let mut members = g.store.goal_added_members(lead)?;
+            members.extend(g.store.goal_prior_leads(lead)?);
+            members
+        };
+        members.insert(lead.clone());
+        {
+            let g = self.lock();
+            for s in &sessions {
+                let busy = g.trackers.get(&s.id).is_some_and(|t| {
+                    matches!(
+                        t.status(),
+                        SessionStatus::Working | SessionStatus::NeedsApproval
+                    )
+                });
+                if busy
+                    && Self::goal_ancestry(&s.id, &parents)
+                        .iter()
+                        .any(|id| members.contains(*id))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        self.goal_launch_pending(lead, &members)
+    }
+
     fn queued_lead_is_idle(&self, id: &SessionId) -> Result<bool> {
         let old = self.summary(id)?.context("original session vanished")?;
         ensure!(
@@ -1984,6 +2151,196 @@ mod tests {
             ["p1"]
         );
         assert!(d.summary(&old).unwrap().unwrap().shared);
+    }
+
+    /// Makes `id` look as old as `age_ms` to the daily restart check.
+    fn aged(d: &Daemon, id: &SessionId, age_ms: i64) {
+        d.lock()
+            .store
+            .set_session_created_for_test(id, now_ms() - age_ms)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn daily_restart_is_due_only_a_day_after_the_lead_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "timed-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        ingest(&d, &lead, vec![ended("first turn")]);
+        let born = d.summary(&lead).unwrap().unwrap().created_ms;
+        // Injected clock: one millisecond short is quiet, a full day sends.
+        assert!(!d.daily_restart_at(&lead, born + DAILY_RESTART_MS - 1).unwrap());
+        assert_eq!(d.prompts.queued(&lead), 0);
+        assert!(d.daily_restart_at(&lead, born + DAILY_RESTART_MS).unwrap());
+        assert_eq!(d.prompts.queued(&lead), 1);
+        // Delivered and answered; the next prompt waits a full day from the last one.
+        let sent = d
+            .wait_for_prompt(&lead, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(sent.text, DAILY_RESTART_PROMPT);
+        assert!(
+            !d.daily_restart_at(&lead, born + 2 * DAILY_RESTART_MS - 1)
+                .unwrap()
+        );
+        // The cooldown boundary, read straight from the marker claim (the
+        // delivered row stays until the agent's dispatch finishes).
+        assert!(d.claim_daily_restart(&lead, born + 2 * DAILY_RESTART_MS - 1).unwrap().is_none());
+        assert!(d.claim_daily_restart(&lead, born + 2 * DAILY_RESTART_MS).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn daily_restart_is_sent_at_turn_end_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "wired-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        ingest(&d, &lead, vec![ended("young")]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+        aged(&d, &lead, DAILY_RESTART_MS + 60_000);
+        ingest(&d, &lead, vec![ended("old")]);
+        let sent = d
+            .wait_for_prompt(&lead, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(sent.text, DAILY_RESTART_PROMPT);
+        ingest(&d, &lead, vec![ended("again")]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+    }
+
+    #[tokio::test]
+    async fn daily_restart_waits_while_a_goal_helper_is_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "helped-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        let helper = fake_session(&d, dir.path(), "helped-child", false);
+        d.remember_helper(&lead, AgentKind::Claude, &helper);
+        aged(&d, &lead, DAILY_RESTART_MS + 60_000);
+        ingest(&d, &helper, vec![user("step", "cli")]);
+        ingest(&d, &lead, vec![ended("waiting on the helper")]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+        // Not recorded as sent, so the next turn end retries.
+        ingest(&d, &helper, vec![ended("helper done")]);
+        ingest(&d, &lead, vec![ended("retry")]);
+        let sent = d
+            .wait_for_prompt(&lead, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(sent.text, DAILY_RESTART_PROMPT);
+    }
+
+    #[tokio::test]
+    async fn daily_restart_never_goes_to_a_session_that_is_not_a_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let plain = fake_session(&d, dir.path(), "plain-old", false);
+        aged(&d, &plain, DAILY_RESTART_MS + 60_000);
+        ingest(&d, &plain, vec![ended("old but not a lead")]);
+        assert_eq!(d.prompts.queued(&plain), 0);
+        assert!(!d.daily_restart_at(&plain, now_ms()).unwrap());
+    }
+
+    fn interrupted() -> EventKind {
+        EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::Interrupted,
+            last_message: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn daily_restart_marker_is_claimed_once_per_day_under_one_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "claim-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        let now = now_ms();
+        // Two turn ends racing for the same day: one claim wins, the other sees the marker.
+        assert!(d.claim_daily_restart(&lead, now).unwrap().is_some());
+        assert!(d.claim_daily_restart(&lead, now).unwrap().is_none());
+        assert!(
+            d.claim_daily_restart(&lead, now + DAILY_RESTART_MS - 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_daily_restart_releases_only_its_own_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "release-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        let now = now_ms();
+        let first = d.claim_daily_restart(&lead, now).unwrap().unwrap();
+        // A day later a newer reminder claims the marker.
+        let later = now + DAILY_RESTART_MS;
+        assert!(d.claim_daily_restart(&lead, later).unwrap().is_some());
+        // The stale attempt fails now: it must not erase the newer cooldown.
+        d.release_daily_restart(&lead, &first);
+        assert!(d.claim_daily_restart(&lead, later + 1).unwrap().is_none());
+        // Releasing the current marker does reopen the day.
+        let current = d.lock().store.meta(&format!("daily_restart.{lead}")).unwrap().unwrap();
+        d.release_daily_restart(&lead, &current);
+        assert!(d.claim_daily_restart(&lead, later + 2).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn daily_restart_never_answers_an_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "stopped-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        aged(&d, &lead, DAILY_RESTART_MS + 60_000);
+        ingest(&d, &lead, vec![interrupted()]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+        ingest(&d, &lead, vec![ended("after the stop")]);
+        assert_eq!(d.prompts.queued(&lead), 1);
+    }
+
+    #[tokio::test]
+    async fn daily_restart_yields_to_owner_prompts_in_every_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "owner-lead", false);
+        d.mark_lead(&lead, "Lead").unwrap();
+        ingest(&d, &lead, vec![ended("idle")]);
+        let born = d.summary(&lead).unwrap().unwrap().created_ms;
+        // Terminal queue: an owner prompt waiting for the wrapper.
+        d.terminals
+            .enqueue(&lead, QueuedPrompt::new("owner in terminal", "phone".into(), None));
+        assert!(!d.daily_restart_at(&lead, born + DAILY_RESTART_MS).unwrap());
+        assert!(d.terminals.take_queued(&lead).is_some());
+        // Hook queue: an owner prompt arrives after the eligibility checks.
+        let marker = d.claim_daily_restart(&lead, born + DAILY_RESTART_MS).unwrap().unwrap();
+        d.send_prompt(&lead, "owner in hook queue", "phone".into(), None)
+            .unwrap();
+        // The reminder rechecks under the prompt gate, drops out, and frees its marker.
+        assert!(!d.deliver_daily_restart(&lead, &marker).unwrap());
+        assert!(
+            d.claim_daily_restart(&lead, born + DAILY_RESTART_MS + 1)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn same_terminal_new_conversation_restarts_the_daily_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "clear-lead", true);
+        d.mark_lead(&lead, "Lead").unwrap();
+        aged(&d, &lead, DAILY_RESTART_MS + 60_000);
+        // `/clear` in the same terminal: a new native id on the same row.
+        let native = NativeSessionRef::new(AgentKind::Claude, "clear-lead-2");
+        assert!(d.continue_in_terminal(AgentKind::Claude, "clear-lead", &native).unwrap());
+        ingest(&d, &lead, vec![ended("after clear")]);
+        assert_eq!(d.prompts.queued(&lead), 0);
+        let cleared = now_ms();
+        assert!(!d.daily_restart_at(&lead, cleared + DAILY_RESTART_MS - 60_000).unwrap());
+        assert!(d.daily_restart_at(&lead, cleared + DAILY_RESTART_MS).unwrap());
     }
 
     #[tokio::test]

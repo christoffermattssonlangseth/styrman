@@ -1818,6 +1818,16 @@ impl Store {
         Ok(())
     }
 
+    /// Backdates a session's start so tests can reach a day-old Lead without sleeping.
+    #[cfg(test)]
+    pub(crate) fn set_session_created_for_test(&self, id: &SessionId, created_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET created_ms = ?2 WHERE id = ?1",
+            params![id.as_str(), created_ms],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn mark_lead(&mut self, id: &SessionId, name: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(

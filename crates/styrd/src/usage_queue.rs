@@ -248,6 +248,21 @@ impl Daemon {
         Self::read_starts(&self.lock().store)
     }
 
+    /// Whether a launch for `lead`'s goal, or for one of its `members`, is
+    /// waiting in the usage queue.
+    pub(crate) fn goal_launch_pending(
+        &self,
+        lead: &super::SessionId,
+        members: &std::collections::HashSet<super::SessionId>,
+    ) -> Result<bool> {
+        Ok(self.starts()?.values().any(|e| {
+            (e.start.state.pending() || e.start.state == StartState::Launching)
+                && (e.goal_gate.as_ref().is_some_and(|g| g.lead == *lead)
+                    || matches!(&e.target, Target::Session(l)
+                        if l.parent.as_ref().is_some_and(|p| members.contains(p))))
+        }))
+    }
+
     pub(crate) fn job_start_pending(&self, repo: &str, name: &str) -> Result<bool> {
         Ok(self.starts()?.values().any(|e| {
             (e.start.state.pending() || e.start.state == StartState::Launching)
