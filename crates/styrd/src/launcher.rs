@@ -388,6 +388,13 @@ impl Daemon {
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
         let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
+        // The one place every launch passes: take the goal's helper slot (or the
+        // replaced session's) before anything is created; freed again on failure.
+        let slot = if is_lead {
+            None
+        } else {
+            self.admit_goal_launch(&crate::daemon::goal_limits::current_origin(), true)?
+        };
         let lead_name = lead_name.filter(|name| !name.is_empty()).unwrap_or("Lead");
         let prompt = if is_lead {
             Some(self.lead_prompt(Some(lead_name), prompt.as_deref())?)
@@ -539,6 +546,9 @@ impl Daemon {
                 d.end_unstarted(&s, &format!("The agent didn't start in the new {opened}."));
             }
         });
+        if let Some(slot) = slot {
+            slot.commit(&session);
+        }
         Ok(session)
     }
 

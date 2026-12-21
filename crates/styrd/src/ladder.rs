@@ -1032,21 +1032,29 @@ impl Daemon {
                         ),
                     "Goal helper ladder cannot retry above medium."
                 );
-                let id = d.launch_worktree(
-                    agent,
-                    &s.repo,
-                    Some(&s.base),
-                    Some(&s.commit),
-                    Some(r.prompt(&instructed(&s.prompt))),
-                    s.device,
-                    s.workspace.as_deref(),
-                    s.owner.as_deref(),
-                    Some(r.choice.clone()),
-                    None,
-                    f,
-                    false,
-                    move |title, cwd, command, launch, workspace| {
-                        open(title, cwd, command, launch, workspace)
+                // A retry replaces the previous attempt and inherits its slot.
+                let id = super::goal_limits::scoped(
+                    super::goal_limits::LaunchOrigin::Replaces {
+                        old: r.previous.clone(),
+                    },
+                    || {
+                        d.launch_worktree(
+                            agent,
+                            &s.repo,
+                            Some(&s.base),
+                            Some(&s.commit),
+                            Some(r.prompt(&instructed(&s.prompt))),
+                            s.device,
+                            s.workspace.as_deref(),
+                            s.owner.as_deref(),
+                            Some(r.choice.clone()),
+                            None,
+                            f,
+                            false,
+                            move |title, cwd, command, launch, workspace| {
+                                open(title, cwd, command, launch, workspace)
+                            },
+                        )
                     },
                 )?;
                 if goal_helper && let Some(parent) = parent {

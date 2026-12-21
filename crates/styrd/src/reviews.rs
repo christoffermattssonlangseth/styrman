@@ -531,7 +531,7 @@ impl Daemon {
         let parent = self.review_goal_parent(session.map(|s| s.id), target_session)?;
         let threshold = self.review_config(None)?;
         Ok(self
-            .run_review(snapshot, owner, threshold, parent)
+            .run_review(snapshot, owner, threshold, parent, !caller.is_owner())
             .await?
             .text)
     }
@@ -607,7 +607,8 @@ impl Daemon {
         } else {
             let owner = self.job_owner(actor.as_deref())?;
             let parent = self.review_goal_parent(source, None)?;
-            self.run_review(snapshot, owner, threshold, parent).await?
+            self.run_review(snapshot, owner, threshold, parent, false)
+                .await?
         };
         tokio::task::spawn_blocking(move || {
             operation(
@@ -630,6 +631,7 @@ impl Daemon {
         owner: Option<String>,
         threshold: u64,
         parent: Option<SessionId>,
+        agent: bool,
     ) -> Result<ApplyReview> {
         let tiers = collect_tiers(
             &snapshot.paths,
@@ -640,7 +642,7 @@ impl Daemon {
                 let owner = owner.clone();
                 let parent = parent.clone();
                 async move {
-                    self.review_tier(snapshot, kind, why, &prior, owner, parent)
+                    self.review_tier(snapshot, kind, why, &prior, owner, parent, agent)
                         .await
                 }
             },
@@ -694,6 +696,7 @@ impl Daemon {
         prior: &[Finding],
         owner: Option<String>,
         parent: Option<SessionId>,
+        agent_caller: bool,
     ) -> Result<Tier> {
         let prompt = snapshot.prompt(kind, prior)?;
         let root = snapshot.launch_root.clone();
@@ -737,6 +740,7 @@ impl Daemon {
             launch.read_only = true;
             launch.owner = owner;
             launch.parent = parent;
+            launch.agent_origin = agent_caller;
             launch.routed = Some((agent, choice));
             d.submit_usage_session(launch, false, false)
         })

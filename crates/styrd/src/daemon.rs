@@ -72,6 +72,8 @@ pub mod audit;
 mod auto_helpers;
 #[path = "briefs.rs"]
 pub(crate) mod briefs;
+#[path = "goal_limits.rs"]
+pub(crate) mod goal_limits;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -187,6 +189,7 @@ pub struct Daemon {
     pub(crate) callers: caller::Peers,
     pub(crate) prompt_gate: Mutex<()>,
     brief_gates: briefs::BriefGates,
+    goal_gate: goal_limits::Gate,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -582,6 +585,7 @@ impl Daemon {
             callers: Default::default(),
             prompt_gate: Default::default(),
             brief_gates: Default::default(),
+            goal_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             shells: Default::default(),
@@ -2161,6 +2165,11 @@ impl Daemon {
                 if reason != styr_core::event::TurnEndReason::Interrupted)
             .then_some(ev.seq)
         });
+        // A stop (interrupt) is the owner's own turn end: never answer it with a reminder.
+        let turn_ended = published.iter().any(|ev| {
+            matches!(ev.kind, EventKind::TurnEnded { reason, .. }
+                if reason != styr_core::event::TurnEndReason::Interrupted)
+        });
         let finished_turn = rec.cwd.as_ref().and_then(|_| {
             let end = finished_turn_end?;
             let checkpoint = inner.store.finish_checkpoint_seq(&rec.id, end).ok().flatten()?;
@@ -2231,6 +2240,9 @@ impl Daemon {
         }
         if let Some(ready) = publication {
             self.publish_ingests(&rec.id, ready);
+        }
+        if turn_ended {
+            self.daily_restart_turn_ended(&rec.id);
         }
         if usage_ended
             && self
@@ -3328,7 +3340,7 @@ impl Daemon {
                 .unwrap_or(true)
     }
 
-    fn has_pending_prompt_work(&self, session: &SessionId) -> bool {
+    pub(crate) fn has_pending_prompt_work(&self, session: &SessionId) -> bool {
         self.prompts.queued(session) != 0
             || self.terminals.has_pending_prompt(session)
             || self.prompts.has_offered(session)
@@ -4437,7 +4449,7 @@ impl Daemon {
 
     /// A new session id from the agent in terminal `launch`: the session that ran
     /// there (the most recent of that agent) takes it, keeping its history and sharing.
-    fn continue_in_terminal(
+    pub(crate) fn continue_in_terminal(
         &self,
         agent: AgentKind,
         launch: &str,
@@ -4459,6 +4471,11 @@ impl Daemon {
             return Ok(false);
         };
         g.store.rename_native(&rec.id, &native.native_id)?;
+        // A new conversation counts as a restart for the daily Lead restart.
+        g.store.set_meta(
+            &format!("{}{}", self::long_sessions::DAILY_SINCE_KEY, rec.id),
+            &styr_core::event::now_ms().to_string(),
+        )?;
         tracing::info!(session = %rec.id, native = %native.native_id, "same terminal, new conversation id: the session goes on");
         Ok(true)
     }
