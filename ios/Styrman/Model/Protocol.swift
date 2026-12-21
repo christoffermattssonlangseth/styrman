@@ -826,6 +826,276 @@ struct SessionEnrichment: Decodable, Sendable {
     }
 }
 
+/// A feature a session is working on, a row of its Work strip (`styr work`).
+struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
+    enum Stage: String, Sendable, CaseIterable {
+        case writing, review, fixing, checks, ready, installed
+        case needsYou = "needs_you"
+        case dropped
+        /// A stage from a newer daemon.
+        case unknown
+
+        var label: String {
+            switch self {
+            case .writing: "Writing"
+            case .review: "Review"
+            case .fixing: "Fixing"
+            case .checks: "Checks"
+            case .ready: "Ready"
+            case .installed: "Installed"
+            case .needsYou: "Needs you"
+            case .dropped: "Dropped"
+            case .unknown: "In progress"
+            }
+        }
+    }
+
+    let id: String
+    let session: String
+    let title: String
+    let stage: Stage
+    let note: String?
+    let helpers: [String]
+    let commit: String?
+    let updatedMs: Int64
+    /// Every helper stopped; styrd leaves the stage for the agent to set.
+    let helpersFinished: Bool
+    /// A helper waiting on an open permission or question.
+    let asking: String?
+    /// The latest checks run of a helper's session or own worktree.
+    let checks: ChecksBrief?
+    /// Every stage it entered, oldest first.
+    let steps: [Step]
+    /// The newest helper status, note or checks run.
+    let latest: Latest?
+
+    struct Step: Decodable, Sendable, Equatable {
+        let stage: Stage
+        let atMs: Int64
+        var at: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
+
+        init(stage: Stage, atMs: Int64) {
+            self.stage = stage
+            self.atMs = atMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            stage = Stage(rawValue: try c.decode(String.self, forKey: .stage)) ?? .unknown
+            atMs = try c.decode(Int64.self, forKey: .atMs)
+        }
+
+        private enum CodingKeys: String, CodingKey { case stage, atMs = "at_ms" }
+    }
+
+    struct Latest: Decodable, Sendable, Equatable {
+        let text: String
+        let atMs: Int64
+        var at: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
+
+        init(text: String, atMs: Int64) {
+            self.text = text
+            self.atMs = atMs
+        }
+
+        private enum CodingKeys: String, CodingKey { case text, atMs = "at_ms" }
+    }
+
+    init(id: String, session: String, title: String, stage: Stage, note: String? = nil,
+         helpers: [String] = [], commit: String? = nil, updatedMs: Int64 = 0, helpersFinished: Bool = false,
+         asking: String? = nil, checks: ChecksBrief? = nil, steps: [Step] = [], latest: Latest? = nil) {
+        self.id = id
+        self.session = session
+        self.title = title
+        self.stage = stage
+        self.note = note
+        self.helpers = helpers
+        self.commit = commit
+        self.updatedMs = updatedMs
+        self.helpersFinished = helpersFinished
+        self.asking = asking
+        self.checks = checks
+        self.steps = steps
+        self.latest = latest
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        session = try c.decode(String.self, forKey: .session)
+        title = try c.decode(String.self, forKey: .title)
+        stage = Stage(rawValue: try c.decode(String.self, forKey: .stage)) ?? .unknown
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        helpers = (try? c.decodeIfPresent([String].self, forKey: .helpers)) ?? []
+        commit = try c.decodeIfPresent(String.self, forKey: .commit)
+        updatedMs = try c.decodeIfPresent(Int64.self, forKey: .updatedMs) ?? 0
+        helpersFinished = try c.decodeIfPresent(Bool.self, forKey: .helpersFinished) ?? false
+        asking = try c.decodeIfPresent(String.self, forKey: .asking)
+        checks = try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)
+        steps = (try? c.decodeIfPresent(Lossy<Step>.self, forKey: .steps))?.values ?? []
+        latest = try? c.decodeIfPresent(Latest.self, forKey: .latest)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, session, title, stage, note, helpers, commit, asking, checks, steps, latest
+        case updatedMs = "updated_ms"
+        case helpersFinished = "helpers_finished"
+    }
+
+    var updated: Date { Date(timeIntervalSince1970: Double(updatedMs) / 1000) }
+
+    /// A helper waiting for an answer means needs you, whatever the stage (as
+    /// `WorkItem::shown_stage` in styr-core).
+    var shownStage: Stage {
+        asking != nil && stage != .installed && stage != .dropped ? .needsYou : stage
+    }
+}
+
+/// The Work list across one machine's sessions, jobs and nights (`work_overview`):
+/// each one replaces the last.
+struct WorkOverview: Decodable, Sendable, Equatable {
+    struct Counts: Decodable, Sendable, Equatable {
+        var needsYou = 0
+        var active = 0
+        var ready = 0
+
+        init(needsYou: Int = 0, active: Int = 0, ready: Int = 0) {
+            self.needsYou = needsYou
+            self.active = active
+            self.ready = ready
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            needsYou = try c.decodeIfPresent(Int.self, forKey: .needsYou) ?? 0
+            active = try c.decodeIfPresent(Int.self, forKey: .active) ?? 0
+            ready = try c.decodeIfPresent(Int.self, forKey: .ready) ?? 0
+        }
+
+        private enum CodingKeys: String, CodingKey { case active, ready, needsYou = "needs_you" }
+    }
+
+    var counts = Counts()
+    var entries: [WorkEntry] = []
+    /// Rows the daemon left out past its bound.
+    var more = 0
+
+    init(counts: Counts = Counts(), entries: [WorkEntry] = [], more: Int = 0) {
+        self.counts = counts
+        self.entries = entries
+        self.more = more
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        counts = (try? c.decodeIfPresent(Counts.self, forKey: .counts)) ?? Counts()
+        entries = (try? c.decodeIfPresent(Lossy<WorkEntry>.self, forKey: .entries))?.values ?? []
+        more = try c.decodeIfPresent(Int.self, forKey: .more) ?? 0
+    }
+
+    private enum CodingKeys: String, CodingKey { case counts, entries, more }
+}
+
+/// One row of the Work list: a session's work item, a job run or a night run.
+struct WorkEntry: Decodable, Sendable, Equatable, Identifiable {
+    enum Group: String, Sendable, Comparable {
+        case needsYou = "needs_you", active, recent
+        private var rank: Int { self == .needsYou ? 0 : self == .active ? 1 : 2 }
+        static func < (a: Group, b: Group) -> Bool { a.rank < b.rank }
+    }
+
+    struct Job: Sendable, Equatable {
+        var run: String
+        var repo: String
+        var repoName: String
+        var job: String
+        /// running, queued, ready, failed, no_change, skipped.
+        var outcome: String
+        var waiting: String?
+        var summary: String?
+    }
+
+    struct Night: Sendable, Equatable {
+        var id: String
+        var title: String
+        /// planned, locked, building, frozen, evaluating, analysing, reported, stopped, failed.
+        var state: String
+        var folder: String
+        var error: String?
+    }
+
+    enum Kind: Sendable, Equatable {
+        case feature(WorkItem)
+        case job(Job)
+        case night(Night)
+    }
+
+    var group: Group
+    var kind: Kind
+    /// The repository folder's name (features), or the job's repo.
+    var repo: String?
+    var atMs: Int64
+
+    init(group: Group, kind: Kind, repo: String? = nil, atMs: Int64 = 0) {
+        self.group = group
+        self.kind = kind
+        self.repo = repo
+        self.atMs = atMs
+    }
+
+    var id: String {
+        switch kind {
+        case .feature(let item): "feature:\(item.session):\(item.id)"
+        case .job(let job): "job:\(job.run)"
+        case .night(let night): "night:\(night.id)"
+        }
+    }
+
+    var at: Date { Date(timeIntervalSince1970: Double(atMs) / 1000) }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        group = Group(rawValue: try c.decode(String.self, forKey: .group)) ?? .active
+        switch try c.decode(String.self, forKey: .kind) {
+        case "feature":
+            let item = try c.decode(WorkItem.self, forKey: .item)
+            kind = .feature(item)
+            repo = try c.decodeIfPresent(String.self, forKey: .repo)
+            atMs = max(item.updatedMs, item.latest?.atMs ?? 0)
+        case "job":
+            let repoName = try c.decodeIfPresent(String.self, forKey: .repoName) ?? ""
+            kind = .job(Job(run: try c.decode(String.self, forKey: .run),
+                            repo: try c.decodeIfPresent(String.self, forKey: .repo) ?? "",
+                            repoName: repoName,
+                            job: try c.decode(String.self, forKey: .job),
+                            outcome: try c.decodeIfPresent(String.self, forKey: .outcome) ?? "",
+                            waiting: try c.decodeIfPresent(String.self, forKey: .waiting),
+                            summary: try c.decodeIfPresent(String.self, forKey: .summary)))
+            repo = repoName.isEmpty ? nil : repoName
+            atMs = try c.decodeIfPresent(Int64.self, forKey: .atMs) ?? 0
+        case "night":
+            let folder = try c.decodeIfPresent(String.self, forKey: .folder) ?? ""
+            kind = .night(Night(id: try c.decode(String.self, forKey: .id),
+                                title: try c.decodeIfPresent(String.self, forKey: .title) ?? "",
+                                state: try c.decodeIfPresent(String.self, forKey: .state) ?? "",
+                                folder: folder,
+                                error: try c.decodeIfPresent(String.self, forKey: .error)))
+            let name = (folder as NSString).lastPathComponent
+            repo = name.isEmpty ? nil : name
+            atMs = try c.decodeIfPresent(Int64.self, forKey: .atMs) ?? 0
+        default:
+            // A kind this app doesn't know: `Lossy` drops the row.
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "unknown work entry")
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, group, item, repo, run, job, outcome, waiting, summary, id, title, state, folder, error
+        case repoName = "repo_name"
+        case atMs = "at_ms"
+    }
+}
+
 struct PromptReview: Decodable, Sendable {
     let batch: String
     let text: String
@@ -897,6 +1167,9 @@ enum ServerMsg: Decodable, Sendable {
     case promptRecalled(session: String, id: String, recalled: Bool, reason: String?, retryable: Bool = false)
     case promptStatus(session: String, id: String, PromptQueueStatus)
     case promptReviews(session: String, reviews: [PromptReview])
+    /// A session's work items (its Work strip); replaces the previous list.
+    case workItems(session: String, items: [WorkItem])
+    case workOverview(WorkOverview)
     /// `id`: the prompt it's about, if any.
     case error(String, id: String? = nil)
     case folders(FolderListing)
@@ -1090,6 +1363,11 @@ enum ServerMsg: Decodable, Sendable {
         case "prompt_reviews":
             self = .promptReviews(session: try c.decode(String.self, forKey: .session),
                                   reviews: try c.decode([PromptReview].self, forKey: .reviews))
+        case "work_overview":
+            self = .workOverview((try? WorkOverview(from: decoder)) ?? WorkOverview())
+        case "work_items":
+            self = .workItems(session: try c.decode(String.self, forKey: .session),
+                              items: (try? c.decodeIfPresent(Lossy<WorkItem>.self, forKey: .items))?.values ?? [])
         case "error": self = .error(try c.decode(String.self, forKey: .message),
                                     id: try c.decodeIfPresent(String.self, forKey: .id))
         case "folders": self = .folders(try c.decode(FolderListing.self, forKey: .listing))
@@ -1276,6 +1554,7 @@ enum ClientMsg: Encodable, Sendable {
     case getJobs(repo: String? = nil)
     case workloadSubscribe
     case workloadUnsubscribe
+    case workOverviewSubscribe
     case workloadMoveFirst(id: String)
     case workloadCancel(id: String)
     case workloadPause(paused: Bool)
@@ -1632,6 +1911,8 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("workload_subscribe", forKey: .type)
         case .workloadUnsubscribe:
             try c.encode("workload_unsubscribe", forKey: .type)
+        case .workOverviewSubscribe:
+            try c.encode("work_overview_subscribe", forKey: .type)
         case .workloadMoveFirst(let id):
             try c.encode("workload_move_first", forKey: .type)
             try c.encode(id, forKey: .id)

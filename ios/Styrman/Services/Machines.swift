@@ -210,6 +210,8 @@ final class Machines {
         for c in connections { c.machines = self }
         current.machines = self
         regroup()
+        // A local (demo) machine has its list before it knows these machines.
+        workOverviewChanged()
     }
     #if DEBUG
     convenience init(fixture connections: [DaemonConnection]) { self.init(offline: connections) }
@@ -287,6 +289,8 @@ final class Machines {
     /// The pinned Lead row and the repo filter's lookup: worked out here, once per change
     /// to the session list, so list bodies only read it (`.none` without a live lead).
     private(set) var leadIndex = LeadIndex.none
+    /// The Work row and list across machines (`.none` until a Mac sends one).
+    private(set) var workIndex = WorkIndex.none
     private(set) var activePreloadIDs: [String] = []
 
     /// Bumped when a session joins, leaves or changes section: the list animates
@@ -390,6 +394,23 @@ final class Machines {
         if updateLayout { syncPreload() }
     }
 
+    /// A machine's Work list changed (or one joined or left).
+    func workOverviewChanged() {
+        let index = WorkIndex.build(all.compactMap { c in
+            guard let overview = c.workOverview else { return nil }
+            return (machine: Self.workKey(c), host: c.host, overview: overview)
+        })
+        if index != workIndex { workIndex = index }
+    }
+
+    /// The machine a Work list row is on (`WorkIndex.Row.machine`).
+    func machine(_ key: String) -> DaemonConnection? {
+        all.first { Self.workKey($0) == key }
+    }
+
+    /// Its device id; the demo's machine has none.
+    private static func workKey(_ c: DaemonConnection) -> String { c.credentials?.deviceId ?? "local" }
+
     /// The machine a session is on.
     func connection(for session: String) -> DaemonConnection {
         if let c = owners[session] ?? ownerOf[session] { return c }
@@ -438,6 +459,7 @@ final class Machines {
         if current.credentials == nil || replaced.contains(where: { $0 === current }) { current = c }
         adding = false
         sessionsChanged(immediately: true)
+        workOverviewChanged()
     }
 
     /// A machine was forgotten.
@@ -445,6 +467,7 @@ final class Machines {
         all.removeAll { $0 === c }
         owners = owners.filter { $0.value !== c }
         sessionsChanged(immediately: true)
+        workOverviewChanged()
         guard current === c else { return }
         if let next = all.first {
             current = next

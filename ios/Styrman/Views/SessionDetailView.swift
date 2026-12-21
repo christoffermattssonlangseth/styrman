@@ -275,6 +275,10 @@ struct SessionDetailView: View {
                         else { machines.open(session: target) }
                     }
                 }
+                WorkStrip(session: sessionId, work: connection.work(for: sessionId), connection: connection) { target in
+                    if let openInFamily { openInFamily(target) }
+                    else { machines.open(session: target) }
+                }
             }
         }
         .safeAreaInset(edge: .bottom) {

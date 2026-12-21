@@ -1407,3 +1407,144 @@ fn workload_wire_shape() {
     let decoded: Request = serde_json::from_value(request.clone()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), request);
 }
+
+#[test]
+fn work_items_wire_shape() {
+    use styr_core::work::{WorkAction, WorkItem, WorkStage};
+    let msg = ServerMsg::WorkItems {
+        session: "S".into(),
+        items: vec![
+            WorkItem {
+                id: "w1".into(),
+                session: "S".into(),
+                title: "Work strip".into(),
+                stage: WorkStage::NeedsYou,
+                note: Some("Pick a colour".into()),
+                helpers: vec!["H1".into(), "H2".into()],
+                commit: Some("abc1234".into()),
+                updated_ms: 1_764_000_000_000,
+                derived: styr_core::work::WorkDerived {
+                    helpers_finished: true,
+                    asking: Some("H2".into()),
+                    checks: None,
+                    steps: vec![styr_core::work::WorkStep {
+                        stage: WorkStage::Writing,
+                        at_ms: 3,
+                    }],
+                    latest: Some(styr_core::work::WorkLatest {
+                        text: "Codex: Running tests".into(),
+                        at_ms: 4,
+                    }),
+                },
+            },
+            WorkItem {
+                id: "w2".into(),
+                session: "S".into(),
+                title: "Later".into(),
+                stage: WorkStage::Writing,
+                note: None,
+                helpers: vec![],
+                commit: None,
+                updated_ms: 5,
+                derived: Default::default(),
+            },
+        ],
+    };
+    let value = serde_json::to_value(&msg).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "type": "work_items", "session": "S",
+            "items": [
+                {"id":"w1", "session":"S", "title":"Work strip", "stage":"needs_you", "note":"Pick a colour",
+                 "helpers":["H1","H2"], "commit":"abc1234", "updated_ms":1764000000000u64, "helpers_finished":true, "asking":"H2",
+                 "steps":[{"stage":"writing","at_ms":3}], "latest":{"text":"Codex: Running tests","at_ms":4}},
+                {"id":"w2", "session":"S", "title":"Later", "stage":"writing", "updated_ms":5}
+            ]
+        })
+    );
+    assert_eq!(serde_json::from_value::<ServerMsg>(value).unwrap(), msg);
+    // Optional fields may be missing; the list too.
+    assert_eq!(
+        serde_json::from_value::<ServerMsg>(json!({"type":"work_items","session":"S"})).unwrap(),
+        ServerMsg::WorkItems { session: "S".into(), items: vec![] }
+    );
+    for stage in WorkStage::ALL {
+        assert_eq!(serde_json::to_value(stage).unwrap(), json!(stage.as_str()));
+    }
+    let request = styr_core::ipc::Request::Work {
+        action: WorkAction::Set {
+            item: "2".into(),
+            stage: Some(WorkStage::Ready),
+            note: None,
+            title: None,
+            commit: Some("abc".into()),
+        },
+        session: None,
+        launch_id: Some("L".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        json!({"op":"work", "action":{"action":"set","item":"2","stage":"ready","commit":"abc"}, "launch_id":"L"})
+    );
+}
+
+#[test]
+fn work_overview_wire_shape() {
+    use styr_core::work::{WorkCounts, WorkEntry, WorkGroup, WorkOverview};
+    let msg = ServerMsg::WorkOverview {
+        overview: WorkOverview {
+            counts: WorkCounts {
+                needs_you: 1,
+                active: 1,
+                ready: 0,
+            },
+            entries: vec![
+                WorkEntry::Job {
+                    group: WorkGroup::NeedsYou,
+                    run: "R".into(),
+                    repo: "/r".into(),
+                    repo_name: "r".into(),
+                    job: "nightly".into(),
+                    outcome: "ready".into(),
+                    waiting: Some("Waiting for your review".into()),
+                    summary: None,
+                    at_ms: 2,
+                },
+                WorkEntry::Night {
+                    group: WorkGroup::Active,
+                    id: "N".into(),
+                    title: "Speed".into(),
+                    state: "building".into(),
+                    folder: "/r".into(),
+                    error: None,
+                    at_ms: 1,
+                },
+            ],
+            more: 3,
+        },
+    };
+    let value = serde_json::to_value(&msg).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "type": "work_overview",
+            "counts": {"needs_you": 1, "active": 1, "ready": 0},
+            "entries": [
+                {"kind":"job", "group":"needs_you", "run":"R", "repo":"/r", "repo_name":"r", "job":"nightly",
+                 "outcome":"ready", "waiting":"Waiting for your review", "at_ms":2},
+                {"kind":"night", "group":"active", "id":"N", "title":"Speed", "state":"building", "folder":"/r", "at_ms":1}
+            ],
+            "more": 3
+        })
+    );
+    assert_eq!(serde_json::from_value::<ServerMsg>(value).unwrap(), msg);
+    assert_eq!(
+        serde_json::from_value::<ServerMsg>(json!({"type":"work_overview"})).unwrap(),
+        ServerMsg::WorkOverview { overview: WorkOverview::default() }
+    );
+    assert_eq!(
+        serde_json::to_value(ClientMsg::WorkOverviewSubscribe).unwrap(),
+        json!({"type":"work_overview_subscribe"})
+    );
+}

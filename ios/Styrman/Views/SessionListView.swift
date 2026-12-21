@@ -566,6 +566,15 @@ struct SessionListView: View {
             LeadSection(row: machines.leadIndex.row, selectedRepo: leadRepo, open: { show($0) }) { repo in
                 withAnimation { leadRepo = repo }
             }
+            // Under the Lead row (or where it would be): what's being worked on.
+            // The section reads the Work index itself, so this list doesn't.
+            WorkSection(machines: machines) { target in
+                switch target {
+                case .session(_, let id): show(id) // its Mac is gone: wherever it is now
+                case .jobs: showJobs = true
+                case .nights: showNights = true
+                }
+            }
             ConnectionNoticeRows(connections: machines.all)
             // Macs with the task queue list their decks among their tasks (below); older
             // ones list their decks here as before.
@@ -2704,6 +2713,38 @@ private struct LeadSection: View {
                         pick: pick, rename: { renaming = row.session })
                 .renameSession($renaming)
                 .plainRow(top: 4, bottom: 4)
+        }
+    }
+}
+
+/// The Work row, and the Work list it opens (its sheet lives here, not on the
+/// list). Hidden while nothing needs you or is under way. Reads `workIndex`
+/// here, so a Work update redraws this row only.
+private struct WorkSection: View {
+    let machines: Machines
+    let go: (WorkListTarget) -> Void
+    @State private var showList = false
+    @State private var pending: WorkListTarget?
+
+    var body: some View {
+        let index = machines.workIndex
+        // Kept while its list is open, so the sheet doesn't vanish when the last
+        // active item finishes.
+        if index.shown || showList {
+            WorkRowView(index: index) { showList = true }
+                .plainRow(top: 2, bottom: 4)
+                .sheet(isPresented: $showList, onDismiss: {
+                    if let target = pending {
+                        pending = nil
+                        WorkListTarget.open(target, in: machines, else: go)
+                    }
+                }) {
+                    WorkListView(index: index, connection: { machines.machine($0) }) { target in
+                        pending = target
+                        showList = false
+                    }
+                    .environment(machines)
+                }
         }
     }
 }

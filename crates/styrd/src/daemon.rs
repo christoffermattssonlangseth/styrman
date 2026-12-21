@@ -40,6 +40,8 @@ pub enum BusMsg {
     BriefsChanged,
     PipelineWake,
     PromptReviewsChanged(SessionId),
+    /// A session's work items changed (`ServerMsg::WorkItems`).
+    WorkItemsChanged(SessionId),
     PromptHandedOff(SessionId, styr_core::ids::DeviceId, String),
     /// A persisted event of a shared session.
     Event(Event),
@@ -89,6 +91,8 @@ pub(crate) mod digest;
 pub(crate) mod handoff;
 #[path = "ideas.rs"]
 mod ideas;
+#[path = "work_items.rs"]
+pub(crate) mod work_items;
 #[path = "learn.rs"]
 pub(crate) mod learn;
 #[path = "mail.rs"]
@@ -6012,6 +6016,14 @@ impl Daemon {
             Request::SaveIdea { idea } => self.save_idea(idea).map(|_| Response::Ok),
             Request::CompleteIdea { cwd, idea } => {
                 self.complete_idea(&cwd, &idea).map(|_| Response::Ok)
+            }
+            Request::Work {
+                action,
+                session,
+                launch_id,
+            } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                self.handle_work(caller, session, action)
             }
             Request::ListTasks => self
                 .task_snapshot()

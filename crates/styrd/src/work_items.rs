@@ -1,0 +1,1472 @@
+//! Work items: the features a session is working on, for the app's Work strip.
+//!
+//! styrd creates one when a session starts a helper (titled from the brief's GOAL
+//! line or first line) and adds later helpers to it when their brief names the same
+//! title or they work in the same worktree. A read-only reviewer of an item's
+//! worktree or commit moves it to `review`; a new writing helper on an item past
+//! writing moves it to `fixing`. Nothing else is guessed: when the helpers stop,
+//! the item says so (`helpers_finished`) and stays where it is until the agent
+//! marks it with `styr work set`. See docs/guide.md, "Work strip".
+
+use super::{BusMsg, Daemon, Inner, caller::LocalCaller};
+use crate::api::Need;
+use crate::store::SessionRecord;
+use anyhow::{Context, Result, bail, ensure};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use styr_core::SessionStatus;
+use styr_core::checks::ChecksBrief;
+use styr_core::event::now_ms;
+use styr_core::ids::SessionId;
+use styr_core::ipc::Response;
+use styr_core::night::NightState;
+use styr_core::work::{
+    self, WorkAction, WorkCounts, WorkDerived, WorkEntry, WorkGroup, WorkItem, WorkLatest,
+    WorkOverview, WorkStage,
+};
+
+/// Longest title or note an agent can set (notes are one line).
+const TITLE_MAX: usize = 120;
+const NOTE_MAX: usize = 200;
+/// A title written into a brief this long or longer counts as naming that item.
+const NAMED_TITLE_MIN: usize = 16;
+const HOUR_MS: i64 = 60 * 60 * 1000;
+/// Phones hide dropped items at once and installed ones after local midnight;
+/// styrd stops sending them a while later, so the list doesn't grow for ever.
+const PHONE_KEEPS_DROPPED_MS: i64 = 24 * HOUR_MS;
+const PHONE_KEEPS_INSTALLED_MS: i64 = 48 * HOUR_MS;
+/// The Work list across sessions: at most this many rows.
+const OVERVIEW_MAX: usize = 40;
+/// Finished things (installed items, job and night runs) stay this long.
+const RECENT_MS: i64 = 24 * HOUR_MS;
+/// An open item nobody touched for this long leaves the list (not its strip).
+const STALE_MS: i64 = 72 * HOUR_MS;
+/// What one recompute reads at most: items, job runs and nights considered for
+/// the Work list, items in a strip, and per item the helpers and steps sent.
+const OVERVIEW_ITEMS: usize = 60;
+const OVERVIEW_JOBS: usize = 60;
+const OVERVIEW_NIGHTS: usize = 30;
+const STRIP_MAX: usize = 30;
+const HELPERS_SHOWN: usize = 8;
+const STEPS_SHOWN: usize = 16;
+/// Helpers remembered per item (the oldest go first).
+const HELPERS_KEPT: usize = 50;
+/// `styr work list` from the owner's terminal, across sessions.
+const LIST_MAX: usize = 200;
+
+/// Ordered, counted and bounded (see `WorkOverview`).
+pub(crate) fn overview_of(mut entries: Vec<WorkEntry>) -> WorkOverview {
+    let mut counts = WorkCounts::default();
+    for entry in &entries {
+        match entry.group() {
+            WorkGroup::NeedsYou => counts.needs_you += 1,
+            WorkGroup::Active => counts.active += 1,
+            WorkGroup::Recent => {}
+        }
+        let ready = match entry {
+            WorkEntry::Feature { item, .. } => item.shown_stage() == WorkStage::Ready,
+            WorkEntry::Night { state, group, .. } => {
+                *group == WorkGroup::Recent && state == NightState::Reported.as_str()
+            }
+            WorkEntry::Job { .. } => false,
+        };
+        counts.ready += u32::from(ready);
+    }
+    entries.sort_by(|a, b| a.group().cmp(&b.group()).then(b.at_ms().cmp(&a.at_ms())));
+    let more = entries.len().saturating_sub(OVERVIEW_MAX) as u32;
+    entries.truncate(OVERVIEW_MAX);
+    WorkOverview {
+        counts,
+        entries,
+        more,
+    }
+}
+
+fn one_line(text: &str, max: usize) -> Option<String> {
+    let line = work::shorten(text, max);
+    (!line.is_empty()).then_some(line)
+}
+
+fn new_id() -> String {
+    ulid::Ulid::generate().to_string().to_lowercase()
+}
+
+/// Who is looking, and what they may see: worked out under the daemon lock that
+/// also reads the items, so a share or workspace change can't slip between.
+pub(crate) struct Viewer {
+    /// The repos they see (`jobs_scope`): `None` for all.
+    scope: Option<Vec<PathBuf>>,
+    /// A phone sees shared sessions only.
+    phone: bool,
+}
+
+impl Viewer {
+    /// The owner at the Mac (`styr work`).
+    const OWNER: Viewer = Viewer {
+        scope: None,
+        phone: false,
+    };
+
+    /// A phone that may still read, with its workspaces; `None` if it may not.
+    fn of_phone(g: &Inner, device: &str) -> Option<Viewer> {
+        let (person, _) =
+            Daemon::check_phone_targets_in(g, device, [(Need::Read, None)], "").ok()?;
+        let scope = Daemon::jobs_scope_in(g, person.as_ref()).ok()?;
+        Some(Viewer { scope, phone: true })
+    }
+
+    fn sees_path(&self, path: &Path) -> bool {
+        if self.scope.is_none() {
+            return true;
+        }
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        super::jobs::in_scope(&self.scope, &path.to_string_lossy())
+    }
+
+    /// A session they may see: (for a phone) shared, and in their workspaces.
+    fn session(&self, g: &Inner, id: &SessionId) -> Option<SessionRecord> {
+        let record = g.store.session(id).ok().flatten()?;
+        if self.phone && !record.shared {
+            return None;
+        }
+        if self.scope.is_some() && !record.cwd.as_deref().is_some_and(|c| self.sees_path(c)) {
+            return None;
+        }
+        Some(record)
+    }
+}
+
+/// Every helper has stopped: its session ended, or its turn ended after it said
+/// something (a helper that hasn't started yet also waits, with nothing said).
+fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
+    !helpers.is_empty()
+        && helpers.iter().all(|h| {
+            g.trackers.get(h).is_some_and(|t| match t.status() {
+                SessionStatus::Done => true,
+                SessionStatus::Waiting | SessionStatus::Error => t.activity().is_some(),
+                SessionStatus::Working | SessionStatus::NeedsApproval => false,
+            })
+        })
+}
+
+/// Fill in what styrd reads live, from the helpers `viewer` may see (the newest
+/// few; the others aren't sent or read): finished or asking helpers, and the
+/// latest checks run of a helper's session or of its own worktree (not the lead's
+/// folder, which every item shares). Never touches the stage.
+fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
+    let mut helpers: Vec<(SessionId, SessionRecord)> = item
+        .helpers
+        .iter()
+        .filter_map(|h| Some((h.clone(), viewer.session(g, h)?)))
+        .collect();
+    let extra = helpers.len().saturating_sub(HELPERS_SHOWN);
+    helpers.drain(..extra);
+    item.helpers = helpers.iter().map(|(h, _)| h.clone()).collect();
+    let lead_cwd = g
+        .store
+        .session(&item.session)
+        .ok()
+        .flatten()
+        .and_then(|r| r.cwd);
+    let asking = helpers
+        .iter()
+        .find(|(h, _)| {
+            g.trackers
+                .get(h)
+                .is_some_and(|t| t.status() == SessionStatus::NeedsApproval)
+        })
+        .map(|(h, _)| h.clone());
+    let mut checks: Option<ChecksBrief> = None;
+    for (helper, record) in &helpers {
+        let own = g.store.latest_checks_of_session(helper).ok().flatten();
+        let tree = record
+            .cwd
+            .as_ref()
+            .filter(|tree| Some(*tree) != lead_cwd.as_ref())
+            .and_then(|tree| g.store.latest_checks_of_root(tree).ok().flatten())
+            .map(|stored| stored.run.brief);
+        for run in own.into_iter().chain(tree) {
+            if checks
+                .as_ref()
+                .is_none_or(|best| run.started_ms > best.started_ms)
+            {
+                checks = Some(run);
+            }
+        }
+    }
+    // The newest of: a helper's status line, the note, a checks run.
+    let mut latest: Option<WorkLatest> = item.note.clone().map(|text| WorkLatest {
+        text,
+        at_ms: item.updated_ms,
+    });
+    let mut consider = |text: String, at_ms: i64| {
+        if latest.as_ref().is_none_or(|l| at_ms > l.at_ms) {
+            latest = Some(WorkLatest { text, at_ms });
+        }
+    };
+    for (helper, record) in &helpers {
+        let Some(activity) = g.trackers.get(helper).and_then(|t| t.activity()) else {
+            continue;
+        };
+        let agent = super::usage_queue::label(record.native.agent);
+        consider(format!("{agent}: {activity}"), record.updated_ms);
+    }
+    if let Some(run) = &checks {
+        let finished = run.started_ms + run.duration_ms.unwrap_or(0) as i64;
+        consider(format!("Checks: {}", run.summary), finished);
+    }
+    item.derived = WorkDerived {
+        helpers_finished: helpers_finished(g, &item.helpers),
+        asking,
+        checks,
+        steps: g
+            .store
+            .work_steps(&item.id, STEPS_SHOWN)
+            .unwrap_or_default(),
+        latest,
+    };
+}
+
+/// `wanted` among `items`: an id, a number from `styr work list` (1 = oldest), a
+/// title, or a unique start of an id or part of a title.
+fn find<'a>(items: &'a [WorkItem], wanted: &str) -> Result<&'a WorkItem> {
+    let wanted = wanted.trim();
+    ensure!(!wanted.is_empty(), "name the item: its id, number or title");
+    if let Some(item) = items.iter().find(|i| i.id == wanted) {
+        return Ok(item);
+    }
+    if let Ok(n) = wanted.parse::<usize>()
+        && n >= 1
+        && let Some(item) = items.get(n - 1)
+    {
+        return Ok(item);
+    }
+    if let Some(item) = items.iter().find(|i| i.title.eq_ignore_ascii_case(wanted)) {
+        return Ok(item);
+    }
+    let lower = wanted.to_lowercase();
+    let hits: Vec<_> = items
+        .iter()
+        .filter(|i| {
+            (wanted.len() >= 4 && i.id.starts_with(&lower))
+                || i.title.to_lowercase().contains(&lower)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => bail!("no work item {wanted:?} in this session (see `styr work list`)"),
+        _ => bail!(
+            "{wanted:?} matches {} work items; use the id or number from `styr work list`",
+            hits.len()
+        ),
+    }
+}
+
+impl Daemon {
+    /// A session's work items, oldest first, with their live part filled in
+    /// (`styr work list`).
+    pub(crate) fn work_items(&self, session: &SessionId) -> Result<Vec<WorkItem>> {
+        let g = self.lock();
+        let mut items = g.store.work_items(session)?;
+        for item in &mut items {
+            derive(&g, &Viewer::OWNER, item);
+        }
+        Ok(items)
+    }
+
+    /// A session's strip as `device` may see it: `None` unless it may read and
+    /// the session is shared and in its workspaces. Its newest items, without
+    /// long-closed ones (the app hides closed ones itself).
+    pub(crate) fn phone_work_items(
+        &self,
+        device: &str,
+        session: &SessionId,
+    ) -> Option<Vec<WorkItem>> {
+        let now = now_ms();
+        let g = self.lock();
+        let viewer = Viewer::of_phone(&g, device)?;
+        viewer.session(&g, session)?;
+        let mut items = g
+            .store
+            .strip_work_items(session, now - PHONE_KEEPS_INSTALLED_MS, STRIP_MAX)
+            .ok()?;
+        items.retain(|i| {
+            i.stage != WorkStage::Dropped || now - i.updated_ms < PHONE_KEEPS_DROPPED_MS
+        });
+        for item in &mut items {
+            derive(&g, &viewer, item);
+        }
+        Some(items)
+    }
+
+    /// The Work list as `device` may see it, and the sessions whose changes
+    /// redraw it; `None` unless it may read. Features of shared sessions in its
+    /// workspaces, job runs and nights in them; each from a bounded query.
+    pub(crate) fn work_overview(&self, device: &str) -> Option<(WorkOverview, HashSet<SessionId>)> {
+        let now = now_ms();
+        let g = self.lock();
+        let viewer = Viewer::of_phone(&g, device)?;
+        let mut entries = vec![];
+        let mut related = HashSet::new();
+        for mut item in g
+            .store
+            .recent_work_items(now - STALE_MS, OVERVIEW_ITEMS)
+            .ok()?
+        {
+            let Some(record) = viewer.session(&g, &item.session) else {
+                continue;
+            };
+            derive(&g, &viewer, &mut item);
+            let touched = item
+                .derived
+                .latest
+                .as_ref()
+                .map_or(item.updated_ms, |l| l.at_ms.max(item.updated_ms));
+            let group = match item.shown_stage() {
+                WorkStage::Dropped => continue,
+                WorkStage::NeedsYou => WorkGroup::NeedsYou,
+                WorkStage::Installed if now - item.updated_ms < RECENT_MS => WorkGroup::Recent,
+                WorkStage::Installed => continue,
+                _ if now - touched > STALE_MS => continue,
+                WorkStage::Ready => WorkGroup::Recent,
+                _ => WorkGroup::Active,
+            };
+            related.insert(item.session.clone());
+            related.extend(item.helpers.iter().cloned());
+            let repo = record
+                .cwd
+                .as_deref()
+                .and_then(|c| c.file_name())
+                .map(|n| n.to_string_lossy().into_owned());
+            entries.push(WorkEntry::Feature { group, item, repo });
+        }
+        for run in g
+            .store
+            .work_job_runs(now - RECENT_MS, OVERVIEW_JOBS)
+            .unwrap_or_default()
+        {
+            use styr_core::jobs::JobOutcome;
+            if !super::jobs::in_scope(&viewer.scope, &run.repo) {
+                continue;
+            }
+            let at = run.finished_ms.unwrap_or(run.started_ms);
+            let (group, waiting) = match run.outcome {
+                JobOutcome::Running | JobOutcome::Queued => match &run.waiting {
+                    Some(w) => (WorkGroup::NeedsYou, Some(w.clone())),
+                    None => (WorkGroup::Active, None),
+                },
+                _ if run.waiting() => (WorkGroup::NeedsYou, Some("Waiting for your review".into())),
+                _ if now - at < RECENT_MS => (WorkGroup::Recent, None),
+                _ => continue,
+            };
+            entries.push(WorkEntry::Job {
+                group,
+                run: run.id,
+                repo: run.repo,
+                repo_name: run.repo_name,
+                job: run.job,
+                outcome: run.outcome.as_str().into(),
+                waiting,
+                summary: run.summary,
+                at_ms: at,
+            });
+        }
+        for n in g
+            .store
+            .work_nights(now - RECENT_MS, OVERVIEW_NIGHTS)
+            .unwrap_or_default()
+        {
+            if !viewer.sees_path(Path::new(&n.folder)) {
+                continue;
+            }
+            let group = if n.state.is_done() {
+                WorkGroup::Recent
+            } else {
+                WorkGroup::Active
+            };
+            entries.push(WorkEntry::Night {
+                group,
+                id: n.id,
+                title: n.title,
+                state: n.state.as_str().into(),
+                folder: n.folder,
+                error: n.error,
+                at_ms: n.at_ms,
+            });
+        }
+        Some((overview_of(entries), related))
+    }
+
+    fn work_changed(&self, session: &SessionId) {
+        let _ = self.bus.send(BusMsg::WorkItemsChanged(session.clone()));
+    }
+
+    /// `parent` started `helper` with `brief`: file it under one of the parent's
+    /// work items (a new one, or the one it continues). Never fails the start.
+    pub(crate) fn note_helper_work(
+        &self,
+        parent: &SessionId,
+        helper: &SessionId,
+        brief: Option<&str>,
+        read_only: bool,
+    ) {
+        match self.file_helper_work(parent, helper, brief, read_only) {
+            Ok(Some(owner)) => self.work_changed(&owner),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, %helper, "couldn't record the helper's work item"),
+        }
+    }
+
+    fn file_helper_work(
+        &self,
+        parent: &SessionId,
+        helper: &SessionId,
+        brief: Option<&str>,
+        read_only: bool,
+    ) -> Result<Option<SessionId>> {
+        let parent = self.fresh_successor(parent);
+        if &parent == helper {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let g = self.lock();
+        let cwd_of = |id: &SessionId| -> Option<PathBuf> {
+            let cwd = g.store.session(id).ok().flatten().and_then(|r| r.cwd)?;
+            Some(std::fs::canonicalize(&cwd).unwrap_or(cwd))
+        };
+        let mut items = g.store.work_items(&parent)?;
+        if items.iter().any(|i| i.helpers.contains(helper)) {
+            return Ok(None);
+        }
+        // Only a checkout of its own says which item a helper is on: helpers in the
+        // lead's own folder share it with everything else.
+        let parent_cwd = cwd_of(&parent);
+        let own_tree = cwd_of(helper).filter(|cwd| Some(cwd) != parent_cwd.as_ref());
+        let same_tree = |item: &WorkItem| {
+            own_tree.as_ref().is_some_and(|tree| {
+                item.helpers
+                    .iter()
+                    .any(|h| cwd_of(h).as_ref() == Some(tree))
+            })
+        };
+        let brief = brief.unwrap_or_default();
+        let index = if read_only {
+            // A reviewer: of an item's worktree or of its commit. Anything else
+            // (a question, another review) isn't work of its own.
+            let names_commit = |item: &WorkItem| {
+                item.commit
+                    .as_deref()
+                    .is_some_and(|c| c.len() >= 7 && brief.contains(c))
+            };
+            let Some(index) = items
+                .iter()
+                .rposition(|i| !i.stage.is_closed() && (same_tree(i) || names_commit(i)))
+            else {
+                return Ok(None);
+            };
+            let item = &mut items[index];
+            if matches!(item.stage, WorkStage::Writing | WorkStage::Fixing) {
+                item.stage = WorkStage::Review;
+            }
+            index
+        } else {
+            let title = work::title_from_brief(brief);
+            let lower_brief = brief.to_lowercase();
+            let continues = |item: &WorkItem| {
+                title
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&item.title))
+                    || same_tree(item)
+                    || (item.title.chars().count() >= NAMED_TITLE_MIN
+                        && lower_brief.contains(&item.title.to_lowercase()))
+            };
+            match items
+                .iter()
+                .rposition(|i| !i.stage.is_closed() && continues(i))
+            {
+                Some(index) => {
+                    let item = &mut items[index];
+                    if matches!(
+                        item.stage,
+                        WorkStage::Review
+                            | WorkStage::Checks
+                            | WorkStage::Ready
+                            | WorkStage::NeedsYou
+                    ) {
+                        item.stage = WorkStage::Fixing;
+                    }
+                    index
+                }
+                None => {
+                    items.push(WorkItem {
+                        id: new_id(),
+                        session: parent.clone(),
+                        title: title.unwrap_or_else(|| "Helper work".into()),
+                        stage: WorkStage::Writing,
+                        note: None,
+                        helpers: vec![],
+                        commit: None,
+                        updated_ms: now,
+                        derived: Default::default(),
+                    });
+                    items.len() - 1
+                }
+            }
+        };
+        let item = &mut items[index];
+        item.helpers.push(helper.clone());
+        let extra = item.helpers.len().saturating_sub(HELPERS_KEPT);
+        item.helpers.drain(..extra);
+        item.updated_ms = now;
+        g.store.save_work_item(item)?;
+        Ok(Some(parent))
+    }
+
+    /// `styr work`: agents act on their own session's items; the owner on any.
+    pub(super) fn handle_work(
+        &self,
+        caller: LocalCaller<'_>,
+        session: Option<SessionId>,
+        action: WorkAction,
+    ) -> Result<Response> {
+        let own = caller
+            .launch()?
+            .and_then(|launch| self.session_of_launch(launch))
+            .map(|s| s.id);
+        let target = match (session, own) {
+            (Some(session), own) => {
+                ensure!(
+                    caller.is_owner() || own.as_ref() == Some(&session),
+                    "only the owner can change another session's work items; run this from that session"
+                );
+                Some(session)
+            }
+            (None, Some(own)) => Some(own),
+            (None, None) => {
+                ensure!(
+                    caller.is_owner(),
+                    "run this from a shared Styrman agent session, or use --session from your own terminal"
+                );
+                None
+            }
+        };
+        let needs_session = || {
+            target.clone().context(
+                "name the session with --session <id> (see `styr status`), or run this from the agent's own session",
+            )
+        };
+        // Each action reads, changes and saves under one lock, so a helper filed
+        // meanwhile (or another edit) isn't lost.
+        let items = match action {
+            WorkAction::List => match &target {
+                Some(session) => self.work_items(session)?,
+                None => {
+                    let g = self.lock();
+                    let mut items = g.store.all_work_items(LIST_MAX)?;
+                    for item in &mut items {
+                        derive(&g, &Viewer::OWNER, item);
+                    }
+                    items
+                }
+            },
+            WorkAction::Add { title, stage, note } => {
+                let session = needs_session()?;
+                let title = one_line(&title, TITLE_MAX).context("the title is empty")?;
+                let mut item = WorkItem {
+                    id: new_id(),
+                    session: session.clone(),
+                    title,
+                    stage: stage.unwrap_or(WorkStage::Writing),
+                    note: note.as_deref().and_then(|n| one_line(n, NOTE_MAX)),
+                    helpers: vec![],
+                    commit: None,
+                    updated_ms: now_ms(),
+                    derived: Default::default(),
+                };
+                {
+                    let g = self.lock();
+                    ensure!(
+                        g.store.session(&session)?.is_some(),
+                        "unknown session {session}"
+                    );
+                    g.store.save_work_item(&item)?;
+                    derive(&g, &Viewer::OWNER, &mut item);
+                }
+                self.work_changed(&session);
+                vec![item]
+            }
+            WorkAction::Set {
+                item,
+                stage,
+                note,
+                title,
+                commit,
+            } => {
+                ensure!(
+                    stage.is_some() || note.is_some() || title.is_some() || commit.is_some(),
+                    "say what to change: --stage, --note, --title or --commit"
+                );
+                let note = note.map(|n| one_line(&n, NOTE_MAX));
+                let title = match title {
+                    Some(t) => Some(one_line(&t, TITLE_MAX).context("the title is empty")?),
+                    None => None,
+                };
+                let found = {
+                    let g = self.lock();
+                    let mut found = match &target {
+                        Some(session) => find(&g.store.work_items(session)?, &item)?.clone(),
+                        // The owner's own terminal: an item id from any session.
+                        None => g.store.work_item(item.trim())?.context(
+                            "name the session with --session <id>, or give the item's full id",
+                        )?,
+                    };
+                    if let Some(stage) = stage {
+                        found.stage = stage;
+                    }
+                    if let Some(note) = note {
+                        found.note = note;
+                    }
+                    if let Some(title) = title {
+                        found.title = title;
+                    }
+                    if let Some(commit) = commit {
+                        found.commit = one_line(&commit, 64);
+                    }
+                    found.updated_ms = now_ms();
+                    g.store.save_work_item(&found)?;
+                    derive(&g, &Viewer::OWNER, &mut found);
+                    found
+                };
+                self.work_changed(&found.session);
+                vec![found]
+            }
+        };
+        Ok(Response::WorkItems { items })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use std::{path::Path, sync::Arc};
+    use styr_core::checks::{ChecksRun, ChecksState};
+    use styr_core::event::{EventKind, EventSource, ToolInfo, ToolKind, TurnEndReason};
+    use styr_core::ids::{AgentKind, NativeSessionRef};
+    use styr_core::ipc::{Request, SessionUpdate};
+
+    const OWNER: u32 = 4_300_001;
+    const WRAPPER: u32 = 4_300_002;
+    const AGENT: u32 = 4_300_003;
+    const OTHER_WRAPPER: u32 = 4_300_004;
+    const OTHER_AGENT: u32 = 4_300_005;
+    const HUMAN_SHELL: u32 = 4_300_006;
+    const LOGIN: u32 = 4_300_007;
+
+    fn daemon() -> Arc<Daemon> {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.set_test_processes(&[
+            (OWNER, HUMAN_SHELL, "styr", false),
+            (HUMAN_SHELL, LOGIN, "zsh", false),
+            (LOGIN, 1, "login", false),
+            (WRAPPER, 1, "styr", true),
+            (AGENT, WRAPPER, "styr", false),
+            (OTHER_WRAPPER, 1, "styr", true),
+            (OTHER_AGENT, OTHER_WRAPPER, "styr", false),
+        ]);
+        d.callers.note_wrapper("lead", Some(WRAPPER));
+        d.callers.note_wrapper("other", Some(OTHER_WRAPPER));
+        d
+    }
+
+    /// A shared fake session in `cwd`, linked to wrapper launch `launch`.
+    fn session(d: &Daemon, launch: &str, cwd: &str) -> SessionId {
+        let native = NativeSessionRef::new(AgentKind::Claude, launch);
+        d.ingest(
+            &SessionUpdate {
+                cwd: Some(cwd.into()),
+                ..SessionUpdate::for_native(native.clone())
+            },
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let id = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&id, launch);
+        id
+    }
+
+    fn work(action: WorkAction, session: Option<SessionId>, launch: Option<&str>) -> Request {
+        Request::Work {
+            action,
+            session,
+            launch_id: launch.map(str::to_owned),
+        }
+    }
+
+    fn set_stage(item: &str, stage: WorkStage) -> WorkAction {
+        WorkAction::Set {
+            item: item.into(),
+            stage: Some(stage),
+            note: None,
+            title: None,
+            commit: None,
+        }
+    }
+
+    fn items(response: Response) -> Vec<WorkItem> {
+        match response {
+            Response::WorkItems { items } => items,
+            other => panic!("expected work items, got {other:?}"),
+        }
+    }
+
+    /// A helper started through the ordinary launcher (only the terminal is fake).
+    fn start_helper(
+        d: &Arc<Daemon>,
+        parent: &SessionId,
+        cwd: &Path,
+        brief: &str,
+        read_only: bool,
+    ) -> SessionId {
+        let mut launch = super::super::context_packs::pack_launch(AgentKind::Claude, cwd, brief);
+        launch.parent = Some(parent.clone());
+        launch.read_only = read_only;
+        d.launch_usage_session_with(
+            launch,
+            None,
+            |agent, launch, prompt, size, include_handoffs| {
+                d.launch_at_with_id(
+                    agent,
+                    PathBuf::from(&launch.cwd),
+                    prompt,
+                    launch.device.clone(),
+                    None,
+                    None,
+                    crate::launcher::random_hex(),
+                    size,
+                    None,
+                    launch.area.as_deref(),
+                    include_handoffs,
+                    |_, _, _, _, _| Ok("fake"),
+                )
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn starting_a_helper_creates_an_item_and_a_follow_up_joins_it() {
+        let d = daemon();
+        let repo = tempfile::tempdir().unwrap();
+        let tree = tempfile::tempdir().unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let mut bus = d.subscribe();
+
+        let first = start_helper(
+            &d,
+            &lead,
+            repo.path(),
+            "GOAL: A Work strip in the session's conversation view\n\nFILES: …",
+            false,
+        );
+        let changed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(BusMsg::WorkItemsChanged(s)) = bus.recv().await {
+                    break s;
+                }
+            }
+        })
+        .await
+        .expect("a work items change on the bus");
+        assert_eq!(changed, lead, "phones of the lead hear about it");
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].title,
+            "A Work strip in the session's conversation view"
+        );
+        assert_eq!(list[0].stage, WorkStage::Writing);
+        assert_eq!(list[0].helpers, vec![first.clone()]);
+        assert!(
+            !list[0].derived.helpers_finished,
+            "it hasn't said anything yet"
+        );
+
+        // The brief names the item: same item. Something else: a new one.
+        let again = start_helper(
+            &d,
+            &lead,
+            repo.path(),
+            "Fix the review findings in: A Work strip in the session's conversation view",
+            false,
+        );
+        let other = start_helper(&d, &lead, tree.path(), "Speed up the night chart", false);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].helpers, vec![first.clone(), again]);
+        assert_eq!(list[1].title, "Speed up the night chart");
+        assert_eq!(list[1].helpers, vec![other.clone()]);
+
+        // A reviewer of the second item's worktree moves it to review; a reviewer
+        // of nothing known (the lead's own folder) files nothing.
+        let reviewer = start_helper(&d, &lead, tree.path(), "Perform a read-only review", true);
+        start_helper(&d, &lead, repo.path(), "Perform a read-only review", true);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].stage, WorkStage::Review);
+        assert_eq!(list[1].helpers.last(), Some(&reviewer));
+        assert_eq!(list[0].stage, WorkStage::Writing);
+
+        // Helpers stopping are reported, not turned into a stage.
+        for helper in &list[0].helpers {
+            let native = d.lock().store.session(helper).unwrap().unwrap().native;
+            d.ingest(
+                &SessionUpdate::for_native(native),
+                EventSource::Hook,
+                vec![EventKind::TurnEnded {
+                    turn: None,
+                    reason: TurnEndReason::EndTurn,
+                    last_message: Some("Done: committed abc1234".into()),
+                }],
+            )
+            .unwrap();
+        }
+        let list = d.work_items(&lead).unwrap();
+        assert!(list[0].derived.helpers_finished);
+        assert_eq!(list[0].stage, WorkStage::Writing);
+        assert!(list[0].derived.checks.is_none());
+
+        // A helper with an open question: the item needs you, its stage untouched.
+        let native = d.lock().store.session(&other).unwrap().unwrap().native;
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Hook,
+            vec![EventKind::PermissionRequested {
+                request: "Q1".into(),
+                call: None,
+                tool: ToolInfo {
+                    name: "AskUserQuestion".into(),
+                    kind: ToolKind::Other,
+                    title: "Which colour?".into(),
+                    input: serde_json::Value::Null,
+                    locations: vec![],
+                },
+                reason: None,
+                options: vec![],
+                expires_at_ms: None,
+                decided_by: None,
+            }],
+        )
+        .unwrap();
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list[1].derived.asking.as_ref(), Some(&other));
+        assert_eq!(list[1].shown_stage(), WorkStage::NeedsYou);
+        assert_eq!(list[1].stage, WorkStage::Review, "stored stage unchanged");
+        assert_eq!(list[0].shown_stage(), WorkStage::Writing);
+
+        // Checks attach by helper session, and by the helper's own worktree; the
+        // lead's folder is shared by everything, so a run there attaches to nothing.
+        let run =
+            |id: &str, session: Option<&SessionId>, root: PathBuf, at: i64, state| ChecksRun {
+                brief: ChecksBrief {
+                    run: id.into(),
+                    state,
+                    summary: format!("{id} summary"),
+                    passed: None,
+                    failed: None,
+                    started_ms: at,
+                    duration_ms: None,
+                    inferred: false,
+                    failure: None,
+                },
+                session: session.cloned(),
+                root,
+                commands: vec![],
+                output: String::new(),
+                truncated: false,
+                freshness: None,
+            };
+        let tree_root = d
+            .lock()
+            .store
+            .session(&other)
+            .unwrap()
+            .unwrap()
+            .cwd
+            .unwrap();
+        let lead_root = d.lock().store.session(&lead).unwrap().unwrap().cwd.unwrap();
+        {
+            let mut g = d.lock();
+            g.store
+                .save_checks_run(
+                    &run(
+                        "by-session",
+                        Some(&first),
+                        lead_root.clone(),
+                        10,
+                        ChecksState::Passed,
+                    ),
+                    None,
+                    None,
+                )
+                .unwrap();
+            g.store
+                .save_checks_run(
+                    &run("by-tree", None, tree_root, 20, ChecksState::Failed),
+                    None,
+                    None,
+                )
+                .unwrap();
+            g.store
+                .save_checks_run(
+                    &run("in-lead-folder", None, lead_root, 30, ChecksState::Passed),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(
+            list[0].derived.checks.as_ref().map(|c| c.run.as_str()),
+            Some("by-session")
+        );
+        assert_eq!(
+            list[1].derived.checks.as_ref().map(|c| c.run.as_str()),
+            Some("by-tree")
+        );
+        assert_eq!(
+            list[1].derived.checks.as_ref().unwrap().state,
+            ChecksState::Failed
+        );
+        assert_eq!(
+            list[0].stage,
+            WorkStage::Writing,
+            "a passing run is not Ready"
+        );
+
+        // Progress: the stages it went through, and the newest status.
+        let stages: Vec<_> = list[1].derived.steps.iter().map(|s| s.stage).collect();
+        assert_eq!(stages, [WorkStage::Writing, WorkStage::Review]);
+        assert!(list[1].derived.steps[0].at_ms <= list[1].derived.steps[1].at_ms);
+        let latest = list[1].derived.latest.as_ref().unwrap();
+        assert!(latest.text.contains("Which colour?"), "{latest:?}");
+    }
+
+    #[tokio::test]
+    async fn the_agent_sets_its_own_items_and_no_one_elses() {
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let other = session(&d, "other", "/tmp/work-other");
+
+        let added = items(
+            d.handle_from_peer(
+                work(
+                    WorkAction::Add {
+                        title: "Mail caller check".into(),
+                        stage: None,
+                        note: None,
+                    },
+                    None,
+                    Some("lead"),
+                ),
+                Some(AGENT),
+            )
+            .await,
+        );
+        assert_eq!(added[0].session, lead);
+        let id = added[0].id.clone();
+
+        // By number, with a note and a commit.
+        let set = items(
+            d.handle_from_peer(
+                work(
+                    WorkAction::Set {
+                        item: "1".into(),
+                        stage: Some(WorkStage::Ready),
+                        note: Some("checks green,\n ready to install".into()),
+                        title: Some("Mail: caller check".into()),
+                        commit: Some("16fc9c29".into()),
+                    },
+                    None,
+                    Some("lead"),
+                ),
+                Some(AGENT),
+            )
+            .await,
+        );
+        assert_eq!(set[0].id, id);
+        assert_eq!(set[0].stage, WorkStage::Ready);
+        assert_eq!(
+            set[0].note.as_deref(),
+            Some("checks green, ready to install")
+        );
+        assert_eq!(set[0].title, "Mail: caller check");
+        assert_eq!(set[0].commit.as_deref(), Some("16fc9c29"));
+
+        // Another agent: not with --session, not with the lead's launch id.
+        let refused = |r: Response, why: &str| {
+            assert!(
+                matches!(&r, Response::Error { message } if message.contains(why)),
+                "{r:?} should say {why}"
+            )
+        };
+        refused(
+            d.handle_from_peer(
+                work(
+                    set_stage(&id, WorkStage::Dropped),
+                    Some(lead.clone()),
+                    Some("other"),
+                ),
+                Some(OTHER_AGENT),
+            )
+            .await,
+            "only the owner",
+        );
+        refused(
+            d.handle_from_peer(
+                work(set_stage(&id, WorkStage::Dropped), None, Some("lead")),
+                Some(OTHER_AGENT),
+            )
+            .await,
+            "does not belong",
+        );
+        // Its own session doesn't have the item.
+        refused(
+            d.handle_from_peer(
+                work(set_stage(&id, WorkStage::Dropped), None, Some("other")),
+                Some(OTHER_AGENT),
+            )
+            .await,
+            "no work item",
+        );
+        assert!(
+            items(
+                d.handle_from_peer(
+                    work(WorkAction::List, None, Some("other")),
+                    Some(OTHER_AGENT)
+                )
+                .await
+            )
+            .is_empty()
+        );
+        assert_eq!(d.work_items(&lead).unwrap()[0].stage, WorkStage::Ready);
+
+        // The owner may edit any session's items, by title too.
+        let owner = items(
+            d.handle_from_peer(
+                work(
+                    set_stage("mail: caller CHECK", WorkStage::Installed),
+                    Some(lead.clone()),
+                    None,
+                ),
+                Some(OWNER),
+            )
+            .await,
+        );
+        assert_eq!(owner[0].stage, WorkStage::Installed);
+        assert_eq!(
+            items(
+                d.handle_from_peer(work(WorkAction::List, None, None), Some(OWNER))
+                    .await
+            )
+            .len(),
+            1
+        );
+        let _ = other;
+    }
+
+    #[test]
+    fn the_work_list_groups_counts_and_bounds() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_device("fake-phone", "Phone", b"h", 1).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let lead = session(&d, "lead", "/tmp/harbor");
+        let now = now_ms();
+        let save = |id: &str, stage, age: i64| {
+            d.lock()
+                .store
+                .save_work_item(&WorkItem {
+                    id: id.into(),
+                    session: lead.clone(),
+                    title: id.into(),
+                    stage,
+                    note: None,
+                    helpers: vec![],
+                    commit: None,
+                    updated_ms: now - age,
+                    derived: Default::default(),
+                })
+                .unwrap();
+        };
+        save("writing", WorkStage::Writing, 5 * 60_000);
+        save("fixing-newer", WorkStage::Fixing, 60_000);
+        save("ready", WorkStage::Ready, 30 * 60_000);
+        save("needs", WorkStage::NeedsYou, 2 * HOUR_MS);
+        save("installed-today", WorkStage::Installed, HOUR_MS);
+        save("installed-old", WorkStage::Installed, 30 * HOUR_MS);
+        save("dropped", WorkStage::Dropped, 0);
+        save("stale", WorkStage::Writing, 80 * HOUR_MS);
+        // An item of a session this styrd no longer knows.
+        d.lock()
+            .store
+            .save_work_item(&WorkItem {
+                id: "orphan".into(),
+                session: "GONE".into(),
+                title: "orphan".into(),
+                stage: WorkStage::Writing,
+                note: None,
+                helpers: vec![],
+                commit: None,
+                updated_ms: now,
+                derived: Default::default(),
+            })
+            .unwrap();
+        let overview = d.work_overview("fake-phone").unwrap().0;
+        let rows: Vec<_> = overview
+            .entries
+            .iter()
+            .map(|e| match e {
+                WorkEntry::Feature { item, group, repo } => {
+                    assert_eq!(repo.as_deref(), Some("harbor"));
+                    (item.id.as_str(), *group)
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("needs", WorkGroup::NeedsYou),
+                ("fixing-newer", WorkGroup::Active),
+                ("writing", WorkGroup::Active),
+                ("ready", WorkGroup::Recent),
+                ("installed-today", WorkGroup::Recent),
+            ],
+            "needs you, active, then ready and recent; newest first in each"
+        );
+        assert_eq!(
+            overview.counts,
+            WorkCounts {
+                needs_you: 1,
+                active: 2,
+                ready: 1
+            }
+        );
+        assert_eq!(overview.more, 0);
+
+        // Bounded: the rest is counted, never sent.
+        let many: Vec<_> = (0..OVERVIEW_MAX + 5)
+            .map(|n| WorkEntry::Night {
+                group: WorkGroup::Active,
+                id: n.to_string(),
+                title: "night".into(),
+                state: "building".into(),
+                folder: "/tmp".into(),
+                error: None,
+                at_ms: n as i64,
+            })
+            .collect();
+        let bounded = overview_of(many);
+        assert_eq!(bounded.entries.len(), OVERVIEW_MAX);
+        assert_eq!(bounded.more, 5);
+        assert_eq!(
+            bounded.counts.active,
+            (OVERVIEW_MAX + 5) as u32,
+            "counts cover everything"
+        );
+    }
+
+    #[test]
+    fn phones_stop_getting_long_closed_items() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_device("fake-phone", "Phone", b"h", 1).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let s = session(&d, "lead", "/tmp/harbor");
+        let now = now_ms();
+        for (id, stage, age) in [
+            ("open", WorkStage::Writing, 90 * 24 * HOUR_MS),
+            ("dropped-now", WorkStage::Dropped, HOUR_MS),
+            ("dropped-old", WorkStage::Dropped, 25 * HOUR_MS),
+            ("installed-old", WorkStage::Installed, 49 * HOUR_MS),
+        ] {
+            d.lock()
+                .store
+                .save_work_item(&WorkItem {
+                    id: id.into(),
+                    session: s.clone(),
+                    title: id.into(),
+                    stage,
+                    note: None,
+                    helpers: vec![],
+                    commit: None,
+                    updated_ms: now - age,
+                    derived: Default::default(),
+                })
+                .unwrap();
+        }
+        let ids: Vec<_> = d
+            .phone_work_items("fake-phone", &s)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, ["open", "dropped-now"]);
+    }
+
+    fn item_of(session: &SessionId, id: &str, helpers: &[&SessionId]) -> WorkItem {
+        WorkItem {
+            id: id.into(),
+            session: session.clone(),
+            title: id.into(),
+            stage: WorkStage::Writing,
+            note: None,
+            helpers: helpers.iter().map(|h| (*h).clone()).collect(),
+            commit: None,
+            updated_ms: now_ms(),
+            derived: Default::default(),
+        }
+    }
+
+    fn ask(d: &Daemon, session: &SessionId) {
+        let native = d.lock().store.session(session).unwrap().unwrap().native;
+        d.ingest(
+            &SessionUpdate::for_native(native),
+            EventSource::Hook,
+            vec![EventKind::PermissionRequested {
+                request: "Q".into(),
+                call: None,
+                tool: ToolInfo {
+                    name: "AskUserQuestion".into(),
+                    kind: ToolKind::Other,
+                    title: "Private question".into(),
+                    input: serde_json::Value::Null,
+                    locations: vec![],
+                },
+                reason: None,
+                options: vec![],
+                expires_at_ms: None,
+                decided_by: None,
+            }],
+        )
+        .unwrap();
+    }
+
+    fn feature_ids(overview: &WorkOverview) -> Vec<String> {
+        overview
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                WorkEntry::Feature { item, .. } => Some(item.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Phones see shared sessions only, and of an item's helpers only shared ones:
+    /// an unshared helper's question, status and checks don't reach them.
+    #[test]
+    fn phones_see_only_shared_sessions_and_helpers() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_device("fake-phone", "Phone", b"h", 1).unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let lead = session(&d, "lead", "/tmp/harbor");
+        let shown = session(&d, "h1", "/tmp/harbor-h1");
+        let private = session(&d, "h2", "/tmp/harbor-h2");
+        let private_lead = session(&d, "p", "/tmp/private");
+        for launch in ["h2", "p"] {
+            d.set_sharing(&NativeSessionRef::new(AgentKind::Claude, launch), false)
+                .unwrap();
+        }
+        ask(&d, &private);
+        {
+            let g = d.lock();
+            g.store
+                .save_work_item(&item_of(&lead, "shared", &[&shown, &private]))
+                .unwrap();
+            g.store
+                .save_work_item(&item_of(&private_lead, "unshared", &[]))
+                .unwrap();
+        }
+        let strip = d.phone_work_items("fake-phone", &lead).unwrap();
+        assert_eq!(
+            strip[0].helpers,
+            vec![shown.clone()],
+            "the unshared helper isn't sent"
+        );
+        assert_eq!(strip[0].derived.asking, None, "nor is its question");
+        assert_eq!(strip[0].shown_stage(), WorkStage::Writing);
+        assert!(
+            d.phone_work_items("fake-phone", &private_lead).is_none(),
+            "an unshared session has no strip on phones"
+        );
+        let (overview, related) = d.work_overview("fake-phone").unwrap();
+        assert_eq!(feature_ids(&overview), ["shared"]);
+        assert!(!related.contains(&private));
+        // The owner at the Mac still sees all of it.
+        let own = d.work_items(&lead).unwrap();
+        assert_eq!(own[0].derived.asking.as_ref(), Some(&private));
+        // A device that is gone sees nothing.
+        assert!(d.work_overview("unknown-phone").is_none());
+        assert!(d.phone_work_items("unknown-phone", &lead).is_none());
+    }
+
+    /// In team mode a person sees features, helpers, jobs and nights of their own
+    /// workspaces only (as in Jobs).
+    #[test]
+    fn team_phones_see_their_workspaces_only() {
+        use crate::policy::{Mode, Role};
+        use crate::store::night_store::NightRow;
+        use styr_core::night::NightKind;
+        let ours = tempfile::tempdir().unwrap();
+        let theirs = tempfile::tempdir().unwrap();
+        let ours_path = ours.path().canonicalize().unwrap();
+        let theirs_path = theirs.path().canonicalize().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_team_mode(Mode::Team).unwrap();
+        store.add_person("ann", "Ann", Role::Approver, 0).unwrap();
+        store.insert_device("ann-phone", "Ann", b"h", 0).unwrap();
+        store
+            .link_device_to_person("ann-phone", Some("ann"))
+            .unwrap();
+        store.add_workspace("ours", "Ours", &ours_path, 0).unwrap();
+        store
+            .set_workspace_person("ours", "ann", true, false)
+            .unwrap();
+        let d = Daemon::open(store, vec![]).unwrap();
+        let lead = session(&d, "lead", ours_path.to_str().unwrap());
+        let our_helper = session(&d, "h1", ours_path.join("tree").to_str().unwrap());
+        let their_helper = session(&d, "h2", theirs_path.to_str().unwrap());
+        let their_lead = session(&d, "t", theirs_path.to_str().unwrap());
+        let now = now_ms();
+        let night = |id: &str, folder: &Path| NightRow {
+            id: id.into(),
+            name: id.into(),
+            folder: folder.to_string_lossy().into_owned(),
+            kind: NightKind::Confirm,
+            title: id.into(),
+            state: NightState::Building,
+            machine: "mac".into(),
+            plan_yaml: String::new(),
+            plan_sha256: String::new(),
+            tasks_text: None,
+            tasks_sha256: None,
+            created_ms: now,
+            locked_ms: Some(now),
+            start_at_ms: None,
+            stop_at_ms: None,
+            started_ms: Some(now),
+            finished_ms: None,
+            variants: vec![],
+            stages: vec![],
+            holdout: vec![],
+            flaky_tasks: 0,
+            report_md: None,
+            report_result_id: None,
+            chart_result_id: None,
+            error: None,
+        };
+        {
+            let g = d.lock();
+            g.store
+                .save_work_item(&item_of(&lead, "ours", &[&our_helper, &their_helper]))
+                .unwrap();
+            g.store
+                .save_work_item(&item_of(&their_lead, "theirs", &[]))
+                .unwrap();
+            g.store.save_night(&night("our-night", &ours_path)).unwrap();
+            g.store
+                .save_night(&night("their-night", &theirs_path))
+                .unwrap();
+        }
+        let (overview, _) = d.work_overview("ann-phone").unwrap();
+        assert_eq!(feature_ids(&overview), ["ours"]);
+        let nights: Vec<_> = overview
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                WorkEntry::Night { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nights, ["our-night"]);
+        assert_eq!(overview.counts.active, 2, "counts leave the rest out too");
+        let strip = d.phone_work_items("ann-phone", &lead).unwrap();
+        assert_eq!(
+            strip[0].helpers,
+            vec![our_helper],
+            "a helper outside the workspace isn't sent"
+        );
+        assert!(d.phone_work_items("ann-phone", &their_lead).is_none());
+
+        // Taken off the workspace: nothing.
+        d.lock()
+            .store
+            .set_workspace_person("ours", "ann", true, true)
+            .unwrap();
+        let (overview, _) = d.work_overview("ann-phone").unwrap();
+        assert!(overview.entries.is_empty(), "{overview:?}");
+        assert!(d.phone_work_items("ann-phone", &lead).is_none());
+    }
+
+    /// An edit and helpers filed at the same time: no helper is lost and the edit
+    /// stays (read, change and save happen under one lock).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_edits_and_helpers_lose_nothing() {
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/harbor");
+        d.handle_from_peer(
+            work(
+                WorkAction::Add {
+                    title: "Busy item".into(),
+                    stage: None,
+                    note: None,
+                },
+                Some(lead.clone()),
+                None,
+            ),
+            Some(OWNER),
+        )
+        .await;
+        let filer = {
+            let (d, lead) = (d.clone(), lead.clone());
+            std::thread::spawn(move || {
+                for n in 0..40 {
+                    d.note_helper_work(
+                        &lead,
+                        &format!("H{n}").as_str().into(),
+                        Some("GOAL: Busy item"),
+                        false,
+                    );
+                }
+            })
+        };
+        let editor = {
+            let (d, lead) = (d.clone(), lead.clone());
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                for n in 0..40 {
+                    let set = WorkAction::Set {
+                        item: "busy item".into(),
+                        stage: None,
+                        note: Some(format!("edit {n}")),
+                        title: None,
+                        commit: None,
+                    };
+                    let reply = rt.block_on(
+                        d.handle_from_peer(work(set, Some(lead.clone()), None), Some(OWNER)),
+                    );
+                    items(reply);
+                }
+            })
+        };
+        filer.join().unwrap();
+        editor.join().unwrap();
+        let stored = d.lock().store.work_items(&lead).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].helpers.len(), 40, "every helper kept");
+        assert_eq!(stored[0].note.as_deref(), Some("edit 39"));
+    }
+}

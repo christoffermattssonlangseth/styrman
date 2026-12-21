@@ -46,6 +46,40 @@ final class DemoConnection: LocalDaemon {
                                   acceptsPrompts: true)
         }))
         connection.decks = [deck.summary]
+        connection.receiveLocal(.workItems(session: "demo-lead", items: [
+            WorkItem(id: "demo-work-cap", session: "demo-lead", title: "Cap upload retries at five", stage: .writing,
+                     note: "Codex is testing the delay bounds", helpers: ["demo-tests"], updatedMs: now - 120_000,
+                     steps: [.init(stage: .writing, atMs: now - 1_200_000)],
+                     latest: .init(text: "Codex: Testing delay bounds", atMs: now - 60_000)),
+            WorkItem(id: "demo-work-counter", session: "demo-lead", title: "Counter for dropped uploads", stage: .ready,
+                     note: "Checks green", helpers: ["demo-metrics"], commit: "4f2c9e1", updatedMs: now - 300_000,
+                     helpersFinished: true,
+                     steps: [.init(stage: .writing, atMs: now - 2_400_000), .init(stage: .review, atMs: now - 1_500_000),
+                             .init(stage: .checks, atMs: now - 900_000), .init(stage: .ready, atMs: now - 300_000)],
+                     latest: .init(text: "Checks: 12 tests pass", atMs: now - 300_000)),
+        ]))
+        // The session list's Work row and list (these items, a job waiting for
+        // review and a night run under way), only when asked: the row would move
+        // the demo list's rows, which tap tests and screenshots find by position.
+        if ProcessInfo.processInfo.environment["STYR_DEMO_WORK"] == "1" {
+            let demoWork = connection.work(for: "demo-lead").items
+            connection.receiveLocal(.workOverview(WorkOverview(
+                counts: .init(needsYou: 1, active: 2, ready: 1),
+                entries: [
+                    WorkEntry(group: .needsYou, kind: .job(.init(
+                        run: "demo-run-deps", repo: Self.harbor, repoName: "harbor", job: "Weekly dependency bump",
+                        outcome: "ready", waiting: "Waiting for your review", summary: "Bumped 4 crates")),
+                        repo: "harbor", atMs: now - 600_000),
+                ] + demoWork.filter { $0.stage == .writing }.map {
+                    WorkEntry(group: .active, kind: .feature($0), repo: "harbor", atMs: $0.updatedMs)
+                } + [
+                    WorkEntry(group: .active, kind: .night(.init(
+                        id: "demo-night", title: "Faster cold start", state: "building", folder: Self.beacon)),
+                        repo: "beacon", atMs: now - 1_800_000),
+                ] + demoWork.filter { $0.stage == .ready }.map {
+                    WorkEntry(group: .recent, kind: .feature($0), repo: "harbor", atMs: $0.updatedMs)
+                })))
+        }
         for (id, text) in [
             ("demo-lead", "Cap upload retries at five attempts and check that the delays stay below 15 seconds."),
             ("demo-approval", "Run the reconnect tests once the heartbeat change is ready."),

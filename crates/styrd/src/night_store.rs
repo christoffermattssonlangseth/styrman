@@ -58,6 +58,17 @@ pub struct StoredVariant {
     pub reference: String,
 }
 
+/// A night's Work list row (`work_nights`).
+#[derive(Debug, Clone)]
+pub(crate) struct NightBrief {
+    pub id: String,
+    pub title: String,
+    pub state: NightState,
+    pub folder: String,
+    pub error: Option<String>,
+    pub at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct NightRow {
     pub id: String,
@@ -241,6 +252,33 @@ impl Store {
         ))?;
         let rows = st
             .query_map([folder], row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// For the Work list: nights under way, or finished since `since_ms`, newest
+    /// first, at most `limit`; only the columns the row shows.
+    pub(crate) fn work_nights(&self, since_ms: i64, limit: usize) -> Result<Vec<NightBrief>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, title, state, folder, error, COALESCE(finished_ms, started_ms, locked_ms, 0)
+             FROM nights
+             WHERE state != 'planned'
+               AND (state NOT IN ('reported', 'stopped', 'failed')
+                    OR COALESCE(finished_ms, started_ms, locked_ms, 0) >= ?1)
+             ORDER BY created_ms DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = st
+            .query_map(params![since_ms, limit as i64], |r| {
+                let state: String = r.get(2)?;
+                Ok(NightBrief {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    state: NightState::parse(&state).unwrap_or(NightState::Failed),
+                    folder: r.get(3)?,
+                    error: r.get(4)?,
+                    at_ms: r.get(5)?,
+                })
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

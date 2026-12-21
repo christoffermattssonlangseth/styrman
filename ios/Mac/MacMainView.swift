@@ -271,6 +271,16 @@ struct MacMainView: View {
                 }
             }
 
+            // Under the Lead row (or where it would be): what's being worked on.
+            // The section reads the Work index itself, so the sidebar doesn't.
+            MacWorkSection(machines: machines) { target in
+                switch target {
+                case .session(_, let id): appState.selection = .session(id) // its Mac is gone
+                case .jobs: showJobs = true
+                case .nights: appState.selectNightRuns()
+                }
+            }
+
             projectSection(selected: selected, filter: filter)
 
             ForEach(machines.all, id: \.credentials?.deviceId) { conn in
@@ -687,6 +697,37 @@ struct MacMainView: View {
             }
         case .refresh:
             machines.retryAll()
+        }
+    }
+}
+
+/// The sidebar's Work row and the Work list it opens; hidden while nothing needs
+/// you or is under way.
+private struct MacWorkSection: View {
+    let machines: Machines
+    let go: (WorkListTarget) -> Void
+    @State private var showList = false
+    @State private var pending: WorkListTarget?
+
+    var body: some View {
+        let index = machines.workIndex
+        if index.shown || showList {
+            Section {
+                WorkRowView(index: index) { showList = true }
+                    .sheet(isPresented: $showList, onDismiss: {
+                        if let target = pending {
+                            pending = nil
+                            WorkListTarget.open(target, in: machines, else: go)
+                        }
+                    }) {
+                        WorkListView(index: index, connection: { machines.machine($0) }) { target in
+                            pending = target
+                            showList = false
+                        }
+                        .environment(machines)
+                        .frame(minWidth: 460, minHeight: 420)
+                    }
+            }
         }
     }
 }

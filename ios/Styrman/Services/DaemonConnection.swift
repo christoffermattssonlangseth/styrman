@@ -45,6 +45,19 @@ extension URLSessionWebSocketTask: DaemonSocket {
     }
 }
 
+/// One session's work items (its Work strip). An object per session, so a strip
+/// observes its own session's items and nothing else.
+@MainActor
+@Observable
+final class SessionWork {
+    var items: [WorkItem] = []
+    /// A subscription was asked for and no list has come yet: the daemon sends one
+    /// only when there are items, so rows still here when it completes are stale.
+    @ObservationIgnored var awaitingSubscription = false
+
+    init(items: [WorkItem] = []) { self.items = items }
+}
+
 @MainActor
 @Observable
 final class DaemonConnection {
@@ -303,6 +316,9 @@ final class DaemonConnection {
     private(set) var branchErrors: [String: String] = [:]
     private(set) var jobsSupported = true
     private(set) var workloadSupported = false
+    /// The Work list from this Mac (`work_overview`), for the session list's Work
+    /// row. Not observed: `Machines` folds every machine's into `workIndex`.
+    @ObservationIgnored private(set) var workOverview: WorkOverview?
     private(set) var typeNowSupported = false
     let workload = WorkloadModel()
     private(set) var jobRunDiff: JobRunDiff?
@@ -361,6 +377,7 @@ final class DaemonConnection {
     }
 
     @ObservationIgnored private var timelines: [String: SessionTimeline] = [:]
+    @ObservationIgnored private var workBySession: [String: SessionWork] = [:]
     @ObservationIgnored private var cacheLoads: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var cachedPromptIDs: [String: Set<String>] = [:]
     @ObservationIgnored private var cacheWork: Task<Void, Never>?
@@ -927,6 +944,17 @@ final class DaemonConnection {
         return greeted
     }
 
+    /// A `hello` flag this app reads from the frame itself.
+    static func helloSays(_ flag: String, in frame: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: frame) as? [String: Any])?[flag] as? Bool ?? false
+    }
+
+    func setWorkOverview(_ overview: WorkOverview?) {
+        guard overview != workOverview else { return }
+        workOverview = overview
+        machines?.workOverviewChanged()
+    }
+
     private func applyHelloExtras(from frame: Data) {
         struct Extra: Decodable {
             let tailscale_urls: [String]?
@@ -1135,6 +1163,12 @@ final class DaemonConnection {
             resetOlderClosedTasks()
             state = .connected
             self.workloadSupported = workloadSupported
+            if Self.helloSays("work_overview_supported", in: frame) {
+                // The daemon answers at once; that list replaces this one.
+                send(.workOverviewSubscribe)
+            } else {
+                setWorkOverview(nil)
+            }
             workload.reset()
             if workload.isOpen && workloadSupported { subscribeWorkload() }
             for key in Array(pendingRecalls.keys) { transmitRecall(key) }
@@ -1201,6 +1235,7 @@ final class DaemonConnection {
         case .events(let sid, let events):
             applyEvents(events, session: sid, frame: frame)
         case .subscribed(let sid, let lastSeq, let pending):
+            settleWork(sid)
             if let requested = subscriptions.removeValue(forKey: sid), let tl = timelines[sid] {
                 if SessionEventCache.needsReset(requested: requested, reported: lastSeq) {
                     resetHistory(sid, timeline: tl)
@@ -1211,6 +1246,7 @@ final class DaemonConnection {
                 restoreMissingCards(pending, session: sid, timeline: tl)
             }
         case .historyWindow(let sid, let from, let head, let events, let complete):
+            settleWork(sid)
             guard historyWindowsSupported, subscriptions[sid] == 0, let tl = timelines[sid] else { break }
             var window = incomingWindows.removeValue(forKey: sid) ?? IncomingWindow(from: from, head: head)
             guard window.from == from, window.head == head else { task?.close(); break }
@@ -1281,6 +1317,12 @@ final class DaemonConnection {
                 if recalled && saved && outboxDefaults.synchronize() { recallDrafts.forgetRestoredRecall(uuid) }
                 releaseSubscriptionIfIdle(sid)
             }
+        case .workOverview(let overview):
+            setWorkOverview(overview)
+        case .workItems(let sid, let items):
+            let work = work(for: sid)
+            work.awaitingSubscription = false
+            if work.items != items { work.items = items }
         case .promptReviews(let sid, let reviews):
             timeline(for: sid).applyPromptReviews(reviews)
             saveOutbox()
@@ -1980,6 +2022,22 @@ final class DaemonConnection {
     /// creates one or starts loading history (safe to call from a view's body).
     func existingTimeline(for id: String) -> SessionTimeline? { timelines[id] }
 
+    /// The subscription completed without a work list: none now.
+    private func settleWork(_ id: String) {
+        guard let work = workBySession[id], work.awaitingSubscription else { return }
+        work.awaitingSubscription = false
+        if !work.items.isEmpty { work.items = [] }
+    }
+
+    /// A session's work items (empty until the daemon sends some). Creating the
+    /// holder changes nothing observed, so a view's body may call this.
+    func work(for id: String) -> SessionWork {
+        if let w = workBySession[id] { return w }
+        let w = SessionWork()
+        workBySession[id] = w
+        return w
+    }
+
     func timeline(for id: String) -> SessionTimeline {
         if let t = timelines[id] { return t }
         let t = SessionTimeline(sessionId: id)
@@ -2090,6 +2148,7 @@ final class DaemonConnection {
         }
         let since = tl.lastSeq
         subscriptions[id] = since
+        workBySession[id]?.awaitingSubscription = true
         let tail: UInt32? = historyWindowsSupported ? (since == 0 ? Self.coldHistoryTail : 0) : nil
         let promptIDs = promptRecallSupported ? tl.pendingStatusIDs : []
         send(.subscribe(session: id, sinceSeq: since, tail: tail, background: background,
@@ -2220,6 +2279,8 @@ final class DaemonConnection {
         recent.removeAll { $0 == id }
         subscriptions.removeValue(forKey: id)
         incomingWindows.removeValue(forKey: id)
+        // No longer shared (or gone): its Work strip goes with it.
+        if let work = workBySession[id], !work.items.isEmpty { work.items = [] }
         if backgroundSubscription == id { backgroundSubscription = nil }
         cacheLoads.removeValue(forKey: id)?.cancel()
         if let timeline = timelines[id] {

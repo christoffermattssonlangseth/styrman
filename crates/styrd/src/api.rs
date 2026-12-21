@@ -1930,6 +1930,19 @@ struct Connection {
     subs: HashMap<SessionId, u64>,
     /// Keep these across Unsubscribe so a later subscription can clear stale rows.
     shown_prompt_reviews: HashSet<SessionId>,
+    /// Work items last sent per subscribed session (none: nothing shown).
+    shown_work: HashMap<SessionId, Vec<styr_core::work::WorkItem>>,
+    /// Strips to recompute: gathered, then read off the loop in one go.
+    work_dirty: HashSet<SessionId>,
+    work_busy: bool,
+    work_next: tokio::time::Instant,
+    /// When every shown strip is read again (a share or workspace that changed).
+    work_full_at: tokio::time::Instant,
+    /// The Work list feed, while the phone wants it (`work_overview_subscribe`).
+    work_feed: Option<WorkFeed>,
+    /// Strips and Work lists read off the loop come back here.
+    work_tx: mpsc::UnboundedSender<WorkDone>,
+    work_rx: Option<mpsc::UnboundedReceiver<WorkDone>>,
     paged: HashMap<SessionId, PagedHistory>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, KnownSession>,
@@ -1949,6 +1962,44 @@ enum InitialHistory {
         older_requests: std::collections::VecDeque<Event>,
     },
     Resume(Vec<styr_core::phone::PendingRequest>),
+}
+
+/// The Work list feed of one connection: the last list sent, the sessions whose
+/// changes redraw it, and when it is read next.
+struct WorkFeed {
+    last: Option<styr_core::work::WorkOverview>,
+    related: HashSet<SessionId>,
+    dirty: bool,
+    busy: bool,
+    next: tokio::time::Instant,
+    full_at: tokio::time::Instant,
+}
+
+impl WorkFeed {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            last: None,
+            related: HashSet::new(),
+            dirty: true,
+            busy: false,
+            next: now,
+            full_at: now,
+        }
+    }
+
+    /// When to read it again: soon after a change (at most every 2 s), else every
+    /// 30 s (rows ageing out, shares and workspaces); never while a read runs.
+    fn due(&self) -> Option<tokio::time::Instant> {
+        (!self.busy).then_some(if self.dirty { self.next } else { self.full_at })
+    }
+}
+
+/// What a Work read off the loop found: strips by session (`None`: not to be
+/// shown to this phone), or the Work list.
+enum WorkDone {
+    Strips(Vec<(SessionId, Option<Vec<styr_core::work::WorkItem>>)>),
+    Overview(Option<(styr_core::work::WorkOverview, HashSet<SessionId>)>),
 }
 
 struct PagedHistory {
@@ -2079,6 +2130,7 @@ impl Connection {
         catch_up_gap: Duration,
     ) -> Self {
         let (jobs, done) = mpsc::unbounded_channel();
+        let (work_tx, work_rx) = mpsc::unbounded_channel();
         Self {
             daemon: st.daemon,
             stop: st.stop,
@@ -2094,6 +2146,14 @@ impl Connection {
             next_workload: tokio::time::Instant::now(),
             subs: HashMap::new(),
             shown_prompt_reviews: HashSet::new(),
+            shown_work: HashMap::new(),
+            work_dirty: HashSet::new(),
+            work_busy: false,
+            work_next: tokio::time::Instant::now(),
+            work_full_at: tokio::time::Instant::now() + Duration::from_secs(30),
+            work_feed: None,
+            work_tx,
+            work_rx: Some(work_rx),
             paged: HashMap::new(),
             known: HashMap::new(),
             checkout_inputs: HashMap::new(),
@@ -2203,6 +2263,7 @@ impl Connection {
         // Subscribe before reading any state so nothing falls between snapshot and stream.
         let mut bus = self.daemon.subscribe();
         let mut done = self.done.take().expect("run once");
+        let mut work_rx = self.work_rx.take().expect("run once");
         if let Err(denied) = self.daemon.check(&self.device, Need::Read, None) {
             audit_denial(&self.daemon, &self.device, Need::Read, None, &denied);
             return send(tx, &denial_message(&denied)).await;
@@ -2254,6 +2315,7 @@ impl Connection {
                 prompt_recall_supported: true,
                 type_now_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
+                work_overview_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -2291,6 +2353,8 @@ impl Connection {
                 })
                 .min()
                 .map(|(_, _, id)| id.clone());
+            let feed_due = self.work_feed.as_ref().and_then(WorkFeed::due);
+            let strips_due = self.strips_due();
             tokio::select! {
                 Some(text) = inbox.recv() => {
                     match serde_json::from_str::<ClientMsg>(text.as_str()) {
@@ -2327,6 +2391,14 @@ impl Connection {
                             self.send_prompt_reviews(tx, &session, true).await?;
                         }
                     }
+                    Ok(BusMsg::WorkItemsChanged(session)) => {
+                        if let Some(feed) = &mut self.work_feed {
+                            feed.dirty = true;
+                        }
+                        if self.subs.contains_key(&session) {
+                            self.work_dirty.insert(session);
+                        }
+                    }
                     Ok(BusMsg::PromptHandedOff(session, device, id)) => {
                         if self.prompt_receipts && device.as_str() == self.device.as_str()
                             && self.daemon.check(&self.device, Need::Read, Some(&session)).is_ok()
@@ -2334,7 +2406,15 @@ impl Connection {
                             self.send_app_prompt_status(tx, &session, &id).await?;
                         }
                     }
-                    Ok(BusMsg::SessionChanged(change)) => self.on_session_changed(tx, &change, checkout.is_some()).await?,
+                    Ok(BusMsg::SessionChanged(change)) => {
+                        if let Some(feed) = &mut self.work_feed
+                            && feed.related.contains(&change.id)
+                        {
+                            feed.dirty = true;
+                        }
+                        self.work_of_session_changed(&change.id);
+                        self.on_session_changed(tx, &change, checkout.is_some()).await?
+                    }
                     Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
@@ -2349,6 +2429,9 @@ impl Connection {
                         }
                     }
                     Ok(BusMsg::JobsChanged) => {
+                        if let Some(feed) = &mut self.work_feed {
+                            feed.dirty = true;
+                        }
                         let (d, device) = (self.daemon.clone(), self.device.as_str().to_owned());
                         self.spawn_job(move || match d.check(&device, Need::Read, None) {
                             Ok(person) => d.jobs_message(None, person.as_ref()).into_iter().collect(),
@@ -2469,6 +2552,11 @@ impl Connection {
                         send(tx, &m).await?;
                     }
                 }
+                Some(found) = work_rx.recv() => self.on_work_done(tx, found).await?,
+                _ = tokio::time::sleep_until(feed_due.unwrap_or_else(tokio::time::Instant::now)),
+                    if feed_due.is_some() => self.read_work_feed(),
+                _ = tokio::time::sleep_until(strips_due.unwrap_or_else(tokio::time::Instant::now)),
+                    if strips_due.is_some() => self.read_work_strips(),
                 _ = tokio::time::sleep_until(self.next_workload), if self.workload_subscribed => {
                     self.next_workload = tokio::time::Instant::now() + Duration::from_secs(1);
                     if self.daemon.check(&self.device, Need::Manage, None).is_err() {
@@ -3031,6 +3119,141 @@ impl Connection {
         Ok(())
     }
 
+    /// When the dirty strips are read: soon after a change (gathered for half a
+    /// second), and every shown one every 30 s; never while a read runs.
+    fn strips_due(&self) -> Option<tokio::time::Instant> {
+        if self.work_busy {
+            None
+        } else if !self.work_dirty.is_empty() {
+            Some(self.work_next)
+        } else if !self.shown_work.is_empty() {
+            Some(self.work_full_at)
+        } else {
+            None
+        }
+    }
+
+    /// A session changed: the strips it owns or helps on may show it differently
+    /// (a helper finished or asks, or it is no longer shared).
+    fn work_of_session_changed(&mut self, id: &SessionId) {
+        for (owner, items) in &self.shown_work {
+            if owner == id || items.iter().any(|i| i.helpers.contains(id)) {
+                self.work_dirty.insert(owner.clone());
+            }
+        }
+    }
+
+    /// Read the dirty strips off the loop, all in one job.
+    fn read_work_strips(&mut self) {
+        let now = tokio::time::Instant::now();
+        if now >= self.work_full_at {
+            self.work_full_at = now + Duration::from_secs(30);
+            self.work_dirty.extend(self.shown_work.keys().cloned());
+        }
+        let sessions: Vec<SessionId> = self
+            .work_dirty
+            .drain()
+            .filter(|s| self.subs.contains_key(s))
+            .collect();
+        if sessions.is_empty() {
+            return;
+        }
+        self.work_busy = true;
+        self.work_next = now + Duration::from_millis(500);
+        let (d, device, out) = (
+            self.daemon.clone(),
+            self.device.as_str().to_owned(),
+            self.work_tx.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let strips = sessions
+                .into_iter()
+                .map(|s| {
+                    let items = d.phone_work_items(&device, &s);
+                    (s, items)
+                })
+                .collect();
+            let _ = out.send(WorkDone::Strips(strips));
+        });
+    }
+
+    /// Read the Work list off the loop.
+    fn read_work_feed(&mut self) {
+        let Some(feed) = self.work_feed.as_mut() else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        feed.busy = true;
+        feed.dirty = false;
+        feed.next = now + Duration::from_secs(2);
+        feed.full_at = now + Duration::from_secs(30);
+        let (d, device, out) = (
+            self.daemon.clone(),
+            self.device.as_str().to_owned(),
+            self.work_tx.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let _ = out.send(WorkDone::Overview(d.work_overview(&device)));
+        });
+    }
+
+    async fn on_work_done(&mut self, tx: &mut Tx, found: WorkDone) -> anyhow::Result<()> {
+        match found {
+            WorkDone::Strips(strips) => {
+                self.work_busy = false;
+                for (session, items) in strips {
+                    // Unsubscribed meanwhile: its next subscription sends it afresh.
+                    if self.subs.contains_key(&session) {
+                        self.show_work_items(tx, &session, items.unwrap_or_default())
+                            .await?;
+                    }
+                }
+            }
+            WorkDone::Overview(found) => {
+                let Some(feed) = self.work_feed.as_mut() else {
+                    return Ok(());
+                };
+                feed.busy = false;
+                // May no longer read: an empty list replaces what it showed.
+                let (overview, related) = found.unwrap_or_default();
+                feed.related = related;
+                if feed.last.as_ref() != Some(&overview) {
+                    feed.last = Some(overview.clone());
+                    send(tx, &ServerMsg::WorkOverview { overview }).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A subscribed session's Work strip, if it differs from what the phone shows:
+    /// sent when it has items, or when it had some before (an empty list clears it).
+    async fn show_work_items(
+        &mut self,
+        tx: &mut Tx,
+        session: &SessionId,
+        items: Vec<styr_core::work::WorkItem>,
+    ) -> anyhow::Result<()> {
+        let shown = self.shown_work.get(session);
+        if shown.map_or(items.is_empty(), |shown| *shown == items) {
+            return Ok(());
+        }
+        send(
+            tx,
+            &ServerMsg::WorkItems {
+                session: session.clone(),
+                items: items.clone(),
+            },
+        )
+        .await?;
+        if items.is_empty() {
+            self.shown_work.remove(session);
+        } else {
+            self.shown_work.insert(session.clone(), items);
+        }
+        Ok(())
+    }
+
     async fn send_prompt_reviews(
         &mut self,
         tx: &mut Tx,
@@ -3307,6 +3530,15 @@ impl Connection {
             };
         }
         match msg {
+            ClientMsg::WorkOverviewSubscribe => {
+                // Sent at once, empty too: it replaces what an earlier connection showed.
+                self.work_feed = Some(WorkFeed::new());
+                Ok(())
+            }
+            ClientMsg::WorkOverviewUnsubscribe => {
+                self.work_feed = None;
+                Ok(())
+            }
             ClientMsg::WorkloadSubscribe => {
                 self.workload_subscribed = true;
                 self.last_workload = None;
@@ -3881,6 +4113,16 @@ impl Connection {
                     }
                 }
                 self.send_prompt_reviews(tx, &session, false).await?;
+                // Only when there are some, ahead of the history: the app clears
+                // rows an earlier connection left when the subscription completes
+                // without them.
+                self.shown_work.remove(&session);
+                // One session's bounded strip, read here so it arrives ahead of the
+                // history (and doesn't wait behind busy blocking work); later
+                // changes are read off the loop.
+                let items = self.daemon.phone_work_items(self.device.as_str(), &session);
+                self.show_work_items(tx, &session, items.unwrap_or_default())
+                    .await?;
                 if let Some(tail) = tail.filter(|tail| *tail > 0 && since_seq == 0)
                     && let Some((head, from, older_requests)) =
                         self.daemon.phone_window(&self.device, &session, tail.min(HISTORY_PAGE))?
@@ -4203,6 +4445,7 @@ impl Connection {
             }
             ClientMsg::Unsubscribe { session } => {
                 self.subs.remove(&session);
+                self.shown_work.remove(&session);
                 self.paged.remove(&session);
                 Ok(())
             }
@@ -4884,6 +5127,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. } => (Need::Manage, None, ""),
         ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions
+        | ClientMsg::WorkOverviewSubscribe | ClientMsg::WorkOverviewUnsubscribe
         | ClientMsg::Projects
         | ClientMsg::GetUsage
         | ClientMsg::GetUsageQueue

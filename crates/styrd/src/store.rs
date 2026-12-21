@@ -679,6 +679,8 @@ impl Store {
         conn.execute_batch(notes_store::CONTEXT_SCHEMA)?;
         // The sailing game's board (sail_store.rs): a new table, created if missing.
         conn.execute_batch(sail_store::SCHEMA)?;
+        // Work items, a session's Work strip (work_store.rs): created if missing.
+        conn.execute_batch(work_store::SCHEMA)?;
         // Recurring jobs (jobs_store.rs): new tables, created if missing.
         conn.execute_batch(forms_store::SCHEMA)?;
         conn.execute_batch(jobs_store::SCHEMA)?;
@@ -1814,6 +1816,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", [id.as_str()])? > 0;
         Self::clear_prompt_queues(&tx, id)?;
+        Self::delete_work_of(&tx, id)?;
         tx.commit()?;
         self.summary_token_totals.sessions.remove(id);
         Ok(deleted)
@@ -3527,6 +3530,9 @@ pub(crate) mod notes_store;
 
 #[path = "sail_store.rs"]
 pub(crate) mod sail_store;
+
+#[path = "work_store.rs"]
+pub(crate) mod work_store;
 
 #[path = "branch_store.rs"]
 mod branch_store;
