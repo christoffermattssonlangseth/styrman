@@ -467,6 +467,12 @@ impl Daemon {
         wait_ok: bool,
         terminal: bool,
     ) -> Result<std::result::Result<SessionId, QueuedStart>> {
+        if launch.is_helper()
+            && launch.role != Some(styr_core::ipc::SessionRole::Lead)
+            && let Some(parent) = &launch.parent
+        {
+            self.check_goal_helper_limits(parent)?;
+        }
         let cwd = if launch.role == Some(styr_core::ipc::SessionRole::Lead) {
             self.lead_start_folder(Path::new(&launch.cwd))?
         } else {
