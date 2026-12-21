@@ -2161,9 +2161,11 @@ impl Daemon {
                 if reason != styr_core::event::TurnEndReason::Interrupted)
             .then_some(ev.seq)
         });
-        let turn_ended = published
-            .iter()
-            .any(|ev| matches!(ev.kind, EventKind::TurnEnded { .. }));
+        // A stop (interrupt) is the owner's own turn end: never answer it with a reminder.
+        let turn_ended = published.iter().any(|ev| {
+            matches!(ev.kind, EventKind::TurnEnded { reason, .. }
+                if reason != styr_core::event::TurnEndReason::Interrupted)
+        });
         let finished_turn = rec.cwd.as_ref().and_then(|_| {
             let end = finished_turn_end?;
             let checkpoint = inner.store.finish_checkpoint_seq(&rec.id, end).ok().flatten()?;
@@ -3334,7 +3336,7 @@ impl Daemon {
                 .unwrap_or(true)
     }
 
-    fn has_pending_prompt_work(&self, session: &SessionId) -> bool {
+    pub(crate) fn has_pending_prompt_work(&self, session: &SessionId) -> bool {
         self.prompts.queued(session) != 0
             || self.terminals.has_pending_prompt(session)
             || self.prompts.has_offered(session)
@@ -4443,7 +4445,7 @@ impl Daemon {
 
     /// A new session id from the agent in terminal `launch`: the session that ran
     /// there (the most recent of that agent) takes it, keeping its history and sharing.
-    fn continue_in_terminal(
+    pub(crate) fn continue_in_terminal(
         &self,
         agent: AgentKind,
         launch: &str,
@@ -4465,6 +4467,11 @@ impl Daemon {
             return Ok(false);
         };
         g.store.rename_native(&rec.id, &native.native_id)?;
+        // A new conversation counts as a restart for the daily Lead restart.
+        g.store.set_meta(
+            &format!("{}{}", self::long_sessions::DAILY_SINCE_KEY, rec.id),
+            &styr_core::event::now_ms().to_string(),
+        )?;
         tracing::info!(session = %rec.id, native = %native.native_id, "same terminal, new conversation id: the session goes on");
         Ok(true)
     }

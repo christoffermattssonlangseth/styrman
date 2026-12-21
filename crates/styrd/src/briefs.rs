@@ -256,7 +256,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn goal_ancestry<'a>(
+    pub(crate) fn goal_ancestry<'a>(
         session: &'a SessionId,
         parents: &'a HashMap<SessionId, SessionId>,
     ) -> Vec<&'a SessionId> {
@@ -303,7 +303,7 @@ impl Daemon {
         Self::goal_lead_in(&self.lock().store, &parent, &parents)
     }
 
-    fn goal_parents(sessions: &[styr_core::ipc::SessionSummary]) -> HashMap<SessionId, SessionId> {
+    pub(crate) fn goal_parents(sessions: &[styr_core::ipc::SessionSummary]) -> HashMap<SessionId, SessionId> {
         sessions
             .iter()
             .filter_map(|s| Some((s.id.clone(), s.helper_of.clone()?)))
