@@ -9,6 +9,7 @@
 use crate::daemon::Daemon;
 use crate::files::{self, Scope};
 use anyhow::{Context, Result, bail};
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read};
@@ -16,6 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 use styr_core::event::{EventKind, EventSource};
 use styr_core::ids::SessionId;
 use styr_core::ipc::SessionUpdate;
@@ -168,8 +170,9 @@ impl Daemon {
 
     /// A file the session mentions or changed (a PDF, image or document), for the phone
     /// to open: `path` as written, relative to the session's folder or absolute. A
-    /// bare name is also looked for below each shared session's folder, newest
-    /// first after this session. Every match must be allowed by the file browser.
+    /// bare name is also looked for below each shared session's folder, breadth-first
+    /// and within a time limit: this session's folder first, or last when it is the
+    /// home folder. Every match must be allowed by the file browser.
     pub fn mentioned_file_for(
         &self,
         session: &SessionId,
@@ -218,13 +221,23 @@ impl Daemon {
             return DocumentCandidate::resolve(scope, written, root.as_deref())?.read(scope);
         }
 
-        if let Some(candidate) = find_in(scope, &own, path)? {
-            return candidate.read(scope);
+        // The home folder holds every other folder, so when it is this session's own
+        // folder it goes last: searching it first would use up the budget before any
+        // peer's folder is looked at.
+        let own_is_home = own.canonicalize().unwrap_or_else(|_| own.clone()) == scope.home;
+        let mut roots = Vec::new();
+        if !own_is_home {
+            roots.push(own.clone());
         }
-        let mut searched = std::collections::HashSet::from([own.clone()]);
-        for root in self.peers(Some(&s.id))?.into_iter().filter_map(|p| p.cwd) {
+        roots.extend(self.peers(Some(&s.id))?.into_iter().filter_map(|p| p.cwd));
+        if own_is_home {
+            roots.push(own.clone());
+        }
+        let deadline = Instant::now() + FIND_TIME;
+        let mut searched = std::collections::HashSet::new();
+        for root in roots {
             if searched.insert(root.clone())
-                && let Some(candidate) = find_in(scope, &root, path)?
+                && let Some(candidate) = find_in(scope, &root, path, deadline)?
             {
                 return candidate.read(scope);
             }
@@ -254,7 +267,12 @@ fn absolute_root(root: &Path, written: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn find_in(scope: &Scope, root: &Path, path: &str) -> Result<Option<DocumentCandidate>> {
+fn find_in(
+    scope: &Scope,
+    root: &Path,
+    path: &str,
+    deadline: Instant,
+) -> Result<Option<DocumentCandidate>> {
     let written = root.join(path);
     match written.symlink_metadata() {
         Ok(_) => {
@@ -270,7 +288,7 @@ fn find_in(scope: &Scope, root: &Path, path: &str) -> Result<Option<DocumentCand
         return Ok(None);
     }
     match root.canonicalize() {
-        Ok(real_root) => Ok(find_below(root, path, |written| {
+        Ok(real_root) => Ok(find_below(root, path, deadline, |written| {
             DocumentCandidate::resolve(scope, written, Some(&real_root)).ok()
         })),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -401,32 +419,44 @@ fn opened_path(_file: &File) -> io::Result<PathBuf> {
     ))
 }
 
-/// The newest file called `name` a few levels below `root`, skipping hidden folders
-/// and build output; gives up after a few thousand entries.
+/// How many folders below a shared folder a bare name is looked for in.
+const FIND_DEPTH: usize = 5;
+/// Entries read from one shared folder before the search moves on.
+const FIND_ENTRIES: usize = 20_000;
+/// Time allowed for one bare-name lookup across all shared folders.
+const FIND_TIME: Duration = Duration::from_millis(1500);
+
+/// The newest file called `name` within `FIND_DEPTH` folders of `root`, skipping hidden
+/// folders and build output. The search is breadth-first, so a shallow match wins over
+/// a deep one. It stops at `FIND_ENTRIES` entries or at `deadline`, keeping what it has.
 fn find_below(
     root: &Path,
     name: &str,
+    deadline: Instant,
     candidate: impl Fn(&Path) -> Option<DocumentCandidate>,
 ) -> Option<DocumentCandidate> {
     const SKIP: [&str; 5] = ["node_modules", "target", "build", "DerivedData", "venv"];
-    let mut todo = vec![(root.to_path_buf(), 0)];
+    let mut todo = VecDeque::from([(root.to_path_buf(), 0)]);
     let mut seen = 0;
     let mut best = None;
-    'search: while let Some((dir, depth)) = todo.pop() {
+    'search: while let Some((dir, depth)) = todo.pop_front() {
+        if Instant::now() >= deadline {
+            break;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for e in entries.flatten() {
             seen += 1;
-            if seen > 5000 {
+            if seen > FIND_ENTRIES {
                 break 'search;
             }
             let n = e.file_name();
             let n = n.to_string_lossy();
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
-                if depth < 4 && !n.starts_with('.') && !SKIP.contains(&n.as_ref()) {
-                    todo.push((e.path(), depth + 1));
+                if depth < FIND_DEPTH && !n.starts_with('.') && !SKIP.contains(&n.as_ref()) {
+                    todo.push_back((e.path(), depth + 1));
                 }
             } else if n == name
                 && let Some(document) = candidate(&e.path())
@@ -574,7 +604,8 @@ mod tests {
                 home,
                 roots: vec![repo.clone()],
             };
-            let candidate = find_in(&scope, &repo, "report.pdf").unwrap().unwrap();
+            let far = Instant::now() + FIND_TIME;
+            let candidate = find_in(&scope, &repo, "report.pdf", far).unwrap().unwrap();
 
             // Replace the selected name or its parent before opening the candidate.
             if replacement == "ancestor" {
@@ -590,6 +621,95 @@ mod tests {
             }
             assert!(candidate.read(&scope).is_err(), "{replacement}");
         }
+    }
+
+    /// A bare name three folders down is found even when a sibling folder has more
+    /// entries than the old search read in total.
+    #[test]
+    fn a_bare_name_deep_below_a_big_peer_folder_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let peer = home.join("reCORD");
+        let noise = peer.join("noise");
+        std::fs::create_dir_all(&noise).unwrap();
+        for i in 0..5500 {
+            std::fs::write(noise.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let meeting = peer.join("docs/meetings/2026-12-21_overnight_findings");
+        std::fs::create_dir_all(&meeting).unwrap();
+        std::fs::write(meeting.join("fig.pdf"), b"%PDF-1.7").unwrap();
+        let scope = Scope {
+            home,
+            roots: vec![peer.clone()],
+        };
+        let far = Instant::now() + FIND_TIME;
+        let found = find_in(&scope, &peer, "fig.pdf", far).unwrap().unwrap();
+        assert_eq!(found.read(&scope).unwrap().path, meeting.join("fig.pdf"));
+    }
+
+    /// A session in the home folder finds a bare name in a peer's folder before its own
+    /// tree, even when the home tree holds a same-named file and a huge folder.
+    #[test]
+    fn a_home_session_finds_a_peers_file_first() {
+        use crate::store::Store;
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let peer = home.join("reCORD");
+        let meeting = peer.join("docs/meetings");
+        std::fs::create_dir_all(&meeting).unwrap();
+        std::fs::write(meeting.join("fig.pdf"), b"%PDF-1.7 peer").unwrap();
+        std::fs::write(home.join("fig.pdf"), b"%PDF-1.7 home").unwrap();
+        let big = home.join("archive");
+        std::fs::create_dir_all(&big).unwrap();
+        for i in 0..5500 {
+            std::fs::write(big.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let scope = Scope {
+            home: home.clone(),
+            roots: vec![home.clone()],
+        };
+        let lead = NativeSessionRef::new(AgentKind::Claude, "lead");
+        let mut up = SessionUpdate::for_native(lead.clone());
+        up.cwd = Some(home.clone());
+        d.ingest(&up, EventSource::Daemon, vec![]).unwrap();
+        let s = d.set_sharing(&lead, true).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Claude, "peer");
+        let mut up2 = SessionUpdate::for_native(native.clone());
+        up2.cwd = Some(peer.clone());
+        d.ingest(&up2, EventSource::Daemon, vec![]).unwrap();
+        d.set_sharing(&native, true).unwrap();
+
+        let found = d.mentioned_file_in_scope(&s, "fig.pdf", &scope).unwrap();
+        assert_eq!(found.path, meeting.join("fig.pdf"));
+        assert_eq!(found.bytes, b"%PDF-1.7 peer");
+    }
+
+    /// The entry budget and the deadline end a search quietly: a missing name gives
+    /// nothing, and nothing is read once the time is up.
+    #[test]
+    fn a_search_stops_at_its_budget_without_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let big = home.join("big");
+        std::fs::create_dir_all(big.join("sub")).unwrap();
+        for i in 0..(FIND_ENTRIES + 10) {
+            std::fs::File::create(big.join(format!("f{i}.txt"))).unwrap();
+        }
+        std::fs::write(big.join("sub/fig.pdf"), b"%PDF-1.7").unwrap();
+        let scope = Scope {
+            home,
+            roots: vec![big.clone()],
+        };
+        let far = Instant::now() + FIND_TIME;
+        assert!(find_in(&scope, &big, "missing.pdf", far).unwrap().is_none());
+        assert!(
+            find_in(&scope, &big, "fig.pdf", Instant::now())
+                .unwrap()
+                .is_none(),
+            "past the deadline nothing is read"
+        );
     }
 
     #[test]
