@@ -160,7 +160,8 @@ struct Dismissed {
     cost: bool,
 }
 
-const AUTO_FRESH_DEFAULT_KEY: &str = "auto_fresh.default";
+/// Outside the `auto_fresh.<session>` namespace, so no session id or cleanup can reach it.
+pub(crate) const AUTO_FRESH_DEFAULT_KEY: &str = "auto_fresh_default";
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct AutoFresh {
@@ -212,7 +213,7 @@ impl Drop for Preparing<'_> {
 }
 
 impl Daemon {
-    /// The owner's default for sessions with no record of their own (`auto_fresh.default`).
+    /// The owner's default for sessions created from now on (`auto_fresh_default`).
     pub(crate) fn auto_fresh_default(&self) -> bool {
         self.lock()
             .store
@@ -223,16 +224,10 @@ impl Daemon {
     }
 
     pub(crate) fn set_auto_fresh_default(&self, enabled: bool) -> Result<()> {
+        // Only sessions created from now on take it (see `Store::upsert_session`).
         self.lock()
             .store
-            .set_meta(AUTO_FRESH_DEFAULT_KEY, if enabled { "true" } else { "false" })?;
-        // Sessions that follow the default change with it.
-        for s in self.summaries(false)? {
-            if s.status != SessionStatus::Done {
-                self.notify_session_changed(&s.id);
-            }
-        }
-        Ok(())
+            .set_meta(AUTO_FRESH_DEFAULT_KEY, if enabled { "true" } else { "false" })
     }
 
     /// The context percent where a long session warns and (when allowed) hands off.
@@ -241,18 +236,13 @@ impl Daemon {
     }
 
     pub(super) fn auto_fresh_setting(&self, id: &SessionId) -> AutoFresh {
-        // Read under one short lock; the default takes the lock again.
-        let own = self
-            .lock()
+        self.lock()
             .store
             .meta(&format!("auto_fresh.{id}"))
             .ok()
             .flatten()
-            .and_then(|v| serde_json::from_str(&v).ok());
-        own.unwrap_or_else(|| AutoFresh {
-            enabled: self.auto_fresh_default(),
-            state_folder: None,
-        })
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
     }
 
     pub(crate) fn set_auto_fresh(
@@ -1521,12 +1511,12 @@ impl Daemon {
                 // Its lead may have been replaced while the helper collected its note.
                 let _gate = d.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
                 let parent = d.started_by_agent(&old_id);
+                // The owner's choice for the old session, off included, outranks the
+                // new-session default the successor was just created with.
                 let auto = d.auto_fresh_setting(&old_id);
-                if auto.enabled {
-                    d.lock()
-                        .store
-                        .set_meta(&format!("auto_fresh.{new}"), &serde_json::to_string(&auto)?)?;
-                }
+                d.lock()
+                    .store
+                    .set_meta(&format!("auto_fresh.{new}"), &serde_json::to_string(&auto)?)?;
                 d.move_fresh_crew(&old_id, &new, agent, parent.as_ref())
             };
             if let Err(err) = setup() {
@@ -2611,31 +2601,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_default_applies_to_sessions_without_their_own_record() {
+    async fn the_default_snapshots_into_new_sessions_only() {
         let dir = tempfile::tempdir().unwrap();
         let d = daemon();
-        let a = fake_session(&d, dir.path(), "default-a", false);
+        let open = fake_session(&d, dir.path(), "default-open", false);
         assert!(!d.auto_fresh_default());
-        assert!(!d.can_auto_fresh(&a));
         d.set_auto_fresh_default(true).unwrap();
         assert!(d.auto_fresh_default());
-        // A session started after the switch follows it, one by one and in the list.
-        let b = fake_session(&d, dir.path(), "default-b", false);
-        for id in [&a, &b] {
-            assert!(d.can_auto_fresh(id));
-            assert!(d.summary(id).unwrap().unwrap().auto_fresh);
-        }
-        assert!(d.summaries(false).unwrap().iter().all(|s| s.auto_fresh));
-        // Its own record wins, off as well as on.
-        d.set_auto_fresh(&a, false, None).unwrap();
-        assert!(!d.can_auto_fresh(&a));
-        assert!(!d.summary(&a).unwrap().unwrap().auto_fresh);
-        assert!(!d.summaries(false).unwrap().iter().find(|s| s.id == a).unwrap().auto_fresh);
-        assert!(d.summaries(false).unwrap().iter().find(|s| s.id == b).unwrap().auto_fresh);
+        // A session that was already open stays as it was, in the list too.
+        assert!(!d.can_auto_fresh(&open));
+        assert!(!d.summary(&open).unwrap().unwrap().auto_fresh);
+        assert!(!d.summaries(false).unwrap().iter().find(|s| s.id == open).unwrap().auto_fresh);
+        // One created after the switch takes it into its own record.
+        let new = fake_session(&d, dir.path(), "default-new", false);
+        assert!(d.can_auto_fresh(&new));
+        assert!(d.summary(&new).unwrap().unwrap().auto_fresh);
+        // Switching it off later does not reach either; an explicit choice does.
         d.set_auto_fresh_default(false).unwrap();
-        d.set_auto_fresh(&b, true, None).unwrap();
-        assert!(d.can_auto_fresh(&b));
+        assert!(d.can_auto_fresh(&new));
+        d.set_auto_fresh(&new, false, None).unwrap();
+        assert!(!d.can_auto_fresh(&new));
+        d.set_auto_fresh_default(true).unwrap();
+        assert!(!d.can_auto_fresh(&new));
         assert_eq!(d.long_context_percent(), 60.);
+    }
+
+    #[tokio::test]
+    async fn the_default_survives_forgetting_a_session_called_default() {
+        let d = daemon();
+        d.set_auto_fresh_default(true).unwrap();
+        assert!(!d.forget_session(&SessionId::from("default")).unwrap());
+        assert!(d.auto_fresh_default());
+    }
+
+    #[tokio::test]
+    async fn helpers_publish_the_locked_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = daemon();
+        let lead = fake_session(&d, dir.path(), "lock-lead", false);
+        let helper = fake_session(&d, dir.path(), "lock-helper", true);
+        let other = fake_session(&d, dir.path(), "lock-other", false);
+        d.remember_helper(&lead, AgentKind::Claude, &helper);
+        let all = d.summaries(false).unwrap();
+        assert!(all.iter().find(|s| s.id == helper).unwrap().auto_fresh_locked);
+        assert!(!all.iter().find(|s| s.id == other).unwrap().auto_fresh_locked);
+        assert!(d.summary(&helper).unwrap().unwrap().auto_fresh_locked);
     }
 
     #[tokio::test]

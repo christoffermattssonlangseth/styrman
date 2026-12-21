@@ -459,7 +459,7 @@ struct MacMainView: View {
                     Label("Hand off when context gets full", systemImage: "arrow.triangle.2.circlepath")
                     Text(handoff.note)
                 }
-                .disabled(handoff.locked)
+                .disabled(!handoff.canChange)
             }
             PinProjectButton(path: s.cwd, connection: conn)
             if let cwd = s.cwd, MacHelpers.localFolderExists(cwd) {

@@ -2395,6 +2395,7 @@ impl Daemon {
             ladder: None,
             long_session: None,
             auto_fresh: false,
+            auto_fresh_locked: false,
             fresh_state_folder: None,
             size: None,
         }
@@ -2428,6 +2429,7 @@ impl Daemon {
         s.agent_updated = self.agent_replaced.is_flagged(&s.id);
         s.long_session = self.long_session_state(&s);
         s.auto_fresh = auto.enabled;
+        s.auto_fresh_locked = self.started_by_agent(&s.id).is_some();
         s.fresh_state_folder = auto.state_folder;
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
@@ -2475,12 +2477,6 @@ impl Daemon {
                 Some((id, serde_json::from_str(&v).ok()?))
             })
             .collect();
-        let default_auto_fresh = g
-            .store
-            .meta("auto_fresh.default")
-            .ok()
-            .flatten()
-            .is_some_and(|v| v == "true");
         let notify_replies: HashSet<SessionId> = g
             .store
             .meta_with_prefix("notify_replies.")
@@ -2565,12 +2561,7 @@ impl Daemon {
                 }
                 s.name = r.name;
                 s.notify_replies = notify_replies.contains(&s.id);
-                autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_else(|| {
-                    long_sessions::AutoFresh {
-                        enabled: default_auto_fresh,
-                        state_folder: None,
-                    }
-                }));
+                autos.push(auto_by_session.get(&s.id).cloned().unwrap_or_default());
                 s.checks = checks.remove(&s.id);
                 s.ladder = r.ladder;
                 if let Some(prices) = &prices {

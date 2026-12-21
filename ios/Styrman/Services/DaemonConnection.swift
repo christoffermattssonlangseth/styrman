@@ -327,6 +327,10 @@ final class DaemonConnection {
     private(set) var allowRulesSupported = true
     /// Whether sessions with no setting of their own hand off when context gets full (daemon-side).
     private(set) var autoFreshDefault = false
+    /// The Mac has answered with the value above on this connection.
+    private(set) var autoFreshConfirmed = false
+    /// This device may change the default (owner only); from the same answer.
+    private(set) var autoFreshCanEdit = false
     /// The context percent where that happens; the daemon's long-session setting (60 until it says).
     private(set) var autoFreshContextPercent: Double = 60
     /// False for a Mac whose Styrman predates automatic handoff settings.
@@ -1106,6 +1110,11 @@ final class DaemonConnection {
     private func handle(_ msg: ServerMsg, frame: Data) {
         switch msg {
         case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported, let promptRecallSupported, let workloadSupported, let typeNowSupported):
+            // Asked on every connection: the Mac may have been upgraded since the last one.
+            autoFreshConfirmed = false
+            autoFreshCanEdit = false
+            autoFreshSettingsSupported = true
+            send(.getAutoFreshDefault)
             self.historyWindowsSupported = historyWindowsSupported
             self.promptRecallSupported = promptRecallSupported
             self.typeNowSupported = typeNowSupported
@@ -1335,9 +1344,11 @@ final class DaemonConnection {
             notesSupported = true
         case .sailBoard(let board):
             sailBoards[board.session] = board
-        case .autoFreshDefault(let enabled, let percent):
+        case .autoFreshDefault(let enabled, let percent, let canEdit):
             autoFreshDefault = enabled
             autoFreshContextPercent = percent
+            autoFreshCanEdit = canEdit
+            autoFreshConfirmed = true
             autoFreshSettingsSupported = true
         case .allowRules(let list, let enabled):
             allowRules = list
@@ -2565,13 +2576,13 @@ final class DaemonConnection {
     }
 
     func getAutoFreshDefault() {
-        guard state == .connected, autoFreshSettingsSupported else { return }
+        guard state == .connected else { return }
         send(.getAutoFreshDefault)
     }
 
+    /// Asks the Mac; the switch shows the value it confirms, not the tap.
     func setAutoFreshDefault(_ on: Bool) {
-        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
-        autoFreshDefault = on
+        guard state == .connected, autoFreshCanEdit else { return }
         send(.setAutoFreshDefault(enabled: on))
     }
 
@@ -3493,13 +3504,18 @@ struct AutoHandoffState: Equatable {
     var isOn: Bool
     /// Sessions an agent started always hand off; the switch is shown on and disabled.
     var locked: Bool
+    /// Only a session in the terminal wrapper can be handed off by the daemon.
+    var needsWrapper: Bool
     var note: String
+    /// Whether the switch can be changed.
+    var canChange: Bool { !locked && !needsWrapper }
 
     static func make(_ summary: SessionSummary, contextPercent: Double) -> AutoHandoffState {
-        let locked = summary.helperOf != nil
+        let locked = summary.autoFreshLocked
+        let needsWrapper = !summary.inTerminalWrapper
         let at = "at \(Int(contextPercent.rounded()))% context"
-        return AutoHandoffState(isOn: locked || summary.autoFresh, locked: locked,
-                                note: locked ? "Always on for helpers, \(at)" : at)
+        let note = needsWrapper ? "Needs the terminal wrapper: start it with styr" : (locked ? "Always on for helpers, \(at)" : at)
+        return AutoHandoffState(isOn: locked || summary.autoFresh, locked: locked, needsWrapper: needsWrapper, note: note)
     }
 }
 

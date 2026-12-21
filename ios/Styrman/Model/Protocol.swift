@@ -154,6 +154,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var ladder: LadderHistory? = nil
     var longSession: LongSessionState? = nil
     var autoFresh = false
+    /// An agent started this session: it always hands off.
+    var autoFreshLocked = false
     var freshStateFolder: String? = nil
     /// "lead" for the master lead session (`styr lead`); nil for every other session.
     var role: String? = nil
@@ -184,7 +186,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case tokenUsage = "token_usage"
         case ladder
         case longSession = "long_session"
-        case autoFresh = "auto_fresh", freshStateFolder = "fresh_state_folder"
+        case autoFresh = "auto_fresh", autoFreshLocked = "auto_fresh_locked", freshStateFolder = "fresh_state_folder"
     }
 
     init(from decoder: Decoder) throws {
@@ -229,6 +231,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         formTitle = try c.decodeIfPresent(String.self, forKey: .formTitle)
         longSession = try? c.decodeIfPresent(LongSessionState.self, forKey: .longSession)
         autoFresh = (try? c.decodeIfPresent(Bool.self, forKey: .autoFresh)) ?? false
+        autoFreshLocked = (try? c.decodeIfPresent(Bool.self, forKey: .autoFreshLocked)) ?? false
         freshStateFolder = try? c.decodeIfPresent(String.self, forKey: .freshStateFolder)
         role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? nil
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
@@ -944,7 +947,7 @@ enum ServerMsg: Decodable, Sendable {
     /// Your always-allow rules on this machine, and whether they're on.
     case allowRules([AllowRule], enabled: Bool)
     /// Whether sessions without their own setting hand off when context gets full, and at what percent.
-    case autoFreshDefault(enabled: Bool, contextPercent: Double)
+    case autoFreshDefault(enabled: Bool, contextPercent: Double, canEdit: Bool)
     /// After you allowed `request`: the offer to always allow its kind.
     case allowSuggestion(session: String, request: String, suggestion: AllowSuggestion)
     /// The task pipeline for this machine, and whether dispatch is paused.
@@ -990,7 +993,7 @@ enum ServerMsg: Decodable, Sendable {
         case ids, rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing, reviews
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
-        case contextPercent = "context_percent"
+        case contextPercent = "context_percent", canEdit = "can_edit"
         case sinceMs = "since_ms", items
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
@@ -1152,7 +1155,8 @@ enum ServerMsg: Decodable, Sendable {
                                                enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true)
         case "auto_fresh_default":
             self = .autoFreshDefault(enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false,
-                                     contextPercent: (try? c.decodeIfPresent(Double.self, forKey: .contextPercent)) ?? 60)
+                                     contextPercent: (try? c.decodeIfPresent(Double.self, forKey: .contextPercent)) ?? 60,
+                                     canEdit: (try? c.decodeIfPresent(Bool.self, forKey: .canEdit)) ?? false)
         case "allow_suggestion":
             self = .allowSuggestion(session: try c.decode(String.self, forKey: .session),
                                     request: try c.decode(String.self, forKey: .request),

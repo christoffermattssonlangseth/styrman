@@ -1564,6 +1564,15 @@ impl Store {
             }
         };
         tx.commit()?;
+        if created {
+            // The owner's "hand off automatically in new sessions": written into the
+            // session's own record now, so later changes never reach it.
+            let on = self.meta(crate::daemon::long_sessions::AUTO_FRESH_DEFAULT_KEY)?.as_deref() == Some("true");
+            let key = format!("auto_fresh.{id}");
+            if on && self.meta(&key)?.is_none() {
+                self.set_meta(&key, r#"{"enabled":true,"state_folder":null}"#)?;
+            }
+        }
         let rec = self
             .session(&SessionId(id))?
             .context("session vanished after upsert")?;

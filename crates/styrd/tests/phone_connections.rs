@@ -2328,6 +2328,61 @@ async fn goal_budget_on_the_phone_defaults_persists_and_can_be_cleared() {
 }
 
 #[tokio::test]
+async fn the_auto_handoff_default_is_the_owners_to_change_and_reported_with_edit_rights() {
+    use styrd::policy::{Mode, Role};
+
+    async fn default_msg(phone: &mut Phone) -> (bool, bool) {
+        loop {
+            match phone.recv().await {
+                ServerMsg::AutoFreshDefault { enabled, can_edit, .. } => return (enabled, can_edit),
+                ServerMsg::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let mut store = Store::open(&db).unwrap();
+    for (device, role) in [(DEVICE, Role::Owner), ("fresh-approver", Role::Approver)] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        if device != DEVICE {
+            store
+                .insert_device(device, device, &auth::hash_secret(SECRET), now_ms())
+                .unwrap();
+        }
+        store.link_device_to_person(device, Some(device)).unwrap();
+    }
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    let mut owner = server.connect().await;
+    owner.hello().await;
+    owner.send(json!({"type":"get_auto_fresh_default"})).await;
+    assert_eq!(default_msg(&mut owner).await, (false, true));
+    owner
+        .send(json!({"type":"set_auto_fresh_default","enabled":true}))
+        .await;
+    assert_eq!(default_msg(&mut owner).await, (true, true));
+
+    let mut approver = server.connect_device("fresh-approver", false, false).await;
+    approver.hello().await;
+    approver
+        .send(json!({"type":"set_auto_fresh_default","enabled":false}))
+        .await;
+    loop {
+        if let ServerMsg::Error { message, .. } = approver.recv().await {
+            assert!(message.contains("only an owner"), "{message}");
+            break;
+        }
+    }
+    approver.send(json!({"type":"get_auto_fresh_default"})).await;
+    assert_eq!(default_msg(&mut approver).await, (true, false));
+    drop((owner, approver));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() {
     use styr_core::phone::Brief;
     use styrd::terminals::TerminalAction;

@@ -1066,6 +1066,9 @@ pub enum ServerMsg {
         enabled: bool,
         /// Where long sessions warn and hand off (the daemon's long-session setting).
         context_percent: f64,
+        /// This device may change the default (owner only).
+        #[serde(default)]
+        can_edit: bool,
     },
     AllowRules {
         rules: Vec<AllowRule>,

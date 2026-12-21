@@ -3098,6 +3098,7 @@ impl Connection {
         ServerMsg::AutoFreshDefault {
             enabled: self.daemon.auto_fresh_default(),
             context_percent: self.daemon.long_context_percent(),
+            can_edit: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
         }
     }
 
@@ -4958,8 +4959,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::DeleteAllowRule { .. }
         | ClientMsg::SetAllowRuleWorktrees { .. }
         | ClientMsg::SnoozeAllowSuggestion { .. }
-        | ClientMsg::SetLearnApprovals { .. }
-        | ClientMsg::SetAutoFreshDefault { .. } => (Need::Approve, None, ""),
+        | ClientMsg::SetLearnApprovals { .. } => (Need::Approve, None, ""),
+        // Applies to every session started afterwards: owner only (team: Manage; a
+        // personal-mode device is the owner's own).
+        ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),
         // Notes too (they are rules now); members may only propose one.
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }

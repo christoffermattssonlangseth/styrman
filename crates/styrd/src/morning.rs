@@ -697,6 +697,7 @@ mod tests {
             ladder: None,
             long_session: None,
             auto_fresh: false,
+            auto_fresh_locked: false,
             fresh_state_folder: None,
             size: None,
         }

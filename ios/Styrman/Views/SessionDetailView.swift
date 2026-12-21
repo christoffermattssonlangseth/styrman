@@ -976,7 +976,7 @@ struct SessionDetailView: View {
                             Label("Hand off when context gets full", systemImage: "arrow.triangle.2.circlepath")
                             Text(handoff.note)
                         }
-                        .disabled(handoff.locked)
+                        .disabled(!handoff.canChange)
                     }
                     if connection.state == .connected, connection.notifyRepliesSupported, !connection.isDemo {
                         Toggle(isOn: Binding(get: { summary.notifyReplies }, set: { on in

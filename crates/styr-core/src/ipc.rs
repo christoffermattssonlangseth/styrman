@@ -1467,6 +1467,9 @@ pub struct SessionSummary {
     /// Explicit per-session opt-in, carried to a fresh replacement.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_fresh: bool,
+    /// An agent started this session: it always hands off, and the setting can't be turned off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_fresh_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_state_folder: Option<PathBuf>,
 }
