@@ -872,6 +872,8 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     let steps: [Step]
     /// The newest helper status, note or checks run.
     let latest: Latest?
+    /// The first sentence of what a helper last said (never a command).
+    let status: String?
 
     struct Step: Decodable, Sendable, Equatable {
         let stage: Stage
@@ -907,7 +909,8 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
 
     init(id: String, session: String, title: String, stage: Stage, note: String? = nil,
          helpers: [String] = [], commit: String? = nil, updatedMs: Int64 = 0, helpersFinished: Bool = false,
-         asking: String? = nil, checks: ChecksBrief? = nil, steps: [Step] = [], latest: Latest? = nil) {
+         asking: String? = nil, checks: ChecksBrief? = nil, steps: [Step] = [], latest: Latest? = nil,
+         status: String? = nil) {
         self.id = id
         self.session = session
         self.title = title
@@ -921,6 +924,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         self.checks = checks
         self.steps = steps
         self.latest = latest
+        self.status = status
     }
 
     init(from decoder: Decoder) throws {
@@ -938,10 +942,11 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         checks = try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)
         steps = (try? c.decodeIfPresent(Lossy<Step>.self, forKey: .steps))?.values ?? []
         latest = try? c.decodeIfPresent(Latest.self, forKey: .latest)
+        status = try? c.decodeIfPresent(String.self, forKey: .status)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, session, title, stage, note, helpers, commit, asking, checks, steps, latest
+        case id, session, title, stage, note, helpers, commit, asking, checks, steps, latest, status
         case updatedMs = "updated_ms"
         case helpersFinished = "helpers_finished"
     }

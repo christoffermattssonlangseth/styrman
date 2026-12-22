@@ -74,8 +74,9 @@ struct WorkStrip: View {
                 .accessibilityLabel("Work: \(line)")
                 .accessibilityHint(WorkSummary.headerHint(open: WorkSummary.isOpen(session, in: openSessions), keyboardUp: keyboardUp))
                 if expanded {
-                    // At most about four rows tall; the rest scrolls inside.
-                    ScrollView {
+                    // As tall as its rows, at most about four; the rest scrolls
+                    // inside. (`frame(maxHeight:)` would fill the cap with space.)
+                    HeightCap(max: WorkSummary.openMaxHeight) { ScrollView {
                         VStack(spacing: 0) {
                             let rows = WorkSummary.expandedRows(items)
                             // The latest line only when there's room: few rows.
@@ -98,9 +99,7 @@ struct WorkStrip: View {
                             }
                         }
                         .padding(.bottom, 4)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxHeight: WorkSummary.openMaxHeight)
+                    } }
                     .transition(.opacity)
                 }
             }
@@ -127,6 +126,20 @@ extension WorkStrip {
     /// The agents of an item's helpers, for their coloured dots (up to four).
     fileprivate func helperAgents(_ item: WorkItem) -> [AgentKind] {
         item.helpers.prefix(4).compactMap { connection.session($0)?.agent }
+    }
+}
+
+/// Its one view's height at this width, up to `max`, whatever height is offered.
+struct HeightCap: Layout {
+    let max: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let ideal = subviews.first?.sizeThatFits(.init(width: proposal.width, height: nil)) ?? .zero
+        return CGSize(width: ideal.width, height: min(ideal.height, max))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(bounds.size))
     }
 }
 
@@ -297,11 +310,12 @@ enum WorkProgress {
         "\(current(item).label) · step \(index(item) + 1) of \(path.count)"
     }
 
-    /// The row's second line: the newest status, else the note.
-    static func latestText(_ item: WorkItem) -> String? {
-        if let latest = item.latest, !latest.text.isEmpty { return latest.text }
+    /// The row's second line: the note, else what a helper last said, else the
+    /// stage. Never `latest`, which can be a raw command.
+    static func secondLine(_ item: WorkItem) -> String {
         if let note = item.note, !note.isEmpty { return note }
-        return nil
+        if let status = item.status, !status.isEmpty { return status }
+        return WorkSummary.stageText(item)
     }
 
     /// "14:05" today, "Dec 19" before.
@@ -344,7 +358,7 @@ struct WorkItemRow: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1).truncationMode(.tail)
-                if let line = [context, WorkProgress.latestText(item)].compactMap({ $0 }).nonEmptyJoined {
+                if let line = [context, WorkProgress.secondLine(item)].compactMap({ $0 }).nonEmptyJoined {
                     Text(line)
                         .font(.caption2)
                         .foregroundStyle(Theme.textSecondary)
@@ -382,8 +396,8 @@ struct WorkStripRow: View {
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1).truncationMode(.tail)
                 }
-                if showsDetail, let line = WorkProgress.latestText(item) {
-                    Text(line)
+                if showsDetail {
+                    Text(WorkProgress.secondLine(item))
                         .font(.caption2)
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1).truncationMode(.tail)
@@ -468,19 +482,13 @@ struct WorkItemSheet: View {
                         if showsBadge {
                             WorkStageChip(item: item)
                         }
-                        if let latest = item.latest, !latest.text.isEmpty {
-                            Text("Latest: \(latest.text) · \(latest.at.formatted(.relative(presentation: .named)))")
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.textPrimary)
-                                .accessibilityIdentifier("work-latest")
-                        } else {
-                            Text("Updated \(item.updated.formatted(.relative(presentation: .named)))")
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.textSecondary)
-                        }
-                        if let note = item.note, !note.isEmpty, note != item.latest?.text {
-                            Text(note).font(.subheadline).foregroundStyle(Theme.textSecondary)
-                        }
+                        Text(WorkProgress.secondLine(item))
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.textPrimary)
+                            .accessibilityIdentifier("work-latest")
+                        Text("Updated \(updated.formatted(.relative(presentation: .named)))")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.textSecondary)
                     }
                     .padding(.vertical, 2)
                 }
@@ -522,6 +530,9 @@ struct WorkItemSheet: View {
         .frame(minWidth: 420, minHeight: 360)
         #endif
     }
+
+    /// The newest change: the item's own, or its helpers' and checks'.
+    private var updated: Date { max(item.updated, item.latest?.at ?? item.updated) }
 
     /// Needs you (Needs you, Dropped, Helper finished) differs from the current step.
     private var showsBadge: Bool {

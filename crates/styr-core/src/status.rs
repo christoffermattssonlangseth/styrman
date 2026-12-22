@@ -43,6 +43,9 @@ pub struct StatusTracker {
     shared: bool,
     /// One line on what the session is doing or last said, for the phone's list.
     activity: Option<String>,
+    /// The first sentence of the agent's latest message. Tool calls don't replace
+    /// it, and a new turn keeps it until the agent says something else.
+    said: Option<String>,
     /// A permission or question the phone didn't answer in time: the agent now asks
     /// in its terminal, and waits for you there until it moves on.
     asking_in_terminal: Option<(RequestId, String)>,
@@ -74,6 +77,7 @@ impl Default for StatusTracker {
             ended: false,
             shared: false,
             activity: None,
+            said: None,
             asking_in_terminal: None,
             asked_while_waiting: false,
         }
@@ -122,6 +126,11 @@ impl StatusTracker {
                 {
                     self.activity = Some(l);
                 }
+                if *mode == crate::event::TextMode::Final
+                    && let Some(s) = crate::work::status_from_message(text)
+                {
+                    self.said = Some(s);
+                }
             }
             PermissionRequested { request, tool, .. } => {
                 if self.open_requests.is_empty() {
@@ -165,6 +174,12 @@ impl StatusTracker {
                 self.asking_in_terminal = None;
                 if let Some(l) = last_message.as_deref().and_then(first_line) {
                     self.activity = Some(l);
+                }
+                if let Some(s) = last_message
+                    .as_deref()
+                    .and_then(crate::work::status_from_message)
+                {
+                    self.said = Some(s);
                 }
                 self.phase = match reason {
                     TurnEndReason::Failed => Phase::Error,
@@ -210,6 +225,11 @@ impl StatusTracker {
                     .map(|(_, title)| title.clone())
             })
             .or_else(|| self.activity.clone())
+    }
+
+    /// What the agent last said, as one short sentence (never a tool call).
+    pub fn said(&self) -> Option<&str> {
+        self.said.as_deref()
     }
 
     pub fn shared(&self) -> bool {
@@ -338,6 +358,24 @@ mod tests {
             output: None,
         });
         assert_eq!(t.status(), SessionStatus::Working, "it moved on");
+    }
+
+    #[test]
+    fn what_was_said_outlasts_tool_calls_and_a_new_turn() {
+        let mut t = StatusTracker::default();
+        t.apply(&EventKind::AssistantMessage {
+            message: MessageId("m".into()),
+            text: "Testing the delay bounds. Then the docs.".into(),
+            mode: TextMode::Final,
+        });
+        t.apply(&EventKind::ToolCall {
+            call: ToolCallId("c".into()),
+            tool: tool("Run `cargo test`"),
+            status: ToolStatus::Running,
+            output: None,
+        });
+        t.apply(&EventKind::TurnStarted { turn: None });
+        assert_eq!(t.said(), Some("Testing the delay bounds"));
     }
 
     #[test]

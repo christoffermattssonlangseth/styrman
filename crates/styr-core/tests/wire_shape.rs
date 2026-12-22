@@ -1446,6 +1446,7 @@ fn work_items_wire_shape() {
                         text: "Codex: Running tests".into(),
                         at_ms: 4,
                     }),
+                    status: Some("Testing the delay bounds".into()),
                 },
             },
             WorkItem {
@@ -1469,7 +1470,8 @@ fn work_items_wire_shape() {
             "items": [
                 {"id":"w1", "session":"S", "title":"Work strip", "stage":"needs_you", "note":"Pick a colour",
                  "helpers":["H1","H2"], "commit":"abc1234", "updated_ms":1764000000000u64, "helpers_finished":true, "asking":"H2",
-                 "steps":[{"stage":"writing","at_ms":3}], "latest":{"text":"Codex: Running tests","at_ms":4}},
+                 "steps":[{"stage":"writing","at_ms":3}], "latest":{"text":"Codex: Running tests","at_ms":4},
+                 "status":"Testing the delay bounds"},
                 {"id":"w2", "session":"S", "title":"Later", "stage":"writing", "updated_ms":5}
             ]
         })

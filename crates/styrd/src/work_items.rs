@@ -234,6 +234,15 @@ fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
         let finished = run.started_ms + run.duration_ms.unwrap_or(0) as i64;
         consider(format!("Checks: {}", run.summary), finished);
     }
+    // What a helper last said: the most recently active one that has said anything.
+    let status = helpers
+        .iter()
+        .filter_map(|(helper, record)| {
+            let said = g.trackers.get(helper)?.said()?;
+            Some((record.updated_ms, said.to_owned()))
+        })
+        .max_by_key(|(at_ms, _)| *at_ms)
+        .map(|(_, said)| said);
     item.derived = WorkDerived {
         helpers_finished: helpers_finished(g, &item.helpers),
         asking,
@@ -243,6 +252,7 @@ fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
             .work_steps(&item.id, STEPS_SHOWN)
             .unwrap_or_default(),
         latest,
+        status,
     };
 }
 
@@ -938,6 +948,10 @@ mod tests {
         }
         let list = d.work_items(&lead).unwrap();
         assert!(list[0].derived.helpers_finished);
+        assert_eq!(
+            list[0].derived.status.as_deref(),
+            Some("Done: committed abc1234")
+        );
         assert_eq!(list[0].stage, WorkStage::Writing);
         assert!(list[0].derived.checks.is_none());
 
