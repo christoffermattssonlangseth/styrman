@@ -226,6 +226,7 @@ final class SessionTimeline {
                 if !oldValue, reasoningIndex == nil, !turnEnded { projectionChanged() }
             } else {
                 shrinkTask?.cancel()
+                cancelPreviewDrop()
                 if status != nil { status = nil }
             }
         }
@@ -319,11 +320,40 @@ final class SessionTimeline {
     /// A shorter preview waiting to be shown (see `showPreview`).
     @ObservationIgnored private var shrinkTask: Task<Void, Never>?
 
+    /// A preview the Mac has withdrawn, waiting to be dropped (see `showPreview`).
+    @ObservationIgnored private var dropTask: Task<Void, Never>?
+
     func showPreview(_ text: String?) {
+        guard !turnEnded else { return }
+        guard let text, !text.isEmpty else {
+            shrinkTask?.cancel()
+            // The text before a step often arrives just after the terminal stops
+            // showing it: wait that long, so it can still turn into the message.
+            // Status updates repeat the empty preview; they don't restart the wait.
+            guard liveReply != nil, dropTask == nil else { return }
+            dropTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.toolHold)
+                guard !Task.isCancelled, let self else { return }
+                self.forgetPreview()
+                self.projectionChanged()
+            }
+            return
+        }
         shrinkTask?.cancel()
-        // The terminal can redraw, scroll, or stop sampling before the record arrives.
-        guard !turnEnded, let text, !text.isEmpty else { return }
+        cancelPreviewDrop()
         acceptPreview(text, debounce: true)
+    }
+
+    private func cancelPreviewDrop() {
+        dropTask?.cancel()
+        dropTask = nil
+    }
+
+    private func forgetPreview() {
+        shrinkTask?.cancel()
+        cancelPreviewDrop()
+        liveReply = nil
+        lastPreview = nil
     }
 
     private func acceptPreview(_ text: String, debounce: Bool) {
@@ -1192,6 +1222,7 @@ final class SessionTimeline {
         var permissionsChanged = false
         var repliesChanged = false
         var followUpTurnChanged = false
+        var retiresPreview = false
         let previousPreviewID = liveReply?.id
         let previousReasoningSlot = reasoningSlotID
 
@@ -1222,6 +1253,10 @@ final class SessionTimeline {
             }
             newLastSeq = e.seq
             if beforeWindow { continue }
+            switch e.kind {
+            case .assistantMessage, .turnEnded: retiresPreview = true
+            default: break
+            }
             let previousTurn = followUpTurns.activeStart
             let previousReplayOutcome = followUpTurns.replayedOutcome
             let replyID: String?
@@ -1241,6 +1276,11 @@ final class SessionTimeline {
                 followUpTurnChanged = true
             }
         }
+
+        // The reply is on record now: a preview that didn't turn into it (the
+        // terminal's text differed) would show it twice. After the loop, so a later
+        // message in the same batch could still take the preview's place.
+        if retiresPreview, liveReply != nil, liveReply?.id == previousPreviewID { forgetPreview() }
 
         let slotChanged = previousPreviewID != liveReply?.id || previousReasoningSlot != reasoningSlotID
         // A held step doesn't change the recorded rows yet. In a long
@@ -1294,9 +1334,7 @@ final class SessionTimeline {
         reasoningSlotID = nil
         turnStartIndex = start
         turnEnded = false
-        shrinkTask?.cancel()
-        liveReply = nil
-        lastPreview = nil
+        forgetPreview()
     }
 
     private func recordReasoning(_ text: String, message: String, delta: Bool, key: String,

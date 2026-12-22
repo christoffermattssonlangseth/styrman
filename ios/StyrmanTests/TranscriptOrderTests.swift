@@ -176,21 +176,20 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(replies == ["The logs show a retry.", reply])
     }
 
-    @Test func aReplyCanTakeOverAfterTurnEndAndGrowUnderTheSameID() throws {
+    @Test func aReplyAfterTurnEndGrowsUnderTheSameID() throws {
         let t = SessionTimeline(sessionId: "S")
         t.showPreview("Checking the logs")
-        let live = try #require(t.conversationHistory.liveReply)
         t.apply([try event(1, ms: 1_000, #"{"type":"turn_ended","reason":"completed"}"#)])
-        #expect(t.conversationHistory.liveReply === live)
-        t.apply([try event(2, ms: 1_100, #"{"type":"assistant_message","message":"m","text":"Checking the logs now","mode":"delta"}"#)])
         #expect(t.conversationHistory.liveReply == nil)
-        #expect(t.conversationHistory.rows.map(\.id) == [live.id])
+        #expect(t.conversationHistory.rows.isEmpty)
+        t.apply([try event(2, ms: 1_100, #"{"type":"assistant_message","message":"m","text":"Checking the logs now","mode":"delta"}"#)])
+        #expect(t.conversationHistory.rows.map(\.id) == ["2"])
         t.apply([try event(3, ms: 1_200, #"{"type":"assistant_message","message":"m","text":" finished.","mode":"delta"}"#)])
-        #expect(t.conversationHistory.rows.map(\.id) == [live.id])
+        #expect(t.conversationHistory.rows.map(\.id) == ["2"])
         #expect(t.latestReply?.text == "Checking the logs now finished.")
     }
 
-    @Test func anAmbiguousOpeningStaysLiveUntilTheNextTurn() throws {
+    @Test func anAmbiguousOpeningGivesWayToTheMessages() throws {
         let t = SessionTimeline(sessionId: "S")
         t.showPreview("Checking the logs")
         let live = try #require(t.conversationHistory.liveReply)
@@ -199,8 +198,8 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
             event(2, ms: 5_100, #"{"type":"assistant_message","message":"m2","text":"Checking the logs for errors.","mode":"final"}"#),
             event(3, ms: 5_200, #"{"type":"turn_ended","reason":"completed"}"#),
         ])
-        #expect(t.conversationHistory.liveReply === live)
-        #expect(t.conversationHistory.rows.map(\.id) == [live.id, "1", "2"])
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.conversationHistory.rows.map(\.id) == ["1", "2"])
         t.apply([try event(4, ms: 6_000, #"{"type":"turn_started"}"#)])
         #expect(t.conversationHistory.liveReply == nil)
         t.showPreview("Checking the logs")
@@ -395,9 +394,42 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         t.showPreview(long)
         try await Task.sleep(for: .milliseconds(1_200))
         #expect(t.preview == long, "it came back: the shorter one never showed")
+        // A blink (nothing, then the text again) keeps it.
         t.showPreview(nil)
-        try await Task.sleep(for: .milliseconds(1_200))
-        #expect(t.preview == long, "missing samples never retire displayed text")
+        t.showPreview(long)
+        try await Task.sleep(for: .milliseconds(1_600))
+        #expect(t.preview == long)
+    }
+
+    /// Text the Mac withdraws goes, even while status updates repeat the empty preview.
+    @Test func aWithdrawnPreviewIsDropped() async throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.showPreview("Checking the logs")
+        #expect(t.conversationHistory.liveReply != nil)
+        t.showPreview(nil)
+        for _ in 0..<30 where t.preview != nil {
+            t.showPreview(nil)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(t.preview == nil)
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.conversationHistory.rows.isEmpty)
+    }
+
+    /// An older wrapper's preview carries Claude's updater notice, so its text
+    /// doesn't match the reply: only the reply stays.
+    @Test(arguments: ["\n", " "])
+    func aPreviewThatDiffersFromTheReplyGivesWayToIt(separator: String) throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply([try event(1, ms: 1_000, #"{"type":"user_message","text":"go","origin":{"from":"terminal"}}"#)])
+        t.showPreview("All tests pass.\(separator)✔ Update installed · /restart to apply")
+        #expect(t.preview != nil)
+        t.apply([try event(2, ms: 2_000, #"{"type":"assistant_message","message":"m","text":"All tests pass.","mode":"final"}"#)])
+        #expect(t.preview == nil)
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.textRows(working: true).map(\.id) == ["1", "2"])
+        t.apply([try event(3, ms: 2_100, #"{"type":"turn_ended","reason":"completed"}"#)])
+        #expect(t.conversationHistory.rows.map(\.id) == ["1", "2"])
     }
 
     /// Live, a step that starts while its text still shows as the preview doesn't
@@ -420,7 +452,7 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.conversationHistory.rows.map(\.id).suffix(2) == [liveID, "1"])
     }
 
-    @Test func anUnmatchedPreviewSurvivesToolReleaseAndALateRemarkGoesAfterTheTool() async throws {
+    @Test func anUnmatchedPreviewSurvivesToolReleaseUntilALateRemarkArrives() async throws {
         let t = SessionTimeline(sessionId: "S")
         t.isLive = true
         t.showPreview("Checking the original input.")
@@ -435,9 +467,9 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
                            #"{"type":"assistant_message","message":"m","text":"Checking the output instead.","mode":"final"}"#)])
         t.showStatus(nil)
         t.showPreview(nil)
-        #expect(t.conversationHistory.rows.map(\.id) == visible + ["2"])
-        #expect(t.conversationHistory.liveReply === live)
-        #expect(t.preview == "Checking the original input.")
+        #expect(t.conversationHistory.rows.map(\.id) == visible.filter { $0 != live.id } + ["2"])
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.preview == nil)
 
         t.showPreview("Now running the verification against the fixture.")
         #expect(t.preview == "Now running the verification against the fixture.")

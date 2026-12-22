@@ -7006,6 +7006,8 @@ impl Daemon {
                 status,
             } => {
                 // Only while it's working: a finished reply comes as a message.
+                // Older wrappers leave Claude's updater notice in the text.
+                let text = text.and_then(styr_core::notice::strip_claude_update_notices);
                 let sessions = self.terminals.sessions_of(&launch_id);
                 let g = self.lock();
                 for id in sessions {
