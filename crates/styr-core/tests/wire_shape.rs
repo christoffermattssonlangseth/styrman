@@ -1432,6 +1432,7 @@ fn work_items_wire_shape() {
                 title: "Work strip".into(),
                 stage: WorkStage::NeedsYou,
                 note: Some("Pick a colour".into()),
+                outline: vec!["Design the strip".into(), "Show progress".into()],
                 helpers: vec!["H1".into(), "H2".into()],
                 commit: Some("abc1234".into()),
                 updated_ms: 1_764_000_000_000,
@@ -1456,6 +1457,7 @@ fn work_items_wire_shape() {
                 title: "Later".into(),
                 stage: WorkStage::Writing,
                 note: None,
+                outline: vec![],
                 helpers: vec![],
                 commit: None,
                 updated_ms: 5,
@@ -1470,6 +1472,7 @@ fn work_items_wire_shape() {
             "type": "work_items", "session": "S",
             "items": [
                 {"id":"w1", "session":"S", "title":"Work strip", "stage":"needs_you", "note":"Pick a colour",
+                 "outline":["Design the strip","Show progress"],
                  "helpers":["H1","H2"], "commit":"abc1234", "updated_ms":1764000000000u64, "helpers_finished":true, "asking":"H2",
                  "steps":[{"stage":"writing","at_ms":3}], "latest":{"text":"Codex: Running tests","at_ms":4},
                  "status":"Testing the delay bounds"},
@@ -1491,6 +1494,7 @@ fn work_items_wire_shape() {
             item: "2".into(),
             stage: Some(WorkStage::Ready),
             note: None,
+            outline: None,
             title: None,
             commit: Some("abc".into()),
         },
@@ -1501,6 +1505,9 @@ fn work_items_wire_shape() {
         serde_json::to_value(&request).unwrap(),
         json!({"op":"work", "action":{"action":"set","item":"2","stage":"ready","commit":"abc"}, "launch_id":"L"})
     );
+    let edit = json!({"action":"set","item":"1","outline":"Save; Show"});
+    let action: WorkAction = serde_json::from_value(edit.clone()).unwrap();
+    assert_eq!(serde_json::to_value(action).unwrap(), edit);
 }
 
 #[test]

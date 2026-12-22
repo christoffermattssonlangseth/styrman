@@ -4,6 +4,26 @@ import XCTest
 /// run it with the lead's uitest harness, `UITEST=WorkListTapTests`). Opens the
 /// Work row, checks the list's order, and opens a feature's progress.
 final class WorkListTapTests: XCTestCase {
+    func testFeatureShowsTheOutlineAndProgressNoteOnce() throws {
+        let app = XCUIApplication()
+        app.launchEnvironment = ["STYR_DEMO": "1", "STYR_DEMO_WORK": "1", "STYR_NO_PUSH": "1", "STYR_NO_BANNER": "1"]
+        app.launch()
+        let row = app.buttons["work-row"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let feature = app.buttons.matching(identifier: "work-list-row")
+            .matching(NSPredicate(format: "label CONTAINS 'Cap upload retries at five'")).firstMatch
+        XCTAssertTrue(feature.waitForExistence(timeout: 5))
+        feature.tap()
+
+        let outline = app.descendants(matching: .any).matching(identifier: "work-outline").firstMatch
+        XCTAssertTrue(outline.waitForExistence(timeout: 5))
+        XCTAssertTrue(outline.label.contains("Limit uploads to five retries"), outline.label)
+        XCTAssertTrue(outline.label.contains("Verify the delay bounds"), outline.label)
+        XCTAssertTrue(outline.label.contains("Done so far: Codex is testing the delay bounds"), outline.label)
+        XCTAssertFalse(app.staticTexts["Codex is testing the delay bounds"].exists)
+    }
+
     func testWorkRowOpensTheListAndAnItem() throws {
         let app = XCUIApplication()
         app.launchEnvironment = ["STYR_DEMO": "1", "STYR_DEMO_WORK": "1", "STYR_NO_PUSH": "1", "STYR_NO_BANNER": "1"]

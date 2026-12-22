@@ -807,6 +807,9 @@ enum WorkCmd {
         /// One line; "" clears it.
         #[arg(long)]
         note: Option<String>,
+        /// Replace the outline with up to four steps ("a; b; c"). "" clears it.
+        #[arg(long)]
+        outline: Option<String>,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -834,15 +837,23 @@ fn work(action: Option<WorkCmd>, session: Option<String>) -> Result<()> {
             item,
             stage,
             note,
+            outline,
             title,
             commit,
         } => WorkAction::Set {
             item,
             stage,
             note,
+            outline,
             title,
             commit,
         },
+    };
+    let requested_outline = match &action {
+        WorkAction::Set { outline: Some(text), .. } => {
+            Some(styr_core::work::parse_outline(text).map_err(anyhow::Error::msg)?)
+        }
+        _ => None,
     };
     let listing = matches!(action, WorkAction::List);
     let Response::WorkItems { items } = call(Request::Work {
@@ -853,6 +864,14 @@ fn work(action: Option<WorkCmd>, session: Option<String>) -> Result<()> {
     else {
         bail!("unexpected response");
     };
+    if let Some((expected, cut)) = requested_outline {
+        if !items.first().is_some_and(|item| item.outline == expected) {
+            bail!("the daemon did not save the requested outline. Check its version. Other edits may have been applied");
+        }
+        if cut {
+            eprintln!("Outline shortened to fit four steps of up to 80 characters each.");
+        }
+    }
     if listing && items.is_empty() {
         println!("No work items. Add one with `styr work add \"<title>\"`.");
     }
@@ -4158,6 +4177,18 @@ mod tests {
             Cli::try_parse_from(["styr", "rules"]).unwrap().cmd,
             Cmd::Rules { action: None }
         ));
+    }
+
+    #[test]
+    fn work_set_accepts_an_outline_by_itself() {
+        for text in ["a; b; c", ""] {
+            let cli = Cli::try_parse_from(["styr", "work", "set", "2", "--outline", text]).unwrap();
+            assert!(matches!(
+                cli.cmd,
+                Cmd::Work { action: Some(WorkCmd::Set { outline: Some(value), .. }), .. }
+                    if value == text
+            ));
+        }
     }
 
     #[test]

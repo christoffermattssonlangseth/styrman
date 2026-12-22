@@ -462,6 +462,46 @@ private struct WorkStepLine: View {
     }
 }
 
+/// The note records progress. A newer helper status or checks run belongs in Latest.
+struct WorkOutline {
+    let bullets: [String]
+    let done: String?
+
+    init?(_ item: WorkItem) {
+        let bullets = item.outline.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let note = item.note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bullets.isEmpty else { return nil }
+        self.bullets = bullets
+        done = note.isEmpty ? nil : note
+    }
+}
+
+private struct WorkOutlineSection: View {
+    let outline: WorkOutline
+
+    var body: some View {
+        Section("Outline") {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(outline.bullets.indices, id: \.self) { i in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("•").foregroundStyle(Theme.textSecondary).accessibilityHidden(true)
+                        Text(outline.bullets[i]).foregroundStyle(Theme.textPrimary)
+                    }
+                }
+                if let done = outline.done {
+                    Text("Done so far: \(done)")
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .font(.subheadline)
+            .padding(.vertical, 2)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("work-outline")
+        }
+    }
+}
+
 /// One item, progress first: its steps and the newest status, then helpers
 /// (tap to open), checks and commit.
 struct WorkItemSheet: View {
@@ -471,6 +511,7 @@ struct WorkItemSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let outline = WorkOutline(item)
         NavigationStack {
             List {
                 Section {
@@ -482,15 +523,20 @@ struct WorkItemSheet: View {
                         if showsBadge {
                             WorkStageChip(item: item)
                         }
-                        Text(WorkProgress.secondLine(item))
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.textPrimary)
-                            .accessibilityIdentifier("work-latest")
+                        if WorkProgress.secondLine(item) != outline?.done {
+                            Text(WorkProgress.secondLine(item))
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textPrimary)
+                                .accessibilityIdentifier("work-latest")
+                        }
                         Text("Updated \(updated.formatted(.relative(presentation: .named)))")
                             .font(.footnote)
                             .foregroundStyle(Theme.textSecondary)
                     }
                     .padding(.vertical, 2)
+                }
+                if let outline {
+                    WorkOutlineSection(outline: outline)
                 }
                 if !item.helpers.isEmpty {
                     Section("Helpers") {

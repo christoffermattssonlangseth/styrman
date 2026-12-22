@@ -74,6 +74,9 @@ pub struct WorkItem {
     /// One line on where it stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Short steps from the initial helper brief or an explicit edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<String>,
     /// Helper sessions that worked on it, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helpers: Vec<SessionId>,
@@ -264,9 +267,50 @@ pub enum WorkAction {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// Semicolon-separated bullets. An empty string clears the outline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
     },
+}
+
+pub const OUTLINE_LINES: usize = 4;
+pub const OUTLINE_CHARS: usize = 80;
+
+/// Preserve the caller's words, punctuation and spacing. Prefer a word boundary,
+/// but keep a prefix if the first word alone is longer than the limit.
+pub fn outline_prefix(text: &str) -> &str {
+    let Some((end, next)) = text.char_indices().nth(OUTLINE_CHARS) else {
+        return text;
+    };
+    let prefix = &text[..end];
+    if !next.is_whitespace()
+        && let Some(boundary) = prefix.rfind(char::is_whitespace)
+    {
+        return prefix[..boundary].trim_end();
+    }
+    prefix.trim_end()
+}
+
+/// Explicit edits are literal. Only an intentionally empty argument clears them.
+/// Both the CLI and the daemon use this to agree on what was saved.
+pub fn parse_outline(text: &str) -> Result<(Vec<String>, bool), &'static str> {
+    let mut bullets = Vec::new();
+    let mut cut = false;
+    for part in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if bullets.len() == OUTLINE_LINES {
+            cut = true;
+            break;
+        }
+        let bullet = outline_prefix(part);
+        cut |= bullet.len() < part.len();
+        bullets.push(bullet.to_owned());
+    }
+    if bullets.is_empty() && !text.is_empty() {
+        return Err("outline has no steps. Use --outline \"\" to clear it");
+    }
+    Ok((bullets, cut))
 }
 
 /// The longest title styrd derives from a brief.
@@ -711,6 +755,35 @@ mod tests {
             title_from_brief("Hi!\nYou are a helper in Lunta.\nPlease **fix** the `cite` button.")
                 .as_deref(),
             Some("Fix the cite button")
+        );
+    }
+
+    #[test]
+    fn work_outline_edits_are_literal_and_report_limits() {
+        let (bullets, cut) = parse_outline(
+            " Show git branch in the row; styr send retries; iOS/Mac  and/or; `cargo test` ",
+        )
+        .unwrap();
+        assert_eq!(
+            bullets,
+            [
+                "Show git branch in the row",
+                "styr send retries",
+                "iOS/Mac  and/or",
+                "`cargo test`"
+            ]
+        );
+        assert!(!cut);
+        assert!(parse_outline(" ; ").is_err());
+        assert_eq!(parse_outline("").unwrap(), (vec![], false));
+        let word = "å".repeat(80);
+        let (bullets, cut) = parse_outline(&format!("{word}ä; b; c; d; e")).unwrap();
+        assert_eq!(bullets, [word.as_str(), "b", "c", "d"]);
+        assert!(cut);
+        assert!(parse_outline("a;b;c;d;e").unwrap().1);
+        assert_eq!(
+            parse_outline(&format!("First {word}")).unwrap(),
+            (vec!["First".into()], true)
         );
     }
 

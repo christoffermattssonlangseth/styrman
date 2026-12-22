@@ -541,12 +541,15 @@ Styrman adds an item when a session starts a helper. It is titled by what the br
 styr work                                   # list, numbered
 styr work add "Mail caller check"
 styr work set 2 --stage ready --note "checks green" --commit 16fc9c29
+styr work set 2 --outline "Identify the caller; Check mailbox access"
 styr work set "mail caller check" --title "Mail: caller check"
 ```
 
 An agent can only change its own session's items. From your own terminal, `--session <id>` reaches any session. Installed items leave the strip after midnight, dropped ones at once.
 
 ### Work list
+
+Open a feature from the Work list or strip to see its **Outline** below the title card. The first helper supplies the steps from its `DO:` section, or from the goal and opening sentences. **Done so far** shows the latest note. Without steps, the note stays on the progress card. Use `styr work set 2 --outline "a; b; c"` to replace the steps or `--outline ""` to clear them. The CLI warns if it cuts your edit to fit four steps of 80 characters each. Helpers leave explicit edits alone.
 
 While something needs you or is under way, the session list has a **Work** row under the Lead row (or where it would be), on the phone and in both Mac apps: one line such as "1 needs you · 3 active · 1 ready". Tap it for the Work list across every session and Mac, in three parts: needs you, active, then ready and recent. Feature rows are the same items as in the Work strips, with their step ("Fixing · step 3 of 6"); tap one for its progress, helpers, checks and commit. The list also shows job runs that are running, waiting for your review or finished today (tap: Jobs) and night runs under way or finished today (tap: Night runs). Items nobody touched for three days leave the list but stay in their session's strip.
 

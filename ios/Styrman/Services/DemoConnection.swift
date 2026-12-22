@@ -48,7 +48,9 @@ final class DemoConnection: LocalDaemon {
         connection.decks = [deck.summary]
         connection.receiveLocal(.workItems(session: "demo-lead", items: [
             WorkItem(id: "demo-work-cap", session: "demo-lead", title: "Cap upload retries at five", stage: .writing,
-                     note: "Codex is testing the delay bounds", helpers: ["demo-tests"], updatedMs: now - 120_000,
+                     note: "Codex is testing the delay bounds",
+                     outline: ["Limit uploads to five retries", "Verify the delay bounds"],
+                     helpers: ["demo-tests"], updatedMs: now - 120_000,
                      steps: [.init(stage: .writing, atMs: now - 1_200_000)],
                      latest: .init(text: "Codex: Testing delay bounds", atMs: now - 60_000),
                      status: "Testing the delay bounds"),
