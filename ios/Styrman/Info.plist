@@ -93,6 +93,17 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<true/>
 	</dict>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>checkmark.shield</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Approvals only</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>approvals-only</string>
+		</dict>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

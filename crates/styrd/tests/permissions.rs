@@ -591,6 +591,63 @@ async fn answered_from_a_notification() {
     d.stop().await;
 }
 
+/// The app's safe screen: the open request is listed with what it asks, can be
+/// answered over HTTP, and is then gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_screen_lists_open_requests() {
+    let d = daemon(60).await;
+    share(&d, "n1").await;
+    let (url, token) = paired_phone(&d).await;
+    let base = http_base(&url);
+    let http = reqwest::Client::new();
+    let safe = format!("{base}/v1/safe");
+    assert_eq!(http.get(&safe).send().await.unwrap().status(), 401);
+
+    let pending = spawn_hook(&d, permission_hook("n1"));
+    let get = || async {
+        let v: Value = http
+            .get(&safe)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["sessions"][0].clone()
+    };
+    let mut session = get().await;
+    for _ in 0..200 {
+        if session["requests"][0].is_object() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        session = get().await;
+    }
+    assert_eq!(session["repo"], "repo");
+    assert_eq!(session["status"], "needs_approval");
+    let request = &session["requests"][0];
+    assert_eq!(request["text"], "rm -rf build");
+    assert!(request["detail"].as_str().unwrap().contains("rm -rf build"));
+
+    let path = format!(
+        "{base}/v1/permission/{}/{}",
+        session["id"].as_str().unwrap(),
+        request["id"].as_str().unwrap()
+    );
+    let r = http
+        .post(&path)
+        .bearer_auth(&token)
+        .json(&json!({"option": "allow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    pending.await.unwrap().expect("allow reply");
+    assert!(get().await["requests"].as_array().unwrap().is_empty());
+    d.stop().await;
+}
+
 /// Images and files from the phone: saved under the data folder, path returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_uploads_a_file_for_a_message() {

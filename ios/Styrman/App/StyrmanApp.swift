@@ -4,7 +4,9 @@ import UserNotifications
 @main
 struct StyrmanApp: App {
     @UIApplicationDelegateAdaptor private var appDelegate: AppDelegate
-    @State private var machines = Machines()
+    /// Built on first use: not at all on the safe screen.
+    @State private var lazyMachines = LazyMachines()
+    private let safeMode = SafeMode.shared
     @State private var pendingLink: PairingLink?
     @State private var demo: Machines?
     @State private var showPairing = false
@@ -17,15 +19,22 @@ struct StyrmanApp: App {
     @AppStorage(ConversationStyle.key) private var conversationStyle = ConversationStyle.defaultValue
     #endif
 
+    private var machines: Machines { lazyMachines.value }
     private var connection: DaemonConnection { machines.current }
 
     var body: some Scene {
         WindowGroup {
             #if targetEnvironment(macCatalyst)
-            liveRoot.appThemeAppearance()
+            if safeMode.active {
+                safeRoot
+            } else {
+                liveRoot.appThemeAppearance()
+            }
             #else
             Group {
-                if let demo {
+                if safeMode.active {
+                    safeRoot
+                } else if let demo {
                     DemoSessionList(onPair: leaveDemo)
                         .environment(demo)
                         .environment(demo.current)
@@ -46,6 +55,8 @@ struct StyrmanApp: App {
         }
         #if targetEnvironment(macCatalyst)
         .commands {
+            // The safe screen builds nothing of the full app, menus included.
+            let machines = safeMode.active ? lazyMachines.unused : lazyMachines.value
             let activeId = machines.activeSessionId
             let activeConnection = activeId.map { machines.connection(for: $0) }
             let activeSummary = activeId.flatMap { activeConnection?.session($0) }
@@ -160,12 +171,16 @@ struct StyrmanApp: App {
         #endif
         #if targetEnvironment(macCatalyst)
         WindowGroup("Settings", id: "settings") {
-            SettingsView()
-                .waitingPresentation()
-                .environment(machines)
-                .environment(connection)
-                .tint(Theme.accent)
-                .appThemeAppearance()
+            if safeMode.active {
+                Text("Settings are part of the full app.")
+            } else {
+                SettingsView()
+                    .waitingPresentation()
+                    .environment(machines)
+                    .environment(connection)
+                    .tint(Theme.accent)
+                    .appThemeAppearance()
+            }
         }
         .defaultSize(width: 560, height: 640)
         #endif
@@ -182,6 +197,15 @@ struct StyrmanApp: App {
     private func leaveDemo() {
         showPairing = true
         demo = nil
+    }
+
+    private var safeRoot: some View {
+        SafeScreen(onTryFullApp: {
+            lazyMachines.existing?.setActive(true)
+            safeMode.tryFullApp()
+        })
+        // Opened over the running app (Home Screen action): stop its connections.
+        .onAppear { lazyMachines.existing?.setActive(false) }
     }
 
     private var liveRoot: some View {
@@ -234,6 +258,22 @@ struct StyrmanApp: App {
                 }
             }
     }
+}
+
+/// The app's `Machines`, made when first asked for.
+@MainActor
+final class LazyMachines {
+    private(set) var existing: Machines?
+    var value: Machines {
+        if let existing { return existing }
+        let machines = Machines()
+        existing = machines
+        return machines
+    }
+    #if targetEnvironment(macCatalyst)
+    /// Stands in for the menus on the safe screen: no machines, so it connects to nothing.
+    private(set) lazy var unused = Machines(offline: [])
+    #endif
 }
 
 struct RootView: View {

@@ -492,6 +492,7 @@ pub fn router_with_catch_up_gap(
                 .layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
         .route("/v1/live", get(live_snapshot))
+        .route("/v1/safe", get(safe_snapshot))
         .route("/v1/brief/{session}", get(session_brief))
         .route("/v1/upload/{session}", post(upload))
         .route("/v1/file/{session}/{file}", get(shown_file))
@@ -1288,6 +1289,23 @@ async fn live_snapshot(State(st): State<AppState>, headers: HeaderMap) -> Respon
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "could not load session status",
+            )
+        }
+    }
+}
+
+/// The app's safe screen: sessions and what they ask (see `quick::SafeSnapshot`).
+async fn safe_snapshot(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(response) = authed(&st, &headers, Need::Read, None) {
+        return response;
+    }
+    match st.daemon.safe_snapshot() {
+        Ok(snapshot) => Json(snapshot).into_response(),
+        Err(e) => {
+            tracing::warn!("safe screen snapshot failed: {e:#}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not load the sessions",
             )
         }
     }
