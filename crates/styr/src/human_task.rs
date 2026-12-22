@@ -33,6 +33,7 @@ pub(crate) fn create(
     due: Option<String>,
     notify: Option<String>,
     labels: Option<String>,
+    replaces: Option<String>,
     json: bool,
 ) -> Result<()> {
     let folder = std::path::absolute(
@@ -58,6 +59,7 @@ pub(crate) fn create(
         route,
         due_ms: due.as_deref().map(due_ms).transpose()?,
         notify: notify.as_deref().map(super::resolve_session).transpose()?,
+        replaces,
     };
     let Response::HumanTask { task, .. } = super::call(Request::HumanTaskCreate {
         folder,
@@ -110,6 +112,11 @@ pub(crate) fn wait(id: String, timeout: u64, json: bool) -> Result<()> {
     if task.state == DeckState::Done {
         return Ok(());
     }
+    if let Some(message) = returned_message(&task) {
+        eprintln!("{message}");
+        std::io::Write::flush(&mut std::io::stdout())?;
+        std::process::exit(EXIT_RETURNED);
+    }
     bail!(
         "{}",
         if timed_out {
@@ -120,6 +127,36 @@ pub(crate) fn wait(id: String, timeout: u64, json: bool) -> Result<()> {
             "task cancelled"
         }
     );
+}
+
+/// `styr task wait` exits with this when the task came back for revision. Every
+/// other unfinished end (cancelled, expired, timed out) is an ordinary error, 1.
+pub(crate) const EXIT_RETURNED: i32 = 3;
+
+/// Why the task came back, and what to do next; `None` unless it was returned.
+fn returned_message(task: &TaskSummary) -> Option<String> {
+    let returned = task.returned.as_ref()?;
+    let next = match &task.successor {
+        Some(id) => format!("Already replaced by {id}."),
+        None => format!(
+            "Post the revised version from a new folder: styr task <folder> --type {} --replaces {}",
+            serde_json::to_value(task.kind).ok()?.as_str()?,
+            task.id
+        ),
+    };
+    Some(format!(
+        "task returned for revision by {}: {}\n{next}",
+        returned.by, returned.reason
+    ))
+}
+
+/// The state as a word; a returned task isn't just "Cancelled".
+fn state_word(task: &TaskSummary) -> String {
+    if task.returned.is_some() {
+        "Returned".into()
+    } else {
+        format!("{:?}", task.state)
+    }
 }
 
 fn read_answers(path: Option<&Path>) -> Result<Vec<Value>> {
@@ -151,8 +188,11 @@ fn wait_output(task: &TaskSummary, path: Option<&Path>, json: bool) -> Result<St
     }
 
     let mut output = format!(
-        "{}: {}/{} answered ({:?})\n",
-        task.id, task.answered, task.total, task.state
+        "{}: {}/{} answered ({})\n",
+        task.id,
+        task.answered,
+        task.total,
+        state_word(task)
     );
     let mut current = BTreeMap::new();
     for line in &answers {
@@ -208,6 +248,20 @@ pub(crate) fn cancel(id: String) -> Result<()> {
     Ok(())
 }
 
+/// The owner sends an agent's task back to it.
+pub(crate) fn return_for_revision(id: String, reason: String) -> Result<()> {
+    let Response::HumanTask { task, .. } = super::call(Request::HumanTaskReturn {
+        id,
+        reason,
+        launch_id: super::launch_id(),
+    })?
+    else {
+        bail!("unexpected response");
+    };
+    println!("{}: {}", task.id, state_word(&task));
+    Ok(())
+}
+
 pub(crate) fn queue(json: bool, closed: Option<usize>) -> Result<()> {
     let Response::HumanTaskQueue {
         tasks,
@@ -229,6 +283,7 @@ pub(crate) fn queue(json: bool, closed: Option<usize>) -> Result<()> {
         println!("No tasks.");
     }
     for task in tasks {
+        let state = state_word(&task);
         let route = match task.route {
             TaskRoute::Me => "me".into(),
             TaskRoute::Person(id) => format!("person/{id}"),
@@ -243,16 +298,8 @@ pub(crate) fn queue(json: bool, closed: Option<usize>) -> Result<()> {
             .map(|claim| format!("{:?} ({})", claim.claimed_by_name, claim.claimed_by))
             .unwrap_or_else(|| "-".into());
         println!(
-            "{}  {:?}  {:?}  {:?}  route {}  due {}  {}/{} answered  claim {}",
-            task.id,
-            task.kind,
-            task.state,
-            task.title,
-            route,
-            due,
-            task.answered,
-            task.total,
-            claimant,
+            "{}  {:?}  {}  {:?}  route {}  due {}  {}/{} answered  claim {}",
+            task.id, task.kind, state, task.title, route, due, task.answered, task.total, claimant,
         );
     }
     Ok(())
@@ -325,7 +372,64 @@ mod tests {
             notice: None,
             shareable: None,
             shared: None,
+            returnable: None,
+            returned: None,
+            successor: None,
+            revises: None,
         }
+    }
+
+    #[test]
+    fn wait_reports_a_returned_task_with_its_reason_and_next_step() {
+        let mut task = task(DeckState::Cancelled);
+        assert_eq!(returned_message(&task), None);
+        assert!(
+            wait_output(&task, None, false)
+                .unwrap()
+                .contains("(Cancelled)")
+        );
+        task.returned = Some(TaskReturn {
+            reason: "Include the baseline image".into(),
+            by: "Pat".into(),
+            at_ms: 1,
+        });
+        let message = returned_message(&task).unwrap();
+        assert!(message.contains("by Pat: Include the baseline image"));
+        assert!(message.contains("--type pick --replaces task"));
+        assert!(
+            wait_output(&task, None, false)
+                .unwrap()
+                .contains("(Returned)")
+        );
+        task.successor = Some("next".into());
+        assert!(
+            returned_message(&task)
+                .unwrap()
+                .contains("replaced by next")
+        );
+        let json: Value = serde_json::from_str(&wait_output(&task, None, true).unwrap()).unwrap();
+        assert_eq!(json["state"], "cancelled");
+        assert_eq!(json["returned"]["reason"], "Include the baseline image");
+        assert_eq!(json["successor"], "next");
+    }
+
+    #[test]
+    fn return_and_replace_commands_parse() {
+        use super::super::{Cli, Cmd, TaskCmd};
+        use clap::Parser;
+        let cli = |args: &[&str]| {
+            Cli::try_parse_from(["styr", "task"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(matches!(
+            cli(&["return", "abc", "--reason", "Add a scale bar"]).unwrap().cmd,
+            Cmd::Task { action: Some(TaskCmd::Return { id, reason }), .. }
+                if id == "abc" && reason == "Add a scale bar"
+        ));
+        assert!(cli(&["return", "abc"]).is_err());
+        assert!(matches!(
+            cli(&["./v2", "--type", "compare", "--replaces", "abc"]).unwrap().cmd,
+            Cmd::Task { action: None, replaces: Some(id), .. } if id == "abc"
+        ));
     }
     #[test]
     fn wait_polls_until_done_or_timeout() {

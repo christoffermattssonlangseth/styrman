@@ -65,6 +65,9 @@ pub(super) struct Record<T = ItemSpec> {
     pub(super) closed_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) closed_state: Option<DeckState>,
+    /// Returned for revision: saved together with the cancellation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) returned: Option<styr_core::task::TaskReturn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) posting: Option<super::task::posting::Posting>,
 }
@@ -786,6 +789,7 @@ impl Daemon {
             poster_session,
             closed_ms: None,
             closed_state: None,
+            returned: None,
         };
         self.save_deck(&r)?;
         tracing::info!(deck = %r.id, items = r.items.len(), "deck opened");

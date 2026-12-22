@@ -270,6 +270,32 @@ pub(super) async fn unclaim(
     .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "could not update claim"))
 }
 #[derive(serde::Deserialize)]
+pub(super) struct ReturnTask {
+    reason: String,
+}
+/// Send an agent's task back to it with a reason.
+pub(super) async fn return_for_revision(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ReturnTask>,
+) -> Response {
+    let (device, _) = match authed(&st, &headers, Need::Read, None) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match tokio::task::spawn_blocking(move || {
+        st.daemon
+            .return_task(&id, &body.reason, ClaimActor::Device(&device))
+    })
+    .await
+    {
+        Ok(Ok(task)) => Json(task).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "could not return task"),
+    }
+}
+#[derive(serde::Deserialize)]
 pub(super) struct Handoff {
     to_person_id: String,
     note: Option<String>,

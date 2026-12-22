@@ -31,6 +31,7 @@ async fn post_pick_task(
                 route,
                 due_ms,
                 notify: None,
+                replaces: None,
             },
             labels: DeckLabels::parse("right=yes,left=no").unwrap(),
             launch_id: None,
@@ -301,6 +302,7 @@ async fn task_phone_api_and_legacy_deck_share_answers() {
                 route: TaskRoute::Me,
                 due_ms: Some(1),
                 notify: None,
+                replaces: None,
             },
             labels: labels.clone(),
             launch_id: None,
@@ -532,6 +534,7 @@ async fn routed_tasks_are_private_and_follow_claims_in_http_and_digest() {
                         route,
                         due_ms,
                         notify: None,
+                        replaces: None,
                     },
                     labels: DeckLabels::parse("right=yes,left=no").unwrap(),
                     launch_id: None,
@@ -903,6 +906,7 @@ async fn task_wait_and_notify_through_ipc_and_a_fake_terminal() {
                 route: TaskRoute::Me,
                 due_ms: None,
                 notify: Some(session.id.clone()),
+                replaces: None,
             },
             labels: DeckLabels::parse("right=yes,left=no").unwrap(),
             launch_id: Some(launch.into()),
@@ -1021,6 +1025,7 @@ fn pick_options() -> TaskOptions {
         route: TaskRoute::Me,
         due_ms: None,
         notify: None,
+        replaces: None,
     }
 }
 
@@ -1305,5 +1310,113 @@ async fn closed_tasks_can_be_paged_without_losing_ties_or_open_tasks() {
         .collect();
     closed.sort_unstable_by(|a, b| b.cmp(a));
     assert_eq!(paged, closed.iter().map(String::as_str).collect::<Vec<_>>());
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_is_returned_and_replaced_through_the_phone_api() {
+    use styr_core::adapter::RawHook;
+    use styr_core::ids::AgentKind;
+
+    let d = Daemon::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let launch = "fake-return-terminal";
+    let hook = |event: &str, extra: (&str, &str)| RawHook {
+        agent: AgentKind::Claude,
+        event: event.into(),
+        payload: json!({
+            "session_id": "fake-return-agent",
+            "cwd": root.path(),
+            "hook_event_name": event,
+            extra.0: extra.1,
+        }),
+        launched_by_styr: false,
+        agent_pid: None,
+        launch_id: Some(launch.into()),
+        agent_version: None,
+        hook_timeout_secs: None,
+    };
+    for hook in [
+        hook("SessionStart", ("source", "startup")),
+        hook("UserPromptSubmit", ("prompt", "/styr")),
+    ] {
+        d.call(Request::Hook { hook }).await;
+    }
+    let post = async |name: &str, replaces: Option<String>| {
+        let folder = root.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("items.json"),
+            r#"[{"id":"one","a":{"text":"A"},"b":{"text":"B"}}]"#,
+        )
+        .unwrap();
+        let response = d
+            .call(Request::HumanTaskCreate {
+                folder,
+                options: TaskOptions {
+                    kind: TaskType::Compare,
+                    route: TaskRoute::Me,
+                    due_ms: None,
+                    notify: None,
+                    replaces,
+                },
+                labels: DeckLabels::parse("right=yes,left=no").unwrap(),
+                launch_id: Some(launch.into()),
+            })
+            .await;
+        let Response::HumanTask { task, .. } = response else {
+            panic!("{response:?}");
+        };
+        task
+    };
+    let first = post("first", None).await;
+    let (ws, token) = paired_phone(&d).await;
+    let http = reqwest::Client::new();
+    let url = |path: &str| format!("{}/v1/tasks/{path}", http_base(&ws));
+    let get = async |id: &str| -> Value {
+        let response = http.get(url(id)).bearer_auth(&token).send().await.unwrap();
+        response.error_for_status().unwrap().json().await.unwrap()
+    };
+    assert_eq!(get(&first.id).await["returnable"], true);
+
+    let give_back = |body: Value| {
+        http.post(url(&format!("{}/return", first.id)))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+    };
+    let unpaired = http
+        .post(url(&format!("{}/return", first.id)))
+        .json(&json!({"reason":"no"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unpaired.status(), 401);
+    assert_eq!(
+        give_back(json!({"reason":" "})).await.unwrap().status(),
+        400
+    );
+    let returned: Value = give_back(json!({"reason":"Include the baseline"}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // An app that doesn't know the new fields sees an ordinary cancelled task.
+    assert_eq!(returned["state"], "cancelled");
+    assert_eq!(returned["returned"]["reason"], "Include the baseline");
+    let again = give_back(json!({"reason":"again"})).await.unwrap();
+    assert_eq!(again.status(), 400);
+
+    let second = post("second", Some(first.id.clone())).await;
+    let detail = get(&second.id).await;
+    assert_eq!(detail["state"], "open");
+    assert_eq!(
+        detail["revises"],
+        json!({"id":first.id,"reason":"Include the baseline"})
+    );
+    assert_eq!(get(&first.id).await["successor"], json!(second.id));
     d.stop().await;
 }

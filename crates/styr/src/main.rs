@@ -320,6 +320,9 @@ enum Cmd {
         notify: Option<String>,
         #[arg(long)]
         labels: Option<String>,
+        /// Post this as the revised version of a task that was returned to you.
+        #[arg(long, value_name = "ID")]
+        replaces: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -908,6 +911,9 @@ enum IdeasCmd {
 #[derive(Subcommand)]
 enum TaskCmd {
     /// Wait for a human task (default timeout: 600 seconds).
+    ///
+    /// Exits 0 when it's answered, 3 when it was returned for revision (the
+    /// reason is printed), and 1 when it was cancelled, expired or timed out.
     Wait {
         id: String,
         #[arg(long, default_value_t = 600)]
@@ -917,6 +923,13 @@ enum TaskCmd {
     },
     /// Cancel an open human task.
     Cancel { id: String },
+    /// Return an agent's open task to it for revision, as the owner.
+    Return {
+        id: String,
+        /// What to change, in a sentence (up to 500 characters).
+        #[arg(long)]
+        reason: String,
+    },
     /// Manage HTTP posting tokens from the owner shell.
     Token {
         #[command(subcommand)]
@@ -1549,10 +1562,11 @@ fn main() -> Result<()> {
             labels,
             json,
         } => deck::run(action, folder, labels, json)?,
-        Cmd::Task { action, folder, kind, to, team, due, notify, labels, json } => match action {
-            None => human_task::create(folder, kind, to, team, due, notify, labels, json)?,
+        Cmd::Task { action, folder, kind, to, team, due, notify, labels, replaces, json } => match action {
+            None => human_task::create(folder, kind, to, team, due, notify, labels, replaces, json)?,
             Some(TaskCmd::Wait { id, timeout, json }) => human_task::wait(id, timeout, json)?,
             Some(TaskCmd::Cancel { id }) => human_task::cancel(id)?,
+            Some(TaskCmd::Return { id, reason }) => human_task::return_for_revision(id, reason)?,
             Some(TaskCmd::Queue { json, closed }) => human_task::queue(json, closed)?,
             Some(TaskCmd::Claim { id }) => human_task::claim(Request::HumanTaskClaim {
                 id,

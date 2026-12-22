@@ -547,6 +547,10 @@ pub fn router_with_catch_up_gap(
         .route("/v1/tasks/{id}/claim", post(task_api::claim))
         .route("/v1/tasks/{id}/unclaim", post(task_api::unclaim))
         .route("/v1/tasks/{id}/handoff", post(task_api::handoff))
+        .route(
+            "/v1/tasks/{id}/return",
+            post(task_api::return_for_revision).layer(axum::extract::DefaultBodyLimit::max(65536)),
+        )
         .route("/v1/decks", get(deck_api::list))
         .route("/v1/decks/{id}", get(deck_api::detail))
         .route("/v1/decks/{id}/items/{n}/image", get(deck_api::image))

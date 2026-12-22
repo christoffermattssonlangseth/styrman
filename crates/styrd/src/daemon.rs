@@ -6688,7 +6688,13 @@ impl Daemon {
             }
             Request::HumanTaskStatus { id } => {
                 let d = self.clone();
-                tokio::task::spawn_blocking(move || d.task_status_with_path(&id))
+                tokio::task::spawn_blocking(move || {
+                    let status = d.task_status_with_path(&id)?;
+                    if status.0.returned.is_some() {
+                        d.note_return_read(&id, peer_pid);
+                    }
+                    Ok(status)
+                })
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r)
@@ -6700,6 +6706,7 @@ impl Daemon {
             req @ (Request::HumanTaskQueue { .. }
             | Request::HumanTaskClaim { .. }
             | Request::HumanTaskUnclaim { .. }
+            | Request::HumanTaskReturn { .. }
             | Request::HumanTaskHandoff { .. }) => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || crate::ipc::human_task(&d, req, peer_pid))

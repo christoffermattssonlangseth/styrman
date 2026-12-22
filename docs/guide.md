@@ -230,6 +230,35 @@ answer log. Each route may have at most 500 open tasks, and each poster may
 have at most 100 open human tasks across routes. Completed human tasks
 cannot be answered again; ordinary `styr deck` decks keep their swipe/undo behavior.
 
+### Return a task for revision
+
+When a compare, form or approve task from an agent can't be answered as it is
+(an alternative is missing, a field is unclear), open it on the iPhone or Mac,
+choose **Return for revision** and say what should change (up to 500
+characters). From your own terminal, `styr task return <id> --reason "Include
+the baseline image"` does the same. The task closes as **Returned**, and the
+reason goes to the agent session that posted it. Nothing new lands in anyone's
+Inbox until that agent posts a revised version.
+
+For the agent, `styr task wait` prints the reason and exits with code 3 (0 is
+answered; 1 is cancelled, expired or timed out). If it is no longer waiting,
+Styrman sends the reason to its session as a prompt. It then posts the new
+version from a new folder:
+
+```sh
+styr task ./revised --type compare --replaces <id>
+```
+
+The new card shows **Revised:** and your reason. It starts with no answers, and
+takes its own `--due`, `--to` and `--team`. A returned task can have one
+replacement, posted by the same agent session or from your terminal. You can
+return the replacement too.
+
+Pick and swipe tasks, tasks you post from your own terminal, and tasks posted
+over HTTP can't be returned; cancel them instead. In a team, whoever may answer
+the task may return it, and the reason shows on the new card only to people who
+can also see the original. Older apps show a returned task as cancelled.
+
 See [the folder and answer contract](card-deck.md#tasks-for-people). Generic
 task screens are a follow-up; plain swipe batches still work in the deck screen.
 

@@ -201,9 +201,18 @@ struct TaskSummary: Decodable, Sendable, Identifiable, Equatable {
     var shareable: Bool?
     /// Whether a browser link reaches it now; nil from older daemons.
     var shared: Bool?
+    /// Whether this viewer can return it for revision now; nil when not, and from older daemons.
+    var returnable: Bool?
+    /// Set once it was returned for revision (its state is then cancelled).
+    var returned: TaskReturn?
+    /// The task that replaced this returned one.
+    var successor: String?
+    /// The returned task this one replaces, and why it was returned.
+    var revises: TaskRevision?
 
     enum CodingKeys: String, CodingKey {
         case id, title, source, route, state, answered, total, claim, labels, notice, shareable, shared
+        case returnable, returned, successor, revises
         case kind = "type"
         case dueMs = "due_ms"
         case createdMs = "created_ms"
@@ -245,10 +254,17 @@ struct TaskSummary: Decodable, Sendable, Identifiable, Equatable {
         notice = (try? c.decodeIfPresent(String.self, forKey: .notice)) ?? nil
         shareable = (try? c.decodeIfPresent(Bool.self, forKey: .shareable)) ?? nil
         shared = (try? c.decodeIfPresent(Bool.self, forKey: .shared)) ?? nil
+        returnable = (try? c.decodeIfPresent(Bool.self, forKey: .returnable)) ?? nil
+        returned = (try? c.decodeIfPresent(TaskReturn.self, forKey: .returned)) ?? nil
+        successor = (try? c.decodeIfPresent(String.self, forKey: .successor)) ?? nil
+        revises = (try? c.decodeIfPresent(TaskRevision.self, forKey: .revises)) ?? nil
     }
 
     var remaining: Int { max(0, total - answered) }
     var isOpen: Bool { state == .open }
+    var canReturn: Bool { isOpen && returnable == true }
+    /// "Revised: Include the baseline image", on the replacement of a returned task.
+    var revisedLine: String? { revises.map { "Revised: \($0.reason)" } }
 
     func isOverdue(nowMs: Int64) -> Bool {
         guard isOpen, let dueMs else { return false }
@@ -264,6 +280,32 @@ struct TaskSummary: Decodable, Sendable, Identifiable, Equatable {
 
     /// The claim kind the daemon uses for this task: legacy decks keep `deck`.
     var claimKind: ClaimKind { claim?.itemKind ?? .task }
+}
+
+/// Who sent a task back to the agent that posted it, and why.
+struct TaskReturn: Codable, Sendable, Equatable {
+    var reason: String
+    var by: String
+    var atMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case reason, by
+        case atMs = "at_ms"
+    }
+
+    /// The daemon's limit, in characters (`MAX_RETURN_REASON`).
+    static let maxReason = 500
+
+    /// The reason as it is sent (trimmed), or nil when it's empty or too long.
+    static func sendable(_ reason: String) -> String? {
+        let text = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty || text.unicodeScalars.count > maxReason ? nil : text
+    }
+}
+
+struct TaskRevision: Codable, Sendable, Equatable {
+    var id: String
+    var reason: String
 }
 
 struct TaskList: Decodable, Sendable, Equatable {
@@ -532,6 +574,11 @@ struct TaskDetail: Decodable, Sendable, Equatable {
 struct TaskAnswerRequest: Encodable, Sendable, Equatable {
     let id: String
     let answer: JSONValue
+}
+
+/// `POST /v1/tasks/{id}/return` body.
+struct TaskReturnRequest: Encodable, Sendable, Equatable {
+    let reason: String
 }
 
 struct TaskHandoffRequest: Encodable, Sendable, Equatable {

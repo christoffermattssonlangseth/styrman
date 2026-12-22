@@ -25,6 +25,7 @@ pub(crate) fn human_task(
     let launch = match &req {
         Request::HumanTaskClaim { launch_id, .. }
         | Request::HumanTaskUnclaim { launch_id, .. }
+        | Request::HumanTaskReturn { launch_id, .. }
         | Request::HumanTaskHandoff { launch_id, .. } => launch_id.as_deref(),
         _ => None,
     };
@@ -34,7 +35,7 @@ pub(crate) fn human_task(
     }
     ensure!(
         caller.is_owner(),
-        "only the machine owner may view the task queue, claim, release or hand off tasks; run this from your own terminal"
+        "only the machine owner may view the task queue, claim, release, hand off or return tasks; run this from your own terminal"
     );
     let actor = ClaimActor::LocalOwner;
     let result = match req {
@@ -59,6 +60,13 @@ pub(crate) fn human_task(
         Request::HumanTaskUnclaim { id, .. } => daemon
             .unclaim_task(actor, id)
             .map(|cleared| Response::HumanTaskUnclaimed { cleared }),
+        Request::HumanTaskReturn { id, reason, .. } => {
+            let task = daemon.return_task(&id, &reason, actor)?;
+            return Ok(Response::HumanTask {
+                task,
+                answers_path: None,
+            });
+        }
         Request::HumanTaskHandoff { id, to, note, .. } => daemon
             .hand_off_task(actor, id, to, note)
             .map(|claim| Response::HumanTaskClaim { claim }),

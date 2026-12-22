@@ -169,9 +169,10 @@ The existing agent-pipeline commands `styr task add|list|done|fail` also remain 
 ```sh
 styr task <folder> --type pick|compare|form|approve|swipe \
     [--to <person> | --team <workspace>] [--due <time>] \
-    [--notify <session>] [--json]
+    [--notify <session>] [--replaces <id>] [--json]
 styr task wait <id> [--timeout <seconds>] [--json]
 styr task cancel <id>
+styr task return <id> --reason <text>
 ```
 
 Posting prints the task id, or `{"id":"…"}` with `--json`. The folder contains
@@ -201,7 +202,8 @@ recipient rules. `TASK` and `TASK_DUE` pushes carry the task ID in `request`.
 
 The wait command polls the daemon and exits when all items are answered, a deck
 is cancelled or expires, or its timeout elapses (default 600 seconds). It exits
-nonzero if the task did not complete. Plain output includes a short list of current answers. With `--json`,
+0 when the task is answered, 3 when it was returned for revision, and 1 when it
+was cancelled, expired or timed out. Plain output includes a short list of current answers. With `--json`,
 the task summary includes `answers_path` and an `answers` array containing the
 objects from `answers.jsonl` in log order, including edits and undos.
 
@@ -214,6 +216,14 @@ completion delivery and permanent failure (the session ended or disappeared).
 The file and wait command remain the source of truth.
 
 `styr task cancel <id>` closes an open task (owner or poster only).
+`styr task return <id> --reason <text>` (owner's own terminal only) closes an
+open compare, form or approve task that an agent session posted, and gives that
+session the reason: through its `styr task wait`, as the `--notify` prompt, or,
+when it did neither, as a prompt to the posting session.
+`--replaces <id>` posts the revised version. The original must have been
+returned, must have been posted by the same session (or post from the owner's
+own terminal), and can have one replacement. Use a new folder without an
+`answers.jsonl`. The replacement can be any type but swipe.
 Closed tasks cannot be answered again. Closed task records and their
 claims/notes are pruned after 30 days, leaving the original folder and
 answer file intact.
@@ -372,6 +382,9 @@ workspace). The phone must keep assets in memory only
 - `POST /v1/tasks/{id}/claim` (no body) → InboxClaim.
 - `POST /v1/tasks/{id}/unclaim` → `{"cleared":true}`.
 - `POST /v1/tasks/{id}/handoff` `{"to_person_id":"p-2","note":"optional"}` → InboxClaim.
+- `POST /v1/tasks/{id}/return` `{"reason":"Include the baseline"}` → TaskSummary. Same
+  permissions as answering. Returns 400 if the task is closed or can't be returned, or the
+  reason is empty or longer than 500 characters.
 - WebSocket `{"type":"tasks_changed"}` (daemon → phone; optional `ids`, omitted when empty): the
   task queue changed (a task was posted, answered, claimed, released, handed off, cancelled,
   closed or deleted, or it became overdue or expired), so refetch `GET /v1/tasks`. It carries
@@ -394,6 +407,11 @@ the task summary rather than the legacy global claims list.
 `route` is `{"kind":"me"}`, `{"kind":"person","id":"person-id"}`, or
 `{"kind":"team","id":"workspace-id"}`. `due_ms` can be null; `claim` is an
 InboxClaim or null; `labels` is DeckLabels for swipe and null otherwise.
+Four optional fields are left out when they don't apply. `returnable:true` means this
+viewer can return the task now. `returned` (`{"reason","by","at_ms"}`) is set on a
+returned task, whose state is `cancelled`; `successor` is the id of its replacement.
+`revises` (`{"id","reason"}`) is set on the replacement. The two links appear only to a
+viewer who can see both tasks.
 State is `open | done | cancelled | expired`. TaskDetail flattens this summary and adds
 `items` (the type-specific specs above, each with its `type`) and `answers`
 (a map of currently answered ids to their values):

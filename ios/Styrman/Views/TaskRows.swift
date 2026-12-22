@@ -238,6 +238,13 @@ struct TaskSummaryRow: View {
                         .font(.caption)
                         .foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
+                    if let revised = task.revisedLine {
+                        Text(revised)
+                            .font(.caption)
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
                     statusLine(now: now, overdue: overdue)
                     if !task.kind.isKnown {
                         Text("Open it on the Mac, or update the app")
@@ -266,7 +273,7 @@ struct TaskSummaryRow: View {
         if !parts.isEmpty || machine?.isEmpty == false {
             HStack(spacing: 6) {
                 if !task.isOpen {
-                    Text(Self.stateText(task.state))
+                    Text(Self.stateText(task))
                         .foregroundStyle(Theme.textSecondary)
                 } else if let due = task.dueMs {
                     Label(TaskDue.text(dueMs: due, nowMs: now), systemImage: overdue ? "exclamationmark.circle.fill" : "clock")
@@ -295,7 +302,7 @@ struct TaskSummaryRow: View {
 
     private func statusParts(now: Int64) -> [String] {
         var parts: [String] = []
-        if !task.isOpen { parts.append(Self.stateText(task.state)) }
+        if !task.isOpen { parts.append(Self.stateText(task)) }
         else if let due = task.dueMs { parts.append(TaskDue.text(dueMs: due, nowMs: now)) }
         if teamMode, let claim = task.claim {
             parts.append(claim.claimedBy == myPersonId ? "Claimed by you" : "Claimed by \(claim.claimedByName)")
@@ -304,8 +311,14 @@ struct TaskSummaryRow: View {
     }
 
     private func accessibilityText(now: Int64) -> String {
-        ([task.kind.displayName + " task: " + task.title, task.detailLine] + statusParts(now: now))
+        ([task.kind.displayName + " task: " + task.title, task.detailLine]
+            + [task.revisedLine].compactMap { $0 } + statusParts(now: now))
             .joined(separator: ", ")
+    }
+
+    /// A returned task reads as "Returned" rather than "Cancelled".
+    static func stateText(_ task: TaskSummary) -> String {
+        task.returned != nil ? "Returned" : stateText(task.state)
     }
 
     static func stateText(_ state: DeckState) -> String {
@@ -594,6 +607,82 @@ struct TaskClaimBar: View {
             }
         } catch {
             connection.lastError = error.localizedDescription
+        }
+    }
+}
+
+/// "Return for revision": what to change, sent back to the agent that posted the task.
+struct TaskReturnSheet: View {
+    @Environment(DaemonConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+    let task: TaskSummary
+    /// Called with the closed task.
+    let done: (TaskSummary) -> Void
+
+    @State private var reason = ""
+    @State private var busy = false
+    @State private var errorMessage: String?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let over = reason.unicodeScalars.count - TaskReturn.maxReason
+        NavigationStack {
+            Form {
+                Section {
+                    Text(task.title).font(.headline)
+                }
+                Section {
+                    TextField("What should change?", text: $reason, axis: .vertical)
+                        .lineLimit(2...6)
+                        .focused($focused)
+                        .accessibilityIdentifier("task-return-reason")
+                } header: {
+                    Text("Reason")
+                } footer: {
+                    if over > 0 {
+                        Text("\(over) characters too long")
+                            .foregroundStyle(Theme.error)
+                    } else {
+                        Text("This closes the task. The agent that posted it gets your reason and can post a revised one.")
+                    }
+                }
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Theme.error)
+                    }
+                }
+            }
+            .navigationTitle("Return for revision")
+            .taskInlineTitle()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if busy {
+                        ProgressView()
+                    } else {
+                        Button("Return") { Task { await send() } }
+                            .disabled(TaskReturn.sendable(reason) == nil)
+                    }
+                }
+            }
+        }
+        .onAppear { focused = true }
+    }
+
+    private func send() async {
+        guard let text = TaskReturn.sendable(reason), !busy else { return }
+        busy = true
+        errorMessage = nil
+        defer { busy = false }
+        do {
+            done(try await connection.returnTask(task.id, reason: text))
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }
