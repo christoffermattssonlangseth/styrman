@@ -320,6 +320,10 @@ final class DaemonConnection {
     /// row. Not observed: `Machines` folds every machine's into `workIndex`.
     @ObservationIgnored private(set) var workOverview: WorkOverview?
     private(set) var typeNowSupported = false
+    /// The Mac wants to hear which requests are on screen.
+    private(set) var requestShownSupported = false
+    /// Requests already reported to the Mac: once each.
+    @ObservationIgnored private var reportedShown: Set<String> = []
     let workload = WorkloadModel()
     private(set) var jobRunDiff: JobRunDiff?
     private(set) var jobReviews: [String: (run: JobRun, message: String)] = [:]
@@ -740,6 +744,7 @@ final class DaemonConnection {
         stopHeartbeat()
         slowPings = 0
         task = nil
+        requestShownSupported = false
         for retry in recallRetries.values { retry.cancel() }
         recallRetries.removeAll()
         activeURL = nil
@@ -902,6 +907,7 @@ final class DaemonConnection {
         req.setValue("1", forHTTPHeaderField: "Styr-Session-Enrichment")
         req.setValue("1", forHTTPHeaderField: "Styr-Prompt-Receipts")
         req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
+        req.setValue("1", forHTTPHeaderField: "Styr-Request-Shown")
         let socket: any DaemonSocket
         if let makeSocket {
             socket = makeSocket(req)
@@ -1011,6 +1017,16 @@ final class DaemonConnection {
         task.write(text) { ok in
             guard !ok, let failed else { return }
             Task { @MainActor in failed() }
+        }
+    }
+
+    /// A card or the waiting bar is showing this open request to the user.
+    func reportShown(session: String, request: String) {
+        let key = "\(session):\(request)"
+        guard requestShownSupported, reportedShown.insert(key).inserted else { return }
+        // One that didn't leave is tried again the next time the request is shown.
+        send(.requestShown(session: session, id: request)) { [weak self] in
+            self?.reportedShown.remove(key)
         }
     }
 
@@ -1162,6 +1178,7 @@ final class DaemonConnection {
             self.warnings = warnings
             resetOlderClosedTasks()
             state = .connected
+            requestShownSupported = Self.helloSays("request_shown_supported", in: frame)
             self.workloadSupported = workloadSupported
             if Self.helloSays("work_overview_supported", in: frame) {
                 // The daemon answers at once; that list replaces this one.

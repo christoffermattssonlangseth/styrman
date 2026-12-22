@@ -1737,6 +1737,11 @@ struct PermissionCard: View {
     }
 
     var body: some View {
+        card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
+    }
+
+    @ViewBuilder
+    private var card: some View {
         if terminal {
             VStack(alignment: .leading, spacing: 4) {
                 Text("? Allow: " + title).foregroundStyle(Theme.attention).textSelection(.enabled)

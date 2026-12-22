@@ -14,6 +14,8 @@ const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Default)]
 struct LivePhone {
     sockets: usize,
+    /// Sockets of an app that says when it displays a request (`request_shown`).
+    reporting: usize,
     disconnected: Option<Instant>,
     catch_up: Arc<AsyncMutex<()>>,
 }
@@ -150,6 +152,28 @@ impl PhonePresence {
             .phones
             .get(device)
             .is_some_and(|phone| phone.sockets > 0)
+    }
+
+    /// This connected socket's app reports the requests it displays.
+    pub(crate) fn reports_shown(&self, device: &str, on: bool) {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(phone) = live.phones.get_mut(device) {
+            if on {
+                phone.reporting += 1;
+            } else {
+                phone.reporting = phone.reporting.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Connected, by an app that would have said so had it displayed a request.
+    pub(super) fn is_live_reporting(&self, device: &str) -> bool {
+        self.live
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .phones
+            .get(device)
+            .is_some_and(|phone| phone.sockets > 0 && phone.reporting > 0)
     }
 
     pub(super) fn delivery_gate(&self, device: &str) -> Option<Arc<AsyncMutex<()>>> {

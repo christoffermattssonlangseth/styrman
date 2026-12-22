@@ -702,6 +702,11 @@ struct MacApprovalCard: View {
     }
 
     var body: some View {
+        card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
+    }
+
+    @ViewBuilder
+    private var card: some View {
         let title = MacHelpers.displayTitle(item.tool, cwd: cwd)
         let approverOnly = connection.isApproverOnlyForCurrentUser(tool: item.tool, cwd: cwd)
         if terminal && item.isQuestion {

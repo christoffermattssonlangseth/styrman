@@ -1559,3 +1559,10 @@ fn work_overview_wire_shape() {
         json!({"type":"work_overview_subscribe"})
     );
 }
+
+#[test]
+fn request_shown_wire_shape() {
+    let wire = json!({"type": "request_shown", "session": "S", "id": "r-1"});
+    let msg: styr_core::phone::ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+}

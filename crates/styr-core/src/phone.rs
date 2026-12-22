@@ -23,6 +23,9 @@ pub const SESSION_ENRICHMENT_HEADER: &str = "styr-session-enrichment";
 pub const PROMPT_RECEIPTS_HEADER: &str = "styr-prompt-receipts";
 /// The app can show a terminal keyboard alongside an unreadable menu.
 pub const TERMINAL_FALLBACK_KEYS_HEADER: &str = "styr-terminal-fallback-keys";
+/// The app sends `request_shown` when it displays a request, so the Mac can
+/// send the push after all if it doesn't.
+pub const REQUEST_SHOWN_HEADER: &str = "styr-request-shown";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).
@@ -312,6 +315,12 @@ impl PushPlatform {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// The app has an open request on screen (only if `hello` says
+    /// `request_shown_supported`). Without it the Mac pushes the alert anyway.
+    RequestShown {
+        session: SessionId,
+        id: crate::ids::RequestId,
+    },
     WorkloadSubscribe,
     WorkloadUnsubscribe,
     /// Get `work_overview` now and whenever it changes (only if `hello` says
@@ -1167,6 +1176,9 @@ pub enum ServerMsg {
         /// `work_overview_subscribe` is understood.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         work_overview_supported: bool,
+        /// `request_shown` is understood.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        request_shown_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,

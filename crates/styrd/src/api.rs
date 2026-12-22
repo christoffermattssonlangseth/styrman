@@ -1791,6 +1791,9 @@ async fn ws(
     let terminal_fallback_keys = headers
         .get(styr_core::phone::TERMINAL_FALLBACK_KEYS_HEADER)
         .is_some_and(|value| value == "1");
+    let reports_shown = headers
+        .get(styr_core::phone::REQUEST_SHOWN_HEADER)
+        .is_some_and(|value| value == "1");
     upgrade
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
@@ -1801,6 +1804,7 @@ async fn ws(
                 session_enrichment,
                 prompt_receipts,
                 terminal_fallback_keys,
+                reports_shown,
                 catch_up_gap,
             )
             .run(socket, disconnect)
@@ -1921,6 +1925,7 @@ struct Connection {
     session_enrichment: bool,
     prompt_receipts: bool,
     terminal_fallback_keys: bool,
+    reports_shown: bool,
     last_rules: Option<Vec<styr_core::phone::Rule>>,
     last_brief_save: Option<oneshot::Receiver<()>>,
     workload_subscribed: bool,
@@ -2127,6 +2132,7 @@ impl Connection {
         session_enrichment: bool,
         prompt_receipts: bool,
         terminal_fallback_keys: bool,
+        reports_shown: bool,
         catch_up_gap: Duration,
     ) -> Self {
         let (jobs, done) = mpsc::unbounded_channel();
@@ -2139,6 +2145,7 @@ impl Connection {
             session_enrichment,
             prompt_receipts,
             terminal_fallback_keys,
+            reports_shown,
             last_rules: None,
             last_brief_save: None,
             workload_subscribed: false,
@@ -2273,13 +2280,19 @@ impl Connection {
             self.daemon
                 .phone_presence
                 .connected(&self.device, connected_at, self.catch_up_gap);
-        struct Live(Arc<Daemon>, String);
+        struct Live(Arc<Daemon>, String, bool);
         impl Drop for Live {
             fn drop(&mut self) {
+                if self.2 {
+                    self.0.phone_presence.reports_shown(&self.1, false);
+                }
                 self.0.phone_presence.disconnected(&self.1);
             }
         }
-        let _live = Live(self.daemon.clone(), self.device.clone());
+        if self.reports_shown {
+            self.daemon.phone_presence.reports_shown(&self.device, true);
+        }
+        let _live = Live(self.daemon.clone(), self.device.clone(), self.reports_shown);
         let initial_gap = PhonePresence::gap_from(&mut pending).await;
         let catch_up_since_ms = initial_gap
             .as_ref()
@@ -2316,6 +2329,7 @@ impl Connection {
                 type_now_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 work_overview_supported: true,
+                request_shown_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -3530,6 +3544,10 @@ impl Connection {
             };
         }
         match msg {
+            ClientMsg::RequestShown { session, id } => {
+                self.daemon.request_shown(&session, &id);
+                Ok(())
+            }
             ClientMsg::WorkOverviewSubscribe => {
                 // Sent at once, empty too: it replaces what an earlier connection showed.
                 self.work_feed = Some(WorkFeed::new());
@@ -5167,6 +5185,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::AcceptJobsFile { .. }
         | ClientMsg::RecheckJobRun { .. } => (Need::Approve, None, ""),
         ClientMsg::Subscribe { session, .. }
+        | ClientMsg::RequestShown { session, .. }
         | ClientMsg::GetHistoryPage { session, .. }
         | ClientMsg::Unsubscribe { session }
         | ClientMsg::GetChanges { session, .. }

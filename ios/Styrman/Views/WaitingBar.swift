@@ -116,6 +116,7 @@ struct WaitingBar: View {
                         }
                     }
                     .padding(8)
+                    .reportsShown(first.permission?.request, session: first.session.id, on: first.connection)
                     .background(Theme.surface)
                     .overlay(alignment: .top) {
                         Rectangle().fill(Theme.attention.opacity(highlighted ? 1 : 0.25))
@@ -138,7 +139,51 @@ struct WaitingBar: View {
     }
 }
 
+/// Tells the Mac a request is on screen, in an app that's in front: without that
+/// it sends the push it spared a connected device (the app may have stalled).
+private struct ReportsShown: ViewModifier {
+    let request: String?
+    let session: String
+    let connection: DaemonConnection
+    #if os(macOS)
+    @Environment(\.controlActiveState) private var activeState
+    private var inFront: Bool { activeState != .inactive }
+    #else
+    @Environment(\.scenePhase) private var scenePhase
+    private var inFront: Bool { scenePhase == .active }
+    #endif
+    @State private var visible = false
+
+    private struct Key: Equatable {
+        let request: String?
+        let inFront: Bool
+        let supported: Bool
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                visible = true
+                report()
+            }
+            .onDisappear { visible = false }
+            .onChange(of: Key(request: request, inFront: inFront, supported: connection.requestShownSupported)) {
+                if visible { report() }
+            }
+    }
+
+    private func report() {
+        guard inFront, let request else { return }
+        connection.reportShown(session: session, request: request)
+    }
+}
+
 extension View {
+    /// Report `request` (nil: nothing open here) as displayed while this view is on screen.
+    func reportsShown(_ request: String?, session: String, on connection: DaemonConnection) -> some View {
+        modifier(ReportsShown(request: request, session: session, connection: connection))
+    }
+
     @ViewBuilder
     private func waitingSheetRoot(enabled: Bool) -> some View {
         if enabled {

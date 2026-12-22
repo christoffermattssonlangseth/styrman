@@ -34,6 +34,9 @@ pub struct RelayConfig {
 }
 /// Wait this long before pushing a permission request; skip it if answered by then.
 pub const PERMISSION_PUSH_DELAY: Duration = Duration::from_secs(8);
+/// How long a connected app gets to say it displayed a request before the push
+/// it was spared goes out after all.
+pub const REQUEST_SHOWN_WAIT: Duration = Duration::from_secs(10);
 /// One follow-up for a still-open request.
 pub const PERMISSION_REMINDER_DELAY: Duration = Duration::from_secs(180);
 
@@ -1260,11 +1263,26 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                 tokio::time::sleep(PERMISSION_PUSH_DELAY).await;
                 // Still unanswered? Hook approvals (Claude) and menus read off the
                 // screen (Codex, agy) both show as an open request on the session.
-                if n.request_is_open(&d) {
-                    d.push_to_devices_with_details(&n, detailed.as_ref(), false)
-                        .await;
-                } else {
+                if !n.request_is_open(&d) {
                     return;
+                }
+                // Connected apps are left to show it themselves; those that report
+                // what they display get the push if none of them does in time.
+                let held = d.devices_to_report_shown();
+                let skipped_at = tokio::time::Instant::now();
+                d.push_to_slack(&n, detailed.as_ref());
+                d.push_to_devices_filtered(&n, detailed.as_ref(), false, |device| {
+                    !held.contains(&device.id)
+                })
+                .await;
+                if !held.is_empty() {
+                    tokio::time::sleep_until(skipped_at + REQUEST_SHOWN_WAIT).await;
+                    if n.request_is_open(&d) && !d.was_request_shown(&session, &request) {
+                        d.push_to_devices_filtered(&n, detailed.as_ref(), true, |device| {
+                            held.contains(&device.id)
+                        })
+                        .await;
+                    }
                 }
                 let mut reminded = std::collections::HashSet::new();
                 let mut reminder = n;
