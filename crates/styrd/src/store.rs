@@ -2490,6 +2490,16 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn unshared_since(&self, session: &SessionId, since: u64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2
+             AND kind = 'sharing_changed' AND json_extract(body, '$.shared') = 0",
+            )?
+            .exists(params![session.as_str(), since as i64])?)
+    }
+
     pub(crate) fn session_closed_since(&self, session: &SessionId, since: u64) -> Result<bool> {
         Ok(self.conn.prepare_cached(
             "SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2

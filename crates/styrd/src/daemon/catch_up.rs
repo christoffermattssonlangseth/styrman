@@ -184,6 +184,7 @@ impl CatchUpRequest {
             end: last.gap.end,
         };
         let mut history_limited = false;
+        let mut counted = HashSet::new();
         // Count only absence intervals. Visit the newest first so the item cap
         // still favors recent resolutions when several gaps need one report.
         for pending in self.gaps.iter().rev() {
@@ -203,6 +204,7 @@ impl CatchUpRequest {
                             &mut items,
                             &mut counts,
                             &mut contributed,
+                            &mut counted,
                         )?;
                     }
                 }
@@ -263,10 +265,22 @@ impl CatchUpRequest {
         items: &mut CatchUpItems,
         counts: &mut CatchUpCounts,
         contributed: &mut HashSet<SessionId>,
+        counted: &mut HashSet<(SessionId, i64)>,
     ) -> Result<()> {
         let Some(request) = entry.request.as_deref() else {
             return Ok(());
         };
+        // A corrected card reads as its correction, even one that committed
+        // after the gap closed. The request is counted once.
+        let correction = if entry.outcome.as_deref() == Some("cancelled") {
+            match store.first_resolution_request(entry, request)? {
+                Some(seq) => store.resolution_correction(entry, request, seq)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let entry = correction.as_ref().unwrap_or(entry);
         if entry.device.as_deref() == Some(self.device.as_str()) {
             return Ok(());
         }
@@ -283,9 +297,7 @@ impl CatchUpRequest {
         let Some(request_seq) = store.first_resolution_request(entry, request)? else {
             return Ok(());
         };
-        if entry.outcome.as_deref() == Some("cancelled")
-            && store.resolution_corrected(entry, request, request_seq)?
-        {
+        if !counted.insert((entry.session.clone(), request_seq)) {
             return Ok(());
         }
         contributed.insert(entry.session.clone());
@@ -650,8 +662,9 @@ mod tests {
             },
             resolved(PermissionOutcome::Cancelled, Resolver::Terminal),
             resolved(
-                PermissionOutcome::SentUnconfirmed {
+                PermissionOutcome::Selected {
                     option: "opt-0".into(),
+                    kind: styr_core::event::OptionKind::AllowOnce,
                 },
                 Resolver::Phone("watch".into()),
             ),
@@ -660,30 +673,41 @@ mod tests {
                 .append(&session.id, EventSource::Pty, kind, 2)
                 .unwrap();
         }
-        let stamp = |at_ms| PresenceStamp {
-            at_ms,
-            cursor: None,
+        // The request, its cancellation and the answer are cursors 1, 2 and 3.
+        let stamp = |cursor| PresenceStamp {
+            at_ms: 1,
+            cursor: Some(cursor),
         };
-        let lease = Arc::new(Mutex::new(())).try_lock_owned().unwrap();
-        let result = CatchUpRequest {
-            db,
-            device: "phone".into(),
-            gaps: vec![PendingGap {
-                id: 1,
-                gap: Gap {
-                    start: stamp(1),
-                    end: stamp(3),
-                },
-            }],
-            visible: [session.id].into(),
-            waits: HashMap::new(),
+        let gap = |id, start, end| PendingGap {
+            id,
+            gap: Gap {
+                start: stamp(start),
+                end: stamp(end),
+            },
+        };
+        for gaps in [
+            // The answer committed after the gap closed.
+            vec![gap(1, 0, 2)],
+            vec![gap(1, 0, 3)],
+            // The cancellation in one gap, the answer in the next.
+            vec![gap(1, 0, 2), gap(2, 2, 3)],
+        ] {
+            let lease = Arc::new(Mutex::new(())).try_lock_owned().unwrap();
+            let result = CatchUpRequest {
+                db: db.clone(),
+                device: "phone".into(),
+                gaps,
+                visible: [session.id.clone()].into(),
+                waits: HashMap::new(),
+            }
+            .collect(lease, 10, || false)
+            .unwrap();
+            let Some(ServerMsg::CatchUp { counts, items, .. }) = &result.message else {
+                panic!("expected catch-up");
+            };
+            assert_eq!((counts.answered, counts.expired), (1, 0));
+            assert_eq!(items.answered.len(), 1);
+            assert_ne!(items.answered[0].decision, "Answered");
         }
-        .collect(lease, 10, || false)
-        .unwrap();
-        let Some(ServerMsg::CatchUp { counts, items, .. }) = &result.message else {
-            panic!("expected catch-up");
-        };
-        assert_eq!((counts.answered, counts.expired), (1, 0));
-        assert_eq!(items.answered[0].decision, "Sent (unconfirmed)");
     }
 }

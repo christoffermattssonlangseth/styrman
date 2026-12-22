@@ -1892,13 +1892,19 @@ impl Daemon {
                     // The card closed as "cancelled" while the phone's answer was
                     // still unreported: record the answer over it. Any other
                     // resolution (another answer, the terminal's) stands.
+                    // Unsharing since the request ends that: re-sharing
+                    // doesn't bring the old answer back.
                     correction = shared
                         && (!was_open || already_resolved)
                         && resolution_write.as_ref().is_some_and(|write| write.late)
                         && matches!(
                             inner.store.goal_permission_outcome(&rec.id, request)?,
                             Some(PermissionOutcome::Cancelled)
-                        );
+                        )
+                        && match inner.store.permission_seq(&rec.id, request)? {
+                            Some(seq) => !inner.store.unshared_since(&rec.id, seq)?,
+                            None => false,
+                        };
                     // A stale confirmation can still need its dispatch journal retired.
                     if !correction && (!was_open || already_resolved || unshared_dispatch) {
                         if let Some(write) = resolution_write.as_ref()
