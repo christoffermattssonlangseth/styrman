@@ -195,6 +195,8 @@ final class DaemonConnection {
     private(set) var digest: Digest?
     private(set) var digestSupported = true
     private(set) var catchUp: CatchUpSummary?
+    /// Set after this Mac was quiet, until dismissed.
+    private(set) var quietReport: QuietReport?
     /// This Mac's morning brief, once asked for (`requestMorningBrief`).
     private(set) var morningBrief: MorningBrief?
     /// False when this Mac's Styrman predates the morning brief.
@@ -1139,6 +1141,8 @@ final class DaemonConnection {
         switch msg {
         case .hello(_, _, _, let host, let warnings, let usageSupported, let lan, let resumeSupported, let shellSupported, let projectsSupported, let checkoutPeersSupported, let notifyRepliesSupported, let historyWindowsSupported, let promptRecallSupported, let workloadSupported, let typeNowSupported):
             // Asked on every connection: the Mac may have been upgraded since the last one.
+            // The Mac sends it again after hello while it still stands.
+            quietReport = nil
             autoFreshConfirmed = false
             autoFreshCanEdit = false
             autoFreshSettingsSupported = true
@@ -1413,6 +1417,8 @@ final class DaemonConnection {
         case .catchUp(let summary):
             catchUp = !resubscribe && !summary.isEmpty
                 && summary.sessionIDs.allSatisfy { session($0)?.shared == true } ? summary : nil
+        case .quietReport(let report):
+            quietReport = report
         case .morningBrief(let brief):
             morningBrief = brief
         case .ideas(let list):
@@ -1677,6 +1683,12 @@ final class DaemonConnection {
     func clearDigest() {
         pendingDigestSinceMs = nil
         digest = nil
+    }
+
+    func dismissQuietReport() {
+        guard let report = quietReport else { return }
+        quietReport = nil
+        send(.dismissQuietReport(id: report.id))
     }
 
     func clearCatchUp() {

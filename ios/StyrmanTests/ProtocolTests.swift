@@ -1695,3 +1695,23 @@ private final class FreshDecisionPeer: LocalDaemon {
         #expect(bare.note.contains("terminal wrapper"))
     }
 }
+
+struct QuietReportProtocolTests {
+    @Test func quietReportDecodesAndDismissEncodes() throws {
+        let frame = #"{"type":"quiet_report","report":{"id":"Q","host":"Mac","quiet_since_ms":1,"back_ms":2,"agents":[{"session":"S","agent":"claude","repo":"r","outcome":"died"}]}}"#
+        let decoder = JSONDecoder()
+        guard case .quietReport(let report?) = try decoder.decode(ServerMsg.self, from: Data(frame.utf8)) else {
+            Issue.record("expected a quiet report")
+            return
+        }
+        #expect(report.agents.first?.resumed == false)
+        #expect(report.backMs == 2)
+        guard case .quietReport(nil) = try decoder.decode(ServerMsg.self, from: Data(#"{"type":"quiet_report"}"#.utf8)) else {
+            Issue.record("expected no report")
+            return
+        }
+        let data = try JSONEncoder().encode(ClientMsg.dismissQuietReport(id: "Q"))
+        #expect(try JSONSerialization.jsonObject(with: data) as? [String: String]
+            == ["type": "dismiss_quiet_report", "id": "Q"])
+    }
+}

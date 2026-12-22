@@ -12,6 +12,12 @@ Mac's name. Live Activity updates carry summary counts and up to three
 agent · folder · status rows. Commands, code, and reply excerpts stay off the
 relay.
 
+It also holds one timer per Mac for "your Mac went quiet" (`POST /v1/watch`, a
+Durable Object): while agents work, the Mac keeps pushing the deadline back, and
+if it stops, the relay sends the alert the Mac left (its name, a time and an agent
+count) to the owner's phones. Deploying creates the Durable Object from
+`wrangler.toml`; it works on the free plan.
+
 ## Set up Firebase for Android
 
 1. Open the [Firebase console](https://console.firebase.google.com/), choose

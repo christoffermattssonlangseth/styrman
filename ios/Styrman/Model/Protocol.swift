@@ -1161,6 +1161,8 @@ enum ServerMsg: Decodable, Sendable {
     case sessionUpdated(SessionSummary)
     case checkoutPeers(id: String, peers: [CheckoutPeer])
     case sessionRemoved(id: String)
+    /// The card for a Mac that stopped answering; nil takes it away.
+    case quietReport(QuietReport?)
     case events(session: String, events: [Event])
     case subscribed(session: String, lastSeq: UInt64, pending: [PendingCard] = [])
     case historyWindow(session: String, from: UInt64, head: UInt64, events: [Event], complete: Bool)
@@ -1443,6 +1445,7 @@ enum ServerMsg: Decodable, Sendable {
             self = .allowSuggestion(session: try c.decode(String.self, forKey: .session),
                                     request: try c.decode(String.self, forKey: .request),
                                     suggestion: try c.decode(AllowSuggestion.self, forKey: .suggestion))
+        case "quiet_report": self = .quietReport(try c.decodeIfPresent(QuietReport.self, forKey: .report))
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
         case "brief_resent":
@@ -1493,6 +1496,7 @@ enum ClientMsg: Encodable, Sendable {
     case moveProject(id: String, to: Int)
     case getUsage
     case getUsageQueue
+    case dismissQuietReport(id: String)
     case decideStart(id: String, choice: UsageStartChoice)
     case subscribe(session: String, sinceSeq: UInt64, tail: UInt32? = nil, background: Bool = false,
                    promptIDs: [String] = [])
@@ -1684,6 +1688,8 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(to, forKey: .to)
         case .listSessions:
             try c.encode("list_sessions", forKey: .type)
+        case .dismissQuietReport(let id):
+            try c.encode("dismiss_quiet_report", forKey: .type); try c.encode(id, forKey: .id)
         case .subscribe(let s, let since, let tail, let background, let promptIDs):
             try c.encode("subscribe", forKey: .type); try c.encode(s, forKey: .session); try c.encode(since, forKey: .sinceSeq)
             try c.encodeIfPresent(tail, forKey: .tail)

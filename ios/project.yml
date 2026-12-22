@@ -241,6 +241,7 @@ targets:
       - path: Styrman/Views/Theme.swift
       - path: Styrman/Views/WaitingBar.swift
       - path: Styrman/Views/CatchUpCard.swift
+      - path: Styrman/Views/QuietCard.swift
       - path: Styrman/Views/ProjectControls.swift
       - path: Styrman/Views/ReplyText.swift
       - path: Styrman/Views/TextFirst.swift

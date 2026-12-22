@@ -290,6 +290,9 @@ struct MacMainView: View {
                 let pinnedLeadID = machines.leadIndex.row?.session.id
                 let leads = activeSessions.filter { $0.helperOf == nil || $0.helperOf == pinnedLeadID }
                 Section {
+                    if let report = conn.quietReport {
+                        QuietCard(report: report, connection: conn) { appState.selection = .session($0) }
+                    }
                     ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
                         RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
                     }

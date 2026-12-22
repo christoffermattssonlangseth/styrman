@@ -1559,3 +1559,41 @@ fn work_overview_wire_shape() {
         json!({"type":"work_overview_subscribe"})
     );
 }
+
+#[test]
+fn quiet_report_wire_shape() {
+    use styr_core::ids::AgentKind;
+    use styr_core::quiet::{QuietAgent, QuietOutcome, QuietReport};
+    let msg = ServerMsg::QuietReport {
+        report: Some(QuietReport {
+            id: "Q".into(),
+            host: "Mac".into(),
+            quiet_since_ms: 1,
+            back_ms: 2,
+            agents: vec![QuietAgent {
+                session: "S".into(),
+                agent: AgentKind::Claude,
+                repo: "r".into(),
+                title: None,
+                outcome: QuietOutcome::Died,
+            }],
+        }),
+    };
+    let value = serde_json::to_value(&msg).unwrap();
+    assert_eq!(
+        value,
+        json!({"type": "quiet_report", "report": {
+            "id": "Q", "host": "Mac", "quiet_since_ms": 1, "back_ms": 2,
+            "agents": [{"session": "S", "agent": "claude", "repo": "r", "outcome": "died"}]
+        }})
+    );
+    assert_eq!(serde_json::from_value::<ServerMsg>(value).unwrap(), msg);
+    assert_eq!(
+        serde_json::from_value::<ServerMsg>(json!({"type": "quiet_report"})).unwrap(),
+        ServerMsg::QuietReport { report: None }
+    );
+    assert_eq!(
+        serde_json::to_value(ClientMsg::DismissQuietReport { id: "Q".into() }).unwrap(),
+        json!({"type": "dismiss_quiet_report", "id": "Q"})
+    );
+}

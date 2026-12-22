@@ -36,6 +36,8 @@ pub enum BusMsg {
     /// A recurring job or one of its runs changed (docs/jobs.md).
     JobsChanged,
     ProjectsChanged,
+    /// The "went quiet" card appeared, changed or was put away.
+    QuietChanged,
     UsageQueueChanged,
     BriefsChanged,
     PipelineWake,
@@ -104,6 +106,8 @@ pub(crate) mod notes;
 pub(crate) mod phone_presence;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;
+#[path = "quiet.rs"]
+pub mod quiet;
 #[path = "projects.rs"]
 mod projects;
 #[path = "reviews.rs"]

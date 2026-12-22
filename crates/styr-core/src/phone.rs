@@ -314,6 +314,10 @@ impl PushPlatform {
 pub enum ClientMsg {
     WorkloadSubscribe,
     WorkloadUnsubscribe,
+    /// Put away the "went quiet" card (`ServerMsg::QuietReport`).
+    DismissQuietReport {
+        id: String,
+    },
     /// Get `work_overview` now and whenever it changes (only if `hello` says
     /// `work_overview_supported`).
     WorkOverviewSubscribe,
@@ -982,6 +986,12 @@ pub enum PromptStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// What happened to the agents working when this Mac stopped answering.
+    /// Sent to the owner's phones; `None` takes the card away.
+    QuietReport {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<crate::quiet::QuietReport>,
+    },
     Workload {
         #[serde(flatten)]
         workload: crate::workload::Workload,
