@@ -700,6 +700,34 @@ async fn terminal_preview_drops_claude_update_notices() {
         };
         assert_eq!(text.as_deref(), shown);
     }
+    // Another agent's reply may say the same thing: nothing is taken out.
+    let l = "launch-codex-preview";
+    for (event, extra) in [
+        ("SessionStart", json!({"source": "startup"})),
+        ("UserPromptSubmit", json!({"prompt": "/styr"})),
+        ("UserPromptSubmit", json!({"prompt": "go"})),
+    ] {
+        let mut codex = hook("p2", event, extra);
+        codex.agent = AgentKind::Codex;
+        d.call(Request::Hook {
+            hook: with_launch(codex, l),
+        })
+        .await;
+    }
+    let (mut ws, _) = phone(&d, "p2").await;
+    let reply = "Two states:\nUpdate installed";
+    d.call(Request::TerminalPreview {
+        launch_id: l.into(),
+        text: Some(reply.into()),
+        status: None,
+    })
+    .await;
+    let text = loop {
+        if let ServerMsg::Preview { text, .. } = recv(&mut ws).await {
+            break text;
+        }
+    };
+    assert_eq!(text.as_deref(), Some(reply));
     d.stop().await;
 }
 

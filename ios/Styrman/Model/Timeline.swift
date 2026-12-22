@@ -217,6 +217,20 @@ final class SessionTimeline {
     @ObservationIgnored private var liveReplyIndex = 0
     var preview: String? { liveReply?.text }
 
+    /// Previews of interrupted (or never recorded) replies, kept as rows: they are
+    /// the only copy until the record arrives. `after` is the row above.
+    private struct KeptPreview {
+        let id: String
+        let text: String
+        let row: TimelineItem
+        let after: String?
+    }
+    @ObservationIgnored private var keptPreviews: [KeptPreview] = []
+    /// A reply that isn't the preview's text was recorded since it last changed.
+    @ObservationIgnored private var repliedSincePreview = false
+    /// The last message of the turn that just ended.
+    @ObservationIgnored private var endedWith: String?
+
     /// History caught up and live events flowing.
     var isLive = false {
         didSet {
@@ -371,7 +385,7 @@ final class SessionTimeline {
                 }
             }
             recentReplies = recent
-            visible = Self.unsaid(text, replies: recent.values.map(\.normalized))
+            visible = Self.unsaid(Self.withoutUpdateNotice(text), replies: recent.values.map(\.normalized))
             lastPreview = (text, itemsRevision, visible)
         }
         guard let visible, visible != preview else { return }
@@ -379,6 +393,7 @@ final class SessionTimeline {
             if Self.covers(visible, in: current.text) { return }
             if Self.covers(current.text, in: visible) {
                 current.text = visible
+                repliedSincePreview = false
                 return
             }
             if debounce, visible.count < current.text.count {
@@ -396,12 +411,22 @@ final class SessionTimeline {
 
     private func startPreview(_ text: String) {
         liveReply = LiveReply(text)
+        repliedSincePreview = false
         liveReplyIndex = storedItems.count
         while liveReplyIndex > turnStartIndex, case .tool(let id, _) = storedItems[liveReplyIndex - 1],
               holdUntil[id] != nil {
             liveReplyIndex -= 1
         }
         projectionChanged()
+    }
+
+    /// Only the notice as Claude draws it (mark and action), on its own line or
+    /// after reply text, so a reply that mentions an update keeps its words.
+    private nonisolated static func withoutUpdateNotice(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: #"(?m)\s*[✓✔✗✘] *(Update installed *· */?[Rr]estart to (apply|update)|Auto-update failed *· *(Run|Try) `?claude doctor[^\n]*)[ \t]*$"#,
+            with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private nonisolated static func words(_ text: String) -> String {
@@ -823,15 +848,15 @@ final class SessionTimeline {
     var latestReply: (id: String, text: String)? {
         _ = repliesRevision
         for item in storedItems.reversed() {
-            if case .assistant(let id, let text, _) = item { return (id, text) }
+            if case .assistant(let id, let text, _) = item, !id.hasPrefix("live-") { return (id, text) }
         }
         return nil
     }
 
     var latestNonemptyReply: String? {
         _ = repliesRevision
-        for case let .assistant(_, text, _) in storedItems.reversed()
-        where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        for case let .assistant(id, text, _) in storedItems.reversed()
+        where !id.hasPrefix("live-") && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return text
         }
         return nil
@@ -1101,6 +1126,15 @@ final class SessionTimeline {
         guard isCurrent(), historyBefore == before else { return false }
         rebuilt.replyPlacements = replyPlacements
         rebuilt.apply(windowEvents.dropFirst(recordedCount), reconcilePending: false)
+        keptPreviews.removeAll { kept in
+            if rebuilt.storedItems.contains(where: {
+                if case .assistant(_, let text, _) = $0 { Self.covers(kept.text, in: text) } else { false }
+            }) { return true }
+            let above = rebuilt.storedItems.firstIndex { $0.id == kept.after }
+            rebuilt.insert(kept.row, at: above.map { $0 + 1 } ?? rebuilt.storedItems.count,
+                           in: &rebuilt.storedItems)
+            return false
+        }
 
         // Rebase the provisional slot onto the prepended history, using its
         // neighbor in the old window (including a still-held tool).
@@ -1201,6 +1235,9 @@ final class SessionTimeline {
         holdUntil.removeAll()
         recentReplies.removeAll()
         lastPreview = nil
+        keptPreviews.removeAll()
+        repliedSincePreview = false
+        endedWith = nil
         permissionsRevision &+= 1
         latestReplyID = nil
     }
@@ -1222,7 +1259,6 @@ final class SessionTimeline {
         var permissionsChanged = false
         var repliesChanged = false
         var followUpTurnChanged = false
-        var retiresPreview = false
         let previousPreviewID = liveReply?.id
         let previousReasoningSlot = reasoningSlotID
 
@@ -1253,9 +1289,8 @@ final class SessionTimeline {
             }
             newLastSeq = e.seq
             if beforeWindow { continue }
-            switch e.kind {
-            case .assistantMessage, .turnEnded: retiresPreview = true
-            default: break
+            if case .assistantMessage(let id, _, _) = e.kind, let index = messageIndex[id] {
+                retirePreview(for: newItems[index])
             }
             let previousTurn = followUpTurns.activeStart
             let previousReplayOutcome = followUpTurns.replayedOutcome
@@ -1270,17 +1305,15 @@ final class SessionTimeline {
                 // A hook can announce the same turn just after the user row.
                 // Keep the slot already reserved directly under that prompt.
                 let followsUser: Bool = if case .user = newItems.last { !turnEnded } else { false }
-                if !followsUser { resetTurn(at: newItems.count) }
+                if !followsUser {
+                    if keepEndedPreview(at: e.at, in: &newItems) { itemsChanged = true; visibleItemsChanged = true }
+                    resetTurn(at: newItems.count)
+                }
             }
             if followUpTurns.activeStart != previousTurn || followUpTurns.replayedOutcome != previousReplayOutcome {
                 followUpTurnChanged = true
             }
         }
-
-        // The reply is on record now: a preview that didn't turn into it (the
-        // terminal's text differed) would show it twice. After the loop, so a later
-        // message in the same batch could still take the preview's place.
-        if retiresPreview, liveReply != nil, liveReply?.id == previousPreviewID { forgetPreview() }
 
         let slotChanged = previousPreviewID != liveReply?.id || previousReasoningSlot != reasoningSlotID
         // A held step doesn't change the recorded rows yet. In a long
@@ -1334,7 +1367,58 @@ final class SessionTimeline {
         reasoningSlotID = nil
         turnStartIndex = start
         turnEnded = false
+        endedWith = nil
         forgetPreview()
+    }
+
+    /// A recorded reply arrived or grew. The preview goes only if it is that text:
+    /// a late record of an earlier block leaves a newer preview alone.
+    private func retirePreview(for item: TimelineItem) {
+        guard let live = liveReply, case .assistant(_, let text, _) = item else { return }
+        if Self.covers(live.text, in: text) || endedWith.map({ Self.words($0) == Self.words(text) }) == true {
+            forgetPreview()
+        } else {
+            repliedSincePreview = true
+        }
+    }
+
+    /// Retire the preview at a turn's end if the record accounts for it. A stopped
+    /// turn's unrecorded text stays, marked. Returns whether a row was added.
+    private func turnEnd(reason: String, lastMessage: String?, at: Date, in items: inout [TimelineItem]) -> Bool {
+        shrinkTask?.cancel()
+        cancelPreviewDrop()
+        endedWith = lastMessage.flatMap { $0.isEmpty ? nil : $0 }
+        guard let live = liveReply else { return false }
+        let replies = items[min(turnStartIndex, items.count)...].compactMap {
+            if case .assistant(_, let text, _) = $0 { text } else { nil as String? }
+        }
+        if replies.contains(where: { Self.covers(live.text, in: $0) }) {
+            forgetPreview()
+        } else if reason == "interrupted" {
+            return keepPreview(mark: "\n\n*Interrupted*", at: at, in: &items)
+        } else if let last = endedWith {
+            if replies.contains(where: { Self.words($0) == Self.words(last) }) { forgetPreview() }
+        } else if repliedSincePreview {
+            forgetPreview()
+        }
+        // Otherwise the record is still to come.
+        return false
+    }
+
+    /// The next turn starts while the last one's text was never recorded.
+    private func keepEndedPreview(at: Date, in items: inout [TimelineItem]) -> Bool {
+        turnEnded && keepPreview(mark: "", at: at, in: &items)
+    }
+
+    private func keepPreview(mark: String, at: Date, in items: inout [TimelineItem]) -> Bool {
+        guard let live = liveReply else { return false }
+        let index = min(liveReplyIndex, items.count)
+        let row = TimelineItem.assistant(id: live.id, text: live.text + mark, at: at)
+        keptPreviews.append(KeptPreview(id: live.id, text: live.text, row: row,
+                                        after: index > 0 ? items[index - 1].id : nil))
+        forgetPreview()
+        insert(row, at: index, in: &items)
+        return true
     }
 
     private func recordReasoning(_ text: String, message: String, delta: Bool, key: String,
@@ -1417,11 +1501,11 @@ final class SessionTimeline {
         let key = "\(e.seq)"
         switch e.kind {
         case .sessionStarted, .sessionEnded, .userMessage:
+            _ = keepEndedPreview(at: e.at, in: &items)
             resetTurn(at: items.count + 1)
         case .turnEnded:
             // A final transcript record can still follow the turn-end hook.
             turnEnded = true
-            shrinkTask?.cancel()
             status = nil
         default:
             break
@@ -1460,6 +1544,14 @@ final class SessionTimeline {
             if let i = messageIndex[id], case .assistant(let iid, let old, let at) = items[i] {
                 items[i] = .assistant(id: iid, text: delta ? old + text : text, at: at)
             } else {
+                // A record arriving for a kept preview takes its row.
+                if let k = keptPreviews.firstIndex(where: { Self.covers($0.text, in: text) }),
+                   let i = items.firstIndex(where: { $0.id == keptPreviews[k].id }) {
+                    rowAliases[key] = keptPreviews.remove(at: k).id
+                    items[i] = .assistant(id: key, text: text, at: e.at)
+                    messageIndex[id] = i
+                    return true
+                }
                 let i: Int
                 if promotePreview, let live = liveReply {
                     i = liveReplyIndex
@@ -1552,7 +1644,9 @@ final class SessionTimeline {
         case .error(let message, _):
             append(.notice(id: key, text: message, warning: true), to: &items)
             return true
-        case .turnStarted, .turnEnded, .unknown, .taskEnded, .taskStarted:
+        case .turnEnded(let reason, let lastMessage):
+            return turnEnd(reason: reason, lastMessage: lastMessage, at: e.at, in: &items)
+        case .turnStarted, .unknown, .taskEnded, .taskStarted:
             return false
         }
     }
