@@ -2382,6 +2382,12 @@ impl Connection {
             },
         )
         .await?;
+        // Only when there is one: the app forgets the card at every hello.
+        if self.daemon.sees_quiet_report(&self.device)
+            && let Some(report) = self.daemon.quiet_report()
+        {
+            send(tx, &ServerMsg::QuietReport { report: Some(report) }).await?;
+        }
         let with_projects = self.daemon.has_projects();
         let (mut metadata, mut checkout) = if self.session_enrichment {
             self.checkout_inputs = self.daemon.checkout_inputs(&sessions).unwrap_or_default();
@@ -2477,6 +2483,11 @@ impl Connection {
                         self.on_session_changed(tx, &change, checkout.is_some()).await?
                     }
                     Ok(BusMsg::ProjectsChanged) => self.send_sessions(tx, true).await?,
+                    Ok(BusMsg::QuietChanged) => {
+                        if self.daemon.sees_quiet_report(&self.device) {
+                            send(tx, &ServerMsg::QuietReport { report: self.daemon.quiet_report() }).await?;
+                        }
+                    }
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
                     Ok(BusMsg::TasksChanged) => send(tx, &self.daemon.tasks_message()?).await?,
                     // No ids: a phone must not learn ids of tasks it may not see.
@@ -4103,6 +4114,12 @@ impl Connection {
             }
             ClientMsg::ListSessions => self.send_sessions(tx, false).await,
             ClientMsg::Projects => self.send_projects(tx).await,
+            ClientMsg::DismissQuietReport { id } => {
+                if self.daemon.sees_quiet_report(&self.device) {
+                    self.daemon.dismiss_quiet_report(&id)?;
+                }
+                Ok(())
+            }
             ClientMsg::AddProject { path, name } => {
                 self.project_update(tx, self.daemon.add_project(&path, name.as_deref()))
                     .await
@@ -5243,7 +5260,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::Forms { request: styr_core::forms::PhoneFormRequest::Run { form, .. }, .. } => (Need::Start, None, &form.repo),
         ClientMsg::Forms { .. } => (Need::Read, None, ""),
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
-        | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. } => (Need::Manage, None, ""),
+        | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. }
+        | ClientMsg::DismissQuietReport { .. } => (Need::Manage, None, ""),
         ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions
         | ClientMsg::WorkOverviewSubscribe | ClientMsg::WorkOverviewUnsubscribe
         | ClientMsg::Projects

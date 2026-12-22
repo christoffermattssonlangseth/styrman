@@ -114,6 +114,15 @@ Replies from listed people in a thread created by the running daemon go to that 
 
 In team mode, listed people act as the first active local owner. Slack can answer only approvals that Styrman would route to that owner under the current workspace policy. Accepted prompts and decisions are audited with the Slack user ID (for example, `slack:U123`), and the team audit also records the owner. Rerun `styr slack set` with the desired list to change access. Without an app token or with an empty list, Slack sends notifications only.
 
+## Your Mac went quiet
+
+If a Mac stops answering while agents are working (asleep, frozen, offline or without power), your phone is told within about five minutes: "*Mac* went quiet · Stopped answering at 15:36. 4 agents were working." When the Mac is back, one card at the top of the session list shows which of those agents resumed (still there) and which died (process gone, session ended, or stopped with an error). Tap a row to open its session; close the card when you're done with it.
+
+- **The alert needs the push relay.** A Mac can't report its own silence, so the relay holds a timer that the Mac pushes back every minute while shared sessions are working. Register with `styr push relay <url>`, also if the Mac sends its other notifications with its own APNs key. If you run your own relay, deploy it again (`cd relay && npx wrangler deploy`). Without a relay you still get the card.
+- **What the relay gets:** the alert's title and text (the Mac's name, the time and the number of agents), and the push tokens of the owner's phones. No session names, folders or content.
+- The alert goes to the owner's phones with notifications on, at most once every 30 minutes per Mac. Only shared sessions count.
+- Stopping or restarting Styrman on purpose (`styr service restart`, shutting the Mac down) sends no alert. Closing the lid while agents work does.
+
 ## Antigravity (agy)
 
 `styr setup` also installs a `styrman` plugin for agy and a user-level `/styr` skill. With `alias agy='styr agy'`, agy works just like Claude Code:

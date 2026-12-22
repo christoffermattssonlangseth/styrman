@@ -577,7 +577,7 @@ struct SessionListView: View {
                 case .nights: showNights = true
                 }
             }
-            ConnectionNoticeRows(connections: machines.all)
+            ConnectionNoticeRows(connections: machines.all) { show($0) }
             // Macs with the task queue list their decks among their tasks (below); older
             // ones list their decks here as before.
             DeckRows(
@@ -2769,9 +2769,14 @@ private struct WorkSection: View {
 
 private struct ConnectionNoticeRows: View {
     let connections: [DaemonConnection]
+    let open: (String) -> Void
 
     var body: some View {
         ForEach(connections, id: \.credentials?.deviceId) { conn in
+            if let report = conn.quietReport {
+                QuietCard(report: report, connection: conn, open: open)
+                    .plainRow(top: 4, bottom: 4)
+            }
             ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
                 RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
                     .plainRow(top: 4, bottom: 4)

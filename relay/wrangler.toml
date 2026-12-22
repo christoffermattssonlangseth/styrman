@@ -7,6 +7,15 @@ compatibility_date = "2026-11-01"
 binding = "INSTALLS"
 id = "REPLACE_WITH_KV_NAMESPACE_ID"
 
+# "Your Mac went quiet" (POST /v1/watch): one Durable Object per Mac.
+[[durable_objects.bindings]]
+name = "WATCH"
+class_name = "MacWatch"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["MacWatch"]
+
 [vars]
 APNS_KEY_ID = "NQ6KX5Y2L6"
 APNS_TEAM_ID = "7R6QL53THM"

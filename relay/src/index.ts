@@ -11,10 +11,13 @@
 //   POST /v1/live      same auth, body: LiveRequest (Live Activity: counts and
 //                      agent · folder · status rows, nothing else)
 //   POST /v1/fcm       same auth, body: FcmRequest (Android data-only push)
+//   POST /v1/watch     same auth, body: WatchRequest ("your Mac went quiet": alerts to send
+//                      unless the Mac keeps asking; see watch.ts)
 //   GET  /v1/health
 
-import { LIMITS, apnsPayload, b64url, livePayload, parseLive, parsePush, sameHex, sha256Hex, signApnsJwt } from "./lib.ts";
+import { LIMITS, apnsPayload, b64url, livePayload, parseLive, parsePush, sameHex, sha256Hex, signApnsJwt, type PushRequest } from "./lib.ts";
 import { deliverFcm, parseFcm } from "./fcm.ts";
+import { fireWatch, parseWatch, setWatch, type QuietPush, type WatchRequest, type WatchStorage } from "./watch.ts";
 
 export interface Env {
   INSTALLS: KVNamespace; // install_id → sha256(secret); also rate-limit counters
@@ -23,6 +26,10 @@ export interface Env {
   APNS_KEY_ID: string;
   APNS_TEAM_ID: string;
   APNS_TOPIC: string; // the app's bundle id
+  WATCH?: {
+    idFromName(name: string): unknown;
+    get(id: unknown): { fetch(url: string, init: RequestInit): Promise<Response> };
+  };
 }
 
 const json = (v: unknown, status = 200) =>
@@ -57,14 +64,21 @@ async function register(req: Request, env: Env): Promise<Response> {
   return json({ install_id: id, secret });
 }
 
-/** The Mac's install id, or an error response (bad credentials, or over its hourly limit). */
-async function authorize(req: Request, env: Env): Promise<string | Response> {
+/** The Mac's install id, or an error response for bad credentials. */
+async function identify(req: Request, env: Env): Promise<string | Response> {
   const auth = req.headers.get("authorization") ?? "";
   const m = /^Bearer ([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(auth);
   if (!m) return json({ error: "unauthorized" }, 401);
   const [, id, secret] = m;
   const stored = await env.INSTALLS.get(`install:${id}`);
   if (!stored || !sameHex(stored, await sha256Hex(secret))) return json({ error: "unauthorized" }, 401);
+  return id;
+}
+
+/** `identify`, and within its hourly limit. */
+async function authorize(req: Request, env: Env): Promise<string | Response> {
+  const id = await identify(req, env);
+  if (id instanceof Response) return id;
   if (await overLimit(env, `push:${id}`, LIMITS.perInstallPerHour)) return json({ error: "slow down" }, 429);
   return id;
 }
@@ -114,7 +128,10 @@ async function push(req: Request, env: Env): Promise<Response> {
   }
   const p = parsePush(body);
   if (typeof p === "string") return json({ error: p }, 400);
+  return alert(p, env);
+}
 
+async function alert(p: PushRequest, env: Env): Promise<Response> {
   const headers: Record<string, string> = {
     authorization: `bearer ${await apnsJwt(env)}`,
     "apns-topic": env.APNS_TOPIC,
@@ -146,6 +163,51 @@ async function fcm(req: Request, env: Env): Promise<Response> {
   }
 }
 
+// Heartbeats arrive every minute, so they skip the KV rate limit (it writes on every
+// call); the alerts themselves are spaced out by the watch.
+async function watch(req: Request, env: Env): Promise<Response> {
+  const id = await identify(req, env);
+  if (id instanceof Response) return id;
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "bad json" }, 400);
+  }
+  const p = parseWatch(body);
+  if (typeof p === "string") return json({ error: p }, 400);
+  if (!env.WATCH) return json({ error: "watching is not configured" }, 503);
+  return env.WATCH.get(env.WATCH.idFromName(id)).fetch("https://watch/", { method: "POST", body: JSON.stringify(p) });
+}
+
+/** One Durable Object per Mac: its alarm is the deadline. */
+export class MacWatch {
+  private storage: WatchStorage;
+  private env: Env;
+
+  constructor(state: { storage: WatchStorage }, env: Env) {
+    this.storage = state.storage;
+    this.env = env;
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    await setWatch(this.storage, (await req.json()) as WatchRequest, Date.now());
+    return json({ result: "ok" });
+  }
+
+  async alarm(): Promise<void> {
+    await fireWatch(this.storage, (p) => this.send(p), Date.now());
+  }
+
+  private async send(p: QuietPush): Promise<boolean> {
+    if ("platform" in p) {
+      if (!this.env.FCM_SERVICE_ACCOUNT) return true;
+      return (await deliverFcm(p, this.env.FCM_SERVICE_ACCOUNT)).result !== "failed";
+    }
+    return (await alert(p, this.env)).status < 500;
+  }
+}
+
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const { pathname } = new URL(req.url);
@@ -154,6 +216,7 @@ export default {
     if (req.method === "POST" && pathname === "/v1/push") return push(req, env);
     if (req.method === "POST" && pathname === "/v1/fcm") return fcm(req, env);
     if (req.method === "POST" && pathname === "/v1/live") return live(req, env);
+    if (req.method === "POST" && pathname === "/v1/watch") return watch(req, env);
     return json({ error: "not found" }, 404);
   },
 };
