@@ -709,11 +709,20 @@ You can't upload, rename or delete anything from here. What you can see:
 
 ## Glance at your Mac's screen
 
-In **Settings**, under a machine, **Glance at Mac screen** takes one still picture of that Mac's main display and shows it (pinch to zoom). Only when you ask, never a stream, and only for the owner: in team mode other people are refused, and agents have no way to ask. It works at most once every 5 seconds per device.
+In **Settings**, under a machine, **Glance at Mac screen** takes one still picture of that Mac's main display and shows it (pinch to zoom). Only when you ask, never a stream, and agents have no way to ask.
 
-The picture is scaled to 1600 px, deleted from disk at once, held in memory until your device fetches it (at most a minute), and never stored or logged. The audit log records only that you asked.
+No device may do it until you allow it, on the Mac, from your own terminal:
 
-The first time, allow Screen Recording for `styrd` on the Mac: **System Settings → Privacy & Security → Screen Recording**. If it still says so after allowing it, run `styr service restart`. A Mac with an older Styrman says it needs an update.
+```sh
+styr config screen-glance list          # paired devices, and which are allowed
+styr config screen-glance <id> on       # or off; the app shows the id to use
+```
+
+In team mode the device must also belong to an owner. It works at most once every 5 seconds per device.
+
+The picture is scaled to 1600 px. It is a private temporary file while it is scaled (another program running as your user could read it in that moment), then deleted. It is held in memory until your device fetches it (at most a minute), and never stored or logged. The audit log records only that you asked.
+
+The first time, also allow Screen Recording for `styrd` on the Mac: **System Settings → Privacy & Security → Screen Recording**. If it still says so after allowing it, run `styr service restart`. A Mac with an older Styrman says it needs an update.
 
 ## Server mode (Linux)
 

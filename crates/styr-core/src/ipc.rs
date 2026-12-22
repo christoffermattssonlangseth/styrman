@@ -269,6 +269,14 @@ pub enum Request {
     /// Start pairing a phone: a one-time code plus the URLs the phone can reach.
     CreatePairing,
     ListDevices,
+    /// Which paired devices may see this Mac's screen (`styr config
+    /// screen-glance`): `device` (the end of its id) sets that one, owner only.
+    ScreenGlanceAccess {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<String>,
+        #[serde(default)]
+        on: bool,
+    },
     RevokeDevice {
         id: String,
     },
@@ -994,6 +1002,9 @@ pub enum Response {
     Devices {
         devices: Vec<DeviceInfo>,
     },
+    ScreenGlanceAccess {
+        devices: Vec<ScreenGlanceDevice>,
+    },
     PushStatus {
         configured: bool,
         details: bool,
@@ -1705,6 +1716,14 @@ pub struct DeviceInfo {
     pub created_ms: TimestampMs,
     pub last_seen_ms: Option<TimestampMs>,
     pub revoked: bool,
+}
+
+/// An active paired device and whether it may see this Mac's screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenGlanceDevice {
+    pub id: String,
+    pub name: String,
+    pub allowed: bool,
 }
 
 #[derive(Debug, thiserror::Error)]

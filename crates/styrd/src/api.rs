@@ -1438,12 +1438,15 @@ async fn shown_file(
     }
 }
 
-/// A screen glance's picture: the owner's device that asked, once.
+/// A screen glance's picture: the allowed owner's device that asked, once.
 fn screen_picture(st: &AppState, headers: &HeaderMap, token: &str) -> Response {
     let device = match authed(st, headers, Need::Manage, None) {
         Ok((device, _)) => device,
         Err(r) => return r,
     };
+    if !st.daemon.screen_glance_allowed(device.as_str()) {
+        return error(StatusCode::FORBIDDEN, "this device may not see the screen");
+    }
     match st.daemon.screen_glance.fetch(device.as_str(), token) {
         Some(bytes) => (
             [
@@ -4330,6 +4333,12 @@ impl Connection {
                 let device = self.device.as_str().to_owned();
                 tokio::spawn(async move {
                     let taken = match daemon.data_dir_path() {
+                        _ if !daemon.screen_glance_allowed(&device) => {
+                            let short = &device[device.len().saturating_sub(8)..];
+                            Err(format!(
+                                "Allow this phone on the Mac: styr config screen-glance {short} on"
+                            ))
+                        }
                         Some(dir) => daemon.screen_glance.take(&device, &dir).await,
                         None => Err("The Mac is still starting.".into()),
                     };

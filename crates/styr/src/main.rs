@@ -191,6 +191,8 @@ enum Cmd {
     /// (a daily morning-brief push); `styr config my-name <name>|off` (your app
     /// answers count as yours on decks that list you as a reviewer); `styr config
     /// share-url https://…|off` (the public address deck links use); `styr config
+    /// screen-glance <device-id|list> on|off` (which paired devices may see this
+    /// Mac's screen; none until you allow one); `styr config
     /// sizes [--stats]` (the model each
     /// task size gets, per agent, and how sized runs went); `styr config size
     /// <agent> <small|medium|large> <model|default> [effort]` (change one; `styr
@@ -3654,6 +3656,32 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             }
             Ok(())
         }
+        "screen-glance" => {
+            let (device, on) = match (value, rest) {
+                (None | Some("list"), []) => (None, false),
+                (Some(device), [on]) if on == "on" || on == "off" => {
+                    (Some(device.to_owned()), on == "on")
+                }
+                _ => anyhow::bail!("usage: styr config screen-glance <device-id|list> [on|off]"),
+            };
+            let Response::ScreenGlanceAccess { devices } =
+                call(Request::ScreenGlanceAccess { device, on })?
+            else {
+                anyhow::bail!("unexpected reply from styrd");
+            };
+            if devices.is_empty() {
+                println!("no paired devices (run `styr pair`)");
+            }
+            for d in devices {
+                println!(
+                    "{:<10} {:<24} screen glance {}",
+                    &d.id[d.id.len().saturating_sub(8)..],
+                    d.name,
+                    if d.allowed { "on" } else { "off" },
+                );
+            }
+            Ok(())
+        }
         "share-url" => {
             let url = value.map(str::to_owned);
             let Response::ShareUrl { url } = call(Request::ShareUrl { url })? else {
@@ -3685,7 +3713,7 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown setting '{other}' (known: agent-watch, auto-helpers, brief-time, goal-budget, my-name, share-url, sizes, size, routing, usage)"
+            "unknown setting '{other}' (known: agent-watch, auto-helpers, brief-time, goal-budget, my-name, screen-glance, share-url, sizes, size, routing, usage)"
         ),
     }
 }

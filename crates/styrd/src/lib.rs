@@ -184,6 +184,8 @@ async fn run_daemon(
     configure: impl FnOnce(&Daemon),
 ) -> Result<()> {
     let _lock = lock_instance(&paths)?;
+    // Only one daemon runs, so any capture folder here was abandoned.
+    screen_glance::sweep(&paths.data_dir, std::time::Duration::ZERO);
     let listener = ipc::bind(&paths.socket)?;
     let initial = api::bind_initial(&api_cfg).await;
     let result = (async {

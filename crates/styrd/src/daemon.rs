@@ -4619,6 +4619,54 @@ impl Daemon {
             .collect()
     }
 
+    /// Whether the owner let this device see the screen. No device may until then.
+    pub(crate) fn screen_glance_allowed(&self, device: &str) -> bool {
+        let meta = self.lock().store.meta(&screen_glance_key(device));
+        matches!(meta, Ok(Some(value)) if value == "on")
+    }
+
+    /// Allow or stop the one active device whose id ends with `device`.
+    fn set_screen_glance(&self, device: &str, on: bool) -> Result<()> {
+        let end = device.to_ascii_uppercase();
+        let hits: Vec<_> = self
+            .devices()?
+            .into_iter()
+            .filter(|d| !d.revoked && !end.is_empty() && d.id.to_ascii_uppercase().ends_with(&end))
+            .collect();
+        let [hit] = hits.as_slice() else {
+            anyhow::bail!(
+                "'{device}' must match exactly one active device ({} matched; see styr devices)",
+                hits.len()
+            );
+        };
+        let key = screen_glance_key(&hit.id);
+        if on {
+            self.lock().store.set_meta(&key, "on")?;
+        } else {
+            self.lock().store.delete_meta(&key)?;
+        }
+        let change = if on { "allowed" } else { "stopped allowing" };
+        let detail = format!("{change} {} to see the screen", hit.name);
+        self.audit(
+            audit::AuditEntry::new(styr_core::audit::AuditKind::ScreenGlance, detail)
+                .device(hit.id.clone()),
+        );
+        Ok(())
+    }
+
+    fn screen_glance_devices(&self) -> Result<Vec<styr_core::ipc::ScreenGlanceDevice>> {
+        Ok(self
+            .devices()?
+            .into_iter()
+            .filter(|d| !d.revoked)
+            .map(|d| styr_core::ipc::ScreenGlanceDevice {
+                allowed: self.screen_glance_allowed(&d.id),
+                id: d.id,
+                name: d.name,
+            })
+            .collect())
+    }
+
     pub fn devices(&self) -> Result<Vec<styr_core::ipc::DeviceInfo>> {
         Ok(self
             .lock()
@@ -7239,6 +7287,14 @@ impl Daemon {
                 }
             }
             Request::ListDevices => self.devices().map(|devices| Response::Devices { devices }),
+            Request::ScreenGlanceAccess { device, on } => {
+                if let Some(device) = device {
+                    self.require_owner_terminal(peer_pid)?;
+                    self.set_screen_glance(&device, on)?;
+                }
+                self.screen_glance_devices()
+                    .map(|devices| Response::ScreenGlanceAccess { devices })
+            }
             Request::RevokeDevice { id } => {
                 self.require_owner_terminal(peer_pid)?;
                 let review_roots = {
@@ -7263,6 +7319,10 @@ impl Daemon {
                 .map(|events| Response::Events { events }),
         }
     }
+}
+
+fn screen_glance_key(device: &str) -> String {
+    format!("screen_glance.{device}")
 }
 
 #[cfg(test)]
