@@ -204,12 +204,14 @@ fn run(db: PathBuf, jobs: mpsc::Receiver<(String, Action)>) {
     };
     let mut delivered = HashMap::new();
     let mut deferred: HashMap<String, VecDeque<Update>> = HashMap::new();
+    let mut stuck: HashMap<String, u32> = HashMap::new();
     let retry_delay = Duration::from_millis(500);
     let mut retry_at = Instant::now() + retry_delay;
     loop {
         if !deferred.is_empty() && Instant::now() >= retry_at {
             deferred.retain(|device, queue| {
-                flush_presence(&mut store, &mut delivered, device, queue);
+                let result = flush_presence(&mut store, &mut delivered, device, queue);
+                settle_presence(device, result, &mut stuck, queue.is_empty());
                 !queue.is_empty()
             });
             retry_at = Instant::now() + retry_delay;
@@ -234,7 +236,8 @@ fn run(db: PathBuf, jobs: mpsc::Receiver<(String, Action)>) {
                     queue.pop_back();
                 }
                 queue.push_back(update);
-                flush_presence(&mut store, &mut delivered, &device, queue);
+                let result = flush_presence(&mut store, &mut delivered, &device, queue);
+                settle_presence(&device, result, &mut stuck, queue.is_empty());
                 if queue.is_empty() {
                     deferred.remove(&device);
                 }
@@ -252,12 +255,15 @@ fn run(db: PathBuf, jobs: mpsc::Receiver<(String, Action)>) {
     }
 }
 
+/// Consecutive failed flushes (about ten seconds of deferred retries) before one warning.
+const STUCK_REPORT_AFTER: u32 = 20;
+
 fn flush_presence(
     store: &mut Store,
     delivered: &mut HashMap<String, i64>,
     device: &str,
     queue: &mut VecDeque<Update>,
-) {
+) -> anyhow::Result<()> {
     // A failed transition stays ahead of observations that could obscure its gap.
     while let Some(update) = queue.front() {
         let result = retry_busy(|| match update {
@@ -270,11 +276,10 @@ fn flush_presence(
             Update::Seen(stamp) => store.record_device_connection(device, *stamp),
         });
         if let Err(error) = result {
-            tracing::warn!(%device, %error, "could not update phone presence");
             if matches!(store.device(device), Ok(None)) {
                 queue.clear();
             }
-            return;
+            return Err(error);
         }
         if let Some(Update::Connect { reply, .. }) = queue.pop_front() {
             let _ = reply.send(
@@ -283,6 +288,32 @@ fn flush_presence(
                     .map(|pending| pending.gap),
             );
         }
+    }
+    Ok(())
+}
+
+/// Retries are silent. A write that stays blocked or failing is reported once, when it
+/// has failed for a long stretch; the queued transitions are kept and written later.
+fn settle_presence(
+    device: &str,
+    result: anyhow::Result<()>,
+    stuck: &mut HashMap<String, u32>,
+    drained: bool,
+) {
+    match result {
+        Ok(()) => {
+            stuck.remove(device);
+        }
+        Err(error) => {
+            let attempts = stuck.entry(device.to_owned()).or_default();
+            *attempts += 1;
+            if *attempts == STUCK_REPORT_AFTER {
+                tracing::warn!(%device, %error, "could not update phone presence");
+            }
+        }
+    }
+    if drained {
+        stuck.remove(device);
     }
 }
 
@@ -437,5 +468,94 @@ mod tests {
         writer.execute_batch("ROLLBACK").unwrap();
         assert!(presence.pending_gaps("phone").await.is_empty());
         assert!(reader.pending_device_gaps("phone", 0).unwrap().is_empty());
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn captured_logs() -> CapturedLogs {
+        static LOGS: std::sync::OnceLock<CapturedLogs> = std::sync::OnceLock::new();
+        LOGS.get_or_init(|| {
+            let logs = CapturedLogs::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            logs
+        })
+        .clone()
+    }
+
+    #[tokio::test]
+    async fn a_write_blocked_by_a_short_lock_is_kept_and_logs_nothing() {
+        let logs = captured_logs();
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("store.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        store.insert_device("lock-phone", "Phone", &[0], 1).unwrap();
+        let daemon = Daemon::open(store, vec![]).unwrap();
+        let presence = &daemon.phone_presence;
+        let minimum = Duration::from_secs(2);
+        let tick = Instant::now();
+        assert_eq!(
+            presence
+                .connected_at("lock-phone", 1_000, tick, minimum)
+                .await
+                .unwrap(),
+            None
+        );
+        presence.disconnected_at("lock-phone", 1_100, tick + Duration::from_millis(100));
+        assert!(presence.pending_gaps("lock-phone").await.is_empty());
+
+        // Another writer holds the database for about a second while the reconnect is written.
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut reply =
+            presence.connected_at("lock-phone", 4_000, tick + Duration::from_secs(3), minimum);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        let gap = tokio::time::timeout(Duration::from_secs(10), &mut reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        release.join().unwrap();
+        assert_eq!(gap.start.at_ms, 1_100);
+        assert_eq!(gap.end.at_ms, 4_000);
+
+        // Prove the capture works, so the silence below means something.
+        tracing::warn!(device = "lock-phone", "capture check");
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(captured.contains("capture check"), "{captured}");
+        assert!(
+            !captured
+                .lines()
+                .any(|line| line.contains("could not update phone presence")
+                    && line.contains("lock-phone")),
+            "{captured}"
+        );
     }
 }

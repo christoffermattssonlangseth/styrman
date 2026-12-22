@@ -161,7 +161,9 @@ impl Store {
 
     pub(crate) fn open_presence_writer(path: &Path) -> Result<Self> {
         let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        conn.busy_timeout(Duration::from_millis(500))?;
+        // Other writers hold the lock for whole transactions (events, nights, jobs), so a
+        // presence write waits as long as the main store's own writers do.
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
         Ok(Self {
