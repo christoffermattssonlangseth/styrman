@@ -5634,6 +5634,15 @@ impl Daemon {
             .is_some_and(|t| t.open_requests().any(|r| r == request))
     }
 
+    /// The requests of `session` still waiting for an answer, oldest first.
+    pub(crate) fn open_request_ids(&self, session: &SessionId) -> Vec<RequestId> {
+        self.lock()
+            .trackers
+            .get(session)
+            .map(|t| t.open_requests().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn events(&self, session: &SessionId, since_seq: u64, limit: u32) -> Result<Vec<Event>> {
         self.lock()
             .store

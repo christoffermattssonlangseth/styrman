@@ -73,6 +73,11 @@ targets:
         StyrmanAPNsEnvironment: $(STYRMAN_APNS_ENV)
         StyrmanAppGroup: group.$(STYRMAN_BUNDLE_ID)
         NSSupportsLiveActivities: true
+        # Opens the plain safe screen (see Styrman/Safe).
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: approvals-only
+            UIApplicationShortcutItemTitle: Approvals only
+            UIApplicationShortcutItemIconSymbolName: checkmark.shield
         StyrmanAppBundleID: $(STYRMAN_BUNDLE_ID)
         StyrmanKeychainGroup: $(AppIdentifierPrefix)$(STYRMAN_BUNDLE_ID)
         StyrmanGoogleClientID: $(STYRMAN_GOOGLE_CLIENT_ID)

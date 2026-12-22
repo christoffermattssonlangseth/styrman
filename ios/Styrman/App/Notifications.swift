@@ -73,6 +73,17 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         machines.requestedTask = pendingTask
     }
 
+    #if !targetEnvironment(macCatalyst)
+    /// The "Approvals only" Home Screen action (see `SafeMode`).
+    func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        if options.shortcutItem?.type == SafeMode.shortcutType { SafeMode.shared.open() }
+        let configuration = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        configuration.delegateClass = SafeSceneDelegate.self
+        return configuration
+    }
+    #endif
+
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         Diagnostics.shared.start()
