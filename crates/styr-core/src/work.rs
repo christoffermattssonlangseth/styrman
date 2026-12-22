@@ -274,8 +274,8 @@ pub const TITLE_CHARS: usize = 48;
 /// The longest status line taken from what a helper said.
 pub const STATUS_CHARS: usize = 70;
 
-/// A short title for a helper's brief, naming the feature: a `GOAL:`, `Task:`,
-/// `Fix:` or `Feature:` line if it has one, else its first imperative sentence,
+/// A short title for a helper's brief, naming the feature: its `GOAL:` line, else
+/// a `Task:`, `Fix:` or `Feature:` line, else its first imperative sentence,
 /// else its first sentence. Lead-ins ("Context:", "You are…", greetings) and the
 /// rules, files and don't lists are skipped. Markdown is stripped and it is cut
 /// at a word to about 48 characters.
@@ -283,7 +283,8 @@ pub fn title_from_brief(brief: &str) -> Option<String> {
     let paragraphs = paragraphs(brief);
     let title = paragraphs
         .iter()
-        .find(|p| p.kind == Part::Named)
+        .find(|p| p.kind == Part::Goal)
+        .or_else(|| paragraphs.iter().find(|p| p.kind == Part::Named))
         .and_then(|p| sentences(&p.text).into_iter().next())
         .or_else(|| {
             paragraphs
@@ -311,7 +312,7 @@ pub fn title_from_brief(brief: &str) -> Option<String> {
 }
 
 /// The first sentence of what a helper said, as one short status line. `None` for
-/// nothing to show (only code, or only markdown).
+/// nothing to show (only code, inline or fenced, or only markdown).
 pub fn status_from_message(text: &str) -> Option<String> {
     let mut fenced = false;
     let line = text.lines().find_map(|line| {
@@ -322,16 +323,32 @@ pub fn status_from_message(text: &str) -> Option<String> {
         if fenced {
             return None;
         }
-        let line = plain(line);
-        line.chars().any(char::is_alphanumeric).then_some(line)
+        let line = plain_start(line);
+        says_something(line).then_some(line)
     })?;
-    let sentence = sentences(&line).into_iter().next()?;
-    Some(shorten(sentence.trim_end_matches(['.', ':']), STATUS_CHARS))
+    let sentence = sentences(line).into_iter().find(|s| says_something(s))?;
+    Some(shorten(
+        plain(&sentence).trim_end_matches(['.', ':']),
+        STATUS_CHARS,
+    ))
+}
+
+/// Words outside inline code: a command on its own is not a status.
+fn says_something(text: &str) -> bool {
+    let mut text = text.to_owned();
+    while text.contains("``") {
+        text = text.replace("``", "`");
+    }
+    text.split('`')
+        .step_by(2)
+        .any(|outside| outside.chars().any(char::is_alphanumeric))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
-    /// A `GOAL:`, `Task:`, `Fix:` or `Feature:` line.
+    /// A `GOAL:` or `Objective:` line, which wins over the other named ones.
+    Goal,
+    /// A `Task:`, `Fix:` or `Feature:` line.
     Named,
     Body,
     /// Background or who the reader is: only its imperative sentences count.
@@ -387,7 +404,7 @@ fn paragraphs(brief: &str) -> Vec<Paragraph> {
             if !rest.is_empty() {
                 out.push(Paragraph { kind, text: rest });
                 // The label's own line was the whole of the named thing.
-                if section == Part::Named {
+                if matches!(section, Part::Goal | Part::Named) {
                     section = Part::Body;
                 }
             }
@@ -398,9 +415,9 @@ fn paragraphs(brief: &str) -> Vec<Paragraph> {
         }
         let kind = match section {
             // The line after a bare "Task:" is the task.
-            Part::Named => {
+            named @ (Part::Goal | Part::Named) => {
                 section = Part::Body;
-                Part::Named
+                named
             }
             Part::Body if is_lead_in(&line) => Part::LeadIn,
             other => other,
@@ -472,7 +489,8 @@ fn label(line: &str, heading: bool) -> Option<(Part, String)> {
     // "RULES (read these)" is still RULES.
     let name = name.split(" (").next()?.trim().to_ascii_lowercase();
     let kind = match name.as_str() {
-        "goal" | "task" | "fix" | "feature" | "your task" | "the task" => Part::Named,
+        "goal" | "objective" => Part::Goal,
+        "task" | "fix" | "feature" | "your task" | "the task" => Part::Named,
         "context" | "background" => Part::LeadIn,
         "rules" | "files" | "dont" | "don't" | "do not" | "done" | "seen" => Part::Aside,
         "do" => Part::Body,
@@ -711,6 +729,32 @@ mod tests {
         assert_eq!(
             title_from_brief("Feature: offline reading").as_deref(),
             Some("Offline reading")
+        );
+    }
+
+    #[test]
+    fn a_goal_line_wins_over_an_earlier_task_line() {
+        assert_eq!(
+            title_from_brief("Task: Check setup\nGOAL: Fix duplicate replies").as_deref(),
+            Some("Fix duplicate replies")
+        );
+        assert_eq!(
+            title_from_brief("Fix: the tests\n\nObjective: Offline reading").as_deref(),
+            Some("Offline reading")
+        );
+    }
+
+    #[test]
+    fn inline_code_alone_is_no_status() {
+        assert_eq!(status_from_message("`git diff --check`"), None);
+        assert_eq!(status_from_message("- **`cargo test`**.\n``ls``"), None);
+        assert_eq!(
+            status_from_message("1. `git status`\nThe tree is clean.").as_deref(),
+            Some("The tree is clean")
+        );
+        assert_eq!(
+            status_from_message("`git diff --check`. Nothing to report.").as_deref(),
+            Some("Nothing to report")
         );
     }
 

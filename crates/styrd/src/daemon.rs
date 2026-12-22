@@ -516,8 +516,12 @@ impl Daemon {
                 inner.trackers.insert(rec.id, tracker);
                 continue;
             }
-            let kinds = inner.store.event_kinds(&rec.id)?;
-            let mut tracker = StatusTracker::replay(&kinds);
+            let timed = inner.store.timed_event_kinds(&rec.id)?;
+            let mut tracker = StatusTracker::default();
+            for (at_ms, kind) in &timed {
+                tracker.apply_at(kind, *at_ms);
+            }
+            let kinds: Vec<_> = timed.into_iter().map(|(_, kind)| kind).collect();
             // Requests the history never closed: the open ones, plus any a turn
             // end dropped without a closing event (older daemons did that).
             let mut dangling: std::collections::BTreeSet<_> =
@@ -1744,10 +1748,11 @@ impl Daemon {
                 )
             })
         {
-            let kinds = inner.store.event_kinds(&rec.id)?;
-            inner
-                .trackers
-                .insert(rec.id.clone(), StatusTracker::replay(&kinds));
+            let mut tracker = StatusTracker::default();
+            for (at_ms, kind) in inner.store.timed_event_kinds(&rec.id)? {
+                tracker.apply_at(&kind, at_ms);
+            }
+            inner.trackers.insert(rec.id.clone(), tracker);
             inner.deferred_ended.remove(&rec.id);
         }
         let tracker = inner.trackers.entry(rec.id.clone()).or_default();
@@ -1840,12 +1845,12 @@ impl Daemon {
                             .store
                             .append_automatic_permission(&rec.id, source, kind, resolution, now)?;
                         for event in pair {
-                            tracker.apply(&event.kind);
+                            tracker.apply_at(&event.kind, event.at_ms);
                             seqs.push(event.seq);
                             published.push(event);
                         }
                     } else {
-                        tracker.apply(&kind);
+                        tracker.apply_at(&kind, now);
                         tracker.apply(&resolution);
                     }
                     self.terminals
@@ -2016,7 +2021,7 @@ impl Daemon {
                 ) {
                     self.terminals.dialog_closed(&rec.id);
                 }
-                tracker.apply(kind);
+                tracker.apply_at(kind, event.as_ref().map_or(now, |ev| ev.at_ms));
                 urgent |= matches!(
                     kind,
                     EventKind::SessionStarted { .. }
