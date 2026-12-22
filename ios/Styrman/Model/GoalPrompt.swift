@@ -73,9 +73,13 @@ enum GoalEligibility {
     /// Why the session can't take a goal from here, or nil when it can. Team mode
     /// needs the Team Owner: only the owner's goal becomes the Lead's brief
     /// (crates/styrd/src/briefs.rs). In Personal mode any paired device may give one.
-    static func blocker(isLead: Bool, finished: Bool, acceptsPrompts: Bool, teamMode: Bool, isOwner: Bool) -> String? {
+    /// While the mode is not yet known (`teamModeKnown` false) only a known owner may
+    /// give one: an unknown mode is not a confirmed Personal mode.
+    static func blocker(isLead: Bool, finished: Bool, acceptsPrompts: Bool,
+                        teamModeKnown: Bool, teamMode: Bool, isOwner: Bool) -> String? {
         guard isLead, !finished else { return "Goals go to a live Lead session." }
         guard acceptsPrompts else { return "This Lead doesn't take messages from here." }
+        guard isOwner || teamModeKnown else { return "Checking…" }
         guard !teamMode || isOwner else { return "Only the team owner can give this Lead a goal." }
         return nil
     }

@@ -361,6 +361,9 @@ final class DaemonConnection {
     var needsReauth = false
     private(set) var teamModeSupported = false
     private(set) var isTeamOwner = false
+    /// False until the daemon has said whether team mode is on (`refreshTeamState`).
+    /// `teamModeSupported == false` alone can also mean "not asked yet".
+    private(set) var teamModeKnown = false
     private(set) var teamPeople: [TeamPerson] = []
     private(set) var teamWorkspaces: [TeamWorkspace] = []
     private(set) var adminRequests: [AdminRequest] = []
@@ -617,6 +620,7 @@ final class DaemonConnection {
         host = creds.host
         needsReauth = false
         teamModeSupported = false
+        teamModeKnown = false
         claimCoverage = nil
         isTeamOwner = false
         teamPeople = []
@@ -685,6 +689,7 @@ final class DaemonConnection {
         pipelinePaused = true
         needsReauth = false
         teamModeSupported = false
+        teamModeKnown = false
         claimCoverage = nil
         isTeamOwner = false
         teamPeople = []
@@ -3255,15 +3260,18 @@ final class DaemonConnection {
             let people = try await TeamAPI.people(creds)
             teamPeople = people
             teamModeSupported = true
+            teamModeKnown = true
             needsReauth = false
         } catch let err as TeamAPIError {
             if err.requiresReauth {
                 teamModeSupported = true
+                teamModeKnown = true
                 needsReauth = true
                 return
             }
             if err.status == 404 {
                 teamModeSupported = false
+                teamModeKnown = true
                 isTeamOwner = false
                 teamPeople = []
                 teamWorkspaces = []
@@ -3274,6 +3282,7 @@ final class DaemonConnection {
             }
             if err.status == 403 {
                 teamModeSupported = true
+                teamModeKnown = true
                 teamPeople = []
             }
         } catch {
@@ -3289,6 +3298,7 @@ final class DaemonConnection {
             adminRequests = pending
             isTeamOwner = true
             teamModeSupported = true
+            teamModeKnown = true
         } catch let err as TeamAPIError {
             if err.requiresReauth {
                 needsReauth = true
@@ -3480,6 +3490,7 @@ final class DaemonConnection {
         self.tasks = tasks
         self.tasksLoaded = true
         self.teamModeSupported = teamModeSupported
+        self.teamModeKnown = true
         self.isTeamOwner = isTeamOwner
         self.needsReauth = needsReauth
         self.teamPeople = teamPeople

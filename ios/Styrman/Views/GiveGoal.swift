@@ -7,7 +7,8 @@ extension DaemonConnection {
         guard let session else { return "This session is no longer shared." }
         return GoalEligibility.blocker(
             isLead: session.role == "lead", finished: session.status == .done,
-            acceptsPrompts: session.acceptsPrompts, teamMode: teamModeSupported, isOwner: isTeamOwner)
+            acceptsPrompts: session.acceptsPrompts, teamModeKnown: teamModeKnown,
+            teamMode: teamModeSupported, isOwner: isTeamOwner)
     }
 }
 

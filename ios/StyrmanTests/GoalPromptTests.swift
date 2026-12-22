@@ -64,8 +64,9 @@ struct GoalPromptTests {
 
     @Test func goalEligibilityOneRule() {
         func blocked(lead: Bool = true, done: Bool = false, prompts: Bool = true,
-                     team: Bool = false, owner: Bool = false) -> String? {
-            GoalEligibility.blocker(isLead: lead, finished: done, acceptsPrompts: prompts, teamMode: team, isOwner: owner)
+                     known: Bool = true, team: Bool = false, owner: Bool = false) -> String? {
+            GoalEligibility.blocker(isLead: lead, finished: done, acceptsPrompts: prompts,
+                                    teamModeKnown: known, teamMode: team, isOwner: owner)
         }
         #expect(blocked() == nil)
         // Personal mode: any paired device may give a goal.
@@ -76,5 +77,21 @@ struct GoalPromptTests {
         #expect(blocked(lead: false) != nil)
         #expect(blocked(done: true) != nil)
         #expect(blocked(prompts: false) == "This Lead doesn't take messages from here.")
+    }
+
+    @Test func unknownTeamModeIsNotConfirmedPersonal() {
+        func blocked(known: Bool, team: Bool = false, owner: Bool = false) -> String? {
+            GoalEligibility.blocker(isLead: true, finished: false, acceptsPrompts: true,
+                                    teamModeKnown: known, teamMode: team, isOwner: owner)
+        }
+        // Before the daemon answers, the entry stays off and Send says "Checking…".
+        #expect(blocked(known: false) == "Checking…")
+        #expect(blocked(known: false, team: false) == "Checking…")
+        // A known owner may give a goal even before the answer is in.
+        #expect(blocked(known: false, team: true, owner: true) == nil)
+        // Once the daemon says Personal, or Team with an owner, it opens.
+        #expect(blocked(known: true, team: false) == nil)
+        #expect(blocked(known: true, team: true, owner: true) == nil)
+        #expect(blocked(known: true, team: true, owner: false) == "Only the team owner can give this Lead a goal.")
     }
 }
