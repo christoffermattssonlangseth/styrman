@@ -747,6 +747,11 @@ pub enum ClientMsg {
         enabled: bool,
     },
     GetAutoFreshDefault,
+    /// One still picture of this Mac's screen, for the owner. Answered with
+    /// `ScreenGlance`.
+    RequestScreenGlance {
+        request_id: String,
+    },
     /// Hide the long-session warning until the context grows 20 points further.
     DismissLongSession {
         session: SessionId,
@@ -1064,6 +1069,16 @@ pub enum ServerMsg {
         diff: String,
         #[serde(default)]
         truncated: bool,
+    },
+    /// Reply to `RequestScreenGlance`.
+    ScreenGlance {
+        request_id: String,
+        ok: bool,
+        /// Fetch once, soon: `GET /v1/file/screen-glance/{image}` (a JPEG).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Reply to `GetAutoFreshDefault` and after `SetAutoFreshDefault`.
     AutoFreshDefault {

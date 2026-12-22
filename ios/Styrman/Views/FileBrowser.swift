@@ -535,6 +535,69 @@ struct CSVTable: View {
     }
 }
 
+/// The Settings row that asks one Mac for a picture of its screen (owner only).
+struct ScreenGlanceRow: View {
+    let connection: DaemonConnection
+    @State private var waiting = false
+    @State private var picture: Picture?
+    @State private var failure: String?
+
+    private struct Picture: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+
+    var body: some View {
+        Button {
+            glance()
+        } label: {
+            HStack {
+                Label("Glance at Mac screen", systemImage: "display")
+                    .foregroundStyle(.primary)
+                Spacer()
+                if waiting { ProgressView() }
+            }
+        }
+        .disabled(waiting || connection.state != .connected)
+        .waitingSheet(item: $picture) { picture in
+            #if targetEnvironment(macCatalyst)
+            viewer(picture).macSheet(width: 900, height: 620)
+            #else
+            viewer(picture)
+            #endif
+        }
+        .alert("Screen glance", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(failure ?? "")
+        }
+    }
+
+    private func viewer(_ shown: Picture) -> some View {
+        NavigationStack {
+            ZoomableImage(image: shown.image)
+                .ignoresSafeArea(edges: .bottom)
+                .navigationTitle(connection.host)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { picture = nil } } }
+        }
+    }
+
+    private func glance() {
+        waiting = true
+        Task {
+            defer { waiting = false }
+            do {
+                let data = try await connection.screenGlance()
+                guard let image = UIImage(data: data) else { throw ScreenGlanceError("The picture couldn't be read.") }
+                picture = Picture(image: image)
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+}
+
 /// An image you can pinch and double-tap to zoom.
 struct ZoomableImage: UIViewRepresentable {
     let image: UIImage

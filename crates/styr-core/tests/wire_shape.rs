@@ -1257,6 +1257,7 @@ fn long_session_commands_are_additive() {
         (ClientMsg::SetAutoFresh { session: "S".into(), enabled: true, state_folder: None }, json!({"type":"set_auto_fresh","session":"S","enabled":true})),
         (ClientMsg::SetAutoFreshDefault { enabled: true }, json!({"type":"set_auto_fresh_default","enabled":true})),
         (ClientMsg::GetAutoFreshDefault, json!({"type":"get_auto_fresh_default"})),
+        (ClientMsg::RequestScreenGlance { request_id: "g1".into() }, json!({"type":"request_screen_glance","request_id":"g1"})),
     ] {
         assert_eq!(serde_json::to_value(msg).unwrap(), shape);
         assert!(serde_json::from_value::<ClientMsg>(shape).is_ok());
@@ -1558,4 +1559,21 @@ fn work_overview_wire_shape() {
         serde_json::to_value(ClientMsg::WorkOverviewSubscribe).unwrap(),
         json!({"type":"work_overview_subscribe"})
     );
+}
+
+#[test]
+fn screen_glance_replies() {
+    for (msg, wire) in [
+        (
+            ServerMsg::ScreenGlance { request_id: "g1".into(), ok: true, image: Some("t".into()), error: None },
+            json!({"type":"screen_glance","request_id":"g1","ok":true,"image":"t"}),
+        ),
+        (
+            ServerMsg::ScreenGlance { request_id: "g1".into(), ok: false, image: None, error: Some("no".into()) },
+            json!({"type":"screen_glance","request_id":"g1","ok":false,"error":"no"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
+    }
 }

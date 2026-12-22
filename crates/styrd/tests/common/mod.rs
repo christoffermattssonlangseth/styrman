@@ -36,16 +36,35 @@ impl Daemon {
         config: styrd::api::ApiConfig,
         adapters: Vec<std::sync::Arc<dyn styr_core::adapter::AgentAdapter>>,
     ) -> Self {
+        Self::launch(config, adapters, None).await
+    }
+
+    /// With stand-ins for the programs a screen glance runs.
+    pub async fn start_with_capture(tools: styrd::screen_glance::CaptureTools) -> Self {
+        let config = styrd::api::ApiConfig::loopback_ephemeral();
+        Self::launch(config, styrd::default_adapters(), Some(tools)).await
+    }
+
+    async fn launch(
+        config: styrd::api::ApiConfig,
+        adapters: Vec<std::sync::Arc<dyn styr_core::adapter::AgentAdapter>>,
+        capture: Option<styrd::screen_glance::CaptureTools>,
+    ) -> Self {
         limits::allow_parallel_test_files();
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(dir.path());
         let (stop, rx) = oneshot::channel::<()>();
         let p = paths.clone();
         let task = tokio::spawn(async move {
-            styrd::run_with_test_owner(p, config, adapters, async {
+            let shutdown = async {
                 let _ = rx.await;
-            })
-            .await
+            };
+            match capture {
+                Some(tools) => {
+                    styrd::run_with_test_capture(p, config, adapters, tools, shutdown).await
+                }
+                None => styrd::run_with_test_owner(p, config, adapters, shutdown).await,
+            }
         });
         let mut d = Self {
             paths,

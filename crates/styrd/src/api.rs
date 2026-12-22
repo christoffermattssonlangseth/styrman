@@ -1415,6 +1415,9 @@ async fn shown_file(
     headers: HeaderMap,
     axum::extract::Path((session, file)): axum::extract::Path<(String, String)>,
 ) -> Response {
+    if session == crate::screen_glance::FILE_SESSION {
+        return screen_picture(&st, &headers, &file);
+    }
     let session = SessionId::from(session.as_str());
     if let Err(r) = authed(&st, &headers, Need::Read, Some(&session)) {
         return r;
@@ -1432,6 +1435,25 @@ async fn shown_file(
         )
             .into_response(),
         Err(_) => error(StatusCode::NOT_FOUND, "no such file"),
+    }
+}
+
+/// A screen glance's picture: the owner's device that asked, once.
+fn screen_picture(st: &AppState, headers: &HeaderMap, token: &str) -> Response {
+    let device = match authed(st, headers, Need::Manage, None) {
+        Ok((device, _)) => device,
+        Err(r) => return r,
+    };
+    match st.daemon.screen_glance.fetch(device.as_str(), token) {
+        Some(bytes) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "image/jpeg"),
+                (axum::http::header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        None => error(StatusCode::NOT_FOUND, "no such file"),
     }
 }
 
@@ -3392,6 +3414,10 @@ impl Connection {
                 if matches!(msg, ClientMsg::WorkloadSubscribe) || workload_action(&msg).is_some() {
                     return send(tx, &workload_error(format!("Not allowed: {denied}."))).await;
                 }
+                if let ClientMsg::RequestScreenGlance { request_id } = msg {
+                    let refused = screen_glance_reply(request_id, Err(format!("Not allowed: {denied}.")));
+                    return send(tx, &refused).await;
+                }
                 let mut reply = denial_message(&denied);
                 if matches!(msg, ClientMsg::StartLead { .. })
                     && let ServerMsg::Error { id, .. } = &mut reply
@@ -4298,6 +4324,19 @@ impl Connection {
                     .map(|()| self.auto_fresh_default_msg());
                 self.orchestration_reply(tx, reply).await
             }
+            ClientMsg::RequestScreenGlance { request_id } => {
+                // Off the connection's loop: a capture takes a moment.
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                let device = self.device.as_str().to_owned();
+                tokio::spawn(async move {
+                    let taken = match daemon.data_dir_path() {
+                        Some(dir) => daemon.screen_glance.take(&device, &dir).await,
+                        None => Err("The Mac is still starting.".into()),
+                    };
+                    let _ = jobs.send(vec![screen_glance_reply(request_id, taken)]);
+                });
+                Ok(())
+            }
             ClientMsg::GetAutoFreshDefault => {
                 self.orchestration_reply(tx, Ok(self.auto_fresh_default_msg()))
                     .await
@@ -5066,6 +5105,20 @@ fn workload_error(message: impl Into<String>) -> ServerMsg {
     }
 }
 
+fn screen_glance_reply(request_id: String, taken: Result<String, String>) -> ServerMsg {
+    let ok = taken.is_ok();
+    let (image, error) = match taken {
+        Ok(image) => (Some(image), None),
+        Err(error) => (None, Some(error)),
+    };
+    ServerMsg::ScreenGlance {
+        request_id,
+        ok,
+        image,
+        error,
+    }
+}
+
 /// The message, or an `error` with what went wrong.
 fn or_error(r: anyhow::Result<ServerMsg>) -> ServerMsg {
     r.unwrap_or_else(|e| ServerMsg::Error {
@@ -5207,6 +5260,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // Applies to every session started afterwards: owner only (team: Manage; a
         // personal-mode device is the owner's own).
         ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),
+        // The screen shows everything on the Mac: owner only.
+        ClientMsg::RequestScreenGlance { .. } => (Need::Manage, None, ""),
         // Notes too (they are rules now); members may only propose one.
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }
@@ -5383,6 +5438,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
             }
             (AuditKind::StartSession, d, None)
         }
+        ClientMsg::RequestScreenGlance { .. } => (
+            AuditKind::ScreenGlance,
+            "asked for a picture of the Mac's screen".into(),
+            None,
+        ),
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }

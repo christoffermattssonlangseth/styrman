@@ -27,6 +27,8 @@ pub enum AuditKind {
     /// A personal always-allow rule was added or removed.
     AllowRule,
     Workload,
+    /// The owner asked for a picture of the Mac's screen (never the picture).
+    ScreenGlance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

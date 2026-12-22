@@ -1225,6 +1225,8 @@ enum ServerMsg: Decodable, Sendable {
     case allowRules([AllowRule], enabled: Bool)
     /// Whether sessions without their own setting hand off when context gets full, and at what percent.
     case autoFreshDefault(enabled: Bool, contextPercent: Double, canEdit: Bool)
+    /// The answer to `requestScreenGlance`; `image` fetches the JPEG once.
+    case screenGlance(requestId: String, ok: Bool, image: String?, error: String?)
     /// After you allowed `request`: the offer to always allow its kind.
     case allowSuggestion(session: String, request: String, suggestion: AllowSuggestion)
     /// The task pipeline for this machine, and whether dispatch is paused.
@@ -1274,6 +1276,7 @@ enum ServerMsg: Decodable, Sendable {
         case sinceMs = "since_ms", items
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
+        case requestId = "request_id", ok, image, error
     }
 
     init(from decoder: Decoder) throws {
@@ -1439,6 +1442,11 @@ enum ServerMsg: Decodable, Sendable {
             self = .autoFreshDefault(enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false,
                                      contextPercent: (try? c.decodeIfPresent(Double.self, forKey: .contextPercent)) ?? 60,
                                      canEdit: (try? c.decodeIfPresent(Bool.self, forKey: .canEdit)) ?? false)
+        case "screen_glance":
+            self = .screenGlance(requestId: try c.decode(String.self, forKey: .requestId),
+                                 ok: (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false,
+                                 image: (try? c.decodeIfPresent(String.self, forKey: .image)) ?? nil,
+                                 error: (try? c.decodeIfPresent(String.self, forKey: .error)) ?? nil)
         case "allow_suggestion":
             self = .allowSuggestion(session: try c.decode(String.self, forKey: .session),
                                     request: try c.decode(String.self, forKey: .request),
@@ -1611,6 +1619,8 @@ enum ClientMsg: Encodable, Sendable {
     case freshSession(session: String)
     case setAutoFreshDefault(enabled: Bool)
     case getAutoFreshDefault
+    /// One still picture of the Mac's screen (owner only).
+    case requestScreenGlance(requestId: String)
     case dismissLongSession(session: String)
     case confirmFresh(session: String, replacement: String)
     case decideCache(session: String, offer: String, fresh: Bool)
@@ -1647,6 +1657,7 @@ enum ClientMsg: Encodable, Sendable {
         case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
         case review, markReviewed = "mark_reviewed"
+        case requestId = "request_id"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1726,6 +1737,8 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("set_auto_fresh_default", forKey: .type); try c.encode(enabled, forKey: .enabled)
         case .getAutoFreshDefault:
             try c.encode("get_auto_fresh_default", forKey: .type)
+        case .requestScreenGlance(let requestId):
+            try c.encode("request_screen_glance", forKey: .type); try c.encode(requestId, forKey: .requestId)
         case .freshSession(let s):
             try c.encode("fresh_session", forKey: .type); try c.encode(s, forKey: .session)
         case .dismissLongSession(let s):

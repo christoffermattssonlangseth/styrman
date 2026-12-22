@@ -707,6 +707,14 @@ You can't upload, rename or delete anything from here. What you can see:
 - **Never secrets.** `.env*`, `*.pem`, `*.key`, `*.p12`, `id_*` (SSH keys), `.netrc`, `credentials*`, `.ssh/`, `.aws/`, `.gnupg/` and keychains are listed with a lock but never sent to the phone, even with hidden files shown ("not shown for safety").
 - **Audited.** Every file opened is recorded in the audit log with the phone that opened it (`styr audit`). Folder listings aren't.
 
+## Glance at your Mac's screen
+
+In **Settings**, under a machine, **Glance at Mac screen** takes one still picture of that Mac's main display and shows it (pinch to zoom). Only when you ask, never a stream, and only for the owner: in team mode other people are refused, and agents have no way to ask. It works at most once every 5 seconds per device.
+
+The picture is scaled to 1600 px, deleted from disk at once, held in memory until your device fetches it (at most a minute), and never stored or logged. The audit log records only that you asked.
+
+The first time, allow Screen Recording for `styrd` on the Mac: **System Settings → Privacy & Security → Screen Recording**. If it still says so after allowing it, run `styr service restart`. A Mac with an older Styrman says it needs an update.
+
 ## Server mode (Linux)
 
 Run `styrd` on a Linux server or VPS and your agents keep working when the laptop is closed. The app treats the server as one more machine: pair it like a second Mac, and its sessions show up in the list with the server's machine tag.

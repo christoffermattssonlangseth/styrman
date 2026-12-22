@@ -24,6 +24,7 @@ pub mod prompts;
 pub mod push;
 pub mod quick;
 mod runaway;
+pub mod screen_glance;
 pub mod shells;
 pub mod shown;
 pub mod speech;
@@ -155,6 +156,22 @@ pub async fn run_with_test_owner(
 ) -> Result<()> {
     run_daemon(paths, api_cfg, adapters, shutdown, |daemon| {
         daemon.callers.allow_test_owner();
+    })
+    .await
+}
+
+/// `run_with_test_owner`, with stand-ins for the programs a screen glance runs.
+#[cfg(feature = "testkit")]
+pub async fn run_with_test_capture(
+    paths: Paths,
+    api_cfg: api::ApiConfig,
+    adapters: Vec<Arc<dyn styr_core::adapter::AgentAdapter>>,
+    tools: screen_glance::CaptureTools,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    run_daemon(paths, api_cfg, adapters, shutdown, |daemon| {
+        daemon.callers.allow_test_owner();
+        daemon.screen_glance.set_tools(tools);
     })
     .await
 }

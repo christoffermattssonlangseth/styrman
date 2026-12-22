@@ -210,6 +210,8 @@ pub struct Daemon {
     pub(crate) follower: crate::follow::Follower,
     /// Read-aloud audio for the phone (Kokoro on this Mac).
     pub speech: crate::speech::Speech,
+    /// Pictures of this Mac's screen, asked for by the owner.
+    pub(crate) screen_glance: crate::screen_glance::ScreenGlance,
     pub(crate) agent_watch: agent_watch::AgentWatch,
     /// Sessions whose agent program was replaced under them (`agent_replaced.rs`).
     pub(crate) agent_replaced: agent_replaced::Replaced,
@@ -602,6 +604,7 @@ impl Daemon {
             token_refresh: Mutex::new(HashSet::new()),
             follower: Default::default(),
             speech: Default::default(),
+            screen_glance: Default::default(),
             agent_watch: Default::default(),
             agent_replaced: Default::default(),
             budget: Default::default(),

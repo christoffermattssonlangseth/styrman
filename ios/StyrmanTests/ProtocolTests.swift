@@ -1695,3 +1695,20 @@ private final class FreshDecisionPeer: LocalDaemon {
         #expect(bare.note.contains("terminal wrapper"))
     }
 }
+
+@Suite struct ScreenGlanceProtocolTests {
+    @Test func requestEncodes() throws {
+        let data = try JSONEncoder().encode(ClientMsg.requestScreenGlance(requestId: "g1"))
+        let wire = try #require(try JSONSerialization.jsonObject(with: data) as? [String: String])
+        #expect(wire == ["type": "request_screen_glance", "request_id": "g1"])
+    }
+
+    @Test func repliesDecode() throws {
+        let good = try decode(ServerMsg.self, #"{"type":"screen_glance","request_id":"g1","ok":true,"image":"t"}"#)
+        guard case .screenGlance(let id, let ok, let image, let error) = good else { Issue.record("wrong case"); return }
+        #expect(id == "g1" && ok && image == "t" && error == nil)
+        let refused = try decode(ServerMsg.self, #"{"type":"screen_glance","request_id":"g2","ok":false,"error":"no"}"#)
+        guard case .screenGlance(_, let allowed, let none, let why) = refused else { Issue.record("wrong case"); return }
+        #expect(!allowed && none == nil && why == "no")
+    }
+}

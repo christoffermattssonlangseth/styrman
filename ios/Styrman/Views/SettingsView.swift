@@ -264,6 +264,10 @@ private struct MachineSettings: View {
                     #endif
                 }
             }
+            // Owner only; the demo has no screen to show.
+            if !connection.isDemo, !connection.teamModeSupported || connection.isTeamOwner {
+                ScreenGlanceRow(connection: connection)
+            }
             Toggle("Notifications", isOn: $notify)
                 .onChange(of: notify) { _, on in connection.notify = on }
             Toggle("When a turn finishes", isOn: $notifyFinished)

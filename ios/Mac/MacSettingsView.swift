@@ -80,6 +80,9 @@ struct MacSettingsView: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                             }
+                            if conn.state == .connected, !conn.isDemo, !conn.teamModeSupported || conn.isTeamOwner {
+                                MacScreenGlanceRow(connection: conn)
+                            }
                             if conn.state == .connected, conn.autoFreshSettingsSupported, conn.autoFreshConfirmed {
                                 Toggle("Hand off automatically in new sessions", isOn: Binding(
                                     get: { conn.autoFreshDefault },
@@ -119,6 +122,79 @@ struct MacSettingsView: View {
                 }
         }
         .frame(width: 520, height: 520)
+    }
+}
+
+/// Asks one Mac for a picture of its screen and shows it in a sheet.
+private struct MacScreenGlanceRow: View {
+    let connection: DaemonConnection
+    @State private var waiting = false
+    @State private var picture: Picture?
+    @State private var failure: String?
+
+    private struct Picture: Identifiable {
+        let id = UUID()
+        let image: NSImage
+    }
+
+    var body: some View {
+        HStack {
+            Button("Glance at Mac screen") { glance() }
+                .disabled(waiting)
+            if waiting { ProgressView().controlSize(.small) }
+        }
+        .sheet(item: $picture) { shown in
+            VStack(alignment: .trailing, spacing: 8) {
+                MacZoomableImage(image: shown.image)
+                Button("Done") { picture = nil }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding()
+            .frame(width: 900, height: 620)
+        }
+        .alert("Screen glance", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(failure ?? "")
+        }
+    }
+
+    private func glance() {
+        waiting = true
+        Task {
+            defer { waiting = false }
+            do {
+                let data = try await connection.screenGlance()
+                guard let image = NSImage(data: data) else { throw ScreenGlanceError("The picture couldn't be read.") }
+                picture = Picture(image: image)
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// An image you can pinch to zoom.
+private struct MacZoomableImage: NSViewRepresentable {
+    let image: NSImage
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.allowsMagnification = true
+        scroll.maxMagnification = 8
+        scroll.minMagnification = 1
+        let view = NSImageView(image: image)
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.autoresizingMask = [.width, .height]
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        view.frame = scroll.contentView.bounds
+        scroll.documentView = view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        (scroll.documentView as? NSImageView)?.image = image
     }
 }
 

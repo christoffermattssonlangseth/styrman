@@ -307,6 +307,7 @@ final class DaemonConnection {
     /// A routing edit is on its way: its reply (or error) is for the Routing screen.
     private(set) var routingEditing = false
     @ObservationIgnored private var formRequests: [String: CheckedContinuation<RunFormReply, Error>] = [:]
+    @ObservationIgnored private var glanceRequests: [String: CheckedContinuation<String, Error>] = [:]
     private(set) var jobs: JobsSnapshot?
     private(set) var sessionBranches: [SessionBranch] = []
     private(set) var sessionBranchesSupported = false
@@ -1036,6 +1037,31 @@ final class DaemonConnection {
         }
     }
 
+    /// One still picture of this Mac's screen (a JPEG), asked for now. Never cached.
+    func screenGlance() async throws -> Data {
+        guard state == .connected else { throw ScreenGlanceError("Your Mac isn't connected.") }
+        let id = "glance-" + UUID().uuidString
+        // A daemon that doesn't know the message never answers it.
+        let timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            self?.finishGlance(id, .failure(.needsUpdate))
+        }
+        defer { timeout.cancel() }
+        let image = try await withCheckedThrowingContinuation { continuation in
+            glanceRequests[id] = continuation
+            send(.requestScreenGlance(requestId: id)) { [weak self] in
+                self?.finishGlance(id, .failure(ScreenGlanceError("The request didn't reach the Mac.")))
+            }
+        }
+        let (data, status, _) = try await httpResponse("v1/file/screen-glance/\(image)", ephemeral: true)
+        guard status == 200 else { throw ScreenGlanceError("Couldn't load the picture (\(status)).") }
+        return data
+    }
+
+    private func finishGlance(_ id: String, _ result: Result<String, ScreenGlanceError>) {
+        glanceRequests.removeValue(forKey: id)?.resume(with: result.mapError { $0 as Error })
+    }
+
     private func failForm(_ id: String, _ message: String) {
         formRequests.removeValue(forKey: id)?.resume(throwing: RunFormError(message: message))
     }
@@ -1386,6 +1412,12 @@ final class DaemonConnection {
             notesSupported = true
         case .sailBoard(let board):
             sailBoards[board.session] = board
+        case .screenGlance(let requestId, let ok, let image, let error):
+            if ok, let image {
+                finishGlance(requestId, .success(image))
+            } else {
+                finishGlance(requestId, .failure(ScreenGlanceError(error ?? "Couldn't capture the screen.")))
+            }
         case .autoFreshDefault(let enabled, let percent, let canEdit):
             autoFreshDefault = enabled
             autoFreshContextPercent = percent
@@ -1509,6 +1541,10 @@ final class DaemonConnection {
             }
             if message.contains("unknown variant `forms`") {
                 for id in Array(formRequests.keys) { failForm(id, "Update Styrman on this Mac to use saved forms.") }
+                break
+            }
+            if message.contains("unknown variant `request_screen_glance`") {
+                for id in Array(glanceRequests.keys) { finishGlance(id, .failure(.needsUpdate)) }
                 break
             }
             if message.contains("unknown variant `get_usage_report`") { costReportUnsupported = true; break }
@@ -3584,4 +3620,11 @@ extension DaemonConnection {
     func autoHandoff(for summary: SessionSummary) -> AutoHandoffState {
         AutoHandoffState.make(summary, contextPercent: autoFreshContextPercent)
     }
+}
+
+/// Why a screen glance didn't give a picture, in words for the alert.
+struct ScreenGlanceError: LocalizedError, Equatable {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+    static let needsUpdate = ScreenGlanceError("This Mac needs a Styrman update to do this.")
 }
