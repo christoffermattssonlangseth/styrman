@@ -646,6 +646,76 @@ struct DaemonReconnectTests {
         #expect(retried.first?["id"] as? String == id.uuidString)
     }
 
+    private func liveSession(_ test: TestConnection, check: Bool = false) async throws
+        -> (TestSocket, SessionTimeline) {
+        let connection = test.connection
+        connection.heartbeatInterval = .milliseconds(20)
+        connection.connect()
+        try await wait { test.sockets.count == 1 }
+        let socket = test.sockets[0]
+        if check {
+            socket.push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac","live_check_supported":true}"#)
+        } else {
+            socket.hello()
+        }
+        socket.sessions(a: 0, b: 0)
+        try await wait { connection.sessionsLoaded }
+        connection.watch("a")
+        try await wait { socket.messages(of: "subscribe").count == 1 }
+        socket.subscribed("a", at: 0)
+        let timeline = connection.timeline(for: "a")
+        try await wait { timeline.isLive }
+        socket.push(Self.live(Self.event("a", 1, "one")))
+        try await wait { timeline.lastSeq == 1 }
+        return (socket, timeline)
+    }
+
+    @Test(arguments: [true, false])
+    func aMissingLiveEventIsAskedForAgainWithoutReconnecting(arrives: Bool) async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test)
+
+        socket.push(Self.live(Self.event("a", 3, "three")))
+        try await wait { socket.messages(of: "subscribe").count == 2 }
+        #expect(socket.messages(of: "subscribe").last?["since_seq"] as? Int == 1)
+        #expect(timeline.lastSeq == 1 && timeline.isLive)
+
+        if arrives {
+            socket.push(Self.live(Self.event("a", 2, "two")))
+            socket.push(Self.live(Self.event("a", 3, "three")))
+        }
+        socket.subscribed("a", at: 3)
+        try await wait { timeline.lastSeq == 3 }
+        #expect(timeline.historyIncomplete == !arrives)
+
+        socket.push(Self.live(Self.event("a", 4, "four")))
+        try await wait { timeline.lastSeq == 4 }
+        #expect(socket.messages(of: "subscribe").count == 2)
+        #expect(test.sockets.count == 1 && !socket.closed)
+    }
+
+    @Test func theLiveCheckFindsAMissingLastEvent() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test, check: true)
+
+        // Coming back to the app pings, and the pong asks where things stand.
+        test.connection.appResumed()
+        try await wait { !socket.pings.isEmpty }
+        socket.pings.last?(true)
+        try await wait { !socket.messages(of: "check_live").isEmpty }
+        #expect(socket.messages(of: "check_live").first?["sessions"] as? [String] == ["a"])
+        socket.push(#"{"type":"live_heads","heads":[{"session":"a","last_seq":1}]}"#)
+        socket.push(#"{"type":"live_heads","heads":[{"session":"a","last_seq":2}]}"#)
+        try await wait { socket.messages(of: "subscribe").count == 2 }
+        #expect(socket.messages(of: "subscribe").last?["since_seq"] as? Int == 1)
+        socket.push(Self.live(Self.event("a", 2, "two")))
+        socket.subscribed("a", at: 2)
+        try await wait { timeline.lastSeq == 2 }
+        #expect(!timeline.historyIncomplete)
+    }
+
     @Test(arguments: [false, true], [false, true])
     func onlinePromptKeepsAnUnwatchedSubscriptionThroughItsOutcome(watchDuringSend: Bool,
                                                                     refusesPrompt: Bool) async throws {

@@ -196,6 +196,13 @@ final class SessionTimeline {
         return followUpTurns.completion(for: draft, caughtUpStatus: summary.status)
     }
     private(set) var lastSeq: UInt64 = 0
+    /// Some live events never arrived and asking again didn't bring them.
+    private(set) var historyIncomplete = false
+    /// Stop waiting for what the Mac couldn't send again, so it isn't asked for twice.
+    func acceptGap(through: UInt64) {
+        lastSeq = max(lastSeq, through)
+        historyIncomplete = true
+    }
     /// Oldest contiguous window position. An earlier open permission may also
     /// be present. Keep the source events only while the older history is missing.
     private(set) var historyBefore: UInt64?
@@ -1217,6 +1224,7 @@ final class SessionTimeline {
         repliesRevision &+= 1
         replaceItems([], refreshHistory: true)
         lastSeq = 0
+        historyIncomplete = false
         historyBefore = nil
         loadingEarlier = false
         windowEvents.removeAll()

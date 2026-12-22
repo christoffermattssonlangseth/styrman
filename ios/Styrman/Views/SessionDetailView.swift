@@ -1180,6 +1180,7 @@ struct ConversationRows: View, Equatable {
         let rows: [DisplayRow] = textRows == nil ? history.rows : []
         let count = textRows?.count ?? rows.count
         VStack(alignment: .leading, spacing: spacing) {
+            HistoryIncompleteHint(timeline: timeline)
             if count > 0 || timeline.historyBefore != nil {
                 recordedRows(history, textRows: textRows, rows: rows, count: count,
                              latest: busy ? nil : latestReplyId)

@@ -592,3 +592,18 @@ private struct WorkRemarkEntry: View {
     }
 }
 #endif
+
+/// Shown when part of a conversation never reached this device.
+struct HistoryIncompleteHint: View {
+    let timeline: SessionTimeline
+
+    var body: some View {
+        if timeline.historyIncomplete {
+            Label("History incomplete", systemImage: "exclamationmark.triangle")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .accessibilityHint("Some updates from your Mac couldn’t be loaded.")
+        }
+    }
+}

@@ -1586,3 +1586,37 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
 }
+
+#[test]
+fn live_check_is_additive() {
+    assert_eq!(
+        serde_json::to_value(ClientMsg::CheckLive {
+            sessions: vec![SessionId::new("s")]
+        })
+        .unwrap(),
+        serde_json::json!({"type": "check_live", "sessions": ["s"]})
+    );
+    let heads: ServerMsg = serde_json::from_str(
+        r#"{"type":"live_heads","heads":[{"session":"s","last_seq":7}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(&heads, ServerMsg::LiveHeads { heads }
+        if heads[0].last_seq == 7 && heads[0].open_requests.is_empty()));
+    assert_eq!(
+        serde_json::to_value(&heads).unwrap(),
+        serde_json::json!({"type": "live_heads",
+            "heads": [{"session": "s", "last_seq": 7, "open_requests": []}]})
+    );
+    // An older Mac's hello says nothing: the phone doesn't ask it.
+    let hello: ServerMsg = serde_json::from_str(
+        r#"{"type":"hello","protocol":1,"daemon_version":"old","device_id":"d","host":"h"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        hello,
+        ServerMsg::Hello {
+            live_check_supported: false,
+            ..
+        }
+    ));
+}

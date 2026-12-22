@@ -114,6 +114,7 @@ struct MacConversationView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: terminalLook ? 5 : 12) {
+                        HistoryIncompleteHint(timeline: tl)
                         if totalCount > shown {
                             HStack {
                                 Spacer()

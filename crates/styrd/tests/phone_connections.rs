@@ -8255,3 +8255,43 @@ async fn work_overview_is_sent_on_subscribe_follows_changes_and_replaces_on_reco
     again.send(json!({"type": "work_overview_subscribe"})).await;
     assert_eq!(overview(&mut again).await, WorkOverview::default());
 }
+
+#[tokio::test]
+async fn phone_check_live_reports_heads_and_resends_only_the_asked_range() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let id = server.daemon.set_sharing(&native("live"), true).unwrap();
+    let other = server.daemon.set_sharing(&native("other"), true).unwrap();
+    let head = append(&server.daemon, "live", 6);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&id, 0).await;
+    let (events, last, _) = phone.backfill(&id).await;
+    assert_eq!(last, head);
+    assert_range(&events, 0, head);
+
+    // Only subscribed sessions are compared.
+    phone
+        .send(json!({"type": "check_live", "sessions": [id, other, "nope"]}))
+        .await;
+    loop {
+        match phone.recv().await {
+            ServerMsg::LiveHeads { heads } => {
+                assert_eq!(heads.len(), 1);
+                assert_eq!((&heads[0].session, heads[0].last_seq), (&id, head));
+                assert!(heads[0].open_requests.is_empty());
+                break;
+            }
+            ServerMsg::Events { .. } | ServerMsg::Event { .. } => panic!("nothing was missing"),
+            _ => {}
+        }
+    }
+
+    // Losing the last two: the same connection resends just those.
+    phone.subscribe(&id, head - 2).await;
+    let (events, last, _) = phone.backfill(&id).await;
+    assert_eq!(last, head);
+    assert_range(&events, head - 2, head);
+    drop(phone);
+    server.stop().await;
+}
