@@ -1106,7 +1106,7 @@ fn human_task_wire_shapes() {
         styr_core::deck::DeckState::Expired
     );
     let summary = json!({"id":"task","title":"Form","source":"App","state":"open","answered":0,"total":1,"created_ms":0,"type":"form","route":{"kind":"team","id":"workspace"},"due_ms":100,"claim":null,"labels":null});
-    let wire = json!({"result":"human_task","task":summary});
+    let wire = json!({"result":"human_task","task":summary.clone()});
     let response: Response = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(response).unwrap(), wire);
     let claim: styr_core::team::ClaimKind = serde_json::from_value(json!("task")).unwrap();
@@ -1123,6 +1123,25 @@ fn human_task_wire_shapes() {
             .unwrap(),
         detail
     );
+    // Returned for revision: additive, and still `cancelled` to an app or tool
+    // that ignores the new fields. Without them the summary is unchanged (above).
+    let mut returned = summary.clone();
+    returned["state"] = json!("cancelled");
+    returned["returned"] = json!({"reason":"Include the baseline","by":"Pat","at_ms":5});
+    returned["successor"] = json!("next");
+    let mut replacement = summary.clone();
+    replacement["returnable"] = json!(true);
+    replacement["revises"] = json!({"id":"task","reason":"Include the baseline"});
+    for shape in [returned, replacement] {
+        let parsed: TaskSummary = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), shape);
+    }
+    let options = json!({"type":"compare","route":{"kind":"me"},"due_ms":null,"notify":null,"replaces":"task"});
+    let parsed: TaskOptions = serde_json::from_value(options.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), options);
+    let give_back = json!({"op":"human_task_return","id":"task","reason":"Include the baseline"});
+    let parsed: Request = serde_json::from_value(give_back.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), give_back);
     let digest = json!({"type":"digest","since_ms":0,"items":[],"tasks":[wire["task"].clone()]});
     let old_digest = json!({"type":"digest","since_ms":0,"items":[]});
     for shape in [digest, old_digest] {

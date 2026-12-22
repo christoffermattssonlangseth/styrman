@@ -757,6 +757,7 @@ mod tests {
                 route: TaskRoute::Me,
                 due_ms: None,
                 notify: None,
+                replaces: None,
             },
             labels: DeckLabels::parse("right=yes,left=no").unwrap(),
             launch_id,
@@ -1175,5 +1176,71 @@ mod tests {
             .handle_from_peer(cancel(Some("own".into())), Some(AGENT))
             .await;
         assert!(matches!(response, Response::Deck { deck } if deck.state == DeckState::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_returns_a_task_and_its_waiting_poster_needs_no_prompt() {
+        let (root, daemon) = daemon();
+        let own = session(&daemon, "own");
+        session(&daemon, "other");
+        let folder = root.path().join("task");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("items.json"),
+            r#"[{"id":"one","a":{"text":"A"},"b":{"text":"B"}}]"#,
+        )
+        .unwrap();
+        let mut post = task(&folder, Some("own".into()));
+        if let Request::HumanTaskCreate { options, .. } = &mut post {
+            options.kind = TaskType::Compare;
+        }
+        let Response::HumanTask { task, .. } = daemon.handle_from_peer(post, Some(AGENT)).await
+        else {
+            panic!("post");
+        };
+        let send_back = |launch_id| Request::HumanTaskReturn {
+            id: task.id.clone(),
+            reason: "Add a scale bar".into(),
+            launch_id,
+        };
+        for hint in [None, Some("own".into())] {
+            refused(
+                daemon.handle_from_peer(send_back(hint), Some(AGENT)).await,
+                "only the machine owner",
+            );
+        }
+        let response = daemon.handle_from_peer(send_back(None), Some(OWNER)).await;
+        assert!(matches!(
+            &response,
+            Response::HumanTask { task, .. } if task.returned.is_some()
+        ));
+        let pending = || {
+            daemon.notify_completed_tasks();
+            daemon.task_record(&task.id).unwrap()
+        };
+        // Someone else reading the status doesn't count as telling the poster.
+        for pid in [OWNER, OTHER_WRAPPER] {
+            let status = Request::HumanTaskStatus {
+                id: task.id.clone(),
+            };
+            daemon.handle_from_peer(status, Some(pid)).await;
+            assert!(!pending().notified);
+        }
+        let status = Request::HumanTaskStatus {
+            id: task.id.clone(),
+        };
+        let Response::HumanTask { task: seen, .. } =
+            daemon.handle_from_peer(status, Some(AGENT)).await
+        else {
+            panic!("status");
+        };
+        assert_eq!(seen.returned.unwrap().reason, "Add a scale bar");
+        assert!(pending().notified);
+        assert!(
+            daemon
+                .wait_for_prompt(&own, std::time::Duration::from_millis(30))
+                .await
+                .is_none()
+        );
     }
 }

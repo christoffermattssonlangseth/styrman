@@ -212,6 +212,12 @@ final class TaskController {
         detail?.summary.claim = claim
     }
 
+    /// The task went back to its agent: closed, with the reason shown.
+    func setReturned(_ summary: TaskSummary) {
+        detail?.summary = summary
+        sendError = nil
+    }
+
     func release() {
         images.removeAll(keepingCapacity: false)
         imageLoads.removeAll()
@@ -232,6 +238,7 @@ struct TaskView: View {
 
     @State private var controller: TaskController?
     @State private var showHandoff = false
+    @State private var showReturn = false
 
     private var ctrl: TaskController? { fixtureController ?? controller }
 
@@ -267,6 +274,14 @@ struct TaskView: View {
                     .environment(connection)
                     .carryingTextSize(textSizing)
                     .macSheet(width: 460, height: 520)
+            }
+        }
+        .sheet(isPresented: $showReturn) {
+            if let summary = ctrl?.detail?.summary {
+                TaskReturnSheet(task: summary) { ctrl?.setReturned($0) }
+                    .environment(connection)
+                    .carryingTextSize(textSizing)
+                    .macSheet(width: 460, height: 380)
             }
         }
     }
@@ -315,9 +330,37 @@ struct TaskView: View {
                     .font(.caption)
                     .foregroundStyle(Theme.textSecondary)
             }
+            if let revised = detail.summary.revisedLine {
+                Label(revised, systemImage: "arrow.uturn.backward")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             TaskClaimBar(task: detail.summary, handOff: { showHandoff = true }) { ctrl.setClaim($0) }
+            if detail.summary.canReturn {
+                Button { showReturn = true } label: {
+                    Label("Return for revision", systemImage: "arrow.uturn.backward")
+                        .font(.footnote.weight(.medium))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.accent)
+                .disabled(ctrl.sending)
+                .accessibilityIdentifier("task-return")
+            }
+            if let returned = detail.summary.returned {
+                Label("Returned for revision by \(returned.by): \(returned.reason)", systemImage: "arrow.uturn.backward")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if detail.summary.successor != nil {
+                    Text("A revised task has been posted.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
             if !detail.summary.isOpen {
-                Label("This task is \(TaskSummaryRow.stateText(detail.summary.state).lowercased()): answers can't change.",
+                Label("This task is \(TaskSummaryRow.stateText(detail.summary).lowercased()): answers can't change.",
                       systemImage: "lock")
                     .font(.footnote)
                     .foregroundStyle(Theme.textSecondary)

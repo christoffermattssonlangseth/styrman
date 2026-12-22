@@ -37,6 +37,9 @@ const MAX_OPEN_PER_TOKEN: usize = 50;
 const MAX_NOTIFY_ATTEMPTS: u8 = 5;
 const HOUR_MS: i64 = 3_600_000;
 const PROMPT_ANSWERS_BYTES: usize = 4096;
+/// How long `styr task wait` gets to pick up a return before its poster, posted
+/// without `--notify`, is prompted instead.
+const RETURN_READ_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Deadline {
@@ -358,6 +361,7 @@ impl Record {
             reviewers: r.reviewers,
             closed_ms: r.closed_ms,
             closed_state: r.closed_state,
+            returned: r.returned,
             posting: r.posting,
         }
     }
@@ -370,7 +374,53 @@ impl Record<TaskItem> {
             route: TaskRoute::Me,
             due_ms: None,
             notify: None,
+            replaces: None,
         })
+    }
+    /// Compare, form and review cards an agent session posted can go back to it.
+    /// Tasks from a person's shell or a posting token have no agent to revise them.
+    fn can_return(&self) -> bool {
+        self.poster_session.is_some()
+            && self.posting.is_none()
+            && self.task.as_ref().is_some_and(|task| {
+                matches!(
+                    task.kind,
+                    TaskType::Compare | TaskType::Form | TaskType::Approve
+                )
+            })
+    }
+    /// Who hears that this task closed: the `--notify` session. A returned task
+    /// always goes back to the session that posted it.
+    fn notify_session(&self) -> Option<styr_core::ids::SessionId> {
+        self.options().notify.or_else(|| {
+            self.returned
+                .as_ref()
+                .and_then(|_| self.poster_session.clone())
+        })
+    }
+    /// Link a returned task and its replacement, only where the viewer can see both.
+    fn add_links(
+        &self,
+        summary: &mut TaskSummary,
+        predecessor: Option<&Self>,
+        successor: Option<&Self>,
+        can_see: impl Fn(&Self) -> Result<bool>,
+    ) -> Result<()> {
+        if let Some(old) = predecessor
+            && let Some(returned) = &old.returned
+            && can_see(old)?
+        {
+            summary.revises = Some(TaskRevision {
+                id: old.id.clone(),
+                reason: returned.reason.clone(),
+            });
+        }
+        if let Some(new) = successor
+            && can_see(new)?
+        {
+            summary.successor = Some(new.id.clone());
+        }
+        Ok(())
     }
     pub(super) fn claim_kind(&self) -> ClaimKind {
         if self.task.is_none() {
@@ -454,6 +504,10 @@ impl Record<TaskItem> {
             notice: None,
             shareable: None,
             shared: None,
+            returnable: None,
+            returned: self.returned.clone(),
+            successor: None,
+            revises: None,
         })
     }
     /// Losing workspace membership or being demoted releases a routed task back
@@ -846,6 +900,19 @@ impl Daemon {
                 || (options.route == TaskRoute::Me && options.notify.is_none()),
             "no active caller session; start a Styrman agent session before setting a route or notification"
         );
+        if let Some(id) = &options.replaces
+            && !matches!(actor, LocalCaller::Owner(None))
+        {
+            let old = self
+                .task_record(id)
+                .with_context(|| format!("no task {id} to replace"))?;
+            ensure!(
+                caller
+                    .as_ref()
+                    .is_some_and(|s| old.poster_session.as_ref() == Some(&s.id)),
+                "only the agent session that posted task {id}, or the owner's own terminal, can replace it"
+            );
+        }
         self.create_task_with_posting(folder, options, labels, caller, None)
     }
 
@@ -866,15 +933,35 @@ impl Daemon {
                 .is_none_or(|id| caller.as_ref().is_some_and(|s| &s.id == id)),
             "--notify must refer to the caller's own session"
         );
+        let predecessor = options
+            .replaces
+            .as_deref()
+            .map(|id| self.replaceable_task(id))
+            .transpose()?;
+        ensure!(
+            predecessor.is_none() || options.kind != TaskType::Swipe,
+            "--replaces doesn't apply to swipe tasks"
+        );
         let explicit = options.route != TaskRoute::Me;
         let folder = std::path::absolute(folder)?;
         let kind = options.kind;
-        let (folder, items, has_task_meta) = self.deck_folders.run(&folder, move |path, _| {
-            let folder = path.canonicalize()?;
-            let items = parse_items(&folder, kind)?;
-            let has_task_meta = folder.join("task.json").try_exists()?;
-            Ok(((folder, items, has_task_meta), None))
-        })?;
+        let (folder, items, has_task_meta, has_answers) =
+            self.deck_folders.run(&folder, move |path, _| {
+                let folder = path.canonicalize()?;
+                let items = parse_items(&folder, kind)?;
+                let has_task_meta = folder.join("task.json").try_exists()?;
+                let has_answers = folder
+                    .join("answers.jsonl")
+                    .metadata()
+                    .is_ok_and(|m| m.len() > 0);
+                Ok(((folder, items, has_task_meta, has_answers), None))
+            })?;
+        if let Some(old) = &predecessor {
+            ensure!(
+                old.folder != folder && !has_answers,
+                "post the replacement from a new folder without an answers.jsonl, so it starts with fresh answers"
+            );
+        }
         if posting.is_none()
             && options.kind == TaskType::Swipe
             && options.route == TaskRoute::Me
@@ -1045,6 +1132,7 @@ impl Daemon {
             reviewers: vec![],
             closed_ms: None,
             closed_state: None,
+            returned: None,
             posting,
         };
         let response = if keyed {
@@ -1074,8 +1162,48 @@ impl Daemon {
         self.close_observed(&mut r, count)?;
         match response {
             Some(summary) => Ok(summary),
-            None => r.summary_with_count(&self.lock().store, count),
+            None => {
+                let mut summary = r.summary_with_count(&self.lock().store, count)?;
+                r.add_links(&mut summary, predecessor.as_ref(), None, |_| Ok(true))?;
+                Ok(summary)
+            }
         }
+    }
+
+    /// The returned task `id`, if nothing replaces it yet. Called under operation,
+    /// so of two replacements posted at once only one gets it.
+    fn replaceable_task(&self, id: &str) -> Result<Record<TaskItem>> {
+        let old = self
+            .task_record(id)
+            .with_context(|| format!("no task {id} to replace"))?;
+        ensure!(
+            old.returned.is_some(),
+            "task {id} wasn't returned for revision, so it can't be replaced"
+        );
+        if let (_, Some(new)) = self.linked_tasks(&old)? {
+            anyhow::bail!("task {id} already has a replacement: {}", new.id);
+        }
+        Ok(old)
+    }
+
+    /// The task `r` replaces and the one that replaced it. The link is stored on
+    /// the replacement only. Reads files: never call it under the daemon lock.
+    fn linked_tasks(
+        &self,
+        r: &Record<TaskItem>,
+    ) -> Result<(Option<Record<TaskItem>>, Option<Record<TaskItem>>)> {
+        let predecessor = r
+            .options()
+            .replaces
+            .and_then(|id| self.task_record(&id).ok());
+        let successor = if r.returned.is_some() {
+            self.task_records()?
+                .into_iter()
+                .find(|new| new.options().replaces.as_ref() == Some(&r.id))
+        } else {
+            None
+        };
+        Ok((predecessor, successor))
     }
     /// Once completion/expiry is observed it is terminal, even if a poster
     /// subsequently edits the external answer log. Called under operation.
@@ -1134,12 +1262,21 @@ impl Daemon {
             let count = answers.len();
             (answers, None, count)
         };
+        let (predecessor, successor) = self.linked_tasks(&r)?;
         // Authenticate before persisting an observed terminal state.
         let mut summary = {
             let g = self.lock();
             ensure!(r.visible(&g.store, person)?, "no task");
-            r.summary_with_count(&g.store, count)?
+            let mut summary = r.summary_with_count(&g.store, count)?;
+            r.add_links(
+                &mut summary,
+                predecessor.as_ref(),
+                successor.as_ref(),
+                |other| other.visible(&g.store, person),
+            )?;
+            summary
         };
+        summary.returnable = returnable(&r, &summary, person);
         summary.notice = notice;
         self.close_observed(&mut r, count)?;
         Ok(TaskDetail {
@@ -1160,8 +1297,15 @@ impl Daemon {
         let mut r = self.task_record(id)?;
         let (count, notice) = self.task_count_and_notice(&r, true);
         self.close_observed(&mut r, count)?;
+        let (predecessor, successor) = self.linked_tasks(&r)?;
         let mut summary = r.summary_with_count(&self.lock().store, count)?;
         summary.notice = notice;
+        r.add_links(
+            &mut summary,
+            predecessor.as_ref(),
+            successor.as_ref(),
+            |_| Ok(true),
+        )?;
         drop(operation);
         if summary.state != DeckState::Open
             && r.options().notify.is_some()
@@ -1228,6 +1372,12 @@ impl Daemon {
             }
             records.push((r, count, notice));
         }
+        let by_id: HashMap<&str, &Record<TaskItem>> =
+            records.iter().map(|(r, ..)| (r.id.as_str(), r)).collect();
+        let replaced_by: HashMap<&str, &Record<TaskItem>> = records
+            .iter()
+            .filter_map(|(r, ..)| Some((r.task.as_ref()?.replaces.as_deref()?, r)))
+            .collect();
         // The daemon lock protects the in-memory/SQLite claim and visibility merge.
         let g = self.lock();
         let person = if local && g.store.team_mode()? == Mode::Team {
@@ -1236,10 +1386,18 @@ impl Daemon {
             person.cloned()
         };
         let mut result = vec![];
-        for (r, count, notice) in records {
+        for (r, count, notice) in &records {
             if r.visible(&g.store, person.as_ref())? {
-                let mut summary = r.summary_with_count(&g.store, count)?;
-                summary.notice = notice;
+                let mut summary = r.summary_with_count(&g.store, *count)?;
+                summary.notice = notice.clone();
+                let predecessor = r.task.as_ref().and_then(|task| task.replaces.as_deref());
+                r.add_links(
+                    &mut summary,
+                    predecessor.and_then(|id| by_id.get(id).copied()),
+                    replaced_by.get(r.id.as_str()).copied(),
+                    |other| other.visible(&g.store, person.as_ref()),
+                )?;
+                summary.returnable = returnable(r, &summary, person.as_ref());
                 // Browser links: card decks (not posted tasks), by the owner.
                 let deck = r.task.is_none() && summary.kind == TaskType::Swipe;
                 let owner = person.as_ref().is_none_or(|p| p.role == Role::Owner);
@@ -1553,7 +1711,7 @@ impl Daemon {
             *pending = Some(
                 self.task_records()?
                     .into_iter()
-                    .filter(|r| r.options().notify.is_some() && !r.notified && !r.notify_failed)
+                    .filter(|r| r.notify_session().is_some() && !r.notified && !r.notify_failed)
                     .map(|r| r.id)
                     .collect(),
             );
@@ -1614,8 +1772,7 @@ impl Daemon {
         }
         let state = r.progress(count).state;
         if let Some(session) = r
-            .options()
-            .notify
+            .notify_session()
             .filter(|_| !r.notified && !r.notify_failed)
         {
             if self.summary(&session).is_ok_and(|s| {
@@ -1631,15 +1788,23 @@ impl Daemon {
         if state == DeckState::Open {
             return;
         }
+        if r.returned.as_ref().is_some_and(|returned| {
+            r.options().notify.is_none()
+                && now_ms().saturating_sub(returned.at_ms) < RETURN_READ_GRACE.as_millis() as i64
+        }) {
+            return; // The poster may still be in `styr task wait`; a later pass sends it.
+        }
         drop(operation);
         if let Some(session) = r
-            .options()
-            .notify
+            .notify_session()
             .filter(|_| !r.notified && !r.notify_failed)
         {
             let message = match state {
                 DeckState::Done => format!("Human task {id} is done. {}", r.answer_excerpt()),
-                DeckState::Cancelled => format!("Human task {id} was cancelled."),
+                DeckState::Cancelled => match &r.returned {
+                    Some(returned) => return_message(&r, returned),
+                    None => format!("Human task {id} was cancelled."),
+                },
                 DeckState::Expired => format!("Human task {id} expired."),
                 DeckState::Open => unreachable!(),
             };
@@ -1738,7 +1903,7 @@ impl Daemon {
                 }
             });
             if now.saturating_sub(closed) >= RETAIN_MS
-                && (r.options().notify.is_none() || r.notified || r.notify_failed)
+                && (r.notify_session().is_none() || r.notified || r.notify_failed)
                 && !r.posting.as_ref().is_some_and(|p| p.has_pending_callback())
             {
                 // Clear the claim (and its cascading notes) before unlinking
@@ -1823,6 +1988,123 @@ impl Daemon {
         self.save_deck(r)?;
         self.task_closed(r);
         Ok(())
+    }
+
+    /// Close an agent's open task as returned for revision. The reason goes back to
+    /// the session that posted it: through its `styr task wait`, or as a prompt.
+    pub(crate) fn return_task(
+        self: &Arc<Self>,
+        id: &str,
+        reason: &str,
+        actor: ClaimActor<'_>,
+    ) -> Result<TaskSummary> {
+        let reason = return_reason(reason)?;
+        let device_name = match &actor {
+            ClaimActor::Device(device) => self.deck_device_name(device),
+            ClaimActor::LocalOwner => "the owner".into(),
+        };
+        self.init_pending()?;
+        let operation = self.tasks.operation.lock().unwrap();
+        let mut r = self.task_record(id)?;
+        let count = self.task_count(&r, true);
+        let mut audit = None;
+        let by = {
+            let g = self.lock();
+            let team = g.store.team_mode()? == Mode::Team;
+            let person = match &actor {
+                ClaimActor::Device(device) if team => {
+                    let p = g
+                        .store
+                        .person_for_device(device)?
+                        .context("device not linked")?;
+                    ensure!(!g.store.reauth_required(device)?, "sign-in required");
+                    Some(p)
+                }
+                ClaimActor::LocalOwner if team => Self::task_queue_owner(&g.store)?,
+                _ => None,
+            };
+            // The owner's own terminal may close any task, as `styr task cancel` can.
+            if let ClaimActor::Device(device) = &actor {
+                ensure!(r.visible(&g.store, person.as_ref())?, "no task");
+                ensure!(
+                    person.as_ref().is_none_or(|p| p.role >= Role::Member),
+                    "viewers cannot return tasks"
+                );
+                let grant = r.active_claim(&g.store)?.and_then(|claim| claim.coverage);
+                (_, audit) = Self::covered_task_answer(
+                    &g.store,
+                    person.as_ref(),
+                    grant.as_ref(),
+                    id,
+                    device,
+                )?;
+            }
+            person.map_or(device_name, |p| p.name)
+        };
+        // The last answer may already be in the log: then the task is done.
+        self.close_observed(&mut r, count)?;
+        ensure!(
+            r.progress(count).state == DeckState::Open,
+            "task is already closed"
+        );
+        ensure!(
+            r.can_return(),
+            "only a compare, form or approve task posted by an agent session can be returned for revision"
+        );
+        r.returned = Some(TaskReturn {
+            reason,
+            by,
+            at_ms: now_ms(),
+        });
+        // One atomic save closes the task and records the reason, so a restart
+        // from here on still finds the poster to notify.
+        self.cancel_task_record(&mut r)?;
+        if let Some(ids) = self.tasks.pending.lock().unwrap().as_mut() {
+            ids.insert(r.id.clone());
+        }
+        let summary = r.summary_with_count(&self.lock().store, count)?;
+        drop(operation);
+        if let Some(audit) = audit {
+            self.audit(audit);
+        }
+        if r.options().notify.is_some() {
+            self.schedule_notify(id);
+        } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let daemon = self.clone();
+            let id = id.to_owned();
+            runtime.spawn(async move {
+                tokio::time::sleep(RETURN_READ_GRACE).await;
+                let _ = tokio::task::spawn_blocking(move || daemon.notify_task(&id)).await;
+            });
+        }
+        Ok(summary)
+    }
+
+    /// `styr task wait` in the posting session just read the return, so it needs
+    /// no prompt about it as well (unless it asked for one with `--notify`).
+    pub(super) fn note_return_read(&self, id: &str, pid: Option<u32>) {
+        let Ok(super::caller::Origin::Agent(Some(binding))) = self.local_origin(pid) else {
+            return;
+        };
+        let Some(session) = self.task_caller(&binding.launch).map(|s| s.id) else {
+            return;
+        };
+        let _operation = self.tasks.operation.lock().unwrap();
+        let Ok(mut r) = self.task_record(id) else {
+            return;
+        };
+        if r.returned.is_none()
+            || r.notified
+            || r.notify_failed
+            || r.options().notify.is_some()
+            || r.poster_session != Some(session)
+        {
+            return;
+        }
+        r.notified = true;
+        if self.save_deck(&r).is_ok() {
+            self.remove_pending(id);
+        }
     }
 
     pub(crate) async fn push_task(self: &std::sync::Arc<Self>, summary: &TaskSummary) {
@@ -1913,6 +2195,45 @@ impl Daemon {
             && r.visible(&g.store, person.as_ref())?)
     }
 }
+/// Offered to a viewer who could also answer it (`task_answer` has the same rules).
+fn returnable(
+    r: &Record<TaskItem>,
+    summary: &TaskSummary,
+    person: Option<&Person>,
+) -> Option<bool> {
+    (summary.state == DeckState::Open
+        && r.can_return()
+        && person.is_none_or(|p| p.role >= Role::Member))
+    .then_some(true)
+}
+
+/// One line without control characters: it's printed in terminals and prompts.
+fn return_reason(reason: &str) -> Result<String> {
+    let reason = reason
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    ensure!(!reason.is_empty(), "say what to revise");
+    ensure!(
+        reason.chars().count() <= MAX_RETURN_REASON,
+        "keep the reason to {MAX_RETURN_REASON} characters"
+    );
+    Ok(reason)
+}
+
+fn return_message(r: &Record<TaskItem>, returned: &TaskReturn) -> String {
+    format!(
+        "Human task {id} ({title}) was returned for revision by {by}. Reason: {reason}\n\
+         Post the revised version from a new folder with: styr task <folder> --type {kind} --replaces {id}",
+        id = r.id,
+        title = Value::from(r.title.as_str()),
+        by = returned.by,
+        reason = Value::from(returned.reason.as_str()),
+        kind = r.options().kind.name(),
+    )
+}
+
 fn route_hash(route: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -1980,6 +2301,7 @@ mod tests {
             route: TaskRoute::Me,
             due_ms: None,
             notify: None,
+            replaces: None,
         }
     }
     fn labels() -> DeckLabels {
@@ -2328,6 +2650,7 @@ mod tests {
                     route: TaskRoute::Team("team".into()),
                     due_ms: None,
                     notify: None,
+                    replaces: None,
                 },
                 labels(),
             )
@@ -2409,6 +2732,7 @@ mod tests {
                 route,
                 due_ms,
                 notify: None,
+                replaces: None,
             };
             d.create_task(&path, opts, labels()).unwrap()
         };
@@ -2743,6 +3067,7 @@ mod tests {
             .map(|mut t| {
                 t.shareable = None;
                 t.shared = None;
+                t.returnable = None;
                 t
             })
             .collect()
@@ -4057,5 +4382,397 @@ mod tests {
         d.task_answer(&deck.id, answer("s", json!(null)), "phone", None)
             .unwrap();
         assert_eq!(d.task_status(&deck.id).unwrap().state, DeckState::Open);
+    }
+
+    // MARK: returned for revision
+
+    fn poster(d: &Daemon, name: &str) -> styr_core::ids::SessionId {
+        let native = NativeSessionRef::new(AgentKind::Claude, name);
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, name);
+        session
+    }
+
+    fn pair_folder(root: &Path, name: &str) -> PathBuf {
+        folder(
+            root,
+            name,
+            json!([{"id":"x","a":{"text":"A"},"b":{"text":"B"}}]),
+        )
+    }
+
+    fn agent_post(
+        d: &Arc<Daemon>,
+        path: &Path,
+        opts: TaskOptions,
+        launch: &str,
+    ) -> Result<TaskSummary> {
+        d.create_task_as(path, opts, labels(), LocalCaller::Owner(Some(launch)))
+    }
+
+    fn replacing(id: &str) -> TaskOptions {
+        TaskOptions {
+            replaces: Some(id.into()),
+            ..options(TaskType::Compare)
+        }
+    }
+
+    /// Let the grace period for `styr task wait` pass without waiting for it.
+    fn age_return(d: &Daemon, id: &str) {
+        let mut r = d.task_record(id).unwrap();
+        r.returned.as_mut().unwrap().at_ms -= RETURN_READ_GRACE.as_millis() as i64;
+        d.save_deck(&r).unwrap();
+    }
+
+    #[test]
+    fn only_open_compare_form_and_approve_tasks_from_an_agent_can_be_returned() {
+        let (root, d) = setup();
+        poster(&d, "poster");
+        let give_back =
+            |id: &str, reason: &str| d.return_task(id, reason, ClaimActor::Device("phone"));
+        let specs = [
+            (
+                TaskType::Compare,
+                json!({"id":"x","a":{"text":"A"},"b":{"text":"B"}}),
+                true,
+            ),
+            (
+                TaskType::Form,
+                json!({"id":"x","fields":[{"id":"t","label":"T","type":"text"}]}),
+                true,
+            ),
+            (TaskType::Approve, json!({"id":"x","file":"x.txt"}), true),
+            (
+                TaskType::Pick,
+                json!({"id":"x","options":[{"id":"a","text":"A"},{"id":"b","text":"B"}]}),
+                false,
+            ),
+            (TaskType::Swipe, json!({"id":"x","image":"x.png"}), false),
+        ];
+        for (kind, spec, allowed) in specs {
+            let path = folder(root.path(), kind.name(), json!([spec]));
+            let task = agent_post(&d, &path, options(kind), "poster").unwrap();
+            let offered = d.task_detail(&task.id, None).unwrap().summary.returnable;
+            assert_eq!(offered, allowed.then_some(true), "{kind:?}");
+            let queued = d.task_queue(None, false).unwrap();
+            let queued = queued.iter().find(|t| t.id == task.id).unwrap();
+            assert_eq!(queued.returnable, offered);
+            assert!(give_back(&task.id, " \n ").is_err(), "a reason is required");
+            assert!(give_back(&task.id, &"x".repeat(MAX_RETURN_REASON + 1)).is_err());
+            let result = give_back(&task.id, " Include the\n\u{1b}baseline  image ");
+            assert_eq!(result.is_ok(), allowed, "{kind:?}");
+            if let Ok(summary) = result {
+                assert_eq!(summary.state, DeckState::Cancelled);
+                let returned = summary.returned.unwrap();
+                assert_eq!(returned.reason, "Include the baseline image");
+                assert_eq!(returned.by, "a phone");
+                assert_eq!(summary.returnable, None);
+                assert!(give_back(&task.id, "again").is_err());
+                assert!(
+                    d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
+                        .is_err()
+                );
+            } else {
+                assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Open);
+            }
+        }
+        // A person's own task has no agent to go back to.
+        let own = d
+            .create_task(
+                &pair_folder(root.path(), "own"),
+                options(TaskType::Compare),
+                labels(),
+            )
+            .unwrap();
+        assert_eq!(
+            d.task_detail(&own.id, None).unwrap().summary.returnable,
+            None
+        );
+        assert!(give_back(&own.id, "no").is_err());
+    }
+
+    #[test]
+    fn return_and_the_last_answer_race_to_one_outcome() {
+        let (root, d) = setup();
+        poster(&d, "poster");
+        for n in 0..24 {
+            let path = pair_folder(root.path(), &format!("race{n}"));
+            let task = agent_post(&d, &path, options(TaskType::Compare), "poster").unwrap();
+            let start = std::sync::Barrier::new(2);
+            let (answered, returned) = std::thread::scope(|s| {
+                let a = s.spawn(|| {
+                    start.wait();
+                    d.task_answer(&task.id, answer("x", json!("a")), "phone", None)
+                        .is_ok()
+                });
+                let r = s.spawn(|| {
+                    start.wait();
+                    d.return_task(&task.id, "redo", ClaimActor::Device("phone"))
+                        .is_ok()
+                });
+                (a.join().unwrap(), r.join().unwrap())
+            });
+            assert_ne!(answered, returned, "exactly one wins");
+            let status = d.task_status(&task.id).unwrap();
+            assert_eq!(status.returned.is_some(), returned);
+            assert_eq!(
+                status.state,
+                if answered {
+                    DeckState::Done
+                } else {
+                    DeckState::Cancelled
+                }
+            );
+            assert_eq!(path.join("answers.jsonl").exists(), answered);
+        }
+        // An answer the tool wrote to the log itself also counts as the last one.
+        let path = pair_folder(root.path(), "external");
+        let task = agent_post(&d, &path, options(TaskType::Compare), "poster").unwrap();
+        std::fs::write(
+            path.join("answers.jsonl"),
+            r#"{"id":"x","answer":"b","at":"t","by":"human"}"#,
+        )
+        .unwrap();
+        assert!(
+            d.return_task(&task.id, "redo", ClaimActor::Device("phone"))
+                .is_err()
+        );
+        assert_eq!(d.task_status(&task.id).unwrap().state, DeckState::Done);
+    }
+
+    #[tokio::test]
+    async fn a_return_before_a_restart_still_reaches_its_poster_once() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let open = || {
+            let d = Daemon::open(Store::open(&data.join("test.db")).unwrap(), vec![]).unwrap();
+            d.reload_push(Some(&data)).unwrap();
+            d
+        };
+        let d = open();
+        let session = poster(&d, "poster");
+        // Posted without --notify: the return still goes back to this session.
+        let path = pair_folder(root.path(), "restart");
+        let task = agent_post(&d, &path, options(TaskType::Compare), "poster").unwrap();
+        d.return_task(&task.id, "Add \"baseline\"", ClaimActor::Device("phone"))
+            .unwrap();
+        assert!(!d.task_record(&task.id).unwrap().notified);
+        drop(d);
+
+        let d = open();
+        d.terminals.link_pending(&session, "poster");
+        d.notify_completed_tasks();
+        assert!(
+            !d.task_record(&task.id).unwrap().notified,
+            "a waiting `styr task wait` gets it first"
+        );
+        age_return(&d, &task.id);
+        d.notify_completed_tasks();
+        assert!(d.task_record(&task.id).unwrap().notified);
+        let p = d
+            .wait_for_prompt(&session, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(p.text.contains("returned for revision by a phone"));
+        assert!(p.text.contains(r#""Add \"baseline\"""#));
+        assert!(
+            p.text
+                .contains(&format!("--type compare --replaces {}", task.id))
+        );
+        d.notify_completed_tasks();
+        assert!(
+            d.wait_for_prompt(&session, Duration::from_millis(30))
+                .await
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_return_to_a_departed_poster_gives_up_and_can_be_pruned() {
+        let (root, d) = setup();
+        poster(&d, "gone");
+        let path = pair_folder(root.path(), "departed");
+        let task = agent_post(&d, &path, options(TaskType::Compare), "gone").unwrap();
+        d.return_task(&task.id, "redo", ClaimActor::LocalOwner)
+            .unwrap();
+        d.set_sharing(&NativeSessionRef::new(AgentKind::Claude, "gone"), false)
+            .unwrap();
+        d.notify_completed_tasks();
+        let mut r = d.task_record(&task.id).unwrap();
+        assert!(r.notify_failed && !r.notified);
+        assert_eq!(r.returned.as_ref().unwrap().by, "the owner");
+        r.closed_ms = Some(now_ms() - RETAIN_MS - 1);
+        d.save_deck(&r).unwrap();
+        d.prune_tasks(now_ms());
+        assert!(d.task_record(&task.id).is_err());
+        let replacement = pair_folder(root.path(), "late");
+        assert!(
+            d.create_task(&replacement, replacing(&task.id), labels())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn one_linked_replacement_from_the_poster_with_fresh_answers() {
+        let (root, d) = setup();
+        poster(&d, "poster");
+        poster(&d, "other");
+        let path = pair_folder(root.path(), "first");
+        let task = agent_post(&d, &path, options(TaskType::Compare), "poster").unwrap();
+        let next = pair_folder(root.path(), "second");
+        let refused = |path: &Path, opts: TaskOptions, launch: &str, why: &str| {
+            let error = agent_post(&d, path, opts, launch).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        };
+        refused(&next, replacing(&task.id), "poster", "wasn't returned");
+        d.return_task(
+            &task.id,
+            "Include the baseline",
+            ClaimActor::Device("phone"),
+        )
+        .unwrap();
+        refused(
+            &next,
+            replacing(&task.id),
+            "other",
+            "only the agent session",
+        );
+        refused(&next, replacing("missing"), "poster", "no task missing");
+        refused(&path, replacing(&task.id), "poster", "new folder");
+        let used = pair_folder(root.path(), "used");
+        std::fs::write(used.join("answers.jsonl"), "{}\n").unwrap();
+        refused(&used, replacing(&task.id), "poster", "fresh answers");
+        let cards = folder(root.path(), "cards", json!([{"id":"x","image":"x.png"}]));
+        refused(
+            &cards,
+            TaskOptions {
+                kind: TaskType::Swipe,
+                ..replacing(&task.id)
+            },
+            "poster",
+            "swipe",
+        );
+
+        // Two attempts at once: one link, one refusal.
+        let rival = pair_folder(root.path(), "rival");
+        let start = std::sync::Barrier::new(2);
+        let mut results: Vec<_> = std::thread::scope(|s| {
+            [&next, &rival]
+                .map(|path| {
+                    s.spawn(|| {
+                        start.wait();
+                        agent_post(&d, path, replacing(&task.id), "poster")
+                    })
+                })
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect()
+        });
+        results.sort_by_key(|r| r.is_err());
+        assert!(
+            results[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("already has a replacement")
+        );
+        let new = results.remove(0).unwrap();
+        let link = Some(TaskRevision {
+            id: task.id.clone(),
+            reason: "Include the baseline".into(),
+        });
+        assert_eq!(new.revises, link);
+        assert_eq!((new.state, new.answered), (DeckState::Open, 0));
+
+        // The link shows from both ends, everywhere a task is read.
+        assert_eq!(d.task_status(&new.id).unwrap().revises, link);
+        assert_eq!(d.task_detail(&new.id, None).unwrap().summary.revises, link);
+        assert_eq!(
+            d.task_status(&task.id).unwrap().successor.as_ref(),
+            Some(&new.id)
+        );
+        let queue = d.task_queue(None, false).unwrap();
+        let queued = |id: &str| queue.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(queued(&new.id).revises, link);
+        assert_eq!(queued(&task.id).successor.as_ref(), Some(&new.id));
+
+        // A replacement can be returned in turn; the owner's shell can replace it.
+        d.return_task(&new.id, "Label the axes", ClaimActor::Device("phone"))
+            .unwrap();
+        let third = pair_folder(root.path(), "third");
+        let third = d.create_task(&third, replacing(&new.id), labels()).unwrap();
+        assert_eq!(third.revises.unwrap().reason, "Label the axes");
+    }
+
+    #[test]
+    fn team_links_and_returns_follow_who_can_see_each_task() {
+        let (root, d) = setup();
+        let people: Vec<Person> = {
+            let mut g = d.lock();
+            g.store.set_team_mode(Mode::Team).unwrap();
+            g.store.set_meta("tasks_agents_to_people", "on").unwrap();
+            g.store
+                .add_workspace("w", "Workspace", root.path(), 0)
+                .unwrap();
+            [
+                ("owner", Role::Owner),
+                ("ann", Role::Member),
+                ("viewer", Role::Viewer),
+            ]
+            .map(|(id, role)| {
+                let p = g.store.add_person(id, id, role, 0).unwrap();
+                g.store
+                    .insert_paired_device(id, id, &[], 0, Some(id))
+                    .unwrap();
+                g.store.set_workspace_person("w", id, false, false).unwrap();
+                p
+            })
+            .into()
+        };
+        poster(&d, "poster");
+        let post = |name: &str, route, replaces| {
+            let path = pair_folder(root.path(), name);
+            let opts = TaskOptions {
+                route,
+                replaces,
+                ..options(TaskType::Compare)
+            };
+            agent_post(&d, &path, opts, "poster").unwrap()
+        };
+        let private = post("private", TaskRoute::Me, None);
+        assert!(
+            d.return_task(&private.id, "secret", ClaimActor::Device("ann"))
+                .is_err()
+        );
+        let returned = d
+            .return_task(&private.id, "secret", ClaimActor::Device("owner"))
+            .unwrap();
+        assert_eq!(returned.returned.unwrap().by, "owner");
+        let team = post(
+            "team",
+            TaskRoute::Team("w".into()),
+            Some(private.id.clone()),
+        );
+        let seen = |p: &Person| d.task_detail(&team.id, Some(p)).unwrap().summary;
+        assert_eq!(seen(&people[0]).revises.unwrap().reason, "secret");
+        assert_eq!(seen(&people[1]).revises, None, "Ann can't see the original");
+        let queue = d.task_queue(Some(&people[1]), false).unwrap();
+        assert!(queue.iter().any(|t| t.id == team.id && t.revises.is_none()));
+
+        assert_eq!(seen(&people[1]).returnable, Some(true));
+        assert_eq!(seen(&people[2]).returnable, None);
+        assert!(
+            d.return_task(&team.id, "no", ClaimActor::Device("viewer"))
+                .is_err()
+        );
+        d.return_task(&team.id, "yes", ClaimActor::Device("ann"))
+            .unwrap();
     }
 }

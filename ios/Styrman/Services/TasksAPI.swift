@@ -87,6 +87,18 @@ extension DaemonConnection {
         return claim
     }
 
+    /// Sends an agent's open task back to it with a reason; returns the closed task.
+    func returnTask(_ id: String, reason: String) async throws -> TaskSummary {
+        let body = try TasksJSON.encoder.encode(TaskReturnRequest(reason: reason))
+        let (data, status) = try await httpCall(
+            "v1/tasks/\(Self.pathPart(id))/return", method: "POST", body: body, timeout: 15, ephemeral: true
+        )
+        guard status == 200 else { throw Self.taskFailure(status, data) }
+        let summary = try TasksJSON.decoder.decode(TaskSummary.self, from: data)
+        upsertLocalTask(summary)
+        return summary
+    }
+
     /// Silently refreshes `humanTasks` when connected. A Mac without the task queue
     /// (404) is remembered as such, and its decks list as before.
     func refreshHumanTasks() async {

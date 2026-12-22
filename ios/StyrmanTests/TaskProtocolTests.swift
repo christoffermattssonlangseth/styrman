@@ -531,4 +531,54 @@ struct TaskProtocolTests {
         #expect(old.shared == nil)
     }
 
+    // MARK: Return for revision
+
+    @Test func returnFieldsDecodeAndOlderDaemonsLeaveThemOut() throws {
+        let base = #""id":"t","title":"T","source":"S","type":"compare","route":{"kind":"me"},"answered":0,"total":1,"created_ms":1"#
+        let old = try decode(TaskSummary.self, "{\(base),\"state\":\"open\"}")
+        #expect(!old.canReturn && old.returned == nil && old.successor == nil && old.revisedLine == nil)
+
+        let open = try decode(TaskSummary.self, """
+        {\(base),"state":"open","returnable":true,"revises":{"id":"t0","reason":"Include the baseline"}}
+        """)
+        #expect(open.canReturn)
+        #expect(open.revises?.id == "t0")
+        #expect(open.revisedLine == "Revised: Include the baseline")
+
+        let returned = try decode(TaskSummary.self, """
+        {\(base),"state":"cancelled","returned":{"reason":"Add a scale bar","by":"Pat","at_ms":5},"successor":"t2"}
+        """)
+        #expect(!returned.canReturn && !returned.isOpen)
+        #expect(returned.returned == TaskReturn(reason: "Add a scale bar", by: "Pat", atMs: 5))
+        #expect(returned.successor == "t2")
+        #expect(TaskSummaryRow.stateText(returned) == "Returned")
+        #expect(TaskSummaryRow.stateText(summary("c", created: 1, state: .cancelled)) == "Cancelled")
+    }
+
+    @Test func returnReasonIsTrimmedRequiredAndLimited() throws {
+        #expect(TaskReturn.sendable("  Add a scale bar\n") == "Add a scale bar")
+        #expect(TaskReturn.sendable(" \n ") == nil)
+        #expect(TaskReturn.sendable(String(repeating: "x", count: 500)) != nil)
+        #expect(TaskReturn.sendable(String(repeating: "x", count: 501)) == nil)
+        #expect(try object(TaskReturnRequest(reason: "Redo")) == ["reason": "Redo"])
+    }
+
+    @MainActor
+    @Test func returningATaskLocksItAndKeepsItsItems() {
+        var open = TaskSummary(id: "t", title: "T", source: "S", kind: .compare, createdMs: 1, total: 1)
+        open.returnable = true
+        let c = TaskController(fixture: TaskDetail(summary: open, items: [
+            TaskItem(id: "x", content: .compare(a: TaskOption(id: "", text: "A"), b: TaskOption(id: "", text: "B"))),
+        ]))
+        #expect(c.isOpen && c.detail?.summary.canReturn == true)
+        var closed = open
+        closed.state = .cancelled
+        closed.returnable = nil
+        closed.returned = TaskReturn(reason: "Redo", by: "Pat", atMs: 2)
+        c.setReturned(closed)
+        #expect(!c.isOpen && !c.showingDone)
+        #expect(c.items.count == 1)
+        #expect(c.detail?.summary.returned?.reason == "Redo")
+    }
+
 }

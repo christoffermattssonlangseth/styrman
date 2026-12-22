@@ -576,6 +576,13 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_id: Option<String>,
     },
+    /// Return an agent's open task to it for revision, with a reason (owner only).
+    HumanTaskReturn {
+        id: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     HumanTaskRouting {
         enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

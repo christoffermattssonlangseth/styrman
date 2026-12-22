@@ -323,6 +323,7 @@ impl Daemon {
             route,
             due_ms: due.map(Due::millis).transpose()?,
             notify: None,
+            replaces: None,
         };
         let callback = callback_url
             .map(|url| -> Result<_> {
