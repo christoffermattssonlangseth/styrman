@@ -1939,6 +1939,33 @@ impl Store {
             .map(|(event, _)| event)
     }
 
+    /// A second resolution replacing a "cancelled" one, with its audit. Unlike a
+    /// first one it has no side effects: the session's inbox claim may by now be
+    /// for a newer request.
+    pub(crate) fn append_correction(
+        &mut self,
+        session: &SessionId,
+        source: EventSource,
+        kind: EventKind,
+        at_ms: TimestampMs,
+        audit: Option<&AuditEntry>,
+        menu_key: Option<&str>,
+    ) -> Result<Event> {
+        let tx = self.conn.transaction()?;
+        let event = Self::append_event(&tx, session, source, kind, at_ms)?;
+        if let Some(audit) = audit {
+            Self::write_audit(&tx, audit)?;
+        }
+        if let Some(key) = menu_key {
+            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        }
+        let cursor = catch_up::database_cursor(&tx)?;
+        tx.commit()?;
+        self.committed_catch_up
+            .fetch_max(cursor, std::sync::atomic::Ordering::Release);
+        Ok(event)
+    }
+
     fn append_record(
         &mut self,
         session: &SessionId,

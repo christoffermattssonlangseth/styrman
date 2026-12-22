@@ -283,6 +283,11 @@ impl CatchUpRequest {
         let Some(request_seq) = store.first_resolution_request(entry, request)? else {
             return Ok(());
         };
+        if entry.outcome.as_deref() == Some("cancelled")
+            && store.resolution_corrected(entry, request, request_seq)?
+        {
+            return Ok(());
+        }
         contributed.insert(entry.session.clone());
         if answered {
             counts.answered += 1;
@@ -609,5 +614,76 @@ mod tests {
         assert!(!complete.history_limited && complete.message.is_none());
         complete.finish(&daemon, "phone");
         assert!(daemon.phone_presence.pending_gaps("phone").await.is_empty());
+    }
+
+    #[test]
+    fn a_late_terminal_confirmation_replaces_the_cancelled_card() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("store.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        store.insert_device("phone", "Phone", &[0], 1).unwrap();
+        let native = NativeSessionRef::new(AgentKind::Codex, "late");
+        let (session, _) = store
+            .upsert_session(&SessionUpdate::for_native(native), 1)
+            .unwrap();
+        let resolved = |outcome, by| EventKind::PermissionResolved {
+            request: "r".into(),
+            outcome,
+            by,
+            decided_by: None,
+        };
+        for kind in [
+            EventKind::PermissionRequested {
+                request: "r".into(),
+                call: None,
+                reason: None,
+                options: vec![],
+                expires_at_ms: None,
+                tool: ToolInfo {
+                    name: "test".into(),
+                    title: "Test".into(),
+                    kind: ToolKind::Other,
+                    input: serde_json::Value::Null,
+                    locations: vec![],
+                },
+                decided_by: None,
+            },
+            resolved(PermissionOutcome::Cancelled, Resolver::Terminal),
+            resolved(
+                PermissionOutcome::SentUnconfirmed {
+                    option: "opt-0".into(),
+                },
+                Resolver::Phone("watch".into()),
+            ),
+        ] {
+            store
+                .append(&session.id, EventSource::Pty, kind, 2)
+                .unwrap();
+        }
+        let stamp = |at_ms| PresenceStamp {
+            at_ms,
+            cursor: None,
+        };
+        let lease = Arc::new(Mutex::new(())).try_lock_owned().unwrap();
+        let result = CatchUpRequest {
+            db,
+            device: "phone".into(),
+            gaps: vec![PendingGap {
+                id: 1,
+                gap: Gap {
+                    start: stamp(1),
+                    end: stamp(3),
+                },
+            }],
+            visible: [session.id].into(),
+            waits: HashMap::new(),
+        }
+        .collect(lease, 10, || false)
+        .unwrap();
+        let Some(ServerMsg::CatchUp { counts, items, .. }) = &result.message else {
+            panic!("expected catch-up");
+        };
+        assert_eq!((counts.answered, counts.expired), (1, 0));
+        assert_eq!(items.answered[0].decision, "Sent (unconfirmed)");
     }
 }

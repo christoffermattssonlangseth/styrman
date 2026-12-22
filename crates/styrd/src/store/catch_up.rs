@@ -361,6 +361,8 @@ impl Store {
                 "SELECT 1 FROM events INDEXED BY events_resolution_request
              WHERE session_id = ?1 AND kind = 'permission_resolved'
                AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END) = ?2
+               AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.outcome.outcome') END)
+                   IS NOT 'cancelled'
                AND seq > ?3 AND seq < ?4",
             )?
             .exists(params![
@@ -370,6 +372,34 @@ impl Store {
                 resolution.seq
             ])?;
         Ok((!duplicate).then_some(seq))
+    }
+
+    /// A "cancelled" resolution a later answer replaced (a late terminal
+    /// confirmation). `request_seq` is the request it closed.
+    pub(crate) fn resolution_corrected(
+        &self,
+        resolution: &ResolutionRef,
+        request: &str,
+        request_seq: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM events a INDEXED BY events_resolution_request
+             WHERE a.session_id = ?1 AND a.kind = 'permission_resolved'
+               AND (CASE WHEN json_valid(a.body) THEN json_extract(a.body, '$.request') END) = ?2
+               AND a.seq > ?3
+               AND NOT EXISTS (SELECT 1 FROM events q
+                   WHERE q.session_id = a.session_id AND q.kind = 'permission_requested'
+                     AND (CASE WHEN json_valid(q.body) THEN json_extract(q.body, '$.request') END) = ?2
+                     AND q.seq > ?4 AND q.seq < a.seq)",
+            )?
+            .exists(params![
+                resolution.session.as_str(),
+                request,
+                resolution.seq,
+                request_seq
+            ])?)
     }
 
     pub(crate) fn catch_up_event(

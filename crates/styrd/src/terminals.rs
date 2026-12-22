@@ -160,6 +160,9 @@ pub(crate) struct SavedMenuAnswer {
     menu_id: Option<RequestId>,
     #[serde(default)]
     expires_at_ms: i64,
+    /// Confirmed after the timeout, within the grace window.
+    #[serde(default)]
+    late: bool,
 }
 
 impl SavedMenuAnswer {
@@ -206,6 +209,9 @@ pub(crate) fn forget_menu_answers(
 pub const MENU_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
 /// Return an unconfirmed answer before the notification action's HTTP timeout.
 const MENU_ANSWER_TIMEOUT: Duration = Duration::from_secs(7);
+/// A "sent" this soon after the timeout still corrects a card that closed
+/// without an answer: the menu left the screen because of the phone's keys.
+const MENU_LATE_SENT_GRACE: Duration = Duration::from_secs(30);
 /// Keep an expired handoff available to reconcile a delayed wrapper report.
 const MENU_OUTCOME_RETENTION: Duration = Duration::from_secs(300);
 
@@ -1921,6 +1927,7 @@ impl Daemon {
                         interactive,
                         menu_id: menu_id.clone(),
                         expires_at_ms,
+                        late: false,
                     },
                     reply: Some(send),
                 },
@@ -2046,6 +2053,12 @@ impl Daemon {
         let first_confirmation = !saved.confirmed;
         if first_confirmation {
             saved.confirmed = true;
+            // A timed-out attempt is no longer pending, only journaled. The
+            // wrapper says "sent" only if it wrote before any key typed in the
+            // terminal (otherwise the menu is stale), so the phone answered.
+            let grace = MENU_LATE_SENT_GRACE.as_millis() as i64;
+            saved.late = !self.terminals.lock().menu_outcomes.contains_key(attempt)
+                && styr_core::event::now_ms() <= saved.expires_at_ms.saturating_add(grace);
             if let Some(audit) = &mut saved.audit {
                 audit.at_ms = styr_core::event::now_ms();
             }
@@ -2062,7 +2075,7 @@ impl Daemon {
             &saved.request,
             saved.outcome(),
             Resolver::Phone(saved.device),
-            ResolutionWrite::menu(saved.audit.as_ref(), &key, saved.decided_by),
+            ResolutionWrite::menu(saved.audit.as_ref(), &key, saved.decided_by).late(saved.late),
         ) {
             Ok(recorded) => recorded,
             Err(error) => {
