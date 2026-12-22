@@ -1267,23 +1267,29 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                     return;
                 }
                 // Connected apps are left to show it themselves; those that report
-                // what they display get the push if none of them does in time.
-                let held = d.devices_to_report_shown();
+                // what they display get the push if nobody does in time. One
+                // snapshot puts each phone in one group, whatever its socket does
+                // while the pushes go out.
+                let connected = d.connected_phones();
                 let skipped_at = tokio::time::Instant::now();
                 d.push_to_slack(&n, detailed.as_ref());
-                d.push_to_devices_filtered(&n, detailed.as_ref(), false, |device| {
-                    !held.contains(&device.id)
-                })
-                .await;
-                if !held.is_empty() {
+                let first = d.push_to_devices_filtered(&n, detailed.as_ref(), true, |device| {
+                    !connected.contains_key(&device.id)
+                });
+                // Timed on its own: a slow provider mustn't delay it.
+                let fallback = async {
+                    if !connected.values().any(|reports| *reports) {
+                        return;
+                    }
                     tokio::time::sleep_until(skipped_at + REQUEST_SHOWN_WAIT).await;
                     if n.request_is_open(&d) && !d.was_request_shown(&session, &request) {
                         d.push_to_devices_filtered(&n, detailed.as_ref(), true, |device| {
-                            held.contains(&device.id)
+                            connected.get(&device.id) == Some(&true)
                         })
                         .await;
                     }
-                }
+                };
+                tokio::join!(first, fallback);
                 let mut reminded = std::collections::HashSet::new();
                 let mut reminder = n;
                 reminder.body = "Still waiting for you to review this request".into();

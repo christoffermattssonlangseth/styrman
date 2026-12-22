@@ -3254,7 +3254,25 @@ impl Daemon {
     }
 
     /// An app displayed this request (`request_shown`): no fallback push for it.
-    pub(crate) fn request_shown(&self, session: &SessionId, request: &RequestId) {
+    /// Only a device that may answer it, and would be alerted about it, counts:
+    /// a viewer looking at it says nothing about whether the approver saw it.
+    pub(crate) fn request_shown(&self, device: &str, session: &SessionId, request: &RequestId) {
+        let may_answer = self.notification_request_open(session, request)
+            && self
+                .check(device, crate::api::Need::Permission(request), Some(session))
+                .is_ok()
+            && self
+                .can_receive_notification(
+                    device,
+                    Some(session),
+                    Some(request.as_str()),
+                    false,
+                    false,
+                )
+                .unwrap_or(false);
+        if !may_answer {
+            return;
+        }
         let mut shown = self.shown_requests.lock().unwrap_or_else(|p| p.into_inner());
         let key = (session.clone(), request.clone());
         if !shown.contains(&key) {
@@ -3273,15 +3291,9 @@ impl Daemon {
             .any(|(s, r)| s == session && r == request)
     }
 
-    /// Phones the first push leaves to their app: connected, and able to say
-    /// whether it displayed the request.
-    pub(crate) fn devices_to_report_shown(&self) -> std::collections::HashSet<String> {
-        self.lock_store_devices()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|d| self.phone_presence.is_live_reporting(&d.id))
-            .map(|d| d.id)
-            .collect()
+    /// Connected phones, and which of them report what they display.
+    pub(crate) fn connected_phones(&self) -> std::collections::HashMap<String, bool> {
+        self.phone_presence.live_phones()
     }
 
     pub fn is_device_live(&self, device: &str) -> bool {

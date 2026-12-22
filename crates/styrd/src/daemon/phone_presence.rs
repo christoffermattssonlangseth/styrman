@@ -166,14 +166,17 @@ impl PhonePresence {
         }
     }
 
-    /// Connected, by an app that would have said so had it displayed a request.
-    pub(super) fn is_live_reporting(&self, device: &str) -> bool {
+    /// The connected phones, each with whether its app reports what it displays,
+    /// as of one moment.
+    pub(super) fn live_phones(&self) -> HashMap<String, bool> {
         self.live
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .phones
-            .get(device)
-            .is_some_and(|phone| phone.sockets > 0 && phone.reporting > 0)
+            .iter()
+            .filter(|(_, phone)| phone.sockets > 0)
+            .map(|(device, phone)| (device.clone(), phone.reporting > 0))
+            .collect()
     }
 
     pub(super) fn delivery_gate(&self, device: &str) -> Option<Arc<AsyncMutex<()>>> {
