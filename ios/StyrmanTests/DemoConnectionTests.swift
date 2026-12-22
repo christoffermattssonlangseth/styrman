@@ -888,6 +888,33 @@ struct DaemonReconnectTests {
 }
 
 @MainActor
+struct RequestShownTests {
+    @Test func eachDisplayedRequestIsReportedOnceAndOnlyToAMacThatAsks() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        test.connection.connect()
+        for _ in 0..<500 where test.sockets.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let socket = try #require(test.sockets.first)
+
+        // A Mac that doesn't know the message would answer with an error.
+        socket.hello()
+        for _ in 0..<500 where test.connection.state != .connected { try await Task.sleep(for: .milliseconds(10)) }
+        test.connection.reportShown(session: "S", request: "r-1")
+        #expect(socket.messages(of: "request_shown").isEmpty)
+
+        socket.push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac","request_shown_supported":true}"#)
+        for _ in 0..<500 where !test.connection.requestShownSupported { try await Task.sleep(for: .milliseconds(10)) }
+        // The card and the waiting bar, each drawn more than once.
+        for _ in 0..<3 { test.connection.reportShown(session: "S", request: "r-1") }
+        test.connection.reportShown(session: "S", request: "r-2")
+
+        let sent = socket.messages(of: "request_shown")
+        #expect(sent.map { $0["id"] as? String } == ["r-1", "r-2"])
+        #expect(sent.allSatisfy { $0["session"] as? String == "S" })
+    }
+}
+
+@MainActor
 private final class TestConnection {
     let credentials: Credentials
     let defaults: UserDefaults

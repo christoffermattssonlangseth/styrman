@@ -10,6 +10,7 @@ extension PermissionItem {
 }
 
 struct TerminalWaitingCard: View {
+    @Environment(DaemonConnection.self) private var connection
     let item: PermissionItem
     let sessionId: String
     let agent: AgentKind
@@ -18,6 +19,11 @@ struct TerminalWaitingCard: View {
     private var screen: String { item.tool.input["screen"]?.string ?? "" }
 
     var body: some View {
+        card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
+    }
+
+    @ViewBuilder
+    private var card: some View {
         let code = Theme.selected.isCode
         let radius = Theme.selected.radius(16)
         let title = item.isOpen ? "Waiting for you in the terminal" : "Was waiting in the terminal"

@@ -100,6 +100,11 @@ struct QuestionCard: View {
     private var oneTap: Bool { questions.count == 1 && !questions[0].multiSelect }
 
     var body: some View {
+        card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
+    }
+
+    @ViewBuilder
+    private var card: some View {
         let code = Theme.selected.isCode
         let title = terminal ? "? Question" : item.isOpen ? "Claude asks" : "Question"
         let radius: CGFloat = code ? 6 : terminal ? 0 : 16

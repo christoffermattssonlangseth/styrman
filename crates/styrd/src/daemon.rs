@@ -189,6 +189,8 @@ pub struct Daemon {
     lan: Mutex<(Vec<String>, Option<String>)>,
     pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
     pub(crate) phone_presence: phone_presence::PhonePresence,
+    /// Requests an app said it has on screen, newest last.
+    shown_requests: Mutex<std::collections::VecDeque<(SessionId, RequestId)>>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
     pub(crate) broker: crate::permissions::Broker,
     mail: mail::Mail,
@@ -590,6 +592,7 @@ impl Daemon {
             preview: Default::default(),
             phone_disconnect: broadcast::channel(16).0,
             phone_presence,
+            shown_requests: Mutex::default(),
             api_urls: Mutex::new(Vec::new()),
             lan: Mutex::new((Vec::new(), None)),
             adapters: adapters.into_iter().map(|a| (a.kind(), a)).collect(),
@@ -3260,6 +3263,37 @@ impl Daemon {
         // A new token gets the current state right away.
         let _ = self.bus.send(BusMsg::LiveTokens);
         Ok(())
+    }
+
+    /// An app displayed this request (`request_shown`): no fallback push for it.
+    pub(crate) fn request_shown(&self, session: &SessionId, request: &RequestId) {
+        let mut shown = self.shown_requests.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (session.clone(), request.clone());
+        if !shown.contains(&key) {
+            shown.push_back(key);
+            if shown.len() > 512 {
+                shown.pop_front();
+            }
+        }
+    }
+
+    pub(crate) fn was_request_shown(&self, session: &SessionId, request: &RequestId) -> bool {
+        self.shown_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|(s, r)| s == session && r == request)
+    }
+
+    /// Phones the first push leaves to their app: connected, and able to say
+    /// whether it displayed the request.
+    pub(crate) fn devices_to_report_shown(&self) -> std::collections::HashSet<String> {
+        self.lock_store_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| self.phone_presence.is_live_reporting(&d.id))
+            .map(|d| d.id)
+            .collect()
     }
 
     pub fn is_device_live(&self, device: &str) -> bool {

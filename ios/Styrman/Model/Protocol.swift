@@ -1575,6 +1575,9 @@ enum ClientMsg: Encodable, Sendable {
     case workloadSubscribe
     case workloadUnsubscribe
     case workOverviewSubscribe
+    /// This app has the request on screen (only if `hello` says
+    /// `request_shown_supported`), so the Mac needn't push the alert after all.
+    case requestShown(session: String, id: String)
     case workloadMoveFirst(id: String)
     case workloadCancel(id: String)
     case workloadPause(paused: Bool)
@@ -1938,6 +1941,10 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("workload_unsubscribe", forKey: .type)
         case .workOverviewSubscribe:
             try c.encode("work_overview_subscribe", forKey: .type)
+        case .requestShown(let session, let id):
+            try c.encode("request_shown", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(id, forKey: .id)
         case .workloadMoveFirst(let id):
             try c.encode("workload_move_first", forKey: .type)
             try c.encode(id, forKey: .id)
