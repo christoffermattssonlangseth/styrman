@@ -847,6 +847,12 @@ fn work(action: Option<WorkCmd>, session: Option<String>) -> Result<()> {
             commit,
         },
     };
+    let requested_outline = match &action {
+        WorkAction::Set { outline: Some(text), .. } => {
+            Some(styr_core::work::parse_outline(text).map_err(anyhow::Error::msg)?)
+        }
+        _ => None,
+    };
     let listing = matches!(action, WorkAction::List);
     let Response::WorkItems { items } = call(Request::Work {
         action,
@@ -856,6 +862,14 @@ fn work(action: Option<WorkCmd>, session: Option<String>) -> Result<()> {
     else {
         bail!("unexpected response");
     };
+    if let Some((expected, cut)) = requested_outline {
+        if !items.first().is_some_and(|item| item.outline == expected) {
+            bail!("the daemon did not save the requested outline. Check its version. Other edits may have been applied");
+        }
+        if cut {
+            eprintln!("Outline shortened to fit four steps of up to 80 characters each.");
+        }
+    }
     if listing && items.is_empty() {
         println!("No work items. Add one with `styr work add \"<title>\"`.");
     }

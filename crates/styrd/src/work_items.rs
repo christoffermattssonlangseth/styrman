@@ -96,13 +96,13 @@ fn one_line(text: &str, max: usize) -> Option<String> {
 /// Ignore file lists, constraints and acceptance checks, including continuations.
 fn outline_from_brief(brief: &str) -> Vec<String> {
     static STEP: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:^|\s)(?:\d+\)|[-*•])\s+").unwrap());
+        LazyLock::new(|| Regex::new(r"(?m)(?:(?:^|\s)\d+[.)]|^[-*•])[ \t]+").unwrap());
     static SENTENCE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[^.!?\n]+(?:[.!?]+|$|\n)").unwrap());
 
     static LABEL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)^[#>*_` -]*(goal|objective|context|files|do|dont|don't|done|rules)[*_`]*:[*_`]*",
+            r"^[#>*_` -]*((?i:goal|objective|context|files|do|dont|don't|done|rules)|[A-Z][A-Z0-9 _'-]*)[*_`]*:[*_`]*",
         )
         .unwrap()
     });
@@ -139,7 +139,9 @@ fn outline_from_brief(brief: &str) -> Vec<String> {
             dest.push('\n');
         }
     }
-    let bullets = outline_lines(STEP.split(steps.trim()).skip(1));
+    let steps = steps.trim();
+    // Discard any introduction before a list. A plain DO is itself one step.
+    let bullets = outline_lines(STEP.split(steps).skip(usize::from(STEP.is_match(steps))));
     if !bullets.is_empty() {
         return bullets;
     }
@@ -156,48 +158,54 @@ fn outline_from_brief(brief: &str) -> Vec<String> {
 
 fn clean_outline(text: &str) -> String {
     static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]*\)").unwrap());
+    // A command must start a line or a backticked span. In ordinary prose
+    // names such as "git" and "styr" say what the feature is about.
     static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?m)(?:^|\s)(?:[Rr]un[ \t]+)?`?(?:\$[ \t]+|",
+            r"(?m)(?:^[ \t]*|(?:[Rr]un[ \t]+)?`)(?:\$[ \t]+|",
             r"(?:cargo|git|styr|xcodebuild|xcrun|npm|pnpm|yarn|bash|zsh|sh|python3?|",
             r"curl|sudo|cd|rm|ls|echo|scripts/check|rustfmt|swift|pytest|make test)",
-            r"(?:[ \t]+|$|`)|(?:\./|~/|/)[^\s`]+[ \t]+-)[^`\n;]*`?",
+            r"(?:[ \t]+|$)|(?:\./|~/|/)[^\s`]+[ \t]+-)[^`\n]*`?",
         ))
         .unwrap()
     });
     static PATH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\S*[/\\]\S+|\b[\w.-]+\.(?:rs|swift|toml|json|md|sh|yml|png)\b").unwrap()
+        // A single slash between words also occurs in iOS/Mac and and/or.
+        Regex::new(concat!(
+            r"(?:^|[\s`(])(?:[.~]?[\\/]|\.\./|[\w.-]+/[\w.-]+/|(?:crates|src|ios|docs|scripts)/)\S+",
+            r"|(?:[\w.-]+/)*[\w.-]+\.(?:rs|swift|toml|json|md|sh|yml|png)\b",
+        )).unwrap()
     });
     let text = LINK.replace_all(text, "$1");
     let text = COMMAND.replace_all(&text, " ");
     let text = PATH.replace_all(&text, " ");
-    text.replace(['*', '`', '#', '>', '~'], "")
+    text.replace(['`', '#', '>', '~'], "")
         .replace("__", "")
+        .replace("**", "")
 }
 
 fn outline_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     lines
         .filter_map(|text| {
             let cleaned = clean_outline(text);
-            let mut line = String::new();
-            let mut length = 0;
-            for word in cleaned
+            let line = cleaned
                 .trim_matches(|c: char| c.is_whitespace() || "-,;:_".contains(c))
                 .split_whitespace()
-            {
-                let next = length + usize::from(length > 0) + word.chars().count();
-                if next > 80 {
-                    break;
-                }
-                if length > 0 {
-                    line.push(' ');
-                }
-                line.push_str(word);
-                length = next;
-            }
-            line.chars().any(char::is_alphanumeric).then_some(line)
+                .map(|word| {
+                    if word == "*" {
+                        word
+                    } else {
+                        word.trim_matches('*')
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let line = work::outline_prefix(&line);
+            line.chars()
+                .any(char::is_alphanumeric)
+                .then(|| line.to_owned())
         })
-        .take(4)
+        .take(work::OUTLINE_LINES)
         .collect()
 }
 
@@ -648,7 +656,6 @@ impl Daemon {
             .map(|i| i.id.clone())
             .collect();
         let brief = brief.unwrap_or_default();
-        let mut outline = None;
         let index = if read_only {
             // A reviewer: of an item's worktree, of its commit or (rev-<name>) of
             // the one item it names. Anything else (a question, another review)
@@ -719,13 +726,6 @@ impl Daemon {
                     if reviewed.is_some() {
                         return Ok(None);
                     }
-                    let bullets = outline_from_brief(brief);
-                    if !bullets.is_empty() {
-                        outline = Some(WorkOutline {
-                            bullets,
-                            helper: Some(helper.clone()),
-                        });
-                    }
                     let item = WorkItem {
                         id: new_id(),
                         session: parent.clone(),
@@ -750,6 +750,17 @@ impl Daemon {
             }
         };
         let item = &mut items[index];
+        // This also covers a manually added item. An explicit clear is a saved
+        // empty outline, so it wins even when it predates the first helper.
+        let outline = if item.helpers.is_empty() && g.store.work_outline(&item.id)?.is_none() {
+            let bullets = outline_from_brief(brief);
+            (!bullets.is_empty()).then(|| WorkOutline {
+                bullets,
+                helper: Some(helper.clone()),
+            })
+        } else {
+            None
+        };
         item.helpers.push(helper.clone());
         let extra = item.helpers.len().saturating_sub(HELPERS_KEPT);
         item.helpers.drain(..extra);
@@ -848,10 +859,15 @@ impl Daemon {
                         || commit.is_some(),
                     "say what to change: --stage, --note, --outline, --title or --commit"
                 );
-                let outline = outline.map(|text| WorkOutline {
-                    bullets: outline_lines(text.split(';')),
-                    helper: None,
-                });
+                let outline = outline
+                    .as_deref()
+                    .map(work::parse_outline)
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?
+                    .map(|(bullets, _)| WorkOutline {
+                        bullets,
+                        helper: None,
+                    });
                 let note = note.map(|n| one_line(&n, NOTE_MAX));
                 let title = match title {
                     Some(t) => Some(one_line(&t, TITLE_MAX).context("the title is empty")?),
@@ -1022,6 +1038,44 @@ mod tests {
     }
 
     #[test]
+    fn outlines_keep_command_words_and_slashes_in_prose() {
+        let brief = "DO: 1) Make styr send retry on timeout 2) Show git branch in the row\n\
+                     3) Support iOS/Mac and/or Linux 4) Check `git status` before saving";
+        assert_eq!(
+            outline_from_brief(brief),
+            [
+                "Make styr send retry on timeout",
+                "Show git branch in the row",
+                "Support iOS/Mac and/or Linux",
+                "Check before saving"
+            ]
+        );
+        assert_eq!(
+            outline_from_brief("DO: Fix git status in the UI"),
+            ["Fix git status in the UI"]
+        );
+        assert_eq!(
+            outline_from_brief("DO: - Save\n* git status\n• Review"),
+            ["Save", "Review"]
+        );
+    }
+
+    #[test]
+    fn outlines_accept_dotted_steps_and_stop_at_any_uppercase_label() {
+        for label in ["DO NOT", "CHECK", "TESTS", "OUTPUT", "OTHER LIMITS"] {
+            let brief = format!("DO: 1. Show status - needs you 2. Save\n{label}: skip\n- Hidden");
+            assert_eq!(
+                outline_from_brief(&brief),
+                ["Show status - needs you", "Save"]
+            );
+        }
+        assert_eq!(
+            outline_from_brief("DO:\n  1. Save\n  2. Show * and • inline\n  - Three"),
+            ["Save", "Show * and • inline", "Three"]
+        );
+    }
+
+    #[test]
     fn outlines_keep_plain_prompts_and_limit_context_at_words() {
         assert_eq!(
             outline_from_brief("Fix the login bug"),
@@ -1080,6 +1134,53 @@ mod tests {
         items(d.handle_from_peer(edit(""), Some(AGENT)).await);
         file("fourth", "DO: 1) Restore it");
         assert!(d.work_items(&lead).unwrap()[0].outline.is_empty());
+    }
+
+    #[tokio::test]
+    async fn first_helper_fills_an_added_item_unless_the_agent_already_edited_it() {
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        for (n, edit) in [None, Some("styr doctor checks"), Some("")]
+            .into_iter()
+            .enumerate()
+        {
+            let title = format!("Manual work item {n}");
+            let add = WorkAction::Add {
+                title: title.clone(),
+                stage: None,
+                note: None,
+            };
+            let added = items(
+                d.handle_from_peer(work(add, None, Some("lead")), Some(AGENT))
+                    .await,
+            );
+            let id = &added[0].id;
+            if let Some(text) = edit {
+                let set = WorkAction::Set {
+                    item: id.clone(),
+                    stage: None,
+                    note: None,
+                    outline: Some(text.into()),
+                    title: None,
+                    commit: None,
+                };
+                items(
+                    d.handle_from_peer(work(set, None, Some("lead")), Some(AGENT))
+                        .await,
+                );
+            }
+            let helper = session(&d, &format!("h{n}"), &format!("/tmp/work-tree-{n}"));
+            d.note_helper_work(&lead, &helper, Some(&format!("{title}\nDO: Save")), false);
+            let all = d.work_items(&lead).unwrap();
+            let item = all.iter().find(|i| &i.id == id).unwrap();
+            assert_eq!(item.helpers, [helper]);
+            let expected = match edit {
+                None => vec!["Save"],
+                Some("") => vec![],
+                Some(text) => vec![text],
+            };
+            assert_eq!(item.outline, expected);
+        }
     }
 
     #[tokio::test]

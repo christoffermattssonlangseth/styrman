@@ -271,6 +271,44 @@ pub enum WorkAction {
     },
 }
 
+pub const OUTLINE_LINES: usize = 4;
+pub const OUTLINE_CHARS: usize = 80;
+
+/// Preserve the caller's words, punctuation and spacing. Prefer a word boundary,
+/// but keep a prefix if the first word alone is longer than the limit.
+pub fn outline_prefix(text: &str) -> &str {
+    let Some((end, next)) = text.char_indices().nth(OUTLINE_CHARS) else {
+        return text;
+    };
+    let prefix = &text[..end];
+    if !next.is_whitespace()
+        && let Some(boundary) = prefix.rfind(char::is_whitespace)
+    {
+        return prefix[..boundary].trim_end();
+    }
+    prefix.trim_end()
+}
+
+/// Explicit edits are literal. Only an intentionally empty argument clears them.
+/// Both the CLI and the daemon use this to agree on what was saved.
+pub fn parse_outline(text: &str) -> Result<(Vec<String>, bool), &'static str> {
+    let mut bullets = Vec::new();
+    let mut cut = false;
+    for part in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if bullets.len() == OUTLINE_LINES {
+            cut = true;
+            break;
+        }
+        let bullet = outline_prefix(part);
+        cut |= bullet.len() < part.len();
+        bullets.push(bullet.to_owned());
+    }
+    if bullets.is_empty() && !text.is_empty() {
+        return Err("outline has no steps. Use --outline \"\" to clear it");
+    }
+    Ok((bullets, cut))
+}
+
 /// The longest title styrd derives from a brief.
 pub const TITLE_CHARS: usize = 60;
 
@@ -335,6 +373,35 @@ mod tests {
         assert!(
             long.chars().count() <= TITLE_CHARS && long.ends_with('…'),
             "{long}"
+        );
+    }
+
+    #[test]
+    fn work_outline_edits_are_literal_and_report_limits() {
+        let (bullets, cut) = parse_outline(
+            " Show git branch in the row; styr send retries; iOS/Mac  and/or; `cargo test` ",
+        )
+        .unwrap();
+        assert_eq!(
+            bullets,
+            [
+                "Show git branch in the row",
+                "styr send retries",
+                "iOS/Mac  and/or",
+                "`cargo test`"
+            ]
+        );
+        assert!(!cut);
+        assert!(parse_outline(" ; ").is_err());
+        assert_eq!(parse_outline("").unwrap(), (vec![], false));
+        let word = "å".repeat(80);
+        let (bullets, cut) = parse_outline(&format!("{word}ä; b; c; d; e")).unwrap();
+        assert_eq!(bullets, [word.as_str(), "b", "c", "d"]);
+        assert!(cut);
+        assert!(parse_outline("a;b;c;d;e").unwrap().1);
+        assert_eq!(
+            parse_outline(&format!("First {word}")).unwrap(),
+            (vec!["First".into()], true)
         );
     }
 

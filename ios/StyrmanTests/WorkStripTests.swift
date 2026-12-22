@@ -52,9 +52,10 @@ import Testing
     @Test func workOutlineShowsOnlyStepsAndTheMostRecentNote() throws {
         let noteOnly = WorkItem(id: "a", session: "S", title: "Test", stage: .review,
                                 note: "Checks passed", latest: .init(text: "Helper started", atMs: 42))
-        let progress = try #require(WorkOutline(noteOnly))
-        #expect(progress.bullets.isEmpty)
-        #expect(progress.done == "Checks passed")
+        #expect(WorkOutline(noteOnly) == nil, "a standalone note stays on the progress card")
+        let withSteps = WorkItem(id: "a", session: "S", title: "Test", stage: .review,
+                                 note: "Checks passed", outline: ["Test changes"], latest: noteOnly.latest)
+        #expect(WorkOutline(withSteps)?.done == "Checks passed")
 
         let stepsOnly = WorkItem(id: "b", session: "S", title: "Test", stage: .writing,
                                  note: " ", outline: ["", " First ", "Second"])
