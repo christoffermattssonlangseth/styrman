@@ -2713,12 +2713,18 @@ private struct LeadSection: View {
     let open: (String) -> Void
     let pick: (String?) -> Void
     @State private var renaming: SessionSummary? = nil
+    @State private var goaling: SessionSummary? = nil
 
     var body: some View {
         if let row {
             LeadRowView(row: row, selectedRepo: selectedRepo, open: { open(row.session.id) },
-                        pick: pick, rename: { renaming = row.session })
+                        pick: pick, rename: { renaming = row.session }, goal: { goaling = row.session })
                 .renameSession($renaming)
+                .giveGoal($goaling)
+                .swipeActions(edge: .trailing) {
+                    Button { goaling = row.session } label: { Label("Give a goal…", systemImage: "target") }
+                        .tint(.indigo)
+                }
                 .plainRow(top: 4, bottom: 4)
         }
     }

@@ -258,6 +258,7 @@ targets:
       - path: Styrman/Views/WorkloadView.swift
       - path: Styrman/Views/UsageStartRow.swift
       - path: Styrman/Views/LeadRowView.swift
+      - path: Styrman/Views/GiveGoal.swift
       - path: Styrman/Views/WorkStrip.swift
       - path: Styrman/Views/WorkList.swift
       - path: Styrman/Views/FormsView.swift

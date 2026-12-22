@@ -33,6 +33,7 @@ struct SessionDetailView: View {
     @State private var confirmEnd = false
     @State private var showTerminal = false
     @State private var showBrief = false
+    @State private var giveGoal = false
     @State private var showAskPeers = false
     @State private var showChanges = false
     @State private var showResume = false
@@ -94,7 +95,7 @@ struct SessionDetailView: View {
     @State private var focusRestorer = ConversationFocusRestorer()
 
     private var composerBlocked: Bool {
-        focusBlocked || showTerminal || showBrief || showAskPeers || showChanges || showResume ||
+        focusBlocked || showTerminal || showBrief || giveGoal || showAskPeers || showChanges || showResume ||
         showOwnTerminal || showFiles || showModel || showUsage || showClaimSheet ||
         confirmEnd || renaming != nil || mentioned != nil || inlineCodeChoice != nil || webPreview != nil
     }
@@ -699,6 +700,11 @@ struct SessionDetailView: View {
                 AskPeersSheet(sessionId: sessionId) { prefix in composerPrefill = prefix }
                     .macSheet(width: 480, height: 480)
             }
+            .conversationSheet(isPresented: $giveGoal) {
+                GiveGoalForm(leadName: connection.session(sessionId)?.name) { text in
+                    connection.sendPrompt(session: sessionId, text: text)
+                }
+            }
             .conversationSheet(isPresented: $showBrief) {
                 NavigationStack {
                     BriefView(session: briefLead, open: { id in
@@ -931,7 +937,7 @@ struct SessionDetailView: View {
                     renaming: $renaming, showModel: $showModel, showUsage: $showUsage,
                     showChanges: $showChanges, showFiles: $showFiles,
                     showOwnTerminal: $showOwnTerminal, showAskPeers: $showAskPeers,
-                    showResume: $showResume, showBrief: $showBrief,
+                    showResume: $showResume, showBrief: $showBrief, giveGoal: $giveGoal,
                     showTerminal: $showTerminal, confirmEnd: $confirmEnd,
                     startWalk: { startWalk(connection.timeline(for: sessionId), summary: summary) },
                     leave: { dismiss() }
@@ -5211,6 +5217,7 @@ struct SessionActionsMenu: View, Equatable {
     @Binding var showAskPeers: Bool
     @Binding var showResume: Bool
     @Binding var showBrief: Bool
+    @Binding var giveGoal: Bool
     @Binding var showTerminal: Bool
     @Binding var confirmEnd: Bool
     let startWalk: () -> Void
@@ -5224,8 +5231,10 @@ struct SessionActionsMenu: View, Equatable {
         var cwd: String?, notifyReplies: Bool, worker: Bool, acceptsPrompts: Bool
         var canEnd: Bool, behind: Bool, inTerminalWrapper: Bool, agentUpdated: Bool, outdated: Bool
         var model: String?, effort: String?, autoFresh: Bool, autoFreshLocked: Bool
+        var lead: Bool
         init(_ s: SessionSummary) {
             id = s.id; agent = s.agent; status = s.status; mode = s.mode
+            lead = s.role == "lead"
             hasLiveControls = s.hasLiveControls; why = s.size?.why
             cost = s.tokenUsage?.estimateLabel; ladder = s.ladder?.label
             cwd = s.cwd; notifyReplies = s.notifyReplies
@@ -5387,6 +5396,9 @@ struct SessionActionsMenu: View, Equatable {
                     Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
                 }
                 #endif
+                if summary.role == "lead", summary.status != .done {
+                    Button { giveGoal = true } label: { Label("Give a goal…", systemImage: "target") }
+                }
                 #if targetEnvironment(macCatalyst)
                 if let cwd = summary.cwd, MacDesktopActions.localFolderExists(cwd) {
                     Divider()

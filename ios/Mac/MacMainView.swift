@@ -235,6 +235,7 @@ struct MacMainView: View {
 
     /// The repo picked on the Lead row (nil: all); applies only while that row is shown.
     @State private var leadRepo: String?
+    @State private var goalLead: SessionSummary?
     private var activeLeadRepo: String? { machines.leadIndex.row == nil ? nil : leadRepo }
     private func inLeadRepo(_ sessions: [SessionSummary]) -> [SessionSummary] {
         machines.leadIndex.filter(sessions, repo: activeLeadRepo)
@@ -269,7 +270,8 @@ struct MacMainView: View {
                     }, pick: { repo in leadRepo = repo }, rename: {
                         renameText = leadRow.session.name ?? ""
                         appState.renaming = leadRow.session
-                    })
+                    }, goal: { goalLead = leadRow.session })
+                    .giveGoal($goalLead)
                 }
             }
 

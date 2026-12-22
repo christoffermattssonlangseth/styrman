@@ -8,6 +8,7 @@ struct LeadRowView: View {
     let open: () -> Void
     let pick: (String?) -> Void
     let rename: () -> Void
+    let goal: () -> Void
     @State private var disclosure = LeadRepoDisclosure.initial
 
     private var statusText: String {
@@ -55,6 +56,7 @@ struct LeadRowView: View {
                 .accessibilityIdentifier("lead-row")
                 .contextMenu {
                     Button(action: rename) { Label("Rename…", systemImage: "pencil") }
+                    Button(action: goal) { Label("Give a goal…", systemImage: "target") }
                 }
                 if !row.repos.isEmpty {
                     Button {
