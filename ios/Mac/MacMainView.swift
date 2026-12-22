@@ -270,7 +270,8 @@ struct MacMainView: View {
                     }, pick: { repo in leadRepo = repo }, rename: {
                         renameText = leadRow.session.name ?? ""
                         appState.renaming = leadRow.session
-                    }, goal: { goalLead = leadRow.session })
+                    }, goal: machines.connection(for: leadRow.session.id).goalBlocker(for: leadRow.session) == nil
+                        ? { goalLead = leadRow.session } : nil)
                     .giveGoal($goalLead)
                 }
             }

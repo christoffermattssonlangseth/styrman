@@ -10,13 +10,18 @@ enum GoalBudgetInput: Equatable {
     /// Typed, but not usable ("0", "-3", "1,5", "5.555", …).
     case invalid
 
-    init(field: String) {
+    /// `locale` decides which decimal separator the keyboard types ("," in Swedish). A dot
+    /// is accepted too, whatever the locale.
+    init(field: String, locale: Locale = .current) {
         let text = field.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             self = .empty
             return
         }
-        let parts = text.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        let localeSeparator = (locale.decimalSeparator ?? ".").first ?? "."
+        let parts = text.split(maxSplits: 1, omittingEmptySubsequences: false) {
+            $0 == "." || $0 == localeSeparator
+        }
         let whole = parts[0]
         let fraction = parts.count > 1 ? parts[1] : ""
         guard !(whole.isEmpty && fraction.isEmpty), fraction.count <= 2,
@@ -61,3 +66,18 @@ enum GoalPrompt {
         return text
     }
 }
+
+/// Whether a session can take a goal from this device: one rule for the detail menu,
+/// the Lead row's menu and swipe, and the Send in the sheet.
+enum GoalEligibility {
+    /// Why the session can't take a goal from here, or nil when it can. Team mode
+    /// needs the Team Owner: only the owner's goal becomes the Lead's brief
+    /// (crates/styrd/src/briefs.rs). In Personal mode any paired device may give one.
+    static func blocker(isLead: Bool, finished: Bool, acceptsPrompts: Bool, teamMode: Bool, isOwner: Bool) -> String? {
+        guard isLead, !finished else { return "Goals go to a live Lead session." }
+        guard acceptsPrompts else { return "This Lead doesn't take messages from here." }
+        guard !teamMode || isOwner else { return "Only the team owner can give this Lead a goal." }
+        return nil
+    }
+}
+
