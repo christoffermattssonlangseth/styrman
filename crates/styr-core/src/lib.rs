@@ -20,6 +20,7 @@ pub mod branches;
 pub mod mail;
 pub mod morning;
 pub mod night;
+pub mod notice;
 pub mod paths;
 pub mod phone;
 pub mod project;

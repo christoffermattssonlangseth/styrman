@@ -19,6 +19,7 @@ use styr_core::ids::RequestId;
 use styr_core::ipc::{
     Client, IpcError, Request, Response, TerminalMenuAnswer, TerminalMenuOutcome, TerminalPrompt,
 };
+use styr_core::notice::claude_update_notice;
 use styr_core::paths::Paths;
 use styr_core::phone::WorkStatus;
 
@@ -707,63 +708,6 @@ pub struct ScreenReaders {
     pub mode: Option<ModeReader>,
     pub preview: Option<PreviewReader>,
     pub status: Option<StatusReader>,
-}
-
-/// Updater notices can occupy their own row or sit to the right of the footer.
-/// Match complete notices so a reply can discuss restarting or updating Claude.
-fn claude_update_notice(line: &str) -> bool {
-    let line = line.trim();
-    let notice = match line.rsplit_once("  ") {
-        Some((footer, notice))
-            if footer.starts_with(['⏸', '⏵']) || footer.starts_with("? for shortcuts") =>
-        {
-            notice
-        }
-        _ => line,
-    };
-    let notice = notice.trim_start_matches(['✓', '✔', '✗', '✘']).trim();
-    let (message, action) = notice
-        .split_once(['·', '—', '–', '!'])
-        .or_else(|| notice.split_once(" - "))
-        .map_or((notice, ""), |(message, action)| {
-            (message.trim(), action.trim())
-        });
-    // screen_lines adds Markdown markers directly against styled words.
-    let message = message.trim_matches(['*', '`']);
-    let restart = ["restart to apply", "/restart to apply", "restart to update"];
-    let matches = |text: &str, options: &[&str]| {
-        options
-            .iter()
-            .any(|option| text.eq_ignore_ascii_case(option))
-    };
-    let action = action.trim_matches(['*', '`']);
-    match action {
-        "" => {
-            matches(
-                message,
-                &["update installed", "update available", "auto-update failed"],
-            ) || matches(message, &restart)
-        }
-        _ if message.eq_ignore_ascii_case("update installed") => matches(action, &restart),
-        _ if message.eq_ignore_ascii_case("update available") => matches(
-            &action.replace(['*', '`'], ""),
-            &[
-                "run claude update",
-                "run: brew upgrade claude-code",
-                "run: brew upgrade claude-code@latest",
-                "run: winget upgrade anthropic.claudecode",
-            ],
-        ),
-        _ if message.eq_ignore_ascii_case("auto-update failed") => matches(
-            &action.replace(['*', '`'], ""),
-            &[
-                "run claude doctor",
-                "try claude doctor",
-                "try claude doctor or npm i -g @anthropic-ai/claude-code",
-            ],
-        ),
-        _ => false,
-    }
 }
 
 /// Claude's status line while it works, above its input box:

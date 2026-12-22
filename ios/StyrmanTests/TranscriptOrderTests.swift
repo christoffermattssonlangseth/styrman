@@ -190,7 +190,7 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         #expect(t.latestReply?.text == "Checking the logs now finished.")
     }
 
-    @Test func anAmbiguousOpeningStaysLiveUntilTheNextTurn() throws {
+    @Test func anAmbiguousOpeningGivesWayToTheMessages() throws {
         let t = SessionTimeline(sessionId: "S")
         t.showPreview("Checking the logs")
         let live = try #require(t.conversationHistory.liveReply)
@@ -199,8 +199,8 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
             event(2, ms: 5_100, #"{"type":"assistant_message","message":"m2","text":"Checking the logs for errors.","mode":"final"}"#),
             event(3, ms: 5_200, #"{"type":"turn_ended","reason":"completed"}"#),
         ])
-        #expect(t.conversationHistory.liveReply === live)
-        #expect(t.conversationHistory.rows.map(\.id) == [live.id, "1", "2"])
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.conversationHistory.rows.map(\.id) == ["1", "2"])
         t.apply([try event(4, ms: 6_000, #"{"type":"turn_started"}"#)])
         #expect(t.conversationHistory.liveReply == nil)
         t.showPreview("Checking the logs")
@@ -395,9 +395,93 @@ private let tool = #"{"type":"tool_call","call":"c1","tool":{"name":"Bash","kind
         t.showPreview(long)
         try await Task.sleep(for: .milliseconds(1_200))
         #expect(t.preview == long, "it came back: the shorter one never showed")
+        // A blink (nothing, then the text again) keeps it.
         t.showPreview(nil)
-        try await Task.sleep(for: .milliseconds(1_200))
-        #expect(t.preview == long, "missing samples never retire displayed text")
+        t.showPreview(long)
+        try await Task.sleep(for: .milliseconds(1_600))
+        #expect(t.preview == long)
+    }
+
+    /// Stopping from the phone records no reply: the streamed text is the only copy.
+    @Test(arguments: [false, true])
+    func anInterruptedPreviewStaysUntilItsRecordArrives(nextPrompt: Bool) throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply([try event(1, ms: 1_000, #"{"type":"user_message","text":"go","origin":{"from":"terminal"}}"#)])
+        t.showPreview("The first half of the answer")
+        let live = try #require(t.conversationHistory.liveReply)
+        t.apply([try event(2, ms: 2_000, #"{"type":"turn_ended","reason":"interrupted"}"#)])
+        t.showPreview(nil)
+        if nextPrompt {
+            t.apply([try event(3, ms: 3_000, #"{"type":"user_message","text":"again","origin":{"from":"terminal"}}"#)])
+        }
+        let after = nextPrompt ? ["3"] : []
+        #expect(t.textRows(working: false).map(\.id) == ["1", live.id] + after)
+        guard case .assistant(_, let kept, _) = t.items[1] else { Issue.record("text vanished"); return }
+        #expect(kept == "The first half of the answer\n\n*Interrupted*")
+        #expect(t.latestReply == nil, "only recorded replies trigger speech")
+
+        let reply = "The first half of the answer, and the rest."
+        t.apply([try event(4, ms: 4_000, source: "transcript",
+                           #"{"type":"assistant_message","message":"m","text":"\#(reply)","mode":"final"}"#)])
+        #expect(t.conversationHistory.rows.map(\.id) == ["1", live.id] + after)
+        #expect(t.latestReply?.text == reply)
+    }
+
+    @Test func aCompletedTurnWithoutARecordKeepsItsTextPastTheNextPrompt() throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.showPreview("Only on the screen")
+        let live = try #require(t.conversationHistory.liveReply)
+        t.apply(try [
+            event(1, ms: 1_000, #"{"type":"turn_ended","reason":"end_turn","last_message":"Only on the screen"}"#),
+            event(2, ms: 2_000, #"{"type":"user_message","text":"next","origin":{"from":"terminal"}}"#),
+        ])
+        #expect(t.conversationHistory.rows.map(\.id) == [live.id, "2"])
+    }
+
+    /// An older wrapper sends its notice again, after the reply is recorded and
+    /// while the turn still runs.
+    @Test(arguments: ["\n\n", "\n", " "])
+    func aNoticePreviewAfterTheRecordStaysAway(separator: String) throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply([try event(1, ms: 1_000, #"{"type":"assistant_message","message":"m","text":"All tests pass.","mode":"final"}"#)])
+        t.showPreview("All tests pass.\(separator)✔ Update installed · /restart to apply")
+        #expect(t.preview == nil)
+        t.showPreview("✔ Update installed · /restart to apply")
+        #expect(t.preview == nil)
+        t.showPreview("Update installed")
+        #expect(t.preview == "Update installed", "a reply's own words stay")
+    }
+
+    /// Text the Mac withdraws goes, even while status updates repeat the empty preview.
+    @Test func aWithdrawnPreviewIsDropped() async throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.showPreview("Checking the logs")
+        #expect(t.conversationHistory.liveReply != nil)
+        t.showPreview(nil)
+        for _ in 0..<30 where t.preview != nil {
+            t.showPreview(nil)
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(t.preview == nil)
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.conversationHistory.rows.isEmpty)
+    }
+
+    /// An older wrapper's preview carries Claude's updater notice, which is left
+    /// out, so the text turns into the reply in place.
+    @Test(arguments: ["\n", " "])
+    func aPreviewWithAnUpdateNoticeBecomesTheReply(separator: String) throws {
+        let t = SessionTimeline(sessionId: "S")
+        t.apply([try event(1, ms: 1_000, #"{"type":"user_message","text":"go","origin":{"from":"terminal"}}"#)])
+        t.showPreview("All tests pass.\(separator)✔ Update installed · /restart to apply")
+        #expect(t.preview == "All tests pass.")
+        let liveID = try #require(t.conversationHistory.liveReply?.id)
+        t.apply([try event(2, ms: 2_000, #"{"type":"assistant_message","message":"m","text":"All tests pass.","mode":"final"}"#)])
+        #expect(t.preview == nil)
+        #expect(t.conversationHistory.liveReply == nil)
+        #expect(t.textRows(working: true).map(\.id) == ["1", liveID])
+        t.apply([try event(3, ms: 2_100, #"{"type":"turn_ended","reason":"completed"}"#)])
+        #expect(t.conversationHistory.rows.map(\.id) == ["1", liveID])
     }
 
     /// Live, a step that starts while its text still shows as the preview doesn't

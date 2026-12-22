@@ -7064,7 +7064,16 @@ impl Daemon {
                         && g.trackers.get(&id).is_some_and(|tracker| {
                             tracker.status() == styr_core::SessionStatus::Working
                         });
-                    let text = text.clone().filter(|_| working);
+                    let mut text = text.clone().filter(|_| working);
+                    // Older wrappers leave Claude's updater notice in the text. Another
+                    // agent's reply may well contain the same words.
+                    if text.is_some()
+                        && g.store.session(&id).ok().flatten().is_some_and(|record| {
+                            record.native.agent == styr_core::AgentKind::Claude
+                        })
+                    {
+                        text = text.and_then(styr_core::notice::strip_claude_update_notices);
+                    }
                     let status = status.clone().filter(|_| working);
                     let _ = self.bus.send(BusMsg::Preview(id, text, status));
                 }

@@ -664,6 +664,73 @@ async fn unshared_or_ended_sessions_never_wait() {
     d.stop().await;
 }
 
+/// Wrappers started before they stripped it still send Claude's updater notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_preview_drops_claude_update_notices() {
+    let d = Daemon::start().await;
+    let l = "launch-preview";
+    for (event, extra) in [
+        ("SessionStart", json!({"source": "startup"})),
+        ("UserPromptSubmit", json!({"prompt": "/styr"})),
+        ("UserPromptSubmit", json!({"prompt": "go"})),
+    ] {
+        d.call(Request::Hook {
+            hook: with_launch(hook("p1", event, extra), l),
+        })
+        .await;
+    }
+    let (mut ws, _) = phone(&d, "p1").await;
+    for (sent, shown) in [
+        (
+            "All tests pass.\n\n✔ Update installed · /restart to apply",
+            Some("All tests pass."),
+        ),
+        ("✔ Update installed · /restart to apply", None),
+    ] {
+        d.call(Request::TerminalPreview {
+            launch_id: l.into(),
+            text: Some(sent.into()),
+            status: None,
+        })
+        .await;
+        let text = loop {
+            if let ServerMsg::Preview { text, .. } = recv(&mut ws).await {
+                break text;
+            }
+        };
+        assert_eq!(text.as_deref(), shown);
+    }
+    // Another agent's reply may say the same thing: nothing is taken out.
+    let l = "launch-codex-preview";
+    for (event, extra) in [
+        ("SessionStart", json!({"source": "startup"})),
+        ("UserPromptSubmit", json!({"prompt": "/styr"})),
+        ("UserPromptSubmit", json!({"prompt": "go"})),
+    ] {
+        let mut codex = hook("p2", event, extra);
+        codex.agent = AgentKind::Codex;
+        d.call(Request::Hook {
+            hook: with_launch(codex, l),
+        })
+        .await;
+    }
+    let (mut ws, _) = phone(&d, "p2").await;
+    let reply = "Two states:\nUpdate installed";
+    d.call(Request::TerminalPreview {
+        launch_id: l.into(),
+        text: Some(reply.into()),
+        status: None,
+    })
+    .await;
+    let text = loop {
+        if let ServerMsg::Preview { text, .. } = recv(&mut ws).await {
+            break text;
+        }
+    };
+    assert_eq!(text.as_deref(), Some(reply));
+    d.stop().await;
+}
+
 fn with_launch(mut h: RawHook, launch: &str) -> RawHook {
     h.launch_id = Some(launch.into());
     h
