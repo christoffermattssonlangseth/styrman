@@ -10,7 +10,7 @@ struct WorkloadTests {
           {"id":"checks","kind":"checks","label":"Harbor","queued_at":1000,"started_at":2000,"state":"running"},
           {"id":"job","kind":"job","label":"Index","queued_at":3000,"state":"held"},
           {"id":"night","kind":"night","label":"Compare","session":"s1","queued_at":4000,"state":"waiting"}
-        ],"paused":true,"auto_hold":"Disk low","other_heavy":3}
+        ],"paused":true,"auto_hold":"Disk low","other_heavy":3,"build_bytes":38000000000}
         """
 
     @Test func wireShapeAndOrder() throws {
@@ -30,6 +30,7 @@ struct WorkloadTests {
         #expect(snapshot.paused)
         #expect(snapshot.autoHold == "Disk low")
         #expect(snapshot.otherHeavy == 3)
+        #expect(snapshot.buildBytes == 38_000_000_000)
         let commands: [(ClientMsg, [String: String])] = [
             (.workloadSubscribe, ["type": "workload_subscribe"]),
             (.workloadUnsubscribe, ["type": "workload_unsubscribe"]),

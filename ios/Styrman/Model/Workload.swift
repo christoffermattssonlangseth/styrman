@@ -41,10 +41,11 @@ struct WorkloadSnapshot: Decodable, Equatable {
     let paused: Bool
     let autoHold: String?
     let otherHeavy: UInt32
+    let buildBytes: UInt64?
 
     private enum CodingKeys: String, CodingKey {
         case items, paused
-        case autoHold = "auto_hold", otherHeavy = "other_heavy"
+        case autoHold = "auto_hold", otherHeavy = "other_heavy", buildBytes = "build_bytes"
     }
 
     var running: [WorkloadItem] { items.filter { $0.state == .running } }

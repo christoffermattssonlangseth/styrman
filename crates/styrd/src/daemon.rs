@@ -153,6 +153,8 @@ pub(crate) mod night;
 pub(crate) mod results;
 #[path = "repos.rs"]
 mod repos;
+#[path = "build_folders.rs"]
+pub(crate) mod build_folders;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
 #[path = "session_updates.rs"]
@@ -218,6 +220,7 @@ pub struct Daemon {
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
     pub(crate) checks: checks::Checks,
     pub(crate) workload: Arc<crate::workload::Gate>,
+    pub(crate) builds: build_folders::BuildFolders,
     pub(crate) checkpoint_revert: Mutex<()>,
     review_refs: Mutex<()>,
     finished_turns: Mutex<VecDeque<FinishedTurnChanges>>,
@@ -607,6 +610,7 @@ impl Daemon {
             budget: Default::default(),
             checks: Default::default(),
             workload: Default::default(),
+            builds: Default::default(),
             checkpoint_revert: Default::default(),
             review_refs: Default::default(),
             finished_turns: Default::default(),
@@ -4106,6 +4110,7 @@ impl Daemon {
         }
         self.notify_session_changed(session);
         let command = format!("STYR_PRESET_LAUNCH_ID={launch} {command}");
+        let command = self.with_build_folder(session, &cwd, &launch, command);
         let launch_for_open = launch.clone();
         let opened =
             tokio::task::spawn_blocking(move || open(cwd, title, command, launch_for_open))
@@ -6561,7 +6566,7 @@ impl Daemon {
             Request::Workload {
                 action: styr_core::workload::WorkloadAction::Show,
             } => Ok(Response::Workload {
-                workload: self.workload.snapshot(),
+                workload: self.workload_snapshot(),
             }),
             Request::Workload { action } => {
                 anyhow::ensure!(
@@ -6580,7 +6585,7 @@ impl Daemon {
                     );
                 }
                 Ok(Response::Workload {
-                    workload: self.workload.snapshot(),
+                    workload: self.workload_snapshot(),
                 })
             }
             Request::Checks {

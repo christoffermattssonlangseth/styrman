@@ -385,6 +385,35 @@ The workload pause and queue order last for the daemon's lifetime. A restart
 picks up active jobs and nights, including nights still waiting to start. Jobs
 waiting for the workload queue at restart are recorded as skipped.
 
+### Build folders
+
+A session Styrman starts in a git worktree (from the phone, or with `styr new`,
+including `-C <worktree>` and `--worktree`; not an unattended night attempt,
+which may only write in its worktree) gets a folder of its own for build
+output, set in its environment:
+
+- `CARGO_TARGET_DIR`: cargo builds there instead of the worktree's `target/`.
+- `STYRMAN_SCRATCH_DIR`: for temporary files. Xcode has no environment setting
+  for its build folder, so pass it:
+  `xcodebuild … -derivedDataPath "$STYRMAN_SCRATCH_DIR/dd"`.
+
+They are in `/private/tmp/styrman-build/<session>/` (`/tmp/styrman-build/` on
+Linux; inside the data folder when `STYR_HOME` points elsewhere). Styrman checks
+every minute and cleans up, so agents don't need to delete anything:
+
+- The folder is removed once its session has ended.
+- It is emptied when the session has been idle for more than 24 hours.
+- While less than 20 GB of disk is free, folders of sessions that aren't working
+  are emptied too, the longest idle first.
+
+A folder is left alone while its session works (or waits for an approval) and
+while a process has files open in it. Styrman only removes folders it made and
+recorded, and never follows symlinks out of them. The first build in a fresh
+folder starts from nothing, so it takes longer.
+
+`styr workload` shows the total size ("Build folders: 38.0 GB"), as does the
+app's Workload view.
+
 ## Night runs
 
 On the native Mac app, choose **Night runs** under Places in the sidebar, or open a finished night directly from the morning brief.

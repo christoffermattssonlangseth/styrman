@@ -1870,6 +1870,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Sessions that run, or last ran, in this terminal.
+    pub fn sessions_of_launch(&self, launch: &str) -> Result<Vec<SessionId>> {
+        let mut query = self
+            .conn
+            .prepare("SELECT id FROM sessions WHERE launch_id = ?1")?;
+        let rows = query.query_map([launch], |r| r.get::<_, String>(0))?;
+        Ok(rows
+            .map(|id| id.map(|id| SessionId::from(id.as_str())))
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn clear_launch(&mut self, id: &SessionId) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET launch_id = NULL WHERE id = ?1",

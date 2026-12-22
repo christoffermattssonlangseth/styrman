@@ -2564,7 +2564,7 @@ impl Connection {
                         self.last_workload = None;
                         send(tx, &workload_error("Workload access ended.")).await?;
                     } else {
-                        let workload = self.daemon.workload.snapshot();
+                        let workload = self.daemon.workload_snapshot();
                         if self.last_workload.as_ref() != Some(&workload) {
                             self.last_workload = Some(workload.clone());
                             send(tx, &ServerMsg::Workload { workload }).await?;

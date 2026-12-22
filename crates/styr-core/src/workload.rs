@@ -59,6 +59,9 @@ pub struct Workload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_hold: Option<String>,
     pub other_heavy: u32,
+    /// Bytes in the build folders Styrman made for worktree sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
