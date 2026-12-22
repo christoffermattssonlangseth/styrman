@@ -2553,14 +2553,26 @@ impl Store {
     }
 
     pub fn event_kinds(&self, session: &SessionId) -> Result<Vec<EventKind>> {
+        let timed = self.timed_event_kinds(session)?;
+        Ok(timed.into_iter().map(|(_, kind)| kind).collect())
+    }
+
+    /// `event_kinds` with when each was recorded.
+    pub(crate) fn timed_event_kinds(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<(TimestampMs, EventKind)>> {
         let mut st = self
             .conn
-            .prepare("SELECT body FROM events WHERE session_id = ?1 ORDER BY seq")?;
-        let rows = st.query_map([session.as_str()], |r| r.get::<_, String>(0))?;
+            .prepare("SELECT at_ms, body FROM events WHERE session_id = ?1 ORDER BY seq")?;
+        let rows = st.query_map([session.as_str()], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
         let mut out = Vec::new();
-        for body in rows {
-            match serde_json::from_str(&body?) {
-                Ok(kind) => out.push(kind),
+        for row in rows {
+            let (at_ms, body) = row?;
+            match serde_json::from_str(&body) {
+                Ok(kind) => out.push((at_ms, kind)),
                 // One bad row must not keep the daemon from starting.
                 Err(e) => tracing::warn!(%session, "skipping an event that doesn't decode: {e}"),
             }

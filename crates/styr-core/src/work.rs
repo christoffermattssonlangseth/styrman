@@ -108,6 +108,10 @@ pub struct WorkDerived {
     /// run, whichever is most recent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest: Option<WorkLatest>,
+    /// The first sentence of the latest thing a helper said, for the row's second
+    /// line when there's no note. Never a command or tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 /// The item entered `stage` at `at_ms`.
@@ -266,29 +270,384 @@ pub enum WorkAction {
 }
 
 /// The longest title styrd derives from a brief.
-pub const TITLE_CHARS: usize = 60;
+pub const TITLE_CHARS: usize = 48;
+/// The longest status line taken from what a helper said.
+pub const STATUS_CHARS: usize = 70;
 
-/// A short title for a helper's brief: its `GOAL:` line if it has one, else its
-/// first line, without markdown markers, cut to about 60 characters at a word.
+/// A short title for a helper's brief, naming the feature: its `GOAL:` line, else
+/// a `Task:`, `Fix:` or `Feature:` line, else its first imperative sentence,
+/// else its first sentence. Lead-ins ("Context:", "You are…", greetings) and the
+/// rules, files and don't lists are skipped. Markdown is stripped and it is cut
+/// at a word to about 48 characters.
 pub fn title_from_brief(brief: &str) -> Option<String> {
-    let clean = |line: &str| {
-        line.trim()
-            .trim_start_matches(['#', '*', '-', '>', '`', ' '])
-            .trim()
-            .trim_end_matches(['*', '`'])
-            .trim()
-            .to_owned()
-    };
-    let lines: Vec<String> = brief.lines().map(clean).filter(|l| !l.is_empty()).collect();
-    let goal = lines.iter().find_map(|l| {
-        if !l.get(..5)?.eq_ignore_ascii_case("goal:") {
+    let paragraphs = paragraphs(brief);
+    let title = paragraphs
+        .iter()
+        .find(|p| p.kind == Part::Goal)
+        .or_else(|| paragraphs.iter().find(|p| p.kind == Part::Named))
+        .and_then(|p| sentences(&p.text).into_iter().next())
+        .or_else(|| {
+            paragraphs
+                .iter()
+                .filter(|p| p.kind != Part::Aside)
+                .flat_map(|p| sentences(&p.text))
+                .find(|s| is_imperative(s))
+        })
+        .or_else(|| {
+            // Nothing to go on: the first thing said that isn't a lead-in, and
+            // failing that the lead-in itself.
+            [Part::Body, Part::LeadIn, Part::Aside]
+                .into_iter()
+                .find_map(|kind| {
+                    paragraphs
+                        .iter()
+                        .filter(|p| p.kind == kind)
+                        .flat_map(|p| sentences(&p.text))
+                        .find(|s| !is_greeting(s))
+                })
+        })?;
+    let title = title.strip_prefix("Please ").unwrap_or(&title);
+    let title = title.trim_end_matches(['.', ':', '!', ';', ',']);
+    Some(shorten(&capitalized(title), TITLE_CHARS))
+}
+
+/// The first sentence of what a helper said, as one short status line. `None` for
+/// nothing to show (only code, inline or fenced, or only markdown).
+pub fn status_from_message(text: &str) -> Option<String> {
+    let mut fenced = false;
+    let line = text.lines().find_map(|line| {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
             return None;
         }
-        let rest = l[5..].trim_start_matches(['*', '`', ' ']).trim();
-        (!rest.is_empty()).then(|| rest.to_owned())
-    });
-    let line = goal.or_else(|| lines.into_iter().next())?;
-    Some(shorten(&line, TITLE_CHARS))
+        if fenced {
+            return None;
+        }
+        let line = plain_start(line);
+        says_something(line).then_some(line)
+    })?;
+    let sentence = sentences(line).into_iter().find(|s| says_something(s))?;
+    Some(shorten(
+        plain(&sentence).trim_end_matches(['.', ':']),
+        STATUS_CHARS,
+    ))
+}
+
+/// Words outside inline code: a command on its own is not a status.
+fn says_something(text: &str) -> bool {
+    let mut text = text.to_owned();
+    while text.contains("``") {
+        text = text.replace("``", "`");
+    }
+    text.split('`')
+        .step_by(2)
+        .any(|outside| outside.chars().any(char::is_alphanumeric))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// A `GOAL:` or `Objective:` line, which wins over the other named ones.
+    Goal,
+    /// A `Task:`, `Fix:` or `Feature:` line.
+    Named,
+    Body,
+    /// Background or who the reader is: only its imperative sentences count.
+    LeadIn,
+    /// Rules, files and don'ts: never the feature.
+    Aside,
+}
+
+struct Paragraph {
+    kind: Part,
+    text: String,
+}
+
+/// The brief as paragraphs: hard-wrapped lines joined, list items and labelled
+/// lines on their own. A label alone on its line ("RULES:", "## Task") covers
+/// what follows it.
+fn paragraphs(brief: &str) -> Vec<Paragraph> {
+    let mut out: Vec<Paragraph> = Vec::new();
+    // The kind the lines under the last label have.
+    let mut section = Part::Body;
+    let mut open = false;
+    let mut fenced = false;
+    // The last line was blank; the last line was a label with nothing after it.
+    let (mut blank, mut bare) = (false, false);
+    for raw in brief.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            fenced = !fenced;
+            open = false;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let line = plain(trimmed);
+        if line.is_empty() {
+            open = false;
+            blank = true;
+            continue;
+        }
+        let heading = trimmed.starts_with('#');
+        let item = plain_start(trimmed) != trimmed;
+        // A blank line ends a label's section: except right after a bare label,
+        // and a list goes on after it.
+        if std::mem::take(&mut blank) && !bare && !item {
+            section = Part::Body;
+        }
+        bare = false;
+        if let Some((kind, rest)) = label(&line, heading) {
+            section = kind;
+            bare = rest.is_empty();
+            open = !rest.is_empty() && !heading;
+            if !rest.is_empty() {
+                out.push(Paragraph { kind, text: rest });
+                // The label's own line was the whole of the named thing.
+                if matches!(section, Part::Goal | Part::Named) {
+                    section = Part::Body;
+                }
+            }
+            continue;
+        }
+        if heading {
+            section = Part::Body;
+        }
+        let kind = match section {
+            // The line after a bare "Task:" is the task.
+            named @ (Part::Goal | Part::Named) => {
+                section = Part::Body;
+                named
+            }
+            Part::Body if is_lead_in(&line) => Part::LeadIn,
+            other => other,
+        };
+        match out.last_mut() {
+            Some(last) if open && !item && !heading => {
+                last.text.push(' ');
+                last.text.push_str(&line);
+            }
+            _ => out.push(Paragraph { kind, text: line }),
+        }
+        open = !heading;
+    }
+    out
+}
+
+/// `line` without its leading markdown: headings, bullets, quotes and numbers.
+fn plain_start(line: &str) -> &str {
+    let mut rest = line.trim();
+    loop {
+        let before = rest;
+        rest = rest.trim_start_matches(['#', '>']).trim_start();
+        for bullet in ["- ", "* ", "+ ", "• "] {
+            rest = rest.strip_prefix(bullet).unwrap_or(rest).trim_start();
+        }
+        let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        if after_digits.len() < rest.len()
+            && let Some(after) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+        {
+            rest = after.trim_start();
+        }
+        if rest == before {
+            return rest;
+        }
+    }
+}
+
+/// `line` as plain text: no leading markers, emphasis, backticks or link targets.
+fn plain(line: &str) -> String {
+    let mut text = plain_start(line)
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    while let Some(middle) = text.find("](") {
+        let Some(start) = text[..middle].rfind('[') else {
+            break;
+        };
+        let Some(end) = text[middle..].find(')') else {
+            break;
+        };
+        let label = text[start + 1..middle].to_owned();
+        text.replace_range(start..=middle + end, &label);
+    }
+    text.trim_matches(['*', ' ', '\t']).to_owned()
+}
+
+/// What a label at the start of `line` says it is, and the text after it. A
+/// heading ("## Rules") needs no colon.
+fn label(line: &str, heading: bool) -> Option<(Part, String)> {
+    let (name, rest) = match line.split_once(':') {
+        Some((name, rest)) => (name, rest),
+        None if heading => (line, ""),
+        // "RULES" or "DONT" shouting on a line of its own.
+        None if line.chars().all(|c| !c.is_lowercase()) => (line, ""),
+        None => return None,
+    };
+    // "RULES (read these)" is still RULES.
+    let name = name.split(" (").next()?.trim().to_ascii_lowercase();
+    let kind = match name.as_str() {
+        "goal" | "objective" => Part::Goal,
+        "task" | "fix" | "feature" | "your task" | "the task" => Part::Named,
+        "context" | "background" => Part::LeadIn,
+        "rules" | "files" | "dont" | "don't" | "do not" | "done" | "seen" => Part::Aside,
+        "do" => Part::Body,
+        _ => return None,
+    };
+    Some((kind, rest.trim().to_owned()))
+}
+
+/// Who the reader is, who is writing, or a hello.
+fn is_lead_in(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    [
+        "you are ",
+        "you're ",
+        "you’re ",
+        "from the lead",
+        "this is the lead",
+    ]
+    .iter()
+    .any(|start| lower.starts_with(start))
+        || is_greeting(line)
+}
+
+fn is_greeting(sentence: &str) -> bool {
+    let words: Vec<_> = sentence.split_whitespace().collect();
+    words.len() <= 4
+        && words.first().is_some_and(|w| {
+            ["hi", "hello", "hey", "thanks"].contains(
+                &w.trim_end_matches([',', '!', '.', ':'])
+                    .to_lowercase()
+                    .as_str(),
+            )
+        })
+}
+
+/// Verbs a request starts with. "Read AGENTS.md" and "Work in your worktree"
+/// are how to work, not what on.
+const VERBS: &[&str] = &[
+    "add",
+    "allow",
+    "analyse",
+    "analyze",
+    "audit",
+    "build",
+    "change",
+    "check",
+    "clean",
+    "continue",
+    "create",
+    "cut",
+    "debug",
+    "design",
+    "document",
+    "draft",
+    "draw",
+    "enable",
+    "ensure",
+    "explore",
+    "export",
+    "extend",
+    "extract",
+    "find",
+    "finish",
+    "fix",
+    "give",
+    "handle",
+    "hide",
+    "implement",
+    "improve",
+    "import",
+    "investigate",
+    "keep",
+    "let",
+    "make",
+    "merge",
+    "migrate",
+    "move",
+    "perform",
+    "polish",
+    "port",
+    "prepare",
+    "record",
+    "redesign",
+    "reduce",
+    "refactor",
+    "remove",
+    "rename",
+    "replace",
+    "research",
+    "restore",
+    "review",
+    "rework",
+    "rewrite",
+    "run",
+    "set",
+    "share",
+    "ship",
+    "show",
+    "simplify",
+    "speed",
+    "split",
+    "stop",
+    "support",
+    "test",
+    "tidy",
+    "turn",
+    "update",
+    "upgrade",
+    "verify",
+    "wire",
+    "write",
+];
+
+fn is_imperative(sentence: &str) -> bool {
+    let sentence = sentence.strip_prefix("Please ").unwrap_or(sentence);
+    sentence.split_whitespace().next().is_some_and(|word| {
+        VERBS.contains(&word.trim_end_matches([',', ':']).to_lowercase().as_str())
+    })
+}
+
+/// `text` split after ".", "!" or "?" where a new sentence starts.
+fn sentences(text: &str) -> Vec<String> {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut sentence: Vec<&str> = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        sentence.push(word);
+        let lower = word.to_lowercase();
+        let ends = word.ends_with(['.', '!', '?'])
+            && !["e.g.", "i.e.", "vs.", "etc."]
+                .iter()
+                .any(|short| lower.ends_with(short))
+            && words
+                .get(i + 1)
+                .is_none_or(|next| !next.starts_with(char::is_lowercase));
+        if ends {
+            out.push(sentence.join(" "));
+            sentence.clear();
+        }
+    }
+    if !sentence.is_empty() {
+        out.push(sentence.join(" "));
+    }
+    out
+}
+
+/// With a capital first letter, leaving names like "iOS" or "styr-core" as written.
+fn capitalized(text: &str) -> String {
+    let plain_word = text
+        .split_whitespace()
+        .next()
+        .is_some_and(|w| w.chars().all(|c| c.is_ascii_lowercase()));
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if plain_word => first.to_uppercase().chain(chars).collect(),
+        _ => text.to_owned(),
+    }
 }
 
 /// At most `max` characters, cut at a word with an ellipsis.
@@ -322,7 +681,7 @@ mod tests {
         );
         assert_eq!(
             title_from_brief("Context first\n**Goal:** ship it").as_deref(),
-            Some("ship it")
+            Some("Ship it")
         );
         assert_eq!(title_from_brief("  \n "), None);
         let long = title_from_brief(&"word ".repeat(40)).unwrap();
@@ -330,6 +689,101 @@ mod tests {
             long.chars().count() <= TITLE_CHARS && long.ends_with('…'),
             "{long}"
         );
+    }
+
+    #[test]
+    fn a_brief_that_opens_with_context_is_titled_by_what_it_asks() {
+        let lunta = "Context: Lunta is a reference manager for scientific papers, a Mac and\n\
+            iPhone app. Your worktree is already set up.\n\n\
+            RULES:\n- Run `git diff --check` before you finish.\n\n\
+            Fix the duplicate check when importing a PDF twice. Then add a test.\n\
+            FILES: app/import.js";
+        assert_eq!(
+            title_from_brief(lunta).as_deref(),
+            Some("Fix the duplicate check when importing a PDF…")
+        );
+        // An imperative inside the context paragraph counts; the rest doesn't.
+        assert_eq!(
+            title_from_brief("Context: Lunta is a reference manager. Add dark mode.").as_deref(),
+            Some("Add dark mode")
+        );
+        assert_eq!(
+            title_from_brief("Hi!\nYou are a helper in Lunta.\nPlease **fix** the `cite` button.")
+                .as_deref(),
+            Some("Fix the cite button")
+        );
+    }
+
+    #[test]
+    fn a_named_line_wins_over_what_comes_before_it() {
+        let brief = "From the lead: Tidy things later.\n\
+            GOAL: A compact Work strip. It says which feature is on.\nFILES: x";
+        assert_eq!(
+            title_from_brief(brief).as_deref(),
+            Some("A compact Work strip")
+        );
+        assert_eq!(
+            title_from_brief("## Task\n\nShare a [deck](https://x.y/z) link").as_deref(),
+            Some("Share a deck link")
+        );
+        assert_eq!(
+            title_from_brief("Feature: offline reading").as_deref(),
+            Some("Offline reading")
+        );
+    }
+
+    #[test]
+    fn a_goal_line_wins_over_an_earlier_task_line() {
+        assert_eq!(
+            title_from_brief("Task: Check setup\nGOAL: Fix duplicate replies").as_deref(),
+            Some("Fix duplicate replies")
+        );
+        assert_eq!(
+            title_from_brief("Fix: the tests\n\nObjective: Offline reading").as_deref(),
+            Some("Offline reading")
+        );
+    }
+
+    #[test]
+    fn inline_code_alone_is_no_status() {
+        assert_eq!(status_from_message("`git diff --check`"), None);
+        assert_eq!(status_from_message("- **`cargo test`**.\n``ls``"), None);
+        assert_eq!(
+            status_from_message("1. `git status`\nThe tree is clean.").as_deref(),
+            Some("The tree is clean")
+        );
+        assert_eq!(
+            status_from_message("`git diff --check`. Nothing to report.").as_deref(),
+            Some("Nothing to report")
+        );
+    }
+
+    #[test]
+    fn a_plain_prompt_is_its_own_title() {
+        assert_eq!(
+            title_from_brief("speed up the night chart").as_deref(),
+            Some("Speed up the night chart")
+        );
+        assert_eq!(
+            title_from_brief("Why is the build slow?").as_deref(),
+            Some("Why is the build slow?")
+        );
+    }
+
+    #[test]
+    fn a_status_is_the_first_sentence_said() {
+        assert_eq!(
+            status_from_message("\n## Done. All 41 tests pass\nmore").as_deref(),
+            Some("Done")
+        );
+        assert_eq!(
+            status_from_message("```sh\ncargo test\n```\n- Now testing the **import** sheet.")
+                .as_deref(),
+            Some("Now testing the import sheet")
+        );
+        assert_eq!(status_from_message("```\ncode\n```"), None);
+        let long = status_from_message(&"word ".repeat(40)).unwrap();
+        assert!(long.chars().count() <= STATUS_CHARS, "{long}");
     }
 
     #[test]

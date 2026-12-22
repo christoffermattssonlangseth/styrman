@@ -1,7 +1,7 @@
 //! Derived session status: a pure reducer over events. The session list shows this;
 //! it is recomputed from history on daemon start, never trusted from storage alone.
 
-use crate::event::{EventKind, TurnEndReason};
+use crate::event::{EventKind, TimestampMs, TurnEndReason};
 use crate::ids::RequestId;
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,11 @@ pub struct StatusTracker {
     shared: bool,
     /// One line on what the session is doing or last said, for the phone's list.
     activity: Option<String>,
+    /// The first sentence of the agent's latest message. Tool calls don't replace
+    /// it, and a new turn keeps it until the agent says something else.
+    said: Option<String>,
+    /// When `said` last changed (see `apply_at`).
+    said_at: TimestampMs,
     /// A permission or question the phone didn't answer in time: the agent now asks
     /// in its terminal, and waits for you there until it moves on.
     asking_in_terminal: Option<(RequestId, String)>,
@@ -74,6 +79,8 @@ impl Default for StatusTracker {
             ended: false,
             shared: false,
             activity: None,
+            said: None,
+            said_at: 0,
             asking_in_terminal: None,
             asked_while_waiting: false,
         }
@@ -122,6 +129,11 @@ impl StatusTracker {
                 {
                     self.activity = Some(l);
                 }
+                if *mode == crate::event::TextMode::Final
+                    && let Some(s) = crate::work::status_from_message(text)
+                {
+                    self.said = Some(s);
+                }
             }
             PermissionRequested { request, tool, .. } => {
                 if self.open_requests.is_empty() {
@@ -165,6 +177,12 @@ impl StatusTracker {
                 self.asking_in_terminal = None;
                 if let Some(l) = last_message.as_deref().and_then(first_line) {
                     self.activity = Some(l);
+                }
+                if let Some(s) = last_message
+                    .as_deref()
+                    .and_then(crate::work::status_from_message)
+                {
+                    self.said = Some(s);
                 }
                 self.phase = match reason {
                     TurnEndReason::Failed => Phase::Error,
@@ -210,6 +228,26 @@ impl StatusTracker {
                     .map(|(_, title)| title.clone())
             })
             .or_else(|| self.activity.clone())
+    }
+
+    /// What the agent last said, as one short sentence (never a tool call).
+    pub fn said(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
+
+    /// When it said that, among events given with their times.
+    pub fn said_at(&self) -> TimestampMs {
+        self.said_at
+    }
+
+    /// `apply`, noting the time if the agent said something new (a turn's end
+    /// repeating its last message isn't new).
+    pub fn apply_at(&mut self, ev: &EventKind, at_ms: TimestampMs) {
+        let before = self.said.clone();
+        self.apply(ev);
+        if self.said != before {
+            self.said_at = at_ms;
+        }
     }
 
     pub fn shared(&self) -> bool {
@@ -338,6 +376,53 @@ mod tests {
             output: None,
         });
         assert_eq!(t.status(), SessionStatus::Working, "it moved on");
+    }
+
+    #[test]
+    fn what_was_said_outlasts_tool_calls_and_a_new_turn() {
+        let mut t = StatusTracker::default();
+        t.apply(&EventKind::AssistantMessage {
+            message: MessageId("m".into()),
+            text: "Testing the delay bounds. Then the docs.".into(),
+            mode: TextMode::Final,
+        });
+        t.apply(&EventKind::ToolCall {
+            call: ToolCallId("c".into()),
+            tool: tool("Run `cargo test`"),
+            status: ToolStatus::Running,
+            output: None,
+        });
+        t.apply(&EventKind::TurnStarted { turn: None });
+        assert_eq!(t.said(), Some("Testing the delay bounds"));
+    }
+
+    #[test]
+    fn what_was_said_keeps_the_time_it_was_first_recorded() {
+        let mut t = StatusTracker::default();
+        let message = EventKind::AssistantMessage {
+            message: MessageId("m".into()),
+            text: "Writing tests.".into(),
+            mode: TextMode::Final,
+        };
+        t.apply_at(&message, 10);
+        t.apply_at(
+            &EventKind::ToolCall {
+                call: ToolCallId("c".into()),
+                tool: tool("Run `ls`"),
+                status: ToolStatus::Running,
+                output: None,
+            },
+            20,
+        );
+        t.apply_at(
+            &EventKind::TurnEnded {
+                turn: None,
+                reason: TurnEndReason::EndTurn,
+                last_message: Some("Writing tests.".into()),
+            },
+            30,
+        );
+        assert_eq!((t.said(), t.said_at()), (Some("Writing tests"), 10));
     }
 
     #[test]

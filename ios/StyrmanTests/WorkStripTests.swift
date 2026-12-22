@@ -2,6 +2,7 @@
 // (work_items_wire_shape): if one side changes, both test suites must.
 
 import Foundation
+import SwiftUI
 import Testing
 @testable import Styrman
 
@@ -110,16 +111,21 @@ import Testing
         #expect(WorkProgress.current(WorkItem(id: "c", session: "S", title: "C", stage: .dropped)) == .writing)
         #expect(WorkProgress.hint(WorkItem(id: "d", session: "S", title: "D", stage: .installed)) == "Installed · step 6 of 6")
 
-        // The row's line: the newest status first, else the note.
-        let latest = WorkItem(id: "e", session: "S", title: "E", stage: .writing, note: "note",
-                              latest: .init(text: "Codex: Running tests", atMs: t(5)))
-        #expect(WorkProgress.latestText(latest) == "Codex: Running tests")
-        #expect(WorkProgress.latestText(WorkItem(id: "f", session: "S", title: "F", stage: .writing, note: "note")) == "note")
+        // The row's line: the note, else what a helper said, else the stage; never a command.
+        let command = WorkItem.Latest(text: "Codex: Run `git diff --check`", atMs: t(5))
+        let noted = WorkItem(id: "e", session: "S", title: "E", stage: .writing, note: "note",
+                             latest: command, status: "Testing the import")
+        #expect(WorkProgress.secondLine(noted) == "note")
+        let said = WorkItem(id: "f", session: "S", title: "F", stage: .writing, latest: command,
+                            status: "Testing the import")
+        #expect(WorkProgress.secondLine(said) == "Testing the import")
+        let silent = WorkItem(id: "g", session: "S", title: "G", stage: .review, latest: command)
+        #expect(WorkProgress.secondLine(silent) == "Review")
 
         let frame = #"""
         {"type":"work_items","session":"S","items":[{"id":"w","session":"S","title":"T","stage":"review","updated_ms":1,
           "steps":[{"stage":"writing","at_ms":1},{"stage":"review","at_ms":2},{"stage":"later","at_ms":3}],
-          "latest":{"text":"Codex: Running tests","at_ms":4}}]}
+          "latest":{"text":"Codex: Running tests","at_ms":4},"status":"Running the tests"}]}
         """#
         guard case .workItems(_, let items) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
             Issue.record("Expected work items")
@@ -127,6 +133,7 @@ import Testing
         }
         #expect(items[0].steps.map(\.stage) == [.writing, .review, .unknown])
         #expect(items[0].latest == .init(text: "Codex: Running tests", atMs: 4))
+        #expect(items[0].status == "Running the tests")
     }
 
     @Test func finishedHelperShowsUntilTheAgentMarksIt() {
@@ -304,6 +311,18 @@ import Testing
         #expect(WorkSummary.helperTitle(helper("", cwd: nil), id: "h1") == "Codex", "no folder: the agent")
         #expect(WorkSummary.helperTitle(nil, id: "abcdefgh12345678") == "Session 12345678", "not loaded yet")
         #expect(WorkSummary.helperDetail(helper("")) == "Codex · done")
+    }
+
+    /// The open strip is as tall as its rows, however much room it is offered.
+    @Test func theOpenStripHugsItsRows() {
+        func height(rows: CGFloat) -> CGFloat {
+            let view = HeightCap(max: WorkSummary.openMaxHeight) {
+                ScrollView { Color.clear.frame(height: rows) }
+            }
+            return UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 390, height: 800)).height
+        }
+        #expect(height(rows: 40) == 40)
+        #expect(height(rows: 600) == WorkSummary.openMaxHeight)
     }
 
     /// The header's hint says what the tap does, also while the keyboard folds the strip.

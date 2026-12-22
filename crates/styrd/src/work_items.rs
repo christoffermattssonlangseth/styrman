@@ -140,17 +140,6 @@ impl Viewer {
 
 /// Every helper has stopped: its session ended, or its turn ended after it said
 /// something (a helper that hasn't started yet also waits, with nothing said).
-/// A brief with a "GOAL:" (or "Objective:") line: the goal is a sentence, not a
-/// title, so an item made from it takes the helper's folder name.
-fn brief_names_goal(brief: &str) -> bool {
-    brief.lines().any(|line| {
-        let line = line.trim().trim_start_matches(['#', '*', '-', '>', '`', ' ']);
-        ["goal:", "objective:"]
-            .iter()
-            .any(|label| line.get(..label.len()).is_some_and(|s| s.eq_ignore_ascii_case(label)))
-    })
-}
-
 fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
     !helpers.is_empty()
         && helpers.iter().all(|h| {
@@ -234,6 +223,15 @@ fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
         let finished = run.started_ms + run.duration_ms.unwrap_or(0) as i64;
         consider(format!("Checks: {}", run.summary), finished);
     }
+    // What was said last, by any helper.
+    let status = helpers
+        .iter()
+        .filter_map(|(helper, _)| {
+            let tracker = g.trackers.get(helper)?;
+            Some((tracker.said_at(), tracker.said()?.to_owned()))
+        })
+        .max_by_key(|(at_ms, _)| *at_ms)
+        .map(|(_, said)| said);
     item.derived = WorkDerived {
         helpers_finished: helpers_finished(g, &item.helpers),
         asking,
@@ -243,6 +241,7 @@ fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
             .work_steps(&item.id, STEPS_SHOWN)
             .unwrap_or_default(),
         latest,
+        status,
     };
 }
 
@@ -543,25 +542,20 @@ impl Daemon {
             }
             index
         } else {
-            // A brief whose GOAL is its first words doesn't title the item: the
-            // helper's folder does ("menufix"), for display only.
-            let folder_title = brief_names_goal(brief)
-                .then(|| folder_of(helper))
-                .flatten();
-            let title = if brief_names_goal(brief) {
-                None
-            } else {
-                work::title_from_brief(brief)
-            };
-            let lower_brief = brief.to_lowercase();
+            let title = work::title_from_brief(brief);
+            let words: Vec<_> = brief.split_whitespace().collect();
+            let lower_brief = words.join(" ").to_lowercase();
             let continues = |item: &WorkItem| {
+                // A title cut short is matched on what's left of it (also the
+                // longer ones stored before titles became this short).
+                let stem = item.title.trim_end_matches('…').to_lowercase();
                 same_tree(item)
                     || (!by_folder_title.contains(&item.id)
                         && (title
                             .as_deref()
                             .is_some_and(|t| t.eq_ignore_ascii_case(&item.title))
-                            || (item.title.chars().count() >= NAMED_TITLE_MIN
-                                && lower_brief.contains(&item.title.to_lowercase()))))
+                            || (stem.chars().count() >= NAMED_TITLE_MIN
+                                && lower_brief.contains(&stem))))
             };
             let found = items
                 .iter()
@@ -594,9 +588,7 @@ impl Daemon {
                     let item = WorkItem {
                         id: new_id(),
                         session: parent.clone(),
-                        title: title
-                            .or_else(|| folder_title.clone())
-                            .unwrap_or_else(|| "Helper work".into()),
+                        title: title.unwrap_or_else(|| "Helper work".into()),
                         stage: WorkStage::Writing,
                         note: None,
                         helpers: vec![],
@@ -604,10 +596,6 @@ impl Daemon {
                         updated_ms: now,
                         derived: Default::default(),
                     };
-                    if folder_title.is_some() {
-                        g.store.save_work_item(&item)?;
-                        g.store.set_work_title_source(&item.id, Some(helper))?;
-                    }
                     items.push(item);
                     items.len() - 1
                 }
@@ -861,7 +849,7 @@ mod tests {
         let d = daemon();
         let repo = tempfile::tempdir().unwrap();
         let tree = tempfile::tempdir().unwrap();
-        // The helpers' own worktree: its folder names the item a GOAL brief starts.
+        // The helpers' own worktree, which the GOAL title must win over.
         let menu = repo.path().join("menufix");
         std::fs::create_dir_all(&menu).unwrap();
         let lead = session(&d, "lead", &repo.path().to_string_lossy());
@@ -887,8 +875,8 @@ mod tests {
         let list = d.work_items(&lead).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(
-            list[0].title, "menufix",
-            "a GOAL brief names the item by its folder, not by its goal"
+            list[0].title, "A Work strip in the session's conversation view",
+            "the goal names the item, not the folder"
         );
         assert_eq!(list[0].stage, WorkStage::Writing);
         assert_eq!(list[0].helpers, vec![first.clone()]);
@@ -938,6 +926,10 @@ mod tests {
         }
         let list = d.work_items(&lead).unwrap();
         assert!(list[0].derived.helpers_finished);
+        assert_eq!(
+            list[0].derived.status.as_deref(),
+            Some("Done: committed abc1234")
+        );
         assert_eq!(list[0].stage, WorkStage::Writing);
         assert!(list[0].derived.checks.is_none());
 
@@ -1058,7 +1050,7 @@ mod tests {
     }
 
     /// A "rev-<name>" review helper joins the item named <name> (not a new item),
-    /// and a GOAL brief in a folder takes the folder's name as its title.
+    /// and a GOAL brief in a folder is titled by its goal.
     #[tokio::test]
     async fn a_review_helper_joins_the_item_it_reviews() {
         let d = daemon();
@@ -1073,7 +1065,7 @@ mod tests {
         let fixer = start_helper(&d, &lead, &menu, "GOAL: Make the menu fit the screen\n\nFILES: …", false);
         let list = d.work_items(&lead).unwrap();
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].title, "menufix");
+        assert_eq!(list[0].title, "Make the menu fit the screen");
 
         let reviewer = start_helper(&d, &lead, &review, "Review the change for bugs", false);
         let list = d.work_items(&lead).unwrap();
@@ -1190,6 +1182,16 @@ mod tests {
         std::fs::create_dir_all(&secret).unwrap();
         let lead = session(&d, "lead", &repo.path().to_string_lossy());
         let helper = start_helper(&d, &lead, &secret, "GOAL: Do it\n", false);
+        // An item an older styrd titled by the folder.
+        {
+            let g = d.lock();
+            let mut item = g.store.work_items(&lead).unwrap().remove(0);
+            item.title = "secret-project".into();
+            g.store.save_work_item(&item).unwrap();
+            g.store
+                .set_work_title_source(&item.id, Some(&helper))
+                .unwrap();
+        }
         let list = d.work_items(&lead).unwrap();
         assert_eq!(list[0].title, "secret-project", "the owner sees the folder");
         // Shared, a phone sees the folder too; unshared, it gets the neutral title.
@@ -1206,6 +1208,65 @@ mod tests {
         let mut item = g.store.work_items(&lead).unwrap().remove(0);
         derive(&g, &Viewer { scope: None, phone: true }, &mut item);
         assert_eq!(item.title, NEUTRAL_TITLE);
+    }
+
+    #[tokio::test]
+    async fn a_brief_repeated_after_the_upgrade_joins_its_long_titled_item() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let (one, two) = (base.path().join("one"), base.path().join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let brief = "The import sheet of the reference manager keeps  duplicating PDFs when \
+                     a file is added twice, please look into it.";
+        start_helper(&d, &lead, &one, brief, false);
+        // As stored before: cut at about 60 characters.
+        {
+            let g = d.lock();
+            let mut item = g.store.work_items(&lead).unwrap().remove(0);
+            item.title = work::shorten(brief, 60);
+            assert!(item.title.ends_with('…'));
+            g.store.save_work_item(&item).unwrap();
+        }
+        start_helper(&d, &lead, &two, brief, false);
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].helpers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_status_is_what_was_said_last_not_who_moved_last() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let tree = base.path().join("menu");
+        std::fs::create_dir_all(&tree).unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let a = start_helper(&d, &lead, &tree, "Fix the menu", false);
+        let b = start_helper(&d, &lead, &tree, "Fix the menu", false);
+        let say = |helper: &SessionId, kind: EventKind| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let native = d.lock().store.session(helper).unwrap().unwrap().native;
+            d.ingest(
+                &SessionUpdate::for_native(native),
+                EventSource::Hook,
+                vec![kind],
+            )
+            .unwrap();
+        };
+        let ended = |text: &str| EventKind::TurnEnded {
+            turn: None,
+            reason: TurnEndReason::EndTurn,
+            last_message: Some(text.into()),
+        };
+        say(&a, ended("Writing tests."));
+        say(&b, ended("Tests passed."));
+        say(&a, EventKind::TurnStarted { turn: None });
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].derived.status.as_deref(), Some("Tests passed"));
     }
 
     #[tokio::test]
