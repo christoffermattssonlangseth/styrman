@@ -2708,17 +2708,28 @@ extension SessionListView {
 // Each takes plain values and builds its rows itself, keeping `list`'s type shallow.
 
 private struct LeadSection: View {
+    @Environment(Machines.self) private var machines
     let row: LeadRow?
     let selectedRepo: String?
     let open: (String) -> Void
     let pick: (String?) -> Void
     @State private var renaming: SessionSummary? = nil
+    @State private var goaling: SessionSummary? = nil
 
     var body: some View {
         if let row {
+            let blocked = machines.connection(for: row.session.id).goalBlocker(for: row.session) != nil
             LeadRowView(row: row, selectedRepo: selectedRepo, open: { open(row.session.id) },
-                        pick: pick, rename: { renaming = row.session })
+                        pick: pick, rename: { renaming = row.session },
+                        goal: blocked ? nil : { goaling = row.session })
                 .renameSession($renaming)
+                .giveGoal($goaling)
+                .swipeActions(edge: .trailing) {
+                    if !blocked {
+                        Button { goaling = row.session } label: { Label("Give a goal…", systemImage: "target") }
+                            .tint(.indigo)
+                    }
+                }
                 .plainRow(top: 4, bottom: 4)
         }
     }
