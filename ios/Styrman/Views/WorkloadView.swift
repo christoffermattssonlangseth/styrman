@@ -87,6 +87,10 @@ private struct WorkloadView: View {
                 }
                 Text("Other heavy processes: \(snapshot.otherHeavy)")
                     .foregroundStyle(Theme.textSecondary)
+                if let bytes = snapshot.buildBytes {
+                    Text("Build folders: \(String(format: "%.1f", Double(bytes) / 1e9)) GB")
+                        .foregroundStyle(Theme.textSecondary)
+                }
             } else if connection.workload.error == nil {
                 ProgressView("Loading workload")
             }

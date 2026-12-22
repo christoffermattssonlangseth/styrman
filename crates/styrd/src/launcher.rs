@@ -388,6 +388,7 @@ impl Daemon {
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
         let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
+        let unattended = device.as_str() == crate::daemon::night::explore::DEVICE;
         // The one place every launch passes: take the goal's helper slot (or the
         // replaced session's) before anything is created; freed again on failure.
         let slot = if is_lead {
@@ -523,6 +524,12 @@ impl Daemon {
         // Only fixed text, a hex id and checked model names go into the command;
         // the folder is passed separately (or quoted).
         let command = agent_command(agent, name, &launch, size.as_ref());
+        // A night attempt may only write in its worktree, so it builds there.
+        let command = if unattended {
+            command
+        } else {
+            self.with_build_folder(&session, &cwd, &launch, command)
+        };
         let opened = match open(&title, &cwd, &command, &launch, workspace) {
             Ok(w) => w,
             Err(e) => {

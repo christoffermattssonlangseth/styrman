@@ -37,10 +37,25 @@ impl Paths {
         p
     }
 
+    /// Where sessions' build folders go: a shared temporary folder for the usual
+    /// install, inside the data dir for any other (tests, second instances).
+    pub fn build_root(&self) -> PathBuf {
+        if self.data_dir != Self::default_dirs().data_dir {
+            return self.data_dir.join("build");
+        }
+        let tmp = Path::new("/private/tmp");
+        let tmp = if tmp.is_dir() { tmp } else { Path::new("/tmp") };
+        tmp.join("styrman-build")
+    }
+
     fn resolve_dirs() -> Self {
         if let Some(home) = std::env::var_os("STYR_HOME").filter(|v| !v.is_empty()) {
             return Self::in_dir(home);
         }
+        Self::default_dirs()
+    }
+
+    fn default_dirs() -> Self {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -57,5 +72,16 @@ impl Paths {
             p.socket = PathBuf::from(rt).join("styrman/styrd.sock");
         }
         p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_data_dir_keeps_its_build_folders_to_itself() {
+        let paths = Paths::in_dir("/somewhere/test");
+        assert_eq!(paths.build_root(), Path::new("/somewhere/test/build"));
     }
 }

@@ -193,6 +193,7 @@ async fn run_daemon(
         restrict_permissions(&paths);
         let (daemon, stale_checks) = Daemon::open_for_service(store, adapters)?;
         configure(&daemon);
+        daemon.builds.configure(paths.build_root());
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         // Set the data directory and push configuration before exposing state.
         match daemon.reload_push(Some(&paths.data_dir)) {
@@ -273,6 +274,7 @@ async fn run_daemon(
             let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
             let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
             let workload = tokio::spawn(workload::refresh(daemon.clone(), stop_rx.clone()));
+            let builds = tokio::spawn(daemon::build_folders::run(daemon.clone(), stop_rx.clone()));
             let reaper = {
                 let d = daemon.clone();
                 let mut stop = stop_rx.clone();
@@ -301,6 +303,7 @@ async fn run_daemon(
             let _ = brief_push.await;
             let _ = jobs.await;
             let _ = workload.await;
+            let _ = builds.await;
             let _ = usage.await;
             let _ = reaper.await;
         };

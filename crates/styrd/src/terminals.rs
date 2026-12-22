@@ -505,6 +505,21 @@ impl Terminals {
         false
     }
 
+    /// The terminal's wrapper is attached now or was very recently.
+    pub(crate) fn launch_is_live(&self, launch: &str) -> bool {
+        let g = self.lock();
+        g.held_open(launch)
+            || g.last_seen
+                .get(launch)
+                .is_some_and(|t| t.elapsed() < LIVE_GRACE)
+    }
+
+    /// As if the terminal had been gone for longer than the grace period.
+    #[cfg(test)]
+    pub(crate) fn expire_launch(&self, launch: &str) {
+        self.lock().last_seen.remove(launch);
+    }
+
     pub fn note_tool(&self, session: &SessionId, tool: &ToolInfo) {
         self.lock().last_tool.insert(session.clone(), tool.clone());
     }

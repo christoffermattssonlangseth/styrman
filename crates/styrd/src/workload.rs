@@ -110,7 +110,7 @@ impl Probe for SystemProbe {
     }
 }
 
-fn free_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -143,6 +143,16 @@ fn memory_pressure() -> Option<u32> {
 #[cfg(not(target_os = "macos"))]
 fn memory_pressure() -> Option<u32> {
     None
+}
+
+impl Daemon {
+    /// The queue, plus the size of the sessions' build folders.
+    pub(crate) fn workload_snapshot(&self) -> Workload {
+        Workload {
+            build_bytes: self.builds.bytes(),
+            ..self.workload.snapshot()
+        }
+    }
 }
 
 struct Waiting {
@@ -214,6 +224,7 @@ impl Gate {
             paused: state.paused,
             auto_hold: state.hold.as_ref().map(|(reason, _)| reason.clone()),
             other_heavy: state.other_heavy,
+            build_bytes: None,
         }
     }
 

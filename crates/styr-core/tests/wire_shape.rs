@@ -1417,7 +1417,7 @@ fn workload_wire_shape() {
             {"id":"C","kind":"checks","label":"Repo","queued_at":1,"started_at":2,"state":"running"},
             {"id":"J","kind":"job","label":"Index","queued_at":3,"session":"S","state":"held"}
         ],
-        "paused":false,"auto_hold":"Disk low","other_heavy":3
+        "paused":false,"auto_hold":"Disk low","other_heavy":3,"build_bytes":38000000000_u64
     });
     let decoded: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
     assert!(matches!(&decoded, ServerMsg::Workload { workload }

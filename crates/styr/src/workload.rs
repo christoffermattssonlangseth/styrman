@@ -36,6 +36,9 @@ pub(crate) fn run(action: Option<WorkloadCmd>) -> Result<()> {
         println!("{reason}");
     }
     println!("Other heavy processes: {}", workload.other_heavy);
+    if let Some(bytes) = workload.build_bytes {
+        println!("Build folders: {:.1} GB", bytes as f64 / 1e9);
+    }
     if workload.items.is_empty() {
         println!("No running or waiting work");
     }
