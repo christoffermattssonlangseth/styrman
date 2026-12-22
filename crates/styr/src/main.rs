@@ -379,11 +379,19 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
-    /// Adopt the latest owner goal in this Lead session.
+    /// Adopt the latest owner goal in this Lead session (`adopt`), or ask the owner once
+    /// for its helpers' routine steps (`permit --check "cargo test"`).
     #[command(name = "goal")]
     Goal {
-        #[arg(value_parser = ["adopt"])]
+        #[arg(value_parser = ["adopt", "permit"])]
         action: String,
+        /// With `permit`: a command helpers may run without asking (repeat for more).
+        /// Edits and commits in their own worktree are always part of it.
+        #[arg(long = "check", value_name = "COMMAND")]
+        checks: Vec<String>,
+        /// With `permit`: the goal is done, so its permit ends.
+        #[arg(long, conflicts_with = "checks")]
+        end: bool,
         #[arg(long, default_value = "medium")]
         size: styr_core::size::TaskSize,
         /// The owner's explicit goal limit in USD.
@@ -2101,11 +2109,29 @@ fn main() -> Result<()> {
         Cmd::Repos { since, json } => repos::run(&since, json)?,
         Cmd::Lead { dir, agent, name, new } => lead::run(dir, parse_agent(&agent)?, name, new)?,
         Cmd::Goal {
-            action: _,
+            action,
+            checks,
+            end,
             size,
             limit,
         } => {
             let launch_id = launch_id().context("run this inside a shared Lead session")?;
+            if action == "permit" {
+                let Response::GoalPermit { permit } = call(Request::GoalPermit {
+                    launch_id,
+                    checks,
+                    end,
+                })?
+                else {
+                    bail!("unexpected response");
+                };
+                println!("{}", goal_permit_text(permit.as_ref()));
+                return Ok(());
+            }
+            anyhow::ensure!(
+                checks.is_empty() && !end,
+                "--check and --end go with `styr goal permit`"
+            );
             let Response::GoalAdopted { revision, budget } = call(Request::AdoptGoal {
                 launch_id,
                 size,
@@ -3418,6 +3444,18 @@ fn print_auto_helpers_status() -> Result<()> {
         ))?;
     }
     Ok(())
+}
+
+fn goal_permit_text(permit: Option<&styr_core::phone::GoalPermit>) -> &'static str {
+    use styr_core::phone::GoalPermitState as S;
+    match permit.map(|p| p.state) {
+        None => "This goal has no permit.",
+        Some(S::Proposed) => {
+            "Asked the owner. The answer comes as a message; helpers started before it ask as usual."
+        }
+        Some(S::Granted) => "Granted: helpers started with --worktree work under it.",
+        Some(_) => "The goal permit has ended; helpers ask as usual.",
+    }
 }
 
 fn dollar_cents(value: &str) -> std::result::Result<i64, String> {

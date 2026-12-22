@@ -184,6 +184,7 @@ pub enum PermissionDecisionKind {
     PolicyMode,
     NightGuard,
     NightPlan,
+    GoalPermit,
     #[serde(other)]
     Unknown,
 }

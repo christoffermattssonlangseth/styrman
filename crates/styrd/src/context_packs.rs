@@ -131,7 +131,16 @@ pub(super) fn pack_launch(
 
 impl Daemon {
     pub(super) fn record_launch_notice(&self, session: &SessionId, text: String) {
-        use styr_core::event::{EventKind, EventSource, Level, now_ms};
+        self.record_notice(session, styr_core::event::Level::Warning, text);
+    }
+
+    pub(super) fn record_notice(
+        &self,
+        session: &SessionId,
+        level: styr_core::event::Level,
+        text: String,
+    ) {
+        use styr_core::event::{EventKind, EventSource, now_ms};
         // Address the event by session ID: the launched agent may already have
         // replaced its placeholder native ID with its real one.
         let event = (|| -> Result<_> {
@@ -142,10 +151,7 @@ impl Daemon {
             Ok(Some(g.store.append(
                 session,
                 EventSource::Daemon,
-                EventKind::Notice {
-                    level: Level::Warning,
-                    text,
-                },
+                EventKind::Notice { level, text },
                 now_ms(),
             )?))
         })();

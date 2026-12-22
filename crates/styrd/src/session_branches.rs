@@ -43,6 +43,7 @@ impl Daemon {
         owner: Option<&str>,
         size: Option<styr_core::size::SizeChoice>,
         include_handoffs: bool,
+        permit: Option<&super::goal_permit::PermitStart>,
     ) -> Result<SessionId> {
         ensure!(
             crate::launcher::launchable_agents().contains(&agent),
@@ -59,7 +60,15 @@ impl Daemon {
             size,
             None,
             include_handoffs,
-            crate::launcher::open_terminal,
+            |title: &str, cwd: &Path, command: &str, launch: &str, workspace: Option<&str>| {
+                let open = crate::launcher::open_terminal;
+                match permit {
+                    Some(permit) => {
+                        self.open_permitted(permit, title, cwd, command, launch, workspace, open)
+                    }
+                    None => open(title, cwd, command, launch, workspace),
+                }
+            },
         )
     }
 

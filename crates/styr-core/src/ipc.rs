@@ -384,6 +384,14 @@ pub enum Request {
         size: crate::size::TaskSize,
         limit_cents: Option<i64>,
     },
+    /// Ask the owner for the goal's permit (`styr goal permit`), or end it.
+    GoalPermit {
+        launch_id: String,
+        #[serde(default)]
+        checks: Vec<String>,
+        #[serde(default)]
+        end: bool,
+    },
     /// Continue a session's work with another agent in its folder (`styr handoff`);
     /// `to: None` picks the agent with the most room.
     Handoff {
@@ -1087,6 +1095,9 @@ pub enum Response {
     GoalAdopted {
         revision: u32,
         budget: crate::phone::GoalBudget,
+    },
+    GoalPermit {
+        permit: Option<crate::phone::GoalPermit>,
     },
     HandedOff {
         session: SessionId,

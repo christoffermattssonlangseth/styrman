@@ -564,6 +564,10 @@ private struct BriefGoalCard: View {
                 if let budget = brief.goalBudget {
                     GoalBudgetEditor(session: session, budget: budget)
                 }
+                if let permit = brief.permit {
+                    GoalPermitCard(session: session, permit: permit,
+                                   leadEnded: members.first { $0.id == session }?.status == .done)
+                }
             }
         }
         .padding(Theme.Spacing.lg)

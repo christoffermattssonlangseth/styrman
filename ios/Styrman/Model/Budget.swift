@@ -22,6 +22,80 @@ struct GoalBudget: Codable, Hashable, Sendable {
     }
 }
 
+/// One approval for a goal's routine steps (styr_core::phone::GoalPermit).
+struct GoalPermit: Codable, Hashable, Sendable {
+    enum State: String, Codable, Sendable {
+        case proposed, granted, declined, revoked, ended, unknown
+
+        init(from decoder: Decoder) throws {
+            self = State(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+        }
+    }
+
+    struct Answer: Codable, Hashable, Sendable {
+        let session: String
+        let atMs: Int64
+        let action: String
+
+        enum CodingKeys: String, CodingKey {
+            case session, action
+            case atMs = "at_ms"
+        }
+    }
+
+    let id: String
+    let state: State
+    let checks: [String]
+    let proposedMs: Int64
+    let answered: Int
+    let recent: [Answer]
+
+    enum CodingKeys: String, CodingKey {
+        case id, state, checks, answered, recent
+        case proposedMs = "proposed_ms"
+    }
+
+    init(id: String, state: State, checks: [String], proposedMs: Int64, answered: Int = 0, recent: [Answer] = []) {
+        self.id = id
+        self.state = state
+        self.checks = checks
+        self.proposedMs = proposedMs
+        self.answered = answered
+        self.recent = recent
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        state = try c.decode(State.self, forKey: .state)
+        checks = try c.decodeIfPresent([String].self, forKey: .checks) ?? []
+        proposedMs = try c.decode(Int64.self, forKey: .proposedMs)
+        answered = try c.decodeIfPresent(Int.self, forKey: .answered) ?? 0
+        recent = try c.decodeIfPresent([Answer].self, forKey: .recent) ?? []
+    }
+
+    /// The state as shown: nothing stays open once the goal's lead ended.
+    func state(leadEnded: Bool) -> State {
+        leadEnded && (state == .proposed || state == .granted) ? .ended : state
+    }
+
+    /// What helpers may do, one line each.
+    var allowances: [String] {
+        ["Edit files in their own worktree", "Commit on their own branch"] + checks.map { "Run \($0)" }
+    }
+
+    static func statusLine(_ state: State, answered: Int) -> String {
+        let count = answered == 1 ? "1 request answered" : "\(answered) requests answered"
+        return switch state {
+        case .proposed: "Waiting for you"
+        case .granted: answered == 0 ? "Allowed for this goal" : "Allowed for this goal · \(count)"
+        case .declined: "Declined"
+        case .revoked: answered == 0 ? "Revoked" : "Revoked · \(count)"
+        case .ended, .unknown: answered == 0 ? "Ended" : "Ended · \(count)"
+        }
+    }
+}
+
 struct GoalSpend {
     private let lead: [TokenUsage]
     private let helpers: [TokenUsage]

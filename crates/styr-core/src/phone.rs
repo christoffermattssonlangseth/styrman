@@ -211,6 +211,57 @@ pub struct Brief {
     pub goal_budget: Option<GoalBudget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_leads: Vec<SessionId>,
+    /// What the goal's helpers may do without asking, once the owner allows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit: Option<GoalPermit>,
+}
+
+/// One approval for a whole goal: helpers edit and commit in their own worktree and
+/// run `checks` without asking each time. Everything else still asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalPermit {
+    /// Names this very proposal, so an answer can't land on a later one.
+    pub id: String,
+    pub state: GoalPermitState,
+    /// Command prefixes (`cargo test`).
+    #[serde(default)]
+    pub checks: Vec<String>,
+    pub proposed_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_ms: Option<i64>,
+    /// How many requests it answered.
+    #[serde(default)]
+    pub answered: u32,
+    /// The latest of them, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<GoalPermitAnswer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalPermitState {
+    Proposed,
+    Granted,
+    Declined,
+    Revoked,
+    /// The goal finished or changed, or its lead ended.
+    Ended,
+    #[serde(other)]
+    Unknown,
+}
+
+impl GoalPermitState {
+    /// Waiting for the owner, or in force.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Proposed | Self::Granted)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalPermitAnswer {
+    pub session: SessionId,
+    pub at_ms: i64,
+    pub action: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +579,12 @@ pub enum ClientMsg {
         limit_cents: Option<i64>,
         #[serde(default)]
         reserve_percent: Option<u8>,
+    },
+    /// Allow the goal's proposed permit, or decline or revoke it.
+    SetGoalPermit {
+        session: SessionId,
+        permit: String,
+        allow: bool,
     },
     /// What shared sessions did since `since_ms` (answered with `Digest`).
     GetDigest {

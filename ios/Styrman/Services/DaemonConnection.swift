@@ -1710,6 +1710,13 @@ final class DaemonConnection {
         send(.setGoalBudget(session: session, limitCents: limitCents, reservePercent: reservePercent))
     }
 
+    /// Allow the goal's permit as shown, or decline or revoke it.
+    func setGoalPermit(session: String, permit: String, allow: Bool) {
+        guard state == .connected, briefs[session]?.permit?.id == permit,
+              !teamModeSupported || isTeamOwner else { return }
+        send(.setGoalPermit(session: session, permit: permit, allow: allow))
+    }
+
     /// Ask for the morning brief (since this phone last marked it seen).
     func requestMorningBrief() {
         guard state == .connected, morningBriefSupported else { return }

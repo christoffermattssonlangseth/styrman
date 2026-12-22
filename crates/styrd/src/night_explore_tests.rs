@@ -145,7 +145,7 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
     assert_eq!(g.branch, "night/t/1-claude");
     let common = r.join(".git").canonicalize().unwrap();
     assert_eq!(g.common, common);
-    let (env, args) = launch_args(&r_claude(), &g, Some(Path::new("/p/styrman")));
+    let (env, args) = launch_args(&r_claude(), &g, Some(Path::new("/p/styrman")), false);
     let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
     assert!(args.contains(&"--restricted".into()) && args.contains(&"--strict-mcp-config".into()));
     assert_eq!(args[at("--permission-mode") + 1], "manual");
@@ -198,7 +198,7 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
         envs["GIT_ALTERNATE_OBJECT_DIRECTORIES"],
         common.join("objects").to_string_lossy()
     );
-    let (_, x) = launch_args(&Restriction::Codex, &g, None);
+    let (_, x) = launch_args(&Restriction::Codex, &g, None, false);
     assert_eq!(
         x.join(" "),
         "--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=false -c sandbox_workspace_write.writable_roots=[]"

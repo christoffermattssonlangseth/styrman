@@ -76,6 +76,8 @@ mod auto_helpers;
 pub(crate) mod briefs;
 #[path = "goal_limits.rs"]
 pub(crate) mod goal_limits;
+#[path = "goal_permit.rs"]
+mod goal_permit;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -198,6 +200,7 @@ pub struct Daemon {
     pub(crate) prompt_gate: Mutex<()>,
     brief_gates: briefs::BriefGates,
     goal_gate: goal_limits::Gate,
+    permit_publishing: goal_permit::Publishing,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -602,6 +605,7 @@ impl Daemon {
             prompt_gate: Default::default(),
             brief_gates: Default::default(),
             goal_gate: Default::default(),
+            permit_publishing: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             shells: Default::default(),
@@ -5220,7 +5224,10 @@ impl Daemon {
             return Ok(None);
         }
         if store.team_mode()? != policy::Mode::Team {
-            // Personal mode: only the user's own always-allow rules.
+            // Personal mode: the goal's permit, else the user's own always-allow rules.
+            if let Some(decision) = self.permit_decision(store, session, tool, options)? {
+                return Ok(Some(decision));
+            }
             return Self::learned_decision(store, session, cwd, tool, options);
         }
         // The hook's folder and the session's own and current folders: any
@@ -5253,6 +5260,10 @@ impl Daemon {
             None => None,
         };
         let Some((workspace, rule, other_workspaces)) = decided else {
+            // A workspace rule about this request, whoever it wants asked, goes first.
+            if decisions.iter().all(|(_, rule)| rule.is_none()) {
+                return self.permit_decision(store, session, tool, options);
+            }
             return Ok(None);
         };
         match rule.level {
@@ -7222,6 +7233,23 @@ impl Daemon {
                     .context("run this inside a shared Lead session")?;
                 self.adopt_goal(&lead.id, size, limit_cents)
                     .map(|(revision, budget)| Response::GoalAdopted { revision, budget })
+            }
+            Request::GoalPermit {
+                launch_id,
+                checks,
+                end,
+            } => {
+                let caller = self.local_caller(peer_pid, Some(&launch_id));
+                let lead = caller
+                    .launch()?
+                    .and_then(|launch| self.session_of_launch(launch))
+                    .context("run this inside the goal's shared Lead session")?;
+                if end {
+                    self.end_goal_permit(&lead.id)
+                } else {
+                    self.propose_goal_permit(&lead.id, &checks).map(Some)
+                }
+                .map(|permit| Response::GoalPermit { permit })
             }
             Request::Budget => Ok(Response::Budget {
                 budget: self.budget(),

@@ -777,6 +777,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "BRIEF"
             | "BUDGET"
             | "GOAL_LIMIT"
+            | "GOAL_PERMIT"
             | "JOB"
             | "USAGE_DECISION"
             | "USAGE_RESULT",
@@ -1621,6 +1622,7 @@ mod tests {
         assert!(wants(&needs_you, Some("TURN_FAILED")));
         assert!(wants(&needs_you, Some("GOAL_LIMIT")));
         assert!(!wants(&off, Some("GOAL_LIMIT")));
+        assert!(wants(&needs_you, Some("GOAL_PERMIT")));
         assert!(wants(&needs_you, Some("TASK_DUE")));
         assert!(!wants(&off, Some("TASK_DUE")));
         assert!(!wants(&needs_you, Some("TURN")));

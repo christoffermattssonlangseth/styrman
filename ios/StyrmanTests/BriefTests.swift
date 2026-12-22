@@ -94,6 +94,34 @@ import Testing
         #expect(spend.totalTokens == 150)
     }
 
+    @Test func goalPermitDecodesAndSaysWhatItAllows() throws {
+        let brief = try JSONDecoder().decode(Brief.self, from: Data(#"""
+        {"session":"lead","text":"Ship it","rev":1,"updated_ms":1,"sent":{},
+         "permit":{"id":"P","state":"granted","checks":["cargo test"],"proposed_ms":1,"decided_ms":2,"answered":2,
+                   "recent":[{"session":"h1","at_ms":3,"action":"cargo test -q"}]}}
+        """#.utf8))
+        let permit = try #require(brief.permit)
+        #expect(permit.state == .granted)
+        #expect(permit.recent.first?.action == "cargo test -q")
+        #expect(permit.allowances == ["Edit files in their own worktree", "Commit on their own branch", "Run cargo test"])
+        #expect(GoalPermit.statusLine(permit.state, answered: permit.answered) == "Allowed for this goal · 2 requests answered")
+        #expect(permit.state(leadEnded: true) == .ended)
+        #expect(permit.state(leadEnded: false) == .granted)
+
+        // An older daemon sends none; a newer one may send a state this app doesn't know.
+        let old = try JSONDecoder().decode(Brief.self, from: Data(
+            #"{"session":"lead","text":"Ship it","rev":1,"updated_ms":1,"sent":{}}"#.utf8))
+        #expect(old.permit == nil)
+        let newer = try JSONDecoder().decode(GoalPermit.self, from: Data(
+            #"{"id":"P","state":"paused","proposed_ms":1}"#.utf8))
+        #expect(newer.state == .unknown)
+        #expect(newer.checks.isEmpty && newer.answered == 0)
+
+        let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.setGoalPermit(session: "lead", permit: "P", allow: true))) as? NSDictionary
+        #expect(sent == ["type": "set_goal_permit", "session": "lead", "permit": "P", "allow": true])
+    }
+
     @Test func revStateCoversNoBriefNotSentBehindWorkingAndCurrent() throws {
         let lead = try session("lead", status: "waiting")
         let working = try session("work", status: "working", helperOf: "lead")
