@@ -82,6 +82,71 @@ struct GoalBudgetEditor: View {
     }
 }
 
+/// The goal's permit: what its helpers may do without asking, and the owner's one answer.
+struct GoalPermitCard: View {
+    @Environment(DaemonConnection.self) private var connection
+    let session: String
+    let permit: GoalPermit
+    let leadEnded: Bool
+
+    private var canAnswer: Bool {
+        connection.state == .connected && (!connection.teamModeSupported || connection.isTeamOwner)
+    }
+
+    var body: some View {
+        let state = permit.state(leadEnded: leadEnded)
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text("Goal permit")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(state == .proposed ? Theme.attention : Theme.textSecondary)
+            Text(GoalPermit.statusLine(state, answered: permit.answered))
+                .font(.subheadline.weight(.medium))
+            if state == .proposed || state == .granted {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Helpers may do this without asking:")
+                    ForEach(permit.allowances, id: \.self) { Text("• \($0)") }
+                    Text("Anything else still asks you.")
+                }
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if !permit.recent.isEmpty {
+                DisclosureGroup("Latest answers") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(permit.recent.enumerated()), id: \.offset) { _, answer in
+                            Text(answer.action)
+                                .font(.caption.monospaced())
+                                .lineLimit(2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+            }
+            if state == .proposed {
+                HStack {
+                    Button("Decline") { answer(false) }
+                    Button("Allow for this goal") { answer(true) }
+                }
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.bordered)
+                .disabled(!canAnswer)
+            } else if state == .granted {
+                Button("Revoke") { answer(false) }
+                    .font(.footnote.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .disabled(!canAnswer)
+            }
+        }
+    }
+
+    private func answer(_ allow: Bool) {
+        connection.setGoalPermit(session: session, permit: permit.id, allow: allow)
+    }
+}
+
 // Settings › Usage (estimated spend) and Settings › Routing (which model each kind of work gets).
 // Both load on appear and read only their own machine's report/rules: no timelines, no session
 // list, so nothing here redraws while agents stream.

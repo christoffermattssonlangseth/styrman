@@ -531,6 +531,22 @@ In your Lead session, send `Take this goal: …` with the outcome you want and t
 
 Goal Briefs adopted in Lead goal mode default to $2 for small, $8 for medium, and $20 for large, with 25% held for review. The Lead chooses a size and defaults to medium. Include the limit as a dollar amount, for example `$12.50`, in your goal message to override it. Use `styr config goal-budget` to view the defaults, `styr config goal-budget medium 12.50` to change a size limit, `styr config goal-budget reserve 30` to change the reserve, or `styr config goal-budget reset` to restore the defaults. Changes apply to newly adopted Lead goals. Helpers the Lead or its crew start through Styrman, and their ladder retries, cap at medium. Starts you make directly from the phone or your own terminal can still use large.
 
+#### Goal permit
+
+Approve a goal once and its helpers stop asking about routine steps. After its plan, the Lead asks for a permit (`styr goal permit --check "cargo test"`, one `--check` per command). You get a push, and the goal's card lists what helpers may do:
+
+- edit files in their own worktree
+- commit on their own branch
+- run the named checks (as written, with any extra arguments)
+
+**Allow for this goal** grants it and tells the Lead. From then on, requests inside the permit are answered at once. Each one is noted in the helper's conversation and the audit log, and the card shows how many were answered and the latest few (in team mode, only the count). Anything else still asks you: pushing, merging, installing, other commands, files outside the worktree, and edits to `.git`, `.claude`, `.codex` or `.styrman`.
+
+**Revoke** on the card takes effect with the next request. The permit also ends when the goal's text changes, the Lead session ends, or the Lead marks the goal finished (`styr goal permit --end`). A fresh Lead takes the permit along.
+
+The permit uses the same rules as [night runs](#night-runs), and its helpers start the same way: in their agent's own sandbox, without network. Claude helpers also run without your Claude Code settings, plugins and MCP servers. It covers Claude and Codex helpers that the Lead or its crew start with `--worktree` after you allow it. A helper that was already running, one resumed later in another terminal, and agy (which can't be restricted) ask as usual. Codex asks only to leave its sandbox, so a commit or named check it asks for runs outside it.
+
+In team mode only an owner can allow or revoke a permit, and a workspace rule about a request goes before it.
+
 ### Work strip
 
 A session that starts helpers gets a **Work** strip above its conversation, one line such as "3 in progress · 1 ready to install". Tap it to see one row per feature, with its stage (writing, review, fixing, checks, ready, installed, needs you, dropped) and a note. Tap a row for its helper sessions (tap one to open it) and its commit. The strip is collapsed by default and only shown on sessions that have work items. Open, it shows up to six rows, the ones needing you first; the Work list has the rest. Phones only see shared sessions and helpers, and in team mode only those in their workspaces.

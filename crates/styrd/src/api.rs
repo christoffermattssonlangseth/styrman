@@ -3935,6 +3935,22 @@ impl Connection {
                 )
                 .await
             }
+            ClientMsg::SetGoalPermit {
+                session,
+                permit,
+                allow,
+            } => {
+                action_reply(
+                    tx,
+                    self.daemon.answer_goal_permit(
+                        &session,
+                        &permit,
+                        allow,
+                        self.device.as_str().into(),
+                    ),
+                )
+                .await
+            }
             ClientMsg::GetDigest { since_ms } => {
                 let d = self.daemon.clone();
                 let device = self.device.to_string();
@@ -5226,7 +5242,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
         ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
         ClientMsg::ResendBrief { session } => (Need::Read, Some(session), ""),
-        ClientMsg::SetGoalBudget { session, .. } => (Need::Manage, Some(session), ""),
+        ClientMsg::SetGoalBudget { session, .. }
+        | ClientMsg::SetGoalPermit { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::SetNotifyReplies { session, .. }
@@ -5449,6 +5466,15 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ResendBrief { session } => (
             AuditKind::Prompt,
             "resent goal to lagging agents".into(),
+            Some(session),
+        ),
+        ClientMsg::SetGoalPermit { session, allow, .. } => (
+            AuditKind::AllowRule,
+            if *allow {
+                "goal permit allowed".into()
+            } else {
+                "goal permit declined or revoked".into()
+            },
             Some(session),
         ),
         ClientMsg::Commit {

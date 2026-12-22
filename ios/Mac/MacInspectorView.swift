@@ -94,6 +94,10 @@ struct MacInspectorView: View {
                     if let budget = brief.goalBudget {
                         GoalBudgetEditor(session: briefLead, budget: budget)
                     }
+                    if let permit = brief.permit {
+                        GoalPermitCard(session: briefLead, permit: permit,
+                                       leadEnded: connection.session(briefLead)?.status == .done)
+                    }
                 }
             }
         }

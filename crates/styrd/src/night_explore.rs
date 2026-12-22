@@ -362,6 +362,13 @@ impl AttemptGit {
         })
     }
 
+    /// With the repository's own object store: a goal's helper by day, whose commits
+    /// need no import. Still loose objects only (see `links`).
+    pub(crate) fn with_shared_store(tree: &Path) -> Result<Self> {
+        let store = common_dir(tree)?.join("objects");
+        Self::of(tree, &store)
+    }
+
     /// Where the attempt's own commits go: a store of its own in styrd's night
     /// folder (never the shared object store, never somewhere `git worktree
     /// prune` removes), loose objects only. While the attempt runs, styrd lists
@@ -375,16 +382,22 @@ impl AttemptGit {
     /// The environment the agent (and so git in its commands) runs with.
     pub(crate) fn env(&self) -> Vec<(String, String)> {
         let s = |p: &Path| p.to_string_lossy().into_owned();
-        vec![
-            ("GIT_OBJECT_DIRECTORY".into(), s(&self.objects())),
-            (
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
-                s(&self.common.join("objects")),
-            ),
+        let shared = self.common.join("objects");
+        let mut env = vec![];
+        // git finds the repository's own store by itself; naming it would also send the
+        // objects of any other repository a command makes (a test's) there.
+        if self.store != shared {
+            env.extend([
+                ("GIT_OBJECT_DIRECTORY".into(), s(&self.objects())),
+                ("GIT_ALTERNATE_OBJECT_DIRECTORIES".into(), s(&shared)),
+            ]);
+        }
+        env.extend([
             ("GIT_CONFIG_COUNT".into(), "1".into()),
             ("GIT_CONFIG_KEY_0".into(), "gc.auto".into()),
             ("GIT_CONFIG_VALUE_0".into(), "0".into()),
-        ]
+        ]);
+        env
     }
 
     /// The files a commit on its branch writes outside the worktree.
@@ -418,11 +431,29 @@ impl AttemptGit {
 const CLAUDE_TOOLS: &str =
     "Bash,Edit,Write,MultiEdit,Read,Glob,Grep,NotebookEdit,TodoWrite,WebSearch,WebFetch,Task";
 
+/// `command` started restricted (see `launch_args`), quoted for the shell.
+pub(crate) fn restricted_command(
+    command: &str,
+    r: &Restriction,
+    g: &AttemptGit,
+    plugin: Option<&Path>,
+    may_ask: bool,
+) -> String {
+    let (env, args) = launch_args(r, g, plugin, may_ask);
+    let q = super::shell_quote;
+    let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
+    let args: Vec<String> = args.iter().map(|a| q(a)).collect();
+    format!("{} {command} {}", env.join(" "), args.join(" "))
+}
+
 /// What starts an attempt's agent restricted: (environment, arguments).
+/// `may_ask`: somebody is there to answer (a goal's helper by day), so Claude may ask
+/// to run a command outside its sandbox; at night it can't.
 pub(crate) fn launch_args(
     r: &Restriction,
     g: &AttemptGit,
     plugin: Option<&Path>,
+    may_ask: bool,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let args = match r {
@@ -431,7 +462,7 @@ pub(crate) fn launch_args(
                 "sandbox": {
                     "enabled": true,
                     "failIfUnavailable": true,
-                    "allowUnsandboxedCommands": false,
+                    "allowUnsandboxedCommands": may_ask,
                     "autoAllowBashIfSandboxed": false,
                     "allowAppleEvents": false,
                     "network": {
@@ -2915,15 +2946,10 @@ impl Daemon {
                 false,
                 move |title: &str, cwd: &Path, command: &str, launch: &str, ws: Option<&str>| {
                     let g = d.prepare_store(cwd)?;
-                    let (env, args) = launch_args(&r, &g, plugin.as_deref());
-                    let q = super::shell_quote;
-                    let env: Vec<String> =
-                        env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
-                    let args: Vec<String> = args.iter().map(|a| q(a)).collect();
                     crate::launcher::open_terminal(
                         title,
                         cwd,
-                        &format!("{} {command} {}", env.join(" "), args.join(" ")),
+                        &restricted_command(command, &r, &g, plugin.as_deref(), false),
                         launch,
                         ws,
                     )

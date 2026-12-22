@@ -115,9 +115,16 @@ fn owner_named_limit(text: &str, cents: i64) -> bool {
 
 impl Daemon {
     pub(crate) fn briefs_message(&self) -> Result<ServerMsg> {
-        Ok(ServerMsg::Briefs {
-            briefs: self.lock().store.briefs()?,
-        })
+        let g = self.lock();
+        let mut briefs = g.store.briefs()?;
+        // Every phone gets every goal; in a team, what its helpers ran stays in their
+        // sessions and the audit log.
+        if g.store.team_mode()? == super::policy::Mode::Team {
+            for permit in briefs.iter_mut().filter_map(|b| b.permit.as_mut()) {
+                permit.recent.clear();
+            }
+        }
+        Ok(ServerMsg::Briefs { briefs })
     }
 
     pub(super) fn configure_goal_budget(

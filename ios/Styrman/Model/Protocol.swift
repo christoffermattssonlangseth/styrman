@@ -1590,6 +1590,7 @@ enum ClientMsg: Encodable, Sendable {
     case setBrief(session: String, text: String, sendTo: [String], revision: Int? = nil)
     case resendBrief(session: String)
     case setGoalBudget(session: String, limitCents: Int64?, reservePercent: Int)
+    case setGoalPermit(session: String, permit: String, allow: Bool)
     case getDigest(sinceMs: Int64)
     /// The morning brief; without `sinceMs`, since this phone last marked it seen.
     case getMorningBrief(sinceMs: Int64? = nil)
@@ -1647,6 +1648,7 @@ enum ClientMsg: Encodable, Sendable {
         case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
         case review, markReviewed = "mark_reviewed"
+        case permit, allow
     }
 
     func encode(to encoder: Encoder) throws {
@@ -2004,6 +2006,11 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(session, forKey: .session)
             try c.encodeIfPresent(limitCents, forKey: .limitCents)
             try c.encode(reservePercent, forKey: .reservePercent)
+        case .setGoalPermit(let session, let permit, let allow):
+            try c.encode("set_goal_permit", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(permit, forKey: .permit)
+            try c.encode(allow, forKey: .allow)
         case .getDigest(let sinceMs):
             try c.encode("get_digest", forKey: .type)
             try c.encode(sinceMs, forKey: .sinceMs)
@@ -2079,9 +2086,10 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
     let adoption: BriefAdoption?
     let goalBudget: GoalBudget?
     let priorLeads: [String]?
+    let permit: GoalPermit?
 
     init(session: String, text: String, rev: Int, updatedMs: Int64, sent: [String: Int], adoption: BriefAdoption? = nil,
-         goalBudget: GoalBudget? = nil, priorLeads: [String]? = nil) {
+         goalBudget: GoalBudget? = nil, priorLeads: [String]? = nil, permit: GoalPermit? = nil) {
         self.session = session
         self.text = text
         self.rev = rev
@@ -2090,12 +2098,13 @@ struct Brief: Codable, Hashable, Sendable, Identifiable {
         self.adoption = adoption
         self.goalBudget = goalBudget
         self.priorLeads = priorLeads
+        self.permit = permit
     }
 
     var id: String { session }
 
     enum CodingKeys: String, CodingKey {
-        case session, text, rev, sent, adoption
+        case session, text, rev, sent, adoption, permit
         case updatedMs = "updated_ms"
         case goalBudget = "goal_budget", priorLeads = "prior_leads"
     }

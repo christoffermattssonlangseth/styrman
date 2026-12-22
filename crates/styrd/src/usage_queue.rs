@@ -803,7 +803,16 @@ impl Daemon {
                 crate::launcher::open_terminal,
             )?
         } else if launch.worktree {
-            self.start_worktree_session(
+            // A goal's helper starts under the goal's permit, if the owner granted one.
+            let (permit, without) = match launch.parent.as_ref() {
+                Some(parent) if !launch.read_only => match self.permit_start(parent, agent)? {
+                    Some(Ok(start)) => (Some(start), None),
+                    Some(Err(why)) => (None, Some(why)),
+                    None => (None, None),
+                },
+                _ => (None, None),
+            };
+            let id = self.start_worktree_session(
                 agent,
                 &launch.cwd,
                 launch.base.as_deref(),
@@ -813,7 +822,15 @@ impl Daemon {
                 launch.owner.as_deref(),
                 size,
                 include_handoffs,
-            )?
+                permit.as_ref(),
+            )?;
+            if let Some(why) = without {
+                self.record_launch_notice(
+                    &id,
+                    format!("Started without the goal permit, so it asks as usual: {why}."),
+                );
+            }
+            id
         } else if include_handoffs
             || launch.detached
             || launch.read_only

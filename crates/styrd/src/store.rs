@@ -718,6 +718,7 @@ impl Store {
             tx.commit()?;
         }
 
+        conn.execute_batch(goal_permit_store::SCHEMA)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS goal_sizes (
                 session TEXT PRIMARY KEY NOT NULL REFERENCES briefs(session) ON DELETE CASCADE,
@@ -792,6 +793,7 @@ impl Store {
                         ..Default::default()
                     }),
                     prior_leads: vec![],
+                    permit: None,
                     goal_budget: Some(GoalBudget {
                         limit_cents: row.get(4)?,
                         reserve_percent: row
@@ -839,6 +841,7 @@ impl Store {
         }
         for brief in &mut briefs {
             brief.prior_leads = self.goal_prior_leads(&brief.session)?;
+            brief.permit = self.goal_permit(&brief.session)?;
         }
         Ok(briefs)
     }
@@ -1795,6 +1798,7 @@ impl Store {
                  ON CONFLICT(session) DO UPDATE SET size = excluded.size",
                 ids,
             )?;
+            Self::move_goal_permit(&tx, old, new)?;
         }
         let starter = night_store::NIGHT_STARTER_KEY;
         tx.execute(
@@ -3559,6 +3563,9 @@ pub(crate) mod sail_store;
 
 #[path = "work_store.rs"]
 pub(crate) mod work_store;
+
+#[path = "goal_permit_store.rs"]
+pub(crate) mod goal_permit_store;
 
 #[path = "branch_store.rs"]
 mod branch_store;

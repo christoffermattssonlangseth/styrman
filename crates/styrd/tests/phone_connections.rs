@@ -2605,6 +2605,96 @@ async fn goal_adoption_tracks_the_crew_and_resends_only_to_the_lagging_helper() 
     server.stop().await;
 }
 
+#[tokio::test]
+async fn the_owner_allows_and_revokes_a_goal_permit_from_the_phone() {
+    use styr_core::phone::GoalPermitState;
+    use styrd::policy::{Mode, Role};
+
+    async fn permit_or_error(
+        phone: &mut Phone,
+        wanted: GoalPermitState,
+    ) -> Result<styr_core::phone::GoalPermit, String> {
+        loop {
+            match phone.recv().await {
+                ServerMsg::Briefs { briefs } => {
+                    if let Some(permit) = briefs.into_iter().find_map(|b| b.permit)
+                        && permit.state == wanted
+                    {
+                        return Ok(permit);
+                    }
+                }
+                ServerMsg::Error { message, .. } => return Err(message),
+                _ => {}
+            }
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let (_, lead) = share(&server, "permit-lead", home.path()).await;
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone
+        .send(json!({"type":"set_brief", "session":lead, "text":"Ship it"}))
+        .await;
+    while !matches!(phone.recv().await, ServerMsg::Briefs { briefs } if !briefs.is_empty()) {}
+    // As the lead's `styr goal permit` leaves it (tests/repos.rs).
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO goal_permits (session, id, rev, checks, state, proposed_ms)
+             VALUES (?1, 'P1', 1, '[\"cargo test\"]', 'proposed', 1)",
+            [lead.as_str()],
+        )
+        .unwrap();
+    let answer = |permit: &str, allow: bool| json!({"type":"set_goal_permit", "session":lead, "permit":permit, "allow":allow});
+
+    phone.send(answer("P0", true)).await;
+    let error = permit_or_error(&mut phone, GoalPermitState::Granted).await;
+    assert!(error.unwrap_err().contains("The permit changed"));
+    phone.send(answer("P1", true)).await;
+    let granted = permit_or_error(&mut phone, GoalPermitState::Granted)
+        .await
+        .unwrap();
+    assert_eq!(granted.checks, ["cargo test"]);
+    drop(phone);
+    server.stop().await;
+
+    // It's kept over a restart; in a team only an owner may touch it.
+    let server = Server::open(&db);
+    let mut store = Store::open(&db).unwrap();
+    for (device, role) in [(DEVICE, Role::Owner), ("permit-approver", Role::Approver)] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        if device != DEVICE {
+            store
+                .insert_device(device, device, &auth::hash_secret(SECRET), now_ms())
+                .unwrap();
+        }
+        store.link_device_to_person(device, Some(device)).unwrap();
+    }
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    let mut approver = server.connect_device("permit-approver", false, false).await;
+    approver.hello().await;
+    approver.send(answer("P1", false)).await;
+    let refused = permit_or_error(&mut approver, GoalPermitState::Revoked).await;
+    assert!(refused.unwrap_err().contains("only an owner"));
+    drop(approver);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.send(json!({"type":"get_briefs"})).await;
+    permit_or_error(&mut phone, GoalPermitState::Granted)
+        .await
+        .unwrap();
+    phone.send(answer("P1", false)).await;
+    permit_or_error(&mut phone, GoalPermitState::Revoked)
+        .await
+        .unwrap();
+    drop(phone);
+    server.stop().await;
+}
+
 async fn brief_resend_result(
     phone: &mut Phone,
     lead: &SessionId,

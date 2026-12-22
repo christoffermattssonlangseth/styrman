@@ -1559,3 +1559,40 @@ fn work_overview_wire_shape() {
         json!({"type":"work_overview_subscribe"})
     );
 }
+
+#[test]
+fn goal_permit_wire_shape() {
+    use styr_core::phone::{Brief, GoalPermit, GoalPermitAnswer, GoalPermitState};
+    let old = json!({"session":"L", "text":"Ship it", "rev":1, "updated_ms":1, "sent":{}});
+    let mut brief: Brief = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(brief.permit, None);
+    assert_eq!(serde_json::to_value(&brief).unwrap(), old);
+
+    brief.permit = Some(GoalPermit {
+        id: "P".into(),
+        state: GoalPermitState::Granted,
+        checks: vec!["cargo test".into()],
+        proposed_ms: 1,
+        decided_ms: Some(2),
+        answered: 1,
+        recent: vec![GoalPermitAnswer {
+            session: "H".into(),
+            at_ms: 3,
+            action: "cargo test -q".into(),
+        }],
+    });
+    let value = serde_json::to_value(&brief).unwrap();
+    assert_eq!(
+        value["permit"],
+        json!({"id":"P", "state":"granted", "checks":["cargo test"], "proposed_ms":1, "decided_ms":2,
+               "answered":1, "recent":[{"session":"H", "at_ms":3, "action":"cargo test -q"}]})
+    );
+    assert_eq!(serde_json::from_value::<Brief>(value).unwrap(), brief);
+    let newer: GoalPermit =
+        serde_json::from_value(json!({"id":"P", "state":"paused", "proposed_ms":1})).unwrap();
+    assert_eq!(newer.state, GoalPermitState::Unknown);
+
+    let msg = json!({"type":"set_goal_permit", "session":"L", "permit":"P", "allow":true});
+    let parsed: ClientMsg = serde_json::from_value(msg.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), msg);
+}

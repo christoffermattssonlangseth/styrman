@@ -753,6 +753,73 @@ async fn lead_goal_rejects_starts_and_budget_edits_without_owner_ancestry() {
 }
 
 #[tokio::test]
+async fn the_lead_asks_for_its_goals_permit_and_ends_it() {
+    use styr_core::event::Origin;
+    use styr_core::phone::GoalPermitState;
+    use styr_core::size::TaskSize;
+
+    let fixture = TestDaemon::stopped();
+    let daemon = fake_daemon(&fixture);
+    let lead = start_lead(&daemon, &fixture.paths.data_dir).await;
+    let launch = launch_of(&fixture, &lead);
+    let _ = typed(&daemon, &launch, LEAD_WRAPPER).await;
+    let ask = |checks: &[&str], end| {
+        daemon.handle_from_test_peer(
+            Request::GoalPermit {
+                launch_id: launch.clone(),
+                checks: checks.iter().map(|c| c.to_string()).collect(),
+                end,
+            },
+            LEAD_CLIENT,
+        )
+    };
+    assert_error(ask(&["cargo test"], false).await, "leads no goal yet");
+    let summary = daemon.summary(&lead).unwrap().unwrap();
+    daemon
+        .ingest(
+            &SessionUpdate::for_native(NativeSessionRef::new(summary.agent, summary.native_id)),
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: "Take this goal: Ship it".into(),
+                origin: Origin::Terminal,
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+    let adopted = daemon
+        .handle_from_test_peer(
+            Request::AdoptGoal {
+                launch_id: launch.clone(),
+                size: TaskSize::Medium,
+                limit_cents: None,
+            },
+            LEAD_CLIENT,
+        )
+        .await;
+    assert!(
+        matches!(adopted, Response::GoalAdopted { .. }),
+        "{adopted:?}"
+    );
+
+    assert_error(ask(&["git push"], false).await, "can't be in a goal permit");
+    let Response::GoalPermit {
+        permit: Some(permit),
+    } = ask(&["cargo test"], false).await
+    else {
+        panic!("the permit wasn't proposed");
+    };
+    assert_eq!(permit.state, GoalPermitState::Proposed);
+    assert_eq!(permit.checks, ["cargo test"]);
+    let Response::GoalPermit {
+        permit: Some(ended),
+    } = ask(&[], true).await
+    else {
+        panic!("the permit didn't end");
+    };
+    assert_eq!((ended.id, ended.state), (permit.id, GoalPermitState::Ended));
+}
+
+#[tokio::test]
 async fn lead_goal_helper_is_capped_through_ancestry_and_owner_start_is_exempt() {
     use styr_core::event::Origin;
     use styr_core::size::{SizeAsk, TaskSize};
