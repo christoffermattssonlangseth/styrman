@@ -112,7 +112,7 @@ struct WorkListView: View {
         }) { row in
             if let item = Self.item(of: index.rows.first { $0.id == row.id } ?? row),
                let conn = connection(row.machine) {
-                WorkItemSheet(item: item, connection: conn) { helper in
+                WorkListDetail(item: item, connection: conn) { helper in
                     pending = .session(machine: row.machine, id: helper)
                     selected = nil
                 }
@@ -217,5 +217,185 @@ enum WorkListText {
         case "locked": "Starting"
         default: state.capitalized
         }
+    }
+}
+
+/// The note records progress. A newer helper status or checks run belongs in Latest.
+struct WorkOutline {
+    let bullets: [String]
+    let done: String?
+
+    init?(_ item: WorkItem) {
+        let bullets = item.outline.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let note = item.note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bullets.isEmpty || !note.isEmpty else { return nil }
+        self.bullets = bullets
+        done = note.isEmpty ? nil : note
+    }
+}
+
+private struct WorkOutlineSection: View {
+    let outline: WorkOutline
+
+    var body: some View {
+        Section("Outline") {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(outline.bullets.indices, id: \.self) { i in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("•").foregroundStyle(Theme.textSecondary).accessibilityHidden(true)
+                        Text(outline.bullets[i]).foregroundStyle(Theme.textPrimary)
+                    }
+                }
+                if let done = outline.done {
+                    Text("Done so far: \(done)")
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            .font(.subheadline)
+            .padding(.vertical, 2)
+            .accessibilityIdentifier("work-outline")
+        }
+    }
+}
+
+/// Work-tab detail. Match the conversation sheet’s progress card and actions,
+/// with the feature outline immediately after the card.
+private struct WorkListDetail: View {
+    let item: WorkItem
+    let connection: DaemonConnection
+    let openHelper: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.title).font(.headline).foregroundStyle(Theme.textPrimary)
+                        stepLine
+                        // A badge only when it says something the step line doesn't
+                        // (Needs you, Dropped, Helper finished), never the current step again.
+                        if showsBadge {
+                            WorkStageChip(item: item)
+                        }
+                        if let latest = item.latest, !latest.text.isEmpty {
+                            Text("Latest: \(latest.text) · \(latest.at.formatted(.relative(presentation: .named)))")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textPrimary)
+                                .accessibilityIdentifier("work-latest")
+                        } else {
+                            Text("Updated \(item.updated.formatted(.relative(presentation: .named)))")
+                                .font(.subheadline)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                if let outline = WorkOutline(item) {
+                    WorkOutlineSection(outline: outline)
+                }
+                if !item.helpers.isEmpty {
+                    Section("Helpers") {
+                        ForEach(item.helpers, id: \.self) { id in
+                            Button { openHelper(id) } label: { helperRow(id) }
+                                .accessibilityIdentifier("work-helper")
+                        }
+                    }
+                }
+                if let checks = item.checks {
+                    Section("Checks") {
+                        Label(checks.headline, systemImage: checks.isRunning ? "hourglass"
+                              : checks.isPassed ? "checkmark.seal" : "xmark.octagon")
+                            .foregroundStyle(checks.isBad ? Theme.error : Theme.textPrimary)
+                        Text(Date(timeIntervalSince1970: Double(checks.startedMs) / 1000)
+                                .formatted(.relative(presentation: .named)))
+                            .font(.footnote)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                if let commit = item.commit, !commit.isEmpty {
+                    Section("Commit") {
+                        Text(commit)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .navigationTitle("Work")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 360)
+        #endif
+    }
+
+    @ViewBuilder private var stepLine: some View {
+        let current = WorkProgress.index(item)
+        let dropped = item.stage == .dropped
+        let tint = WorkSummary.color(item)
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(WorkProgress.path.enumerated()), id: \.offset) { i, stage in
+                let isCurrent = i == current && !dropped
+                let isPassed = i < current
+                let reached = i <= current ? WorkProgress.reached(stage, in: item) : nil
+                HStack(spacing: 8) {
+                    Image(systemName: isCurrent ? "circle.inset.filled" : isPassed ? "checkmark.circle.fill" : "circle")
+                        .font(.caption)
+                        .foregroundStyle(isCurrent ? tint : isPassed ? Theme.textSecondary : Theme.hairline)
+                        .frame(width: 16)
+                    Text(stage.label)
+                        .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                        .foregroundStyle(isCurrent ? tint : isPassed ? Theme.textPrimary : Theme.textSecondary)
+                    Spacer(minLength: 8)
+                    if let reached {
+                        Text(WorkProgress.time(reached))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(isCurrent ? tint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .opacity(!isCurrent && !isPassed ? 0.55 : 1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(dropped ? "Dropped" : WorkProgress.hint(item))
+    }
+
+    /// Needs you (Needs you, Dropped, Helper finished) differs from the current step.
+    private var showsBadge: Bool {
+        if item.shownStage == .needsYou || item.stage == .dropped { return true }
+        return item.helpersFinished && WorkSummary.stageText(item) != WorkProgress.current(item).label
+    }
+
+    @ViewBuilder private func helperRow(_ id: String) -> some View {
+        let summary = connection.session(id)
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.turn.down.right").font(.caption).foregroundStyle(Theme.textSecondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(WorkSummary.helperTitle(summary, id: id))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                if let summary {
+                    Text(WorkSummary.helperDetail(summary))
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            if item.asking == id {
+                Image(systemName: "hand.raised.fill").font(.caption).foregroundStyle(Theme.attention)
+                    .accessibilityLabel("Needs you")
+            }
+            Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
+        }
+        .contentShape(Rectangle())
     }
 }

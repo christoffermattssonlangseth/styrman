@@ -859,6 +859,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     let title: String
     let stage: Stage
     let note: String?
+    let outline: [String]
     let helpers: [String]
     let commit: String?
     let updatedMs: Int64
@@ -905,7 +906,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         private enum CodingKeys: String, CodingKey { case text, atMs = "at_ms" }
     }
 
-    init(id: String, session: String, title: String, stage: Stage, note: String? = nil,
+    init(id: String, session: String, title: String, stage: Stage, note: String? = nil, outline: [String] = [],
          helpers: [String] = [], commit: String? = nil, updatedMs: Int64 = 0, helpersFinished: Bool = false,
          asking: String? = nil, checks: ChecksBrief? = nil, steps: [Step] = [], latest: Latest? = nil) {
         self.id = id
@@ -913,6 +914,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         self.title = title
         self.stage = stage
         self.note = note
+        self.outline = outline
         self.helpers = helpers
         self.commit = commit
         self.updatedMs = updatedMs
@@ -930,6 +932,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         title = try c.decode(String.self, forKey: .title)
         stage = Stage(rawValue: try c.decode(String.self, forKey: .stage)) ?? .unknown
         note = try c.decodeIfPresent(String.self, forKey: .note)
+        outline = (try? c.decode([String].self, forKey: .outline)) ?? []
         helpers = (try? c.decodeIfPresent([String].self, forKey: .helpers)) ?? []
         commit = try c.decodeIfPresent(String.self, forKey: .commit)
         updatedMs = try c.decodeIfPresent(Int64.self, forKey: .updatedMs) ?? 0
@@ -941,7 +944,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, session, title, stage, note, helpers, commit, asking, checks, steps, latest
+        case id, session, title, stage, note, outline, helpers, commit, asking, checks, steps, latest
         case updatedMs = "updated_ms"
         case helpersFinished = "helpers_finished"
     }

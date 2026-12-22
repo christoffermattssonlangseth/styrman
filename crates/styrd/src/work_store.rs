@@ -21,6 +21,13 @@ CREATE TABLE IF NOT EXISTS work_items (
     updated_ms  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS work_items_session ON work_items(session, created_ms);
+-- Keep the source even after the helper ages out of the item's bounded history.
+-- An explicit edit belongs to the lead and has no helper.
+CREATE TABLE IF NOT EXISTS work_item_outlines (
+    item    TEXT PRIMARY KEY,
+    bullets TEXT NOT NULL,
+    helper  TEXT
+);
 CREATE TABLE IF NOT EXISTS work_item_steps (
     item   TEXT NOT NULL,
     stage  TEXT NOT NULL,
@@ -35,6 +42,11 @@ CREATE TABLE IF NOT EXISTS work_item_title_from (
 );
 "#;
 
+pub(crate) struct WorkOutline {
+    pub bullets: Vec<String>,
+    pub helper: Option<SessionId>,
+}
+
 const COLUMNS: &str = "id, session, title, stage, note, helpers, commit_sha, updated_ms";
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
@@ -48,6 +60,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkItem> {
         // A stage this styrd doesn't know (written by a newer one) reads as writing.
         stage: WorkStage::parse(&stage).unwrap_or(WorkStage::Writing),
         note: r.get(4)?,
+        outline: vec![], // Loaded with its visibility check, like the stage history.
         helpers: serde_json::from_str(&helpers).unwrap_or_default(),
         commit: r.get(6)?,
         updated_ms: r.get(7)?,
@@ -154,6 +167,24 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn work_outline(&self, item: &str) -> Result<Option<WorkOutline>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT bullets, helper FROM work_item_outlines WHERE item = ?1",
+                [item],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        row.map(|(bullets, helper)| {
+            Ok(WorkOutline {
+                bullets: serde_json::from_str(&bullets)?,
+                helper: helper.as_deref().map(SessionId::from),
+            })
+        })
+        .transpose()
+    }
+
     /// The last `limit` stages `item` entered, oldest first.
     pub(crate) fn work_steps(&self, item: &str, limit: usize) -> Result<Vec<WorkStep>> {
         let mut stmt = self.conn.prepare(
@@ -176,7 +207,27 @@ impl Store {
     /// stage other than the last one recorded goes into its history, at
     /// `updated_ms`: both in one transaction.
     pub(crate) fn save_work_item(&self, item: &WorkItem) -> Result<()> {
+        self.save_work_item_and_outline(item, None)
+    }
+
+    /// Only creation and an explicit outline edit replace the saved bullets.
+    pub(crate) fn save_work_item_and_outline(
+        &self,
+        item: &WorkItem,
+        outline: Option<WorkOutline>,
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
+        if let Some(outline) = outline {
+            tx.execute(
+                "INSERT INTO work_item_outlines (item, bullets, helper) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(item) DO UPDATE SET bullets = excluded.bullets, helper = excluded.helper",
+                params![
+                    item.id,
+                    serde_json::to_string(&outline.bullets)?,
+                    outline.helper.as_ref().map(SessionId::as_str),
+                ],
+            )?;
+        }
         let last: Option<String> = tx
             .query_row(
                 "SELECT stage FROM work_item_steps WHERE item = ?1 ORDER BY at_ms DESC, rowid DESC LIMIT 1",
@@ -214,6 +265,10 @@ impl Store {
     /// A deleted session's items and their history (in its delete transaction).
     pub(crate) fn delete_work_of(tx: &rusqlite::Connection, session: &SessionId) -> Result<()> {
         tx.execute(
+            "DELETE FROM work_item_outlines WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
+            [session.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM work_item_steps WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
             [session.as_str()],
         )?;
@@ -238,6 +293,7 @@ mod tests {
             title: "First".into(),
             stage: WorkStage::Writing,
             note: None,
+            outline: vec![],
             helpers: vec!["H1".into()],
             commit: None,
             updated_ms: 10,
@@ -295,6 +351,7 @@ mod tests {
             title: id.into(),
             stage,
             note: None,
+            outline: vec![],
             helpers: vec![],
             commit: None,
             updated_ms: at,
@@ -338,7 +395,20 @@ mod tests {
             [WorkStage::Fixing, WorkStage::Checks]
         );
 
+        store
+            .save_work_item_and_outline(
+                &w0,
+                Some(WorkOutline {
+                    bullets: vec!["Ship it".into()],
+                    helper: Some("H".into()),
+                }),
+            )
+            .unwrap();
+        let outline = store.work_outline("w0").unwrap().unwrap();
+        assert_eq!(outline.bullets, ["Ship it"]);
+        assert_eq!(outline.helper.unwrap().as_str(), "H");
         store.delete_session(&"S".into()).unwrap();
+        assert!(store.work_outline("w0").unwrap().is_none());
         assert!(store.work_items(&"S".into()).unwrap().is_empty());
         assert!(
             store.work_steps("w0", 20).unwrap().is_empty(),

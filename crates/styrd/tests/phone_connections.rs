@@ -8143,6 +8143,7 @@ async fn work_items_reach_a_subscribed_phone_and_follow_changes() {
             item: "work strip".into(),
             stage: Some(WorkStage::Ready),
             note: Some("checks green".into()),
+            outline: None,
             title: None,
             commit: None,
         }))
@@ -8222,6 +8223,7 @@ async fn work_overview_is_sent_on_subscribe_follows_changes_and_replaces_on_reco
             item: "work list".into(),
             stage: Some(WorkStage::Ready),
             note: None,
+            outline: Some("Save items; Show progress".into()),
             title: None,
             commit: None,
         }))
@@ -8229,6 +8231,10 @@ async fn work_overview_is_sent_on_subscribe_follows_changes_and_replaces_on_reco
     let shown = overview(&mut phone).await;
     assert_eq!((shown.counts.active, shown.counts.ready), (0, 1));
     assert_eq!(shown.entries[0].group(), WorkGroup::Recent);
+    let WorkEntry::Feature { item, .. } = &shown.entries[0] else {
+        panic!("expected the updated feature");
+    };
+    assert_eq!(item.outline, ["Save items", "Show progress"]);
 
     // Dropped while this phone is away: the new connection's list replaces the
     // old one, without the item.
@@ -8239,6 +8245,7 @@ async fn work_overview_is_sent_on_subscribe_follows_changes_and_replaces_on_reco
             item: "work list".into(),
             stage: Some(WorkStage::Dropped),
             note: None,
+            outline: None,
             title: None,
             commit: None,
         }))

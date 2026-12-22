@@ -74,6 +74,9 @@ pub struct WorkItem {
     /// One line on where it stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Short steps from the initial helper brief or an explicit edit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline: Vec<String>,
     /// Helper sessions that worked on it, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub helpers: Vec<SessionId>,
@@ -260,6 +263,9 @@ pub enum WorkAction {
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// Semicolon-separated bullets. An empty string clears the outline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
     },

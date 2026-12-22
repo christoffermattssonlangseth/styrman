@@ -11,9 +11,12 @@
 use super::{BusMsg, Daemon, Inner, caller::LocalCaller};
 use crate::api::Need;
 use crate::store::SessionRecord;
+use crate::store::work_store::WorkOutline;
 use anyhow::{Context, Result, bail, ensure};
+use regex::Regex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use styr_core::SessionStatus;
 use styr_core::checks::ChecksBrief;
 use styr_core::event::now_ms;
@@ -87,6 +90,115 @@ pub(crate) fn overview_of(mut entries: Vec<WorkEntry>) -> WorkOverview {
 fn one_line(text: &str, max: usize) -> Option<String> {
     let line = work::shorten(text, max);
     (!line.is_empty()).then_some(line)
+}
+
+/// Turn the helper's instructions into prose once, before saving the item.
+/// Ignore file lists, constraints and acceptance checks, including continuations.
+fn outline_from_brief(brief: &str) -> Vec<String> {
+    static STEP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|\s)(?:\d+\)|[-*•])\s+").unwrap());
+    static SENTENCE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[^.!?\n]+(?:[.!?]+|$|\n)").unwrap());
+
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^[#>*_` -]*(goal|objective|context|files|do|dont|don't|done|rules)[*_`]*:[*_`]*",
+        )
+        .unwrap()
+    });
+
+    let mut goal = "";
+    let mut prose = String::new();
+    let mut steps = String::new();
+    let mut section = Some(&mut prose);
+    let mut fenced = false;
+    for line in brief.lines().map(str::trim) {
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.is_empty() {
+            continue;
+        }
+        let mut text = line;
+        if let Some(label) = LABEL.captures(line) {
+            text = line[label[0].len()..].trim();
+            section = match label[1].to_ascii_lowercase().as_str() {
+                "goal" | "objective" => {
+                    goal = text;
+                    text = "";
+                    Some(&mut prose)
+                }
+                "context" => Some(&mut prose),
+                "do" => Some(&mut steps),
+                _ => None,
+            };
+        }
+        if let Some(dest) = &mut section {
+            dest.push_str(text);
+            dest.push('\n');
+        }
+    }
+    let bullets = outline_lines(STEP.split(steps.trim()).skip(1));
+    if !bullets.is_empty() {
+        return bullets;
+    }
+
+    // Without a list, keep the goal and up to two sentences of context.
+    let prose = clean_outline(&prose);
+    let context = SENTENCE
+        .find_iter(&prose)
+        .map(|m| m.as_str().trim())
+        .filter(|s| s.chars().any(char::is_alphanumeric))
+        .take(2);
+    outline_lines(std::iter::once(goal).chain(context))
+}
+
+fn clean_outline(text: &str) -> String {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\([^)]*\)").unwrap());
+    static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?m)(?:^|\s)(?:[Rr]un[ \t]+)?`?(?:\$[ \t]+|",
+            r"(?:cargo|git|styr|xcodebuild|xcrun|npm|pnpm|yarn|bash|zsh|sh|python3?|",
+            r"curl|sudo|cd|rm|ls|echo|scripts/check|rustfmt|swift|pytest|make test)",
+            r"(?:[ \t]+|$|`)|(?:\./|~/|/)[^\s`]+[ \t]+-)[^`\n;]*`?",
+        ))
+        .unwrap()
+    });
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\S*[/\\]\S+|\b[\w.-]+\.(?:rs|swift|toml|json|md|sh|yml|png)\b").unwrap()
+    });
+    let text = LINK.replace_all(text, "$1");
+    let text = COMMAND.replace_all(&text, " ");
+    let text = PATH.replace_all(&text, " ");
+    text.replace(['*', '`', '#', '>', '~'], "")
+        .replace("__", "")
+}
+
+fn outline_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    lines
+        .filter_map(|text| {
+            let cleaned = clean_outline(text);
+            let mut line = String::new();
+            let mut length = 0;
+            for word in cleaned
+                .trim_matches(|c: char| c.is_whitespace() || "-,;:_".contains(c))
+                .split_whitespace()
+            {
+                let next = length + usize::from(length > 0) + word.chars().count();
+                if next > 80 {
+                    break;
+                }
+                if length > 0 {
+                    line.push(' ');
+                }
+                line.push_str(word);
+                length = next;
+            }
+            line.chars().any(char::is_alphanumeric).then_some(line)
+        })
+        .take(4)
+        .collect()
 }
 
 fn new_id() -> String {
@@ -167,6 +279,21 @@ fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
 /// latest checks run of a helper's session or of its own worktree (not the lead's
 /// folder, which every item shares). Never touches the stage.
 fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
+    // A brief is visible only to viewers of its helper. A manual outline is
+    // the lead's, just like a note, even after the original helper is hidden.
+    item.outline = g
+        .store
+        .work_outline(&item.id)
+        .ok()
+        .flatten()
+        .filter(|outline| {
+            outline
+                .helper
+                .as_ref()
+                .is_none_or(|h| viewer.session(g, h).is_some())
+        })
+        .map(|outline| outline.bullets)
+        .unwrap_or_default();
     // A title that is a helper's folder name goes only to those who see that helper.
     if let Ok(Some(source)) = g.store.work_title_source(&item.id)
         && viewer.session(g, &source).is_none()
@@ -521,6 +648,7 @@ impl Daemon {
             .map(|i| i.id.clone())
             .collect();
         let brief = brief.unwrap_or_default();
+        let mut outline = None;
         let index = if read_only {
             // A reviewer: of an item's worktree, of its commit or (rev-<name>) of
             // the one item it names. Anything else (a question, another review)
@@ -591,6 +719,13 @@ impl Daemon {
                     if reviewed.is_some() {
                         return Ok(None);
                     }
+                    let bullets = outline_from_brief(brief);
+                    if !bullets.is_empty() {
+                        outline = Some(WorkOutline {
+                            bullets,
+                            helper: Some(helper.clone()),
+                        });
+                    }
                     let item = WorkItem {
                         id: new_id(),
                         session: parent.clone(),
@@ -599,6 +734,7 @@ impl Daemon {
                             .unwrap_or_else(|| "Helper work".into()),
                         stage: WorkStage::Writing,
                         note: None,
+                        outline: vec![],
                         helpers: vec![],
                         commit: None,
                         updated_ms: now,
@@ -618,7 +754,7 @@ impl Daemon {
         let extra = item.helpers.len().saturating_sub(HELPERS_KEPT);
         item.helpers.drain(..extra);
         item.updated_ms = now;
-        g.store.save_work_item(item)?;
+        g.store.save_work_item_and_outline(item, outline)?;
         Ok(Some(parent))
     }
 
@@ -678,6 +814,7 @@ impl Daemon {
                     title,
                     stage: stage.unwrap_or(WorkStage::Writing),
                     note: note.as_deref().and_then(|n| one_line(n, NOTE_MAX)),
+                    outline: vec![],
                     helpers: vec![],
                     commit: None,
                     updated_ms: now_ms(),
@@ -699,13 +836,22 @@ impl Daemon {
                 item,
                 stage,
                 note,
+                outline,
                 title,
                 commit,
             } => {
                 ensure!(
-                    stage.is_some() || note.is_some() || title.is_some() || commit.is_some(),
-                    "say what to change: --stage, --note, --title or --commit"
+                    stage.is_some()
+                        || note.is_some()
+                        || outline.is_some()
+                        || title.is_some()
+                        || commit.is_some(),
+                    "say what to change: --stage, --note, --outline, --title or --commit"
                 );
+                let outline = outline.map(|text| WorkOutline {
+                    bullets: outline_lines(text.split(';')),
+                    helper: None,
+                });
                 let note = note.map(|n| one_line(&n, NOTE_MAX));
                 let title = match title {
                     Some(t) => Some(one_line(&t, TITLE_MAX).context("the title is empty")?),
@@ -734,7 +880,7 @@ impl Daemon {
                         found.commit = one_line(&commit, 64);
                     }
                     found.updated_ms = now_ms();
-                    g.store.save_work_item(&found)?;
+                    g.store.save_work_item_and_outline(&found, outline)?;
                     derive(&g, &Viewer::OWNER, &mut found);
                     found
                 };
@@ -810,6 +956,7 @@ mod tests {
             item: item.into(),
             stage: Some(stage),
             note: None,
+            outline: None,
             title: None,
             commit: None,
         }
@@ -854,6 +1001,85 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn outlines_prefer_the_do_steps_of_a_five_line_brief() {
+        let brief = "GOAL: A compact work summary\n\
+                         FILES: ios/Styrman/Views/WorkList.swift\n\
+                         DO: 1) **Save** the `outline` 2) Show [progress](https://example.net) 3) Run `cargo test -p styrd`\n\
+                         DONT: 1) Change settings\n\
+                         DONE: 1) Tests pass";
+        assert_eq!(
+            outline_from_brief(brief),
+            ["Save the outline", "Show progress"]
+        );
+        let brief = "GOAL: Fallback\n**DO:**\n- Update /tmp/test.rs carefully\n- Keep\n  the title\n- git status\n- Three\n- Four\n- Five\nDONE: checks";
+        assert_eq!(
+            outline_from_brief(brief),
+            ["Update carefully", "Keep the title", "Three", "Four"]
+        );
+    }
+
+    #[test]
+    fn outlines_keep_plain_prompts_and_limit_context_at_words() {
+        assert_eq!(
+            outline_from_brief("Fix the login bug"),
+            ["Fix the login bug"]
+        );
+        assert_eq!(
+            outline_from_brief("GOAL: Fix login\nFILES: /tmp/key\nDONE: tests"),
+            ["Fix login"]
+        );
+        let context = format!(
+            "Context: {}end. Keep the PIN. Ignore this.\nGOAL: Fix login",
+            "åäö ".repeat(50)
+        );
+        let lines = outline_from_brief(&context);
+        assert_eq!(
+            lines,
+            ["Fix login", "åäö ".repeat(20).trim_end(), "Keep the PIN."]
+        );
+        assert_eq!(
+            outline_from_brief("Context: First. Second? Third."),
+            ["First.", "Second?"]
+        );
+        assert!(outline_from_brief("Run `cargo test`\n```sh\ngit status\n```").is_empty());
+    }
+
+    #[tokio::test]
+    async fn work_outline_is_set_once_and_explicit_edits_win() {
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let file = |name, brief| {
+            let helper = session(&d, name, "/tmp/work-feature");
+            d.note_helper_work(&lead, &helper, Some(brief), false);
+        };
+        file("first", "GOAL: Original\nDO: 1) Save 2) Show");
+        file("second", "GOAL: Follow up\nDO: 1) Rewrite");
+        assert_eq!(d.work_items(&lead).unwrap()[0].outline, ["Save", "Show"]);
+
+        let edit = |text: &str| {
+            work(
+                WorkAction::Set {
+                    item: "1".into(),
+                    stage: None,
+                    note: None,
+                    outline: Some(text.into()),
+                    title: None,
+                    commit: None,
+                },
+                None,
+                Some("lead"),
+            )
+        };
+        let reply = items(d.handle_from_peer(edit("a; b; ; c"), Some(AGENT)).await);
+        assert_eq!(reply[0].outline, ["a", "b", "c"]);
+        file("third", "DO: 1) Replace the edit");
+        assert_eq!(d.work_items(&lead).unwrap()[0].outline, ["a", "b", "c"]);
+        items(d.handle_from_peer(edit(""), Some(AGENT)).await);
+        file("fourth", "DO: 1) Restore it");
+        assert!(d.work_items(&lead).unwrap()[0].outline.is_empty());
     }
 
     #[tokio::test]
@@ -1200,12 +1426,14 @@ mod tests {
             let mut item = g.store.work_items(&lead).unwrap().remove(0);
             derive(&g, &Viewer { scope: None, phone: true }, &mut item);
             assert_eq!(item.title, "secret-project");
+            assert_eq!(item.outline, ["Do it"]);
         }
         d.set_sharing(&native, false).unwrap();
         let g = d.lock();
         let mut item = g.store.work_items(&lead).unwrap().remove(0);
         derive(&g, &Viewer { scope: None, phone: true }, &mut item);
         assert_eq!(item.title, NEUTRAL_TITLE);
+        assert!(item.outline.is_empty());
     }
 
     #[tokio::test]
@@ -1240,6 +1468,7 @@ mod tests {
                         item: "1".into(),
                         stage: Some(WorkStage::Ready),
                         note: Some("checks green,\n ready to install".into()),
+                        outline: None,
                         title: Some("Mail: caller check".into()),
                         commit: Some("16fc9c29".into()),
                     },
@@ -1347,6 +1576,7 @@ mod tests {
                     title: id.into(),
                     stage,
                     note: None,
+                    outline: vec![],
                     helpers: vec![],
                     commit: None,
                     updated_ms: now - age,
@@ -1371,6 +1601,7 @@ mod tests {
                 title: "orphan".into(),
                 stage: WorkStage::Writing,
                 note: None,
+                outline: vec![],
                 helpers: vec![],
                 commit: None,
                 updated_ms: now,
@@ -1453,6 +1684,7 @@ mod tests {
                     title: id.into(),
                     stage,
                     note: None,
+                    outline: vec![],
                     helpers: vec![],
                     commit: None,
                     updated_ms: now - age,
@@ -1476,6 +1708,7 @@ mod tests {
             title: id.into(),
             stage: WorkStage::Writing,
             note: None,
+            outline: vec![],
             helpers: helpers.iter().map(|h| (*h).clone()).collect(),
             commit: None,
             updated_ms: now_ms(),
@@ -1707,6 +1940,7 @@ mod tests {
                         item: "busy item".into(),
                         stage: None,
                         note: Some(format!("edit {n}")),
+                        outline: None,
                         title: None,
                         commit: None,
                     };

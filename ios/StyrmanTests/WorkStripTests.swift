@@ -16,6 +16,7 @@ import Testing
         let frame = #"""
         {"type":"work_items","session":"S","items":[
           {"id":"w1","session":"S","title":"Work strip","stage":"needs_you","note":"Pick a colour",
+           "outline":["Design the strip","Show progress"],
            "helpers":["H1","H2"],"commit":"abc1234","updated_ms":1764000000000,"helpers_finished":true},
           {"id":"w2","session":"S","title":"Later","stage":"shipping_soon","updated_ms":5},
           {"id":"broken"}
@@ -30,6 +31,11 @@ import Testing
         #expect(items[0].stage == .needsYou)
         #expect(items[0].note == "Pick a colour")
         #expect(items[0].helpers == ["H1", "H2"])
+        let outline = try #require(WorkOutline(items[0]))
+        #expect(outline.bullets == ["Design the strip", "Show progress"])
+        #expect(outline.done == "Pick a colour")
+        #expect(items[1].outline.isEmpty)
+        #expect(WorkOutline(items[1]) == nil)
         #expect(items[0].commit == "abc1234")
         #expect(items[0].helpersFinished)
         #expect(items[1].stage == .unknown)
@@ -41,6 +47,22 @@ import Testing
             return
         }
         #expect(none.isEmpty)
+    }
+
+    @Test func workOutlineShowsOnlyStepsAndTheMostRecentNote() throws {
+        let noteOnly = WorkItem(id: "a", session: "S", title: "Test", stage: .review,
+                                note: "Checks passed", latest: .init(text: "Helper started", atMs: 42))
+        let progress = try #require(WorkOutline(noteOnly))
+        #expect(progress.bullets.isEmpty)
+        #expect(progress.done == "Checks passed")
+
+        let stepsOnly = WorkItem(id: "b", session: "S", title: "Test", stage: .writing,
+                                 note: " ", outline: ["", " First ", "Second"])
+        let plan = try #require(WorkOutline(stepsOnly))
+        #expect(plan.bullets == ["First", "Second"])
+        #expect(plan.done == nil)
+        #expect(WorkOutline(WorkItem(id: "c", session: "S", title: "Test", stage: .writing,
+                                     note: " ", outline: [" "])) == nil)
     }
 
     @Test func summaryLineCountsByStage() {
