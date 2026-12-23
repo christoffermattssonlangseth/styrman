@@ -5229,7 +5229,7 @@ impl Daemon {
         }
         if store.team_mode()? != policy::Mode::Team {
             // Personal mode: the goal's permit, else the user's own always-allow rules.
-            if let Some(decision) = self.permit_decision(store, session, tool, options)? {
+            if let Some(decision) = self.permit_decision(store, session, cwd, tool, options)? {
                 return Ok(Some(decision));
             }
             return Self::learned_decision(store, session, cwd, tool, options);
@@ -5266,7 +5266,7 @@ impl Daemon {
         let Some((workspace, rule, other_workspaces)) = decided else {
             // A workspace rule about this request, whoever it wants asked, goes first.
             if decisions.iter().all(|(_, rule)| rule.is_none()) {
-                return self.permit_decision(store, session, tool, options);
+                return self.permit_decision(store, session, cwd, tool, options);
             }
             return Ok(None);
         };

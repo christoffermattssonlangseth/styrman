@@ -33,7 +33,7 @@ Your agents work for an hour, then stop for ten seconds of your attention: *"All
 
 ## Give the Lead a goal
 
-Run `styr lead` and send `Take this goal: …` in the Lead session. The Lead records the goal, delegates scoped work, gets a cross-family review, and runs checks. Lead goal limits default to $2, $8, or $20 by size with a 25% review reserve. Allow the goal's permit once, and its helpers edit and commit in their own worktree and run the named checks without asking each time; everything else still asks. [Lead goals in the guide](docs/guide.md#give-the-lead-a-goal)
+Run `styr lead` and send `Take this goal: …` in the Lead session. The Lead records the goal, delegates scoped work, gets a cross-family review, and runs checks. Lead goal limits default to $2, $8, or $20 by size with a 25% review reserve. Allow the goal's permit once, and its Claude helpers edit and commit in their own worktree and run the named checks without asking each time; everything else still asks. [Lead goals in the guide](docs/guide.md#give-the-lead-a-goal)
 
 ## What you get
 

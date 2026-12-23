@@ -79,9 +79,10 @@ struct GoalPermit: Codable, Hashable, Sendable {
         leadEnded && (state == .proposed || state == .granted) ? .ended : state
     }
 
-    /// What helpers may do, one line each.
+    /// What helpers may do, one line each. The daemon allows exactly this (goal_permit.rs `covers`).
     var allowances: [String] {
-        ["Edit files in their own worktree", "Commit on their own branch"] + checks.map { "Run \($0)" }
+        ["Edit files in their own worktree", "Commit there (git add, git commit -m)"]
+            + checks.map { "Run exactly: \($0)" }
     }
 
     static func statusLine(_ state: State, answered: Int) -> String {

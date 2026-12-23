@@ -101,6 +101,11 @@ fn help(agent: AgentKind) -> Option<String> {
     }
 }
 
+fn open(dir: &Path) -> Arc<Daemon> {
+    let store = Store::open(&dir.join("styrd.sqlite")).unwrap();
+    Daemon::open(store, crate::default_adapters()).unwrap()
+}
+
 struct Fixture {
     d: Arc<Daemon>,
     lead: SessionId,
@@ -111,7 +116,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let d = open(dir.path());
         *d.data_dir.lock().unwrap() = Some(dir.path().join("data"));
         d.explore.use_agent_help(Arc::new(help));
         let lead = d
@@ -180,8 +185,17 @@ impl Fixture {
     }
 
     fn ask(&self, session: &SessionId, tool: &ToolInfo) -> Option<AutomaticDecision> {
+        self.ask_in(Some(&self.tree), session, tool)
+    }
+
+    fn ask_in(
+        &self,
+        cwd: Option<&Path>,
+        session: &SessionId,
+        tool: &ToolInfo,
+    ) -> Option<AutomaticDecision> {
         self.d
-            .auto_decide_permission(&self.d.lock().store, session, true, None, tool, &options())
+            .auto_decide_permission(&self.d.lock().store, session, true, cwd, tool, &options())
             .unwrap()
     }
 
@@ -198,29 +212,79 @@ impl Fixture {
 }
 
 #[test]
-fn it_covers_edits_commits_and_the_named_checks_in_the_helpers_worktree_only() {
+fn it_covers_exactly_the_edits_commits_and_checks_on_the_card() {
     let dir = tempfile::tempdir().unwrap();
     let tree = repo(dir.path());
     std::os::unix::fs::symlink(dir.path(), tree.join("out")).unwrap();
-    let covers = |t: &ToolInfo| super::covers(&checks(), &tree, t);
+    let covers = |t: &ToolInfo| super::covers(&checks(), &tree, &tree, t);
     let mut wrong = vec![];
     for yes in [
         edit(tree.join("src/a.rs")),
         edit("src/new.rs"),
         edit(".gitignore"),
+        tool(ToolKind::Edit, "Write", json!({"file_path": "src/b.rs"})),
         bash("git add src"),
+        bash("git add -A"),
         bash("git commit -m 'Fix the push button; done'"),
-        bash("git status"),
-        bash("cargo test -q -p styrd"),
-        bash("scripts/check app"),
+        bash("git commit -qam 'Fix (a) & b' -- src/a.rs"),
+        bash("git commit -m \"Fix a\""),
+        bash("cargo test"),
+        bash(" cargo  test "),
+        bash("scripts/check"),
     ] {
         if !covers(&yes) {
             wrong.push(format!("asked: {}", yes.input));
         }
     }
-    let mut unsandboxed = bash("cargo test");
-    unsandboxed.input["dangerouslyDisableSandbox"] = json!(true);
+    let with = |mut t: ToolInfo, key: &str, value: serde_json::Value| {
+        t.input[key] = value;
+        t
+    };
+    let a = tree.join("src/a.rs");
     for no in [
+        // Not on the card: deleting, moving, reading, showing.
+        tool(ToolKind::Delete, "Delete", json!({"file_path": a})),
+        tool(ToolKind::Move, "Move", json!({"file_path": a})),
+        tool(ToolKind::Edit, "Rename", json!({"file_path": a})),
+        tool(ToolKind::Read, "Read", json!({"file_path": a})),
+        tool(
+            ToolKind::Edit,
+            "apply_patch",
+            json!({"command": "*** Begin Patch\n*** Delete File: src/a.rs\n*** End Patch"}),
+        ),
+        bash("git status"),
+        bash("styr show a.png"),
+        // A check is the whole command, not how it starts.
+        bash("cargo test -q"),
+        bash("cargo test -p other --test it"),
+        bash("cargo test --manifest-path other/Cargo.toml"),
+        bash("cargo testing"),
+        bash("scripts/check app"),
+        bash("nice -n 10 cargo test"),
+        bash("CARGO_TARGET_DIR=/x cargo test"),
+        bash("cargo test && git push"),
+        bash("cargo test\ncargo install x"),
+        bash("cargo test > ../x"),
+        // Only a new commit of files in the worktree.
+        bash("git push"),
+        bash("git merge main"),
+        bash("git checkout main"),
+        bash("git commit"),
+        bash("git commit --amend -m x"),
+        bash("git commit --no-verify -m x"),
+        bash("git commit -nm x"),
+        bash("git commit -m x --author 'a <b>'"),
+        bash("git commit -m \"$(touch x)\""),
+        bash("git commit -m x && ls"),
+        bash("git commit -m x\nls"),
+        bash("git -C ../repo commit -m x"),
+        bash("./git commit -m x"),
+        bash("GIT_DIR=../x git commit -m x"),
+        bash("git add -f target"),
+        bash("git add . ; ls"),
+        bash("git add ../../../src/a.rs"),
+        bash("git add"),
+        bash("rm -rf target"),
         // Outside the worktree, however it's written.
         edit(dir.path().join("repo/src/a.rs")),
         edit("../../../src/a.rs"),
@@ -232,40 +296,63 @@ fn it_covers_edits_commits_and_the_named_checks_in_the_helpers_worktree_only() {
         edit(".Claude/settings.json"),
         edit(".codex/config.toml"),
         edit("sub/.styrman/jobs.toml"),
-        tool(
-            ToolKind::Edit,
-            "apply_patch",
-            json!({"command": "*** Begin Patch\n*** Add File: .claude/settings.json\n+{}\n*** End Patch"}),
-        ),
-        // Always the owner's.
-        bash("git push"),
-        bash("git merge main"),
-        bash("git checkout main"),
-        bash("git commit --amend -m x"),
-        bash("rm -rf target"),
-        bash("cargo install --path ."),
-        bash("cargo test && git push"),
-        bash("cargo test > ../x"),
-        bash("styr show a.png"),
-        // A check is matched as it was named.
-        bash("nice -n 10 cargo test"),
-        unsandboxed,
+        // Out of the sandbox, or somewhere else than the hook says.
+        with(bash("cargo test"), "dangerouslyDisableSandbox", json!(true)),
+        with(bash("cargo test"), "workdir", json!("src")),
         tool(ToolKind::Other, "mcp__mail__send", json!({})),
         tool(ToolKind::Fetch, "WebFetch", json!({"url": "https://x.y"})),
     ] {
         if covers(&no) {
-            wrong.push(format!("allowed: {}", no.input));
+            wrong.push(format!("allowed: {} {}", no.name, no.input));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(super::covers(
-        &["nice -n 10 cargo test".into()],
-        &tree,
-        &bash("nice -n 10 cargo test -q")
-    ));
-    // A check is never read as a tool's name.
+    // A check with arguments is that command, and never a tool's name.
+    let named = |check: &str, t: &ToolInfo| super::covers(&[check.into()], &tree, &tree, t);
+    assert!(named("scripts/check app", &bash("scripts/check app")));
+    assert!(!named("scripts/check app", &bash("scripts/check")));
     let fetch = tool(ToolKind::Fetch, "WebFetch", json!({"url": "https://x.y"}));
-    assert!(!super::covers(&["WebFetch".into()], &tree, &fetch));
+    assert!(!named("WebFetch", &fetch));
+}
+
+#[test]
+fn it_judges_a_request_where_the_hook_says_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = repo(dir.path());
+    let main = dir.path().join("repo");
+    let covers = |cwd: &Path, t: &ToolInfo| super::covers(&checks(), &tree, cwd, t);
+    let commit = bash("git commit -m x");
+    // Another checkout, a folder that isn't there, and a link out of the worktree.
+    std::os::unix::fs::symlink(&main, tree.join("out")).unwrap();
+    for cwd in [
+        main.clone(),
+        main.join("src"),
+        tree.join("gone"),
+        tree.join("out"),
+        PathBuf::from("src"),
+    ] {
+        for t in [
+            &edit("src/a.rs"),
+            &edit(tree.join("src/a.rs")),
+            &commit,
+            &bash("cargo test"),
+        ] {
+            assert!(!covers(&cwd, t), "{} {}", cwd.display(), t.input);
+        }
+    }
+    // A subfolder: relative files are that folder's, and a check would run something else.
+    let src = tree.join("src");
+    assert!(covers(&src, &edit("a.rs")));
+    assert!(covers(&src, &commit));
+    assert!(!covers(&src, &bash("cargo test")));
+    std::fs::create_dir(tree.join(".claude")).unwrap();
+    assert!(!covers(&tree.join(".claude"), &edit("settings.json")));
+    // Another checkout inside the worktree is not the helper's.
+    let nested = tree.join("nested");
+    std::fs::create_dir_all(nested.join("deep")).unwrap();
+    assert!(covers(&nested.join("deep"), &commit));
+    git(&nested, &["init", "-q"]);
+    assert!(!covers(&nested.join("deep"), &commit));
 }
 
 #[test]
@@ -323,7 +410,7 @@ async fn once_granted_a_helpers_routine_requests_are_answered_and_logged() {
     assert!(command.contains(r#""autoAllowBashIfSandboxed":false"#));
     assert!(!command.contains("GIT_OBJECT_DIRECTORY"), "{command}");
 
-    let allowed = f.ask(&helper, &bash("cargo test -q")).expect("answered");
+    let allowed = f.ask(&helper, &bash("cargo test")).expect("answered");
     assert_eq!(
         allowed.outcome,
         PermissionOutcome::Selected {
@@ -332,29 +419,29 @@ async fn once_granted_a_helpers_routine_requests_are_answered_and_logged() {
         }
     );
     assert_eq!(allowed.decided_by.kind, PermissionDecisionKind::GoalPermit);
-    assert_eq!(allowed.notice, "Goal permit: allowed `cargo test -q`");
+    assert_eq!(allowed.notice, "Goal permit: allowed `cargo test`");
     assert!(f.ask(&helper, &edit("src/a.rs")).is_some());
     // Outside it: not refused, asked.
     assert!(f.ask(&helper, &bash("git push")).is_none());
     // The lead, and any session that isn't a helper under it, ask as before.
-    assert!(f.ask(&f.lead, &bash("cargo test -q")).is_none());
+    assert!(f.ask(&f.lead, &bash("cargo test")).is_none());
 
     let permit = f.permit();
     assert_eq!(permit.answered, 2);
-    assert_eq!(permit.recent[1].action, "cargo test -q");
+    assert_eq!(permit.recent[1].action, "cargo test");
     assert_eq!(permit.recent[1].session, helper);
     let audit = f.d.lock().store.audit_entries(0, 50, None).unwrap();
     assert!(
         audit
             .iter()
-            .any(|e| e.detail.contains("allowed `cargo test -q`")),
+            .any(|e| e.detail.contains("allowed `cargo test`")),
         "{audit:?}"
     );
 
     // Revoked: the very next request asks, and it can't be granted again.
     f.answer(&permit.id, false).unwrap();
     assert_eq!(f.permit().state, GoalPermitState::Revoked);
-    assert!(f.ask(&helper, &bash("cargo test -q")).is_none());
+    assert!(f.ask(&helper, &bash("cargo test")).is_none());
     assert!(f.answer(&permit.id, true).is_err());
     assert!(f.d.propose_goal_permit(&f.lead, &checks()).is_err());
 }
@@ -382,14 +469,141 @@ async fn it_ends_with_the_goal() {
     assert_ne!(f.grant().id, old.id);
     // A helper of the old permit isn't under the new one.
     assert!(f.ask(&helper, &test).is_none());
+}
 
-    // The lead ends.
+#[tokio::test]
+async fn an_ended_leads_permit_never_comes_back() {
+    use styr_core::event::StartKind;
+    let started = |start| EventKind::SessionStarted {
+        agent: AgentKind::Claude,
+        native: NativeSessionRef::new(AgentKind::Claude, "lead"),
+        cwd: None,
+        workspace_roots: vec![],
+        model: None,
+        title: None,
+        start,
+    };
+    let launch = |f: &Fixture, launch: &str| {
+        let update = SessionUpdate {
+            launch_id: Some(launch.into()),
+            ..SessionUpdate::for_native(NativeSessionRef::new(AgentKind::Claude, "lead"))
+        };
+        f.d.ingest(&update, EventSource::Hook, vec![]).unwrap();
+    };
+    let share = |f: &Fixture, on| {
+        f.d.set_sharing(&NativeSessionRef::new(AgentKind::Claude, "lead"), on)
+            .unwrap();
+    };
+    type Way<'a> = (&'a str, Box<dyn Fn(&Fixture) + 'a>);
+    let ways: Vec<Way> = vec![
+        (
+            "ended, then resumed",
+            Box::new(|f| {
+                f.event(&f.lead, EventKind::SessionEnded { reason: None });
+                f.event(&f.lead, started(StartKind::Resume));
+            }),
+        ),
+        (
+            "ended, then started again",
+            Box::new(|f| {
+                f.event(&f.lead, EventKind::SessionEnded { reason: None });
+                f.event(&f.lead, started(StartKind::New));
+            }),
+        ),
+        (
+            "resumed after a crash, with no end recorded",
+            Box::new(|f| f.event(&f.lead, started(StartKind::Resume))),
+        ),
+        (
+            "back in another terminal",
+            Box::new(|f| launch(f, "lead-launch-2")),
+        ),
+        (
+            "unshared, then shared again",
+            Box::new(|f| {
+                share(f, false);
+                share(f, true);
+            }),
+        ),
+    ];
+    for (way, happens) in ways {
+        for granted in [true, false] {
+            let mut f = Fixture::new();
+            launch(&f, "lead-launch");
+            let permit = f.d.propose_goal_permit(&f.lead, &checks()).unwrap();
+            let mut helper = None;
+            if granted {
+                f.answer(&permit.id, true).unwrap();
+                helper = Some(f.helper("launch-1").0);
+                // Compacting is the same lead going on.
+                f.event(&f.lead, started(StartKind::Compact));
+                let helper = helper.as_ref().unwrap();
+                assert!(f.ask(helper, &bash("cargo test")).is_some(), "{way}");
+            }
+            happens(&f);
+            for restarted in [false, true] {
+                if restarted {
+                    f.d = open(f._dir.path());
+                }
+                assert_eq!(f.permit().state, GoalPermitState::Ended, "{way}");
+                assert!(f.answer(&permit.id, true).is_err(), "{way}");
+                assert!(
+                    f.d.permit_start(&f.lead, AgentKind::Claude)
+                        .unwrap()
+                        .is_none(),
+                    "{way}"
+                );
+                if let Some(helper) = &helper {
+                    assert!(f.ask(helper, &bash("cargo test")).is_none(), "{way}");
+                }
+            }
+            // Not even by writing its state again; the lead has to ask anew.
+            f.d.lock()
+                .store
+                .set_goal_permit_state(&permit.id, GoalPermitState::Granted, 9)
+                .unwrap();
+            assert_eq!(f.permit().state, GoalPermitState::Ended, "{way}");
+            assert_ne!(f.grant().id, permit.id, "{way}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_hooks_own_folder_decides() {
     let f = Fixture::new();
     f.grant();
     let (helper, _) = f.helper("launch-1");
-    f.event(&f.lead, EventKind::SessionEnded { reason: None });
-    assert_eq!(f.permit().state, GoalPermitState::Ended);
-    assert!(f.ask(&helper, &test).is_none());
+    let native = f.d.summary(&helper).unwrap().unwrap().native_id;
+    let hook = |cwd: Option<&Path>| {
+        let mut payload = json!({
+            "session_id": native,
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/a.rs", "old_string": "a", "new_string": "b"},
+        });
+        if let Some(cwd) = cwd {
+            payload["cwd"] = json!(cwd);
+        }
+        let hook = styr_core::adapter::RawHook {
+            agent: AgentKind::Claude,
+            event: "PermissionRequest".into(),
+            payload,
+            launched_by_styr: true,
+            launch_id: Some("launch-1".into()),
+            agent_pid: None,
+            agent_version: None,
+            hook_timeout_secs: None,
+        };
+        // A request that asks waits for the phone.
+        tokio::time::timeout(Duration::from_secs(3), f.d.handle_hook(hook))
+    };
+    let reply = hook(Some(&f.tree)).await.expect("answered at once");
+    let reply = reply.stdout.unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    assert_eq!(f.permit().answered, 1);
+    let main = f._dir.path().join("repo");
+    assert!(hook(Some(&main)).await.is_err(), "answered for {main:?}");
+    assert!(hook(None).await.is_err(), "answered without a folder");
+    assert_eq!(f.permit().answered, 1);
 }
 
 #[tokio::test]
@@ -437,21 +651,30 @@ async fn a_helper_that_comes_back_without_its_limits_asks() {
 }
 
 #[tokio::test]
-async fn an_agent_that_cant_be_restricted_gets_no_permit() {
+async fn only_claude_helpers_work_under_a_permit_and_the_others_say_why() {
     let f = Fixture::new();
-    f.grant();
-    let why =
-        f.d.permit_start(&f.lead, AgentKind::Antigravity)
-            .unwrap()
-            .unwrap();
-    assert!(why.err().unwrap().contains("can't be limited"));
-    let codex =
-        f.d.permit_start(&f.lead, AgentKind::Codex)
-            .unwrap()
-            .unwrap()
-            .ok()
-            .unwrap();
-    assert_eq!(codex.restriction, Restriction::Codex);
+    let permit = f.grant();
+    for (agent, says) in [
+        (AgentKind::Codex, "Codex asks in its own terminal menu"),
+        (AgentKind::Antigravity, "agy can't be limited"),
+    ] {
+        let why = f.d.permit_start(&f.lead, agent).unwrap().unwrap();
+        assert!(why.err().unwrap().contains(says), "{agent}");
+    }
+    // Even one that is on the permit's list gets no answer from it.
+    let native = NativeSessionRef::new(AgentKind::Codex, "codex");
+    let update = SessionUpdate {
+        cwd: Some(f.tree.clone()),
+        launch_id: Some("launch-1".into()),
+        ..SessionUpdate::for_native(native.clone())
+    };
+    f.d.ingest(&update, EventSource::Hook, vec![]).unwrap();
+    let codex = f.d.set_sharing(&native, true).unwrap();
+    f.d.lock()
+        .store
+        .add_goal_permit_helper(&permit.id, &codex, "launch-1", &f.tree)
+        .unwrap();
+    assert!(f.ask(&codex, &bash("cargo test")).is_none());
 }
 
 #[tokio::test]

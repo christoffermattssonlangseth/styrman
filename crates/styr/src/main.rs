@@ -380,12 +380,13 @@ enum Cmd {
         new: bool,
     },
     /// Adopt the latest owner goal in this Lead session (`adopt`), or ask the owner once
-    /// for its helpers' routine steps (`permit --check "cargo test"`).
+    /// for its Claude helpers' routine steps (`permit --check "cargo test"`).
     #[command(name = "goal")]
     Goal {
         #[arg(value_parser = ["adopt", "permit"])]
         action: String,
-        /// With `permit`: a command helpers may run without asking (repeat for more).
+        /// With `permit`: a command Claude helpers may run without asking, exactly as
+        /// written (repeat for more).
         /// Edits and commits in their own worktree are always part of it.
         #[arg(long = "check", value_name = "COMMAND")]
         checks: Vec<String>,
@@ -3453,7 +3454,7 @@ fn goal_permit_text(permit: Option<&styr_core::phone::GoalPermit>) -> &'static s
         Some(S::Proposed) => {
             "Asked the owner. The answer comes as a message; helpers started before it ask as usual."
         }
-        Some(S::Granted) => "Granted: helpers started with --worktree work under it.",
+        Some(S::Granted) => "Granted: Claude helpers started with --worktree work under it. Codex and agy helpers ask as usual.",
         Some(_) => "The goal permit has ended; helpers ask as usual.",
     }
 }
