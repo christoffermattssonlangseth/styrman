@@ -133,12 +133,31 @@ struct Entry {
     goal_gate: Option<GoalGate>,
 }
 
+/// The goal is over: its lead is no longer shared, has no brief, or has no limit.
+fn goal_ended(store: &super::Store, lead: &SessionId) -> Result<bool> {
+    let shared = store.session(lead)?.is_some_and(|s| s.shared);
+    let limited = store.goal_budget(lead)?.is_some_and(|b| b.limit_cents.is_some());
+    Ok(!shared || !limited || store.brief_revision(lead)?.is_none())
+}
+
+/// The goal's brief has a newer revision than the one the card was asked about.
+fn goal_changed(store: &super::Store, lead: &SessionId, asked: Option<u32>) -> Result<bool> {
+    let Some(asked) = asked else {
+        return Ok(false);
+    };
+    Ok(store.brief_revision(lead)?.map(|(_, rev)| rev) != Some(asked))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GoalGate {
     lead: SessionId,
     request: RequestId,
     /// Some(wait_ok) when routing still has to happen after approval.
     resume_request: Option<bool>,
+    /// The goal's brief revision when the card was asked. An answer after the goal
+    /// changed no longer covers the start.
+    #[serde(default)]
+    revision: Option<u32>,
 }
 
 impl Entry {
@@ -885,19 +904,20 @@ impl Daemon {
     ) -> Result<Option<QueuedStart>> {
         let id = &entry.start.id;
         let mut stored = false;
-        let staged = self.stage_goal_reserve(parent, |store, lead, request, reason, expires| {
+        let staged = self.stage_goal_reserve(parent, |store, lead, request, reason| {
             let mut row = entry.clone();
             row.goal_gate = Some(GoalGate {
                 lead: lead.clone(),
                 request: request.clone(),
                 resume_request,
+                revision: store.brief_revision(lead)?.map(|(_, rev)| rev),
             });
             row.start.state = StartState::Waiting;
             row.start.awaiting_goal_approval = true;
             if resume_request.is_some() {
                 row.start.reason = reason.into();
             }
-            row.start.deadline_ms = Some(expires);
+            row.start.deadline_ms = None;
             row.start.reset_ms = None;
             row.updated_ms = now_ms();
             Self::edit_starts_in(store, |queue| {
@@ -937,16 +957,36 @@ impl Daemon {
                 .as_ref()
                 .context("missing goal reserve request")?;
             let outcome = g.store.goal_permission_outcome(&gate.lead, &gate.request)?;
-            if outcome.is_none() && !recovering && row.start.deadline_ms.is_some_and(|at| at > now)
-            {
+            // The card has no timer. It waits for the owner unless the goal ends first.
+            let ended = !recovering && goal_ended(&g.store, &gate.lead)?;
+            if outcome.is_none() && !recovering && !ended {
                 continue;
             }
+            let approved = matches!(
+                outcome,
+                Some(PermissionOutcome::Selected {
+                    kind: OptionKind::AllowOnce,
+                    ..
+                })
+            );
+            // A late yes only counts for the goal it was asked about.
+            let stale = approved
+                && !recovering
+                && (ended || goal_changed(&g.store, &gate.lead, gate.revision)?);
             row.start.awaiting_goal_approval = false;
             row.start.deadline_ms = None;
             row.updated_ms = now;
             changed = true;
             if outcome.is_none() {
                 close.push((gate.lead.clone(), gate.request.clone()));
+            }
+            if stale {
+                row.start.state = StartState::Canceled;
+                row.start.note = Some(
+                    "Helper start canceled. The goal changed or ended before the owner's answer, so the reserve approval no longer applies."
+                        .into(),
+                );
+                continue;
             }
             match outcome {
                 Some(PermissionOutcome::Selected {
@@ -961,6 +1001,7 @@ impl Daemon {
                         Some(PermissionOutcome::Selected { kind: OptionKind::RejectOnce, .. }) =>
                             "Helper start refused. The owner denied spending the goal's review reserve.",
                         _ if recovering => "Helper start canceled. The daemon restarted before goal reserve approval.",
+                        _ if ended => "Helper start canceled. The goal ended before the owner answered the reserve card.",
                         _ => "Helper start canceled. Approval to spend the goal's review reserve expired or closed.",
                     }.into());
                 }
@@ -1584,7 +1625,7 @@ mod tests {
         launch.size = Default::default();
         let blocked = |limit| {
             d.set_goal_budget(&lead, limit, None).unwrap();
-            d.stage_goal_reserve(&helper, |_, _, _, _, _| -> Result<()> {
+            d.stage_goal_reserve(&helper, |_, _, _, _| -> Result<()> {
                 panic!("should start without asking")
             })
             .unwrap()
@@ -1602,8 +1643,8 @@ mod tests {
             .submit_usage_session(launch.clone(), false, false)
             .unwrap()
             .unwrap_err();
-        let expired = d
-            .submit_usage_session(launch, false, false)
+        let parked = d
+            .submit_usage_session(launch.clone(), false, false)
             .unwrap()
             .unwrap_err();
         assert!(approved.awaiting_goal_approval);
@@ -1653,8 +1694,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let deadline = expired.deadline_ms.unwrap();
-        d.tick_usage_queue_with(deadline, |e| {
+        // No timer: the parked start waits for the owner after the old 90 s point.
+        assert!(parked.deadline_ms.is_none());
+        let later = now + 20 * 60_000;
+        d.tick_usage_queue_with(later, |e| {
             assert!(e.goal_gate.is_some());
             launches.borrow_mut().push(e.start.id.clone());
             Ok(SessionId::new("approved-helper"))
@@ -1672,13 +1715,65 @@ mod tests {
                 .unwrap()
                 .contains("owner denied")
         );
+        assert!(d.usage_start(&parked.id, None).unwrap().awaiting_goal_approval);
+
+        // A late "Start anyway" still starts the parked helper.
+        let card = d.starts().unwrap()[&parked.id]
+            .goal_gate
+            .as_ref()
+            .unwrap()
+            .request
+            .clone();
+        d.answer_permission(&lead, &card, "allow", "fake-phone".into())
+            .await
+            .unwrap();
+        d.tick_usage_queue_with(later + 1, |e| {
+            launches.borrow_mut().push(e.start.id.clone());
+            Ok(SessionId::new("late-helper"))
+        })
+        .unwrap();
+        assert_eq!(launches.borrow().last(), Some(&parked.id));
+
+        // A yes given after the goal's brief changed no longer covers the start.
+        let changed = d
+            .submit_usage_session(launch.clone(), false, false)
+            .unwrap()
+            .unwrap_err();
+        assert!(changed.awaiting_goal_approval);
+        d.set_brief(&lead, "Ship it, differently", &[], "fake-phone".into(), None)
+            .unwrap();
+        let card = d.starts().unwrap()[&changed.id]
+            .goal_gate
+            .as_ref()
+            .unwrap()
+            .request
+            .clone();
+        d.answer_permission(&lead, &card, "allow", "fake-phone".into())
+            .await
+            .unwrap();
+        d.tick_usage_queue_with(later + 2, |_| panic!("stale yes launched"))
+            .unwrap();
         assert!(
-            d.usage_start(&expired.id, None)
+            d.usage_start(&changed.id, None)
                 .unwrap()
                 .note
                 .unwrap()
-                .contains("expired")
+                .contains("changed or ended")
         );
+
+        // Clearing the goal's limit ends the goal: the open card closes and its start is canceled.
+        let ended = d
+            .submit_usage_session(launch, false, false)
+            .unwrap()
+            .unwrap_err();
+        assert!(ended.awaiting_goal_approval);
+        d.set_goal_budget(&lead, None, None).unwrap();
+        d.tick_usage_queue_with(later + 3, |_| panic!("ended goal launched"))
+            .unwrap();
+        let note = d.usage_start(&ended.id, None).unwrap().note.unwrap();
+        assert!(note.contains("goal ended"), "{note}");
+        let after = d.starts().unwrap();
+        assert!(after.get(&ended.id).is_none_or(|e| !e.start.awaiting_goal_approval));
     }
 
     #[tokio::test]

@@ -7,7 +7,6 @@ use super::{BusMsg, Daemon, now_ms};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 use styr_core::SessionStatus;
 use styr_core::event::{
     EventKind, EventSource, OptionKind, Origin, PermissionOption, PermissionOutcome, ToolInfo,
@@ -21,7 +20,6 @@ use styr_core::usage::TokenUsage;
 
 pub(crate) use styr_core::event::GOAL_RESERVE_TOOL as RESERVE_TOOL;
 type ReserveWait = std::pin::Pin<Box<dyn Future<Output = PermissionOutcome> + Send>>;
-const RESERVE_WAIT: Duration = Duration::from_secs(90);
 
 #[derive(Default)]
 pub(super) struct BriefGates(Mutex<HashMap<SessionId, Weak<Mutex<()>>>>);
@@ -332,7 +330,7 @@ impl Daemon {
     pub(super) fn stage_goal_reserve<T>(
         self: &Arc<Self>,
         parent: &SessionId,
-        stage: impl FnOnce(&mut super::Store, &SessionId, &RequestId, &str, i64) -> Result<T>,
+        stage: impl FnOnce(&mut super::Store, &SessionId, &RequestId, &str) -> Result<T>,
     ) -> Result<Option<(T, ReserveWait)>> {
         if !self.lock().store.has_goal_limits()? {
             return Ok(None);
@@ -399,13 +397,13 @@ impl Daemon {
         let title = format!(
             "Goal {title} has used {amount}. Starting another helper would spend the review reserve. Start anyway?"
         );
-        let expires = now_ms() + RESERVE_WAIT.as_millis() as i64;
-        let start = stage(&mut g.store, lead, &request, &title, expires)?;
+        // No timer: the card waits in the Inbox until the owner answers or the goal ends.
+        let start = stage(&mut g.store, lead, &request, &title)?;
         let wait = self.register_permission_wait(
             lead.clone(),
             request.clone(),
             options.clone(),
-            RESERVE_WAIT,
+            None,
             PermissionOutcome::Cancelled,
         );
         let card = EventKind::PermissionRequested {
@@ -420,7 +418,7 @@ impl Daemon {
             },
             reason: None,
             options,
-            expires_at_ms: Some(expires),
+            expires_at_ms: None,
             decided_by: None,
         };
         let (_, seqs, _) = self.ingest_current(
@@ -706,7 +704,7 @@ mod tests {
             .unwrap();
         d.set_goal_budget(&lead, Some(500), Some(100)).unwrap();
         assert!(
-            d.stage_goal_reserve(&helper, |_, _, _, _, _| -> Result<()> {
+            d.stage_goal_reserve(&helper, |_, _, _, _| -> Result<()> {
                 panic!("zero spend is at the threshold")
             })
             .unwrap()
@@ -727,7 +725,7 @@ mod tests {
             .save_token_samples(&helper, &Cursor::default(), std::slice::from_ref(&sample))
             .unwrap();
         let ((anchor, message), wait) = d
-            .stage_goal_reserve(&helper, |_, lead, _, message, _| {
+            .stage_goal_reserve(&helper, |_, lead, _, message| {
                 Ok((lead.clone(), message.to_owned()))
             })
             .unwrap()
@@ -744,7 +742,7 @@ mod tests {
             .save_token_samples(&helper, &Cursor::default(), &[sample])
             .unwrap();
         let (message, wait) = d
-            .stage_goal_reserve(&helper, |_, _, _, message, _| Ok(message.to_owned()))
+            .stage_goal_reserve(&helper, |_, _, _, message| Ok(message.to_owned()))
             .unwrap()
             .unwrap();
         assert!(message.contains("spend partly unknown"));

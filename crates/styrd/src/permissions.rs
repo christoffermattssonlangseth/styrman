@@ -305,7 +305,7 @@ impl Daemon {
             session,
             request,
             options,
-            timeout,
+            Some(timeout),
             PermissionOutcome::TimedOut,
         )
     }
@@ -315,7 +315,7 @@ impl Daemon {
         session: SessionId,
         request: RequestId,
         options: Vec<PermissionOption>,
-        timeout: Duration,
+        timeout: Option<Duration>,
         on_timeout: PermissionOutcome,
     ) -> impl Future<Output = PermissionOutcome> + use<> {
         let (tx, rx) = oneshot::channel();
@@ -330,8 +330,12 @@ impl Daemon {
         };
         async move {
             let mut rec = rec;
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(a)) => {
+            let received = match timeout {
+                Some(timeout) => tokio::time::timeout(timeout, rx).await.ok(),
+                None => Some(rx.await),
+            };
+            match received {
+                Some(Ok(a)) => {
                     let outcome = PermissionOutcome::Selected {
                         option: a.option,
                         kind: a.kind,
@@ -350,11 +354,11 @@ impl Daemon {
                         PermissionOutcome::Cancelled
                     }
                 }
-                Ok(Err(_)) => {
+                Some(Err(_)) => {
                     rec.record(PermissionOutcome::Cancelled, Resolver::Daemon, None, None);
                     PermissionOutcome::Cancelled
                 }
-                Err(_) => {
+                None => {
                     if rec.record(on_timeout.clone(), Resolver::Daemon, None, None)
                         == CommitReceipt::Committed
                     {
