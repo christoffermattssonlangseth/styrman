@@ -198,6 +198,46 @@ final class SessionTimeline {
     private(set) var lastSeq: UInt64 = 0
     /// Some live events never arrived and asking again didn't bring them.
     private(set) var historyIncomplete = false
+    /// The subscription completed, so `lastSeq` is a real position, zero included.
+    @ObservationIgnored var cursorKnown = false
+
+    /// A card the Mac says is open but whose event was never applied: add it
+    /// without reloading what's on screen.
+    func restoreCard(_ event: Event) {
+        guard case .permissionRequested(let request, _, _, _, _, _) = event.kind,
+              !hasPermission(request), event.seq <= lastSeq else { return }
+        var newItems = items
+        var newPending = storedPending
+        var newStatus = status
+        guard apply(event, items: &newItems, promotePreview: false, status: &newStatus,
+                    pending: &newPending, reconcilePending: false) else { return }
+        if historyBefore != nil {
+            windowEvents.insert(event, at: windowEvents.firstIndex { $0.seq > event.seq } ?? windowEvents.count)
+        }
+        cardsChanged(to: newItems)
+    }
+
+    /// After a gap: an open card the Mac no longer lists was closed by an event
+    /// that never arrived.
+    func retireCards(notIn open: Set<String>) {
+        var newItems = items
+        var changed = false
+        for (request, i) in permissionIndex where !open.contains(request) {
+            guard i < newItems.count, case .permission(let id, var card) = newItems[i], card.isOpen else { continue }
+            card.resolution = (.cancelled, .daemon)
+            newItems[i] = .permission(id: id, card)
+            changed = true
+        }
+        if changed { cardsChanged(to: newItems) }
+    }
+
+    private func cardsChanged(to newItems: [TimelineItem]) {
+        storedItems = newItems
+        historyItemsRevision &+= 1
+        itemsRevision &+= 1
+        historyChanged()
+        permissionsRevision &+= 1
+    }
     /// Stop waiting for what the Mac couldn't send again, so it isn't asked for twice.
     func acceptGap(through: UInt64) {
         lastSeq = max(lastSeq, through)
@@ -1225,6 +1265,7 @@ final class SessionTimeline {
         replaceItems([], refreshHistory: true)
         lastSeq = 0
         historyIncomplete = false
+        cursorKnown = false
         historyBefore = nil
         loadingEarlier = false
         windowEvents.removeAll()

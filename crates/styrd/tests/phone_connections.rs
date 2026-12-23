@@ -8295,3 +8295,45 @@ async fn phone_check_live_reports_heads_and_resends_only_the_asked_range() {
     drop(phone);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn phone_check_live_sends_at_most_a_page_of_what_it_is_behind() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let id = server.daemon.set_sharing(&native("behind"), true).unwrap();
+    let head = append(&server.daemon, "behind", 2);
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&id, 0).await;
+    phone.backfill(&id).await;
+    // Stored but never announced to the connection.
+    let mut store = Store::open(&db).unwrap();
+    for _ in 0..300 {
+        store
+            .append(
+                &id,
+                EventSource::Daemon,
+                EventKind::Notice {
+                    level: Level::Info,
+                    text: "quiet".into(),
+                },
+                now_ms(),
+            )
+            .unwrap();
+    }
+    phone
+        .send(json!({"type": "check_live", "sessions": [id]}))
+        .await;
+    let mut sent = 0;
+    let through = loop {
+        match phone.recv().await {
+            ServerMsg::Events { events, .. } => sent += events.len() as u64,
+            ServerMsg::LiveHeads { heads } => break heads[0].last_seq,
+            _ => {}
+        }
+    };
+    assert_eq!((through, sent), (head + 128, 128));
+    drop(phone);
+    server.stop().await;
+}

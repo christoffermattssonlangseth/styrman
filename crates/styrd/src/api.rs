@@ -2999,9 +2999,9 @@ impl Connection {
         Ok(())
     }
 
-    /// Where the asked-for subscriptions stand, after sending whatever the store
-    /// has that this connection hasn't: a phone that's still behind the answer
-    /// lost something on the way.
+    /// Where the asked-for subscriptions stand, after sending (at most one page
+    /// of) what the store has that this connection hasn't: a phone that's still
+    /// behind the answer's `last_seq` lost something on the way.
     async fn check_live(&mut self, tx: &mut Tx, sessions: Vec<SessionId>) -> anyhow::Result<()> {
         let mut heads = Vec::new();
         for session in sessions.into_iter().take(LIVE_CHECK_SESSIONS) {
@@ -3022,6 +3022,8 @@ impl Connection {
             let Some((last_seq, pending)) = self.daemon.phone_subscription(&session)? else {
                 continue;
             };
+            // Bounded: the socket loop has other work. The next check goes on.
+            let last_seq = last_seq.min(sent.saturating_add(u64::from(HISTORY_PAGE)));
             if sent < last_seq {
                 self.backfill(tx, &session, last_seq).await?;
                 if !self.subs.contains_key(&session) {
@@ -3031,7 +3033,7 @@ impl Connection {
             heads.push(LiveHead {
                 session,
                 last_seq,
-                open_requests: pending.into_iter().map(|p| p.request).collect(),
+                open_requests: pending,
             });
         }
         send(tx, &ServerMsg::LiveHeads { heads }).await

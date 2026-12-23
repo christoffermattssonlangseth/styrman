@@ -1163,13 +1163,13 @@ struct PendingCard: Decodable, Equatable, Sendable {
 struct LiveHead: Decodable, Equatable, Sendable {
     let session: String
     let lastSeq: UInt64
-    let openRequests: [String]
+    let openRequests: [PendingCard]
 
     enum CodingKeys: String, CodingKey {
         case session, lastSeq = "last_seq", openRequests = "open_requests"
     }
 
-    init(session: String, lastSeq: UInt64, openRequests: [String] = []) {
+    init(session: String, lastSeq: UInt64, openRequests: [PendingCard] = []) {
         (self.session, self.lastSeq, self.openRequests) = (session, lastSeq, openRequests)
     }
 
@@ -1177,7 +1177,7 @@ struct LiveHead: Decodable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         session = try c.decode(String.self, forKey: .session)
         lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
-        openRequests = try c.decodeIfPresent([String].self, forKey: .openRequests) ?? []
+        openRequests = try c.decodeIfPresent([PendingCard].self, forKey: .openRequests) ?? []
     }
 }
 

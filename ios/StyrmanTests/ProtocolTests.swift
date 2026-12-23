@@ -302,13 +302,13 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         let data = try JSONEncoder().encode(ClientMsg.checkLive(sessions: ["S"]))
         #expect(try JSONDecoder().decode([String: JSONValue].self, from: data) ==
                 ["type": .string("check_live"), "sessions": .array([.string("S")])])
-        let reply = try decode(ServerMsg.self, #"{"type":"live_heads","heads":[{"session":"S","last_seq":7},{"session":"T","last_seq":2,"open_requests":["r"]}]}"#)
+        let reply = try decode(ServerMsg.self, #"{"type":"live_heads","heads":[{"session":"S","last_seq":7},{"session":"T","last_seq":2,"open_requests":[{"session":"T","request":"r","seq":1}]}]}"#)
         guard case .liveHeads(let heads) = reply else {
             Issue.record("Expected live heads")
             return
         }
         #expect(heads == [LiveHead(session: "S", lastSeq: 7),
-                          LiveHead(session: "T", lastSeq: 2, openRequests: ["r"])])
+                          LiveHead(session: "T", lastSeq: 2, openRequests: [PendingCard(session: "T", request: "r", seq: 1)])])
     }
 
     @Test func historyWindowsAreNegotiatedAndHaveIndependentCursors() throws {

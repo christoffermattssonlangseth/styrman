@@ -995,9 +995,9 @@ pub enum PromptStatus {
 pub struct LiveHead {
     pub session: SessionId,
     pub last_seq: u64,
-    /// Open permissions and questions.
+    /// Open permissions and questions, as of the session's latest event.
     #[serde(default)]
-    pub open_requests: Vec<RequestId>,
+    pub open_requests: Vec<PendingRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

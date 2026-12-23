@@ -386,15 +386,28 @@ final class DaemonConnection {
     @ObservationIgnored private var cachedPromptIDs: [String: Set<String>] = [:]
     @ObservationIgnored private var cacheWork: Task<Void, Never>?
     @ObservationIgnored private var subscriptions: [String: UInt64] = [:]
-    /// A live event went missing: what arrived after it waits for the Mac to
-    /// send the range again.
+    /// A live event went missing: what arrived after it waits while the Mac is
+    /// asked for the missing range.
     private struct LiveRepair {
-        var held: [UInt64: Event] = [:]
-        /// The cursor asked from (nil: not asked, the first subscription is still running).
-        var since: UInt64?
-        var checks = 0
+        var held: [UInt64: (event: Event, frame: Data)] = [:]
+        /// The highest event the Mac is known to have.
+        var target: UInt64 = 0
+        /// The `before_seq` of the page asked for and not yet answered.
+        var page: UInt64?
+        /// A Mac without history pages sends everything from the cursor again.
+        var replayingFrom: UInt64?
+        /// A page didn't reach down to the cursor: ask below this next.
+        var below: UInt64?
+        /// Gives up when the cursor stops moving.
+        var watchdog: Task<Void, Never>?
     }
     @ObservationIgnored private var repairs: [String: LiveRepair] = [:]
+    @ObservationIgnored var repairTimeout: Duration = .seconds(15)
+    /// The most events kept waiting; later ones are asked for again.
+    private static let heldLimit = 512
+    private static let repairPage: UInt64 = 128
+    /// A missing card's event asked for: session → its `before_seq`.
+    @ObservationIgnored private var cardFetches: [String: UInt64] = [:]
     @ObservationIgnored private var liveCheckSupported = false
     @ObservationIgnored private var historyWindowsSupported = false
     @ObservationIgnored private var backgroundSubscription: String?
@@ -761,7 +774,8 @@ final class DaemonConnection {
         activeURL = nil
         route = nil
         subscriptions.removeAll()
-        repairs.removeAll()
+        for id in Array(repairs.keys) { dropRepair(id) }
+        cardFetches.removeAll()
         incomingWindows.removeAll()
         backgroundSubscription = nil
         openingShell = false
@@ -1280,8 +1294,8 @@ final class DaemonConnection {
             applyEvents(events, session: sid, frame: frame)
         case .subscribed(let sid, let lastSeq, let pending):
             settleWork(sid)
-            if repairs[sid]?.since != nil, subscriptions[sid] == nil, let tl = timelines[sid] {
-                finishRepair(sid, timeline: tl, head: lastSeq)
+            if repairs[sid]?.replayingFrom != nil, subscriptions[sid] == nil, let tl = timelines[sid] {
+                finishReplay(sid, timeline: tl, head: lastSeq)
                 if tl.isLive { restoreMissingCards(pending, session: sid, timeline: tl) }
             } else if let requested = subscriptions.removeValue(forKey: sid), let tl = timelines[sid] {
                 if SessionEventCache.needsReset(requested: requested, reported: lastSeq) {
@@ -1292,7 +1306,7 @@ final class DaemonConnection {
                 finishSubscription(sid, timeline: tl)
                 // A frame of the history itself went missing.
                 if tl.isLive, repairs[sid] != nil || (tl.lastSeq > 0 && tl.lastSeq < lastSeq) {
-                    startRepair(sid, timeline: tl)
+                    repair(sid, timeline: tl, through: lastSeq)
                 }
                 restoreMissingCards(pending, session: sid, timeline: tl)
             }
@@ -1316,6 +1330,15 @@ final class DaemonConnection {
             }
             finishSubscription(sid, timeline: tl)
         case .historyPage(let sid, let before, let next, let events):
+            if repairs[sid]?.page == before {
+                receiveRepairPage(events, session: sid, next: next, frame: frame)
+                break
+            }
+            if cardFetches[sid] == before {
+                cardFetches.removeValue(forKey: sid)
+                for event in events { timelines[sid]?.restoreCard(event) }
+                break
+            }
             guard let tl = timelines[sid], tl.isLive, tl.loadingEarlier, tl.historyBefore == before,
                   let socket = task else { break }
             Task { @MainActor [weak self, weak tl, weak socket] in
@@ -2176,7 +2199,8 @@ final class DaemonConnection {
         // Let the outstanding acknowledgement distinguish this request from a
         // new watch of the same session on this socket.
         if subscriptions[id] == nil { send(.unsubscribe(session: id)) }
-        repairs.removeValue(forKey: id)
+        dropRepair(id)
+        cardFetches.removeValue(forKey: id)
         timelines[id]?.isLive = false
         timelines[id]?.loadingEarlier = false
     }
@@ -2234,6 +2258,7 @@ final class DaemonConnection {
             return
         }
         timeline.isLive = true
+        timeline.cursorKnown = true
         if watched[id] == nil {
             Task(priority: .utility) { @MainActor [weak self, weak timeline] in
                 await Task.yield()
@@ -2251,7 +2276,9 @@ final class DaemonConnection {
 
     @discardableResult
     func requestEarlierHistory(_ id: String) -> Bool {
-        guard historyWindowsSupported, let tl = timelines[id], tl.isLive, let before = tl.historyBefore else { return false }
+        // The Mac serves one page at a time: a repair goes first.
+        guard historyWindowsSupported, repairs[id] == nil,
+              let tl = timelines[id], tl.isLive, let before = tl.historyBefore else { return false }
         if tl.loadingEarlier { return true }
         tl.loadingEarlier = true
         send(.getHistoryPage(session: id, beforeSeq: before, limit: 128)) { [weak tl, weak self, weak socket = task] in
@@ -2327,7 +2354,8 @@ final class DaemonConnection {
     }
 
     private func resetHistory(_ id: String, timeline: SessionTimeline) {
-        repairs.removeValue(forKey: id)
+        dropRepair(id)
+        cardFetches.removeValue(forKey: id)
         cachedPromptIDs.removeValue(forKey: id)
         cachedWindows.remove(id)
         timeline.resetHistory()
@@ -2355,42 +2383,46 @@ final class DaemonConnection {
         }
     }
 
-    private func applyEvents(_ events: [Event], session id: String, frame: Data) {
+    private func applyEvents(_ events: [Event], session id: String, frame: Data, advance: Bool = true) {
         guard let tl = timelines[id], tl.isLive || subscriptions[id] != nil else { return }
         let before = tl.lastSeq
         // The part that follows on from what's here; the rest waits for the gap.
-        var ready: [Event] = []
+        var ready: [(event: Event, frame: Data)] = []
         var late: [Event] = []
         var next = before
-        for event in events where event.seq > before {
-            // Nothing yet: history may start anywhere.
-            if isDemo || next == 0 || event.seq == next + 1 {
-                ready.append(event)
+        for event in events where event.seq > next {
+            // No position yet: history may start anywhere.
+            if isDemo || (next == 0 && !tl.cursorKnown) || event.seq == next + 1 {
+                ready.append((event, frame))
                 next = event.seq
             } else {
                 late.append(event)
             }
         }
-        // Only a frame applied whole goes to disk: the cache stays contiguous.
-        let whole = late.isEmpty && repairs[id]?.held.isEmpty != false
-        if !whole {
+        var drained = false
+        if !late.isEmpty || repairs[id] != nil {
             var repair = repairs[id] ?? LiveRepair()
-            for event in late { repair.held[event.seq] = event }
-            while let event = repair.held.removeValue(forKey: next + 1) {
-                ready.append(event)
-                next = event.seq
+            for (event, _) in ready { repair.held.removeValue(forKey: event.seq) }
+            for event in late {
+                repair.held[event.seq] = (event, frame)
+                repair.target = max(repair.target, event.seq)
             }
-            repair.held = repair.held.filter { $0.key > next }
-            // Kept until `subscribed` once asked; otherwise done when it closes.
-            repairs[id] = repair.held.isEmpty && repair.since == nil ? nil : repair
+            while let kept = repair.held.removeValue(forKey: next + 1) {
+                ready.append(kept)
+                next = kept.event.seq
+                drained = true
+            }
+            while repair.held.count > Self.heldLimit, let last = repair.held.keys.max() {
+                repair.held.removeValue(forKey: last)
+            }
+            repairs[id] = repair
         }
-        applyContiguous(ready, session: id, timeline: tl)
-        if repairs[id]?.held.isEmpty == false, tl.isLive, subscriptions[id] == nil {
-            startRepair(id, timeline: tl)
+        applyContiguous(ready.map(\.event), session: id, timeline: tl)
+        cache(ready, session: id, timeline: tl, after: before,
+              asReceived: late.isEmpty && !drained ? frame : nil)
+        if advance, repairs[id] != nil, tl.isLive, subscriptions[id] == nil {
+            advanceRepair(id, timeline: tl)
         }
-        let after = tl.lastSeq
-        guard whole, after > before, let key = cacheKey(id) else { return }
-        queueCacheWork { await $0.append(frame, to: key, after: before, through: after) }
     }
 
     private func applyContiguous(_ events: [Event], session id: String, timeline tl: SessionTimeline) {
@@ -2410,6 +2442,34 @@ final class DaemonConnection {
         }
     }
 
+    /// Append what was just applied to the disk history. A frame that arrived in
+    /// order goes as it is; events put back together are written as one `events` frame.
+    private func cache(_ applied: [(event: Event, frame: Data)], session id: String, timeline tl: SessionTimeline,
+                       after before: UInt64, asReceived: Data?) {
+        let after = tl.lastSeq
+        guard after > before, let key = cacheKey(id) else { return }
+        guard let frame = asReceived ?? Self.eventsFrame(id, applied) else { return }
+        queueCacheWork { await $0.append(frame, to: key, after: before, through: after) }
+    }
+
+    private static func eventsFrame(_ session: String, _ applied: [(event: Event, frame: Data)]) -> Data? {
+        var sources: [Data: [UInt64: Any]] = [:]
+        var events: [Any] = []
+        for (event, frame) in applied {
+            if sources[frame] == nil {
+                let message = (try? JSONSerialization.jsonObject(with: frame)) as? [String: Any]
+                let raw = (message?["events"] as? [[String: Any]])
+                    ?? (message?["event"] as? [String: Any]).map { [$0] } ?? []
+                sources[frame] = Dictionary(raw.compactMap { object in
+                    (object["seq"] as? NSNumber).map { ($0.uint64Value, object as Any) }
+                }, uniquingKeysWith: { _, latest in latest })
+            }
+            guard let object = sources[frame]?[event.seq] else { return nil }
+            events.append(object)
+        }
+        return try? JSONSerialization.data(withJSONObject: ["type": "events", "session": session, "events": events])
+    }
+
     // MARK: Live repair
 
     /// Ask the Mac where the live sessions stand: a lost last event, or closed
@@ -2417,57 +2477,150 @@ final class DaemonConnection {
     private func checkLive() {
         guard state == .connected, liveCheckSupported else { return }
         let ids = timelines.filter { $0.value.isLive && subscriptions[$0.key] == nil }.map(\.key).sorted()
-        if !ids.isEmpty { send(.checkLive(sessions: ids)) }
+        // The Mac looks at 64 per message.
+        for start in stride(from: 0, to: ids.count, by: 64) {
+            send(.checkLive(sessions: Array(ids[start..<min(start + 64, ids.count)])))
+        }
     }
 
     private func compare(_ head: LiveHead) {
         let id = head.session
         guard let tl = timelines[id], tl.isLive, subscriptions[id] == nil else { return }
-        if repairs[id]?.since != nil {
-            // The first answer may have been on its way before we asked; by the
-            // second the Mac has sent all it can.
-            repairs[id]?.checks += 1
-            if repairs[id]?.checks == 2 { finishRepair(id, timeline: tl, head: head.lastSeq) }
-        } else if tl.lastSeq > 0, head.lastSeq > tl.lastSeq {
-            startRepair(id, timeline: tl)
-        } else {
-            restoreMissingCards(head.openRequests.map { PendingCard(session: id, request: $0, seq: 0) },
-                                session: id, timeline: tl)
+        if repairs[id] != nil {
+            let target = max(repairs[id]?.target ?? 0, head.lastSeq)
+            repairs[id]?.target = target
+        } else if tl.cursorKnown, head.lastSeq > tl.lastSeq {
+            repair(id, timeline: tl, through: head.lastSeq)
+        } else if head.lastSeq == tl.lastSeq {
+            // Only a gap that stayed open can leave a closed card showing.
+            if tl.historyIncomplete { tl.retireCards(notIn: Set(head.openRequests.map(\.request))) }
+            fetchMissingCard(head.openRequests, session: id, timeline: tl)
         }
     }
 
-    /// Subscribe again from the last event with nothing missing before it, on the
-    /// same socket and keeping what's on screen.
-    private func startRepair(_ id: String, timeline tl: SessionTimeline) {
+    /// One card per check, by its event alone: reloading would move the reader.
+    private func fetchMissingCard(_ open: [PendingCard], session id: String, timeline tl: SessionTimeline) {
+        guard historyWindowsSupported, !tl.loadingEarlier, cardFetches[id] == nil,
+              let card = open.first(where: {
+                  $0.seq > 0 && $0.seq <= tl.lastSeq && !tl.hasPermission($0.request)
+                      && !restoredCards.contains($0.request)
+              }) else { return }
+        restoredCards.insert(card.request)
+        cardFetches[id] = card.seq + 1
+        send(.getHistoryPage(session: id, beforeSeq: card.seq + 1, limit: 1))
+    }
+
+    private func repair(_ id: String, timeline tl: SessionTimeline, through head: UInt64) {
         var repair = repairs[id] ?? LiveRepair()
-        guard repair.since == nil, let socket = task else { return }
-        repair.since = tl.lastSeq
+        repair.target = max(repair.target, head)
         repairs[id] = repair
-        // The new subscription drops a "Show earlier" still on its way.
+        advanceRepair(id, timeline: tl)
+    }
+
+    /// Ask for the next missing range, on the same socket and keeping what's on
+    /// screen; end once the cursor has caught up.
+    private func advanceRepair(_ id: String, timeline tl: SessionTimeline) {
+        guard var repair = repairs[id] else { return }
+        if repair.held.isEmpty, tl.lastSeq >= repair.target {
+            dropRepair(id)
+            releaseSubscriptionIfIdle(id)
+            return
+        }
+        guard repair.page == nil, repair.replayingFrom == nil, let socket = task else { return }
+        // A "Show earlier" or card still on its way is dropped: the Mac keeps one.
         tl.loadingEarlier = false
-        send(.subscribe(session: id, sinceSeq: tl.lastSeq, tail: historyWindowsSupported ? 0 : nil)) {
-            [weak self, weak socket] in
+        cardFetches.removeValue(forKey: id)
+        let message: ClientMsg
+        if historyWindowsSupported {
+            if let below = repair.below, below <= tl.lastSeq + 1 { repair.below = nil }
+            let before = min(repair.held.keys.min() ?? repair.target + 1, repair.below ?? .max,
+                             tl.lastSeq + Self.repairPage + 1)
+            repair.page = before
+            message = .getHistoryPage(session: id, beforeSeq: before,
+                                      limit: UInt32(max(1, before - tl.lastSeq - 1)))
+        } else {
+            repair.replayingFrom = tl.lastSeq
+            message = .subscribe(session: id, sinceSeq: tl.lastSeq)
+        }
+        if repair.watchdog == nil { repair.watchdog = watchRepair(id, timeline: tl) }
+        repairs[id] = repair
+        send(message) { [weak self, weak socket] in
             guard let self, let socket, self.task === socket else { return }
             socket.close()
         }
     }
 
-    /// The Mac has sent what it has from the cursor to `head`. Still short: show
-    /// what did arrive, say so, and don't ask again.
-    private func finishRepair(_ id: String, timeline tl: SessionTimeline, head: UInt64) {
-        guard let repair = repairs.removeValue(forKey: id) else { return }
-        if let since = repair.since, SessionEventCache.needsReset(requested: since, reported: head) {
+    private func receiveRepairPage(_ events: [Event], session id: String, next: UInt64, frame: Data) {
+        guard let tl = timelines[id], let before = repairs[id]?.page else { return }
+        repairs[id]?.page = nil
+        let cursor = tl.lastSeq
+        applyEvents(events, session: id, frame: frame, advance: false)
+        guard var repair = repairs[id] else { return }
+        if next > cursor + 1 {
+            // Cut to size from the newest end: the rest is below.
+            guard next < before else { return giveUp(id, timeline: tl) }
+            repair.below = next
+            repairs[id] = repair
+        } else if tl.lastSeq + 1 < before {
+            // The page covered the hole and the event isn't in it: it can't be had.
+            tl.acceptGap(through: min(repair.held.keys.min() ?? before, before) - 1)
+            forgetCache(id)
+            applyEvents([], session: id, frame: frame, advance: false)
+        }
+        advanceRepair(id, timeline: tl)
+    }
+
+    private func watchRepair(_ id: String, timeline: SessionTimeline) -> Task<Void, Never> {
+        let timeout = repairTimeout
+        return Task { [weak self, weak timeline] in
+            var cursor = timeline?.lastSeq ?? 0
+            while true {
+                do { try await Task.sleep(for: timeout) } catch { return }
+                guard !Task.isCancelled, let self, let timeline, self.repairs[id] != nil else { return }
+                if timeline.lastSeq == cursor { return self.giveUp(id, timeline: timeline) }
+                cursor = timeline.lastSeq
+            }
+        }
+    }
+
+    private func finishReplay(_ id: String, timeline tl: SessionTimeline, head: UInt64) {
+        guard let from = repairs[id]?.replayingFrom else { return }
+        if SessionEventCache.needsReset(requested: from, reported: head) {
             resetHistory(id, timeline: tl)
             tl.isLive = false
             subscribe(id)
             return
         }
-        let rest = repair.held.values.filter { $0.seq > tl.lastSeq }.sorted { $0.seq < $1.seq }
-        if !rest.isEmpty || tl.lastSeq < head {
-            applyContiguous(rest, session: id, timeline: tl)
-            tl.acceptGap(through: head)
+        let target = max(head, repairs[id]?.held.keys.max() ?? 0)
+        repairs[id]?.target = target
+        if repairs[id]?.held.isEmpty == false || tl.lastSeq < head {
+            giveUp(id, timeline: tl)
+        } else {
+            advanceRepair(id, timeline: tl)
         }
+    }
+
+    /// The Mac couldn't send it, or didn't answer: show what did arrive, say so,
+    /// and don't ask for it again.
+    private func giveUp(_ id: String, timeline tl: SessionTimeline) {
+        guard let repair = repairs[id] else { return }
+        dropRepair(id)
+        for seq in repair.held.keys.sorted() where seq > tl.lastSeq {
+            guard let kept = repair.held[seq] else { continue }
+            applyContiguous([kept.event], session: id, timeline: tl)
+        }
+        tl.acceptGap(through: repair.target)
+        forgetCache(id)
         releaseSubscriptionIfIdle(id)
+    }
+
+    private func dropRepair(_ id: String) {
+        repairs.removeValue(forKey: id)?.watchdog?.cancel()
+    }
+
+    /// The disk history can't have holes: start it over at the next full load.
+    private func forgetCache(_ id: String) {
+        if let key = cacheKey(id) { queueCacheWork { await $0.remove(key) } }
     }
 
     func session(_ id: String) -> SessionSummary? {
