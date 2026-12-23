@@ -875,6 +875,67 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     let latest: Latest?
     /// The first sentence of what a helper last said (never a command).
     let status: String?
+    /// What has to hold before it's ready, with the evidence for each.
+    let conditions: [Condition]
+    /// When the current stage usually ends; nil with too little history.
+    let time: Time?
+
+    struct Condition: Decodable, Sendable, Equatable {
+        enum State: String, Sendable { case verified, reported, stale, failed, missing }
+
+        let text: String
+        /// "checks" or "owner" (the owner's to confirm).
+        let kind: String
+        let state: State
+        let evidence: String?
+        /// What an agent reported, never counted as verified.
+        let claim: String?
+        let atMs: Int64?
+        var at: Date? { atMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
+
+        init(text: String, kind: String = "owner", state: State, evidence: String? = nil,
+             claim: String? = nil, atMs: Int64? = nil) {
+            self.text = text
+            self.kind = kind
+            self.state = state
+            self.evidence = evidence
+            self.claim = claim
+            self.atMs = atMs
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            text = try c.decode(String.self, forKey: .text)
+            kind = try c.decode(String.self, forKey: .kind)
+            // A state from a newer daemon is never read as verified.
+            state = State(rawValue: try c.decode(String.self, forKey: .state)) ?? .missing
+            evidence = try c.decodeIfPresent(String.self, forKey: .evidence)
+            claim = try c.decodeIfPresent(String.self, forKey: .claim)
+            atMs = try c.decodeIfPresent(Int64.self, forKey: .atMs)
+        }
+
+        private enum CodingKeys: String, CodingKey { case text, kind, state, evidence, claim, atMs = "at_ms" }
+    }
+
+    struct Time: Decodable, Sendable, Equatable {
+        let dueMs: Int64
+        let slowMs: Int64
+
+        /// As `WorkTime::label` in styr-core.
+        func label(now: Date = .now) -> String {
+            let now = Int64(now.timeIntervalSince1970 * 1000)
+            if now > slowMs { return "slower than usual" }
+            let minutes = (dueMs - now) / 60_000
+            switch minutes {
+            case ..<1: return "due about now"
+            case 1..<5: return "a few min left"
+            case 5..<90: return "about \((minutes + 2) / 5 * 5) min left"
+            default: return "about \((minutes + 30) / 60) h left"
+            }
+        }
+
+        private enum CodingKeys: String, CodingKey { case dueMs = "due_ms", slowMs = "slow_ms" }
+    }
 
     struct Step: Decodable, Sendable, Equatable {
         let stage: Stage
@@ -911,7 +972,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     init(id: String, session: String, title: String, stage: Stage, note: String? = nil, outline: [String] = [],
          helpers: [String] = [], commit: String? = nil, updatedMs: Int64 = 0, helpersFinished: Bool = false,
          asking: String? = nil, checks: ChecksBrief? = nil, steps: [Step] = [], latest: Latest? = nil,
-         status: String? = nil) {
+         status: String? = nil, conditions: [Condition] = [], time: Time? = nil) {
         self.id = id
         self.session = session
         self.title = title
@@ -927,6 +988,8 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         self.steps = steps
         self.latest = latest
         self.status = status
+        self.conditions = conditions
+        self.time = time
     }
 
     init(from decoder: Decoder) throws {
@@ -946,10 +1009,13 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         steps = (try? c.decodeIfPresent(Lossy<Step>.self, forKey: .steps))?.values ?? []
         latest = try? c.decodeIfPresent(Latest.self, forKey: .latest)
         status = try? c.decodeIfPresent(String.self, forKey: .status)
+        conditions = (try? c.decodeIfPresent(Lossy<Condition>.self, forKey: .conditions))?.values ?? []
+        time = try? c.decodeIfPresent(Time.self, forKey: .time)
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, session, title, stage, note, outline, helpers, commit, asking, checks, steps, latest, status
+        case conditions, time
         case updatedMs = "updated_ms"
         case helpersFinished = "helpers_finished"
     }
@@ -1575,6 +1641,8 @@ enum ClientMsg: Encodable, Sendable {
     case workloadSubscribe
     case workloadUnsubscribe
     case workOverviewSubscribe
+    /// The owner confirms (or takes back) a Work item's manual condition.
+    case workConfirm(session: String, item: String, condition: String, undo: Bool)
     case workloadMoveFirst(id: String)
     case workloadCancel(id: String)
     case workloadPause(paused: Bool)
@@ -1652,7 +1720,7 @@ enum ClientMsg: Encodable, Sendable {
 
     private enum K: String, CodingKey {
         case batch, retry, promptIDs = "prompt_ids"
-        case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
+        case type, id, on, finished, kind, session, item, condition, undo, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case limitCents = "limit_cents", reservePercent = "reserve_percent"
@@ -1938,6 +2006,12 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("workload_unsubscribe", forKey: .type)
         case .workOverviewSubscribe:
             try c.encode("work_overview_subscribe", forKey: .type)
+        case .workConfirm(let session, let item, let condition, let undo):
+            try c.encode("work_confirm", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(item, forKey: .item)
+            try c.encode(condition, forKey: .condition)
+            try c.encode(undo, forKey: .undo)
         case .workloadMoveFirst(let id):
             try c.encode("workload_move_first", forKey: .type)
             try c.encode(id, forKey: .id)

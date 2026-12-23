@@ -318,6 +318,36 @@ enum WorkProgress {
         return WorkSummary.stageText(item)
     }
 
+    /// "2 of 3 verified · device tap test missing"; nil without conditions (as
+    /// `verified_line` in styr-core).
+    static func verifiedLine(_ item: WorkItem) -> String? {
+        let all = item.conditions
+        guard !all.isEmpty else { return nil }
+        let verified = all.filter { $0.state == .verified }.count
+        var line = "\(verified) of \(all.count) verified"
+        if let open = all.first(where: { $0.state != .verified }) {
+            line += " · \(open.text) \(word(open.state))"
+        }
+        return line
+    }
+
+    static func word(_ state: WorkItem.Condition.State) -> String {
+        switch state {
+        case .verified: "verified"
+        case .reported: "only reported"
+        case .stale: "out of date"
+        case .failed: "failed"
+        case .missing: "missing"
+        }
+    }
+
+    /// A row's second line: the time left (when history says), then what's left
+    /// to verify, else `secondLine`.
+    static func rowLine(_ item: WorkItem, now: Date = .now) -> String {
+        [item.time?.label(now: now), verifiedLine(item) ?? secondLine(item)]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
     /// "14:05" today, "Dec 19" before.
     static func time(_ date: Date, calendar: Calendar = .current) -> String {
         calendar.isDateInToday(date)
@@ -358,12 +388,7 @@ struct WorkItemRow: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1).truncationMode(.tail)
-                if let line = [context, WorkProgress.secondLine(item)].compactMap({ $0 }).nonEmptyJoined {
-                    Text(line)
-                        .font(.caption2)
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1).truncationMode(.tail)
-                }
+                WorkRowLine(item: item, context: context)
             }
             Spacer(minLength: 4)
             WorkDots(item: item)
@@ -397,10 +422,7 @@ struct WorkStripRow: View {
                         .lineLimit(1).truncationMode(.tail)
                 }
                 if showsDetail {
-                    Text(WorkProgress.secondLine(item))
-                        .font(.caption2)
-                        .foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1).truncationMode(.tail)
+                    WorkRowLine(item: item)
                 }
             }
             Spacer(minLength: 4)
@@ -411,6 +433,27 @@ struct WorkStripRow: View {
         }
         .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+}
+
+/// A row's second line. It ticks by the minute only while it shows a time.
+private struct WorkRowLine: View {
+    let item: WorkItem
+    var context: String? = nil
+
+    var body: some View {
+        if item.time == nil {
+            line(.now)
+        } else {
+            TimelineView(.everyMinute) { line($0.date) }
+        }
+    }
+
+    private func line(_ now: Date) -> some View {
+        Text([context, WorkProgress.rowLine(item, now: now)].compactMap({ $0 }).nonEmptyJoined ?? "")
+            .font(.caption2)
+            .foregroundStyle(Theme.textSecondary)
+            .lineLimit(1).truncationMode(.tail)
     }
 }
 
@@ -502,6 +545,57 @@ private struct WorkOutlineSection: View {
     }
 }
 
+/// Each condition with the evidence behind it; an agent's claim is shown apart.
+/// The owner's own conditions can be confirmed here.
+private struct WorkConditionsSection: View {
+    let item: WorkItem
+    let connection: DaemonConnection
+
+    var body: some View {
+        Section(WorkProgress.verifiedLine(item)?.components(separatedBy: " · ").first ?? "Conditions") {
+            ForEach(item.conditions.indices, id: \.self) { i in
+                row(item.conditions[i])
+            }
+        }
+    }
+
+    private func row(_ condition: WorkItem.Condition) -> some View {
+        let verified = condition.state == .verified
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: verified ? "checkmark.circle.fill"
+                  : condition.state == .failed ? "xmark.octagon" : "circle")
+                .foregroundStyle(verified ? Theme.live
+                                 : condition.state == .failed ? Theme.error : Theme.textSecondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(condition.text).foregroundStyle(Theme.textPrimary)
+                Text(detail(condition))
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+                if let claim = condition.claim {
+                    Text("Agent says: \(claim)")
+                        .font(.caption)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+            }
+            Spacer(minLength: 4)
+            if condition.kind == "owner" {
+                Button(verified ? "Undo" : "Confirm") {
+                    connection.confirmWork(item, condition: condition.text, undo: verified)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("work-confirm")
+            }
+        }
+    }
+
+    private func detail(_ condition: WorkItem.Condition) -> String {
+        [WorkProgress.word(condition.state).capitalized, condition.evidence,
+         condition.at.map { WorkProgress.time($0) }]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
 /// One item, progress first: its steps and the newest status, then helpers
 /// (tap to open), checks and commit.
 struct WorkItemSheet: View {
@@ -529,11 +623,22 @@ struct WorkItemSheet: View {
                                 .foregroundStyle(Theme.textPrimary)
                                 .accessibilityIdentifier("work-latest")
                         }
+                        if let time = item.time {
+                            TimelineView(.everyMinute) { context in
+                                Text(time.label(now: context.date))
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.textSecondary)
+                                    .accessibilityIdentifier("work-time-left")
+                            }
+                        }
                         Text("Updated \(updated.formatted(.relative(presentation: .named)))")
                             .font(.footnote)
                             .foregroundStyle(Theme.textSecondary)
                     }
                     .padding(.vertical, 2)
+                }
+                if !item.conditions.isEmpty {
+                    WorkConditionsSection(item: item, connection: connection)
                 }
                 if let outline {
                     WorkOutlineSection(outline: outline)

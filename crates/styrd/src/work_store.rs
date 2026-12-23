@@ -40,7 +40,23 @@ CREATE TABLE IF NOT EXISTS work_item_title_from (
     item    TEXT PRIMARY KEY,
     helper  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS work_item_conditions (
+    item  TEXT PRIMARY KEY,
+    data  TEXT NOT NULL
+);
+-- How long stages took. Kept when sessions are deleted: no session or item ids.
+CREATE TABLE IF NOT EXISTS work_stage_times (
+    repo         TEXT NOT NULL,
+    size         TEXT NOT NULL,
+    stage        TEXT NOT NULL,
+    duration_ms  INTEGER NOT NULL,
+    at_ms        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS work_stage_times_key ON work_stage_times(repo, size, stage, at_ms);
 "#;
+
+/// Stage times kept per repo, size and stage.
+const TIMES_KEPT: i64 = 30;
 
 pub(crate) struct WorkOutline {
     pub bullets: Vec<String>,
@@ -262,8 +278,113 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn work_conditions(&self, item: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT data FROM work_item_conditions WHERE item = ?1",
+                [item],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_work_conditions(&self, item: &str, data: Option<&str>) -> Result<()> {
+        match data {
+            Some(data) => self.conn.execute(
+                "INSERT INTO work_item_conditions (item, data) VALUES (?1, ?2)
+                 ON CONFLICT(item) DO UPDATE SET data = excluded.data",
+                params![item, data],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM work_item_conditions WHERE item = ?1", [item])?,
+        };
+        Ok(())
+    }
+
+    pub(crate) fn add_stage_time(
+        &self,
+        repo: &str,
+        size: &str,
+        stage: WorkStage,
+        duration_ms: i64,
+        at_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO work_stage_times VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![repo, size, stage.as_str(), duration_ms, at_ms],
+        )?;
+        self.conn.execute(
+            "DELETE FROM work_stage_times WHERE rowid IN (
+                 SELECT rowid FROM work_stage_times WHERE repo = ?1 AND size = ?2 AND stage = ?3
+                 ORDER BY at_ms DESC, rowid DESC LIMIT -1 OFFSET ?4)",
+            params![repo, size, stage.as_str(), TIMES_KEPT],
+        )?;
+        Ok(())
+    }
+
+    /// Shortest first.
+    pub(crate) fn stage_times(&self, repo: &str, size: &str, stage: WorkStage) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT duration_ms FROM work_stage_times
+             WHERE repo = ?1 AND size = ?2 AND stage = ?3 ORDER BY duration_ms",
+        )?;
+        let rows = stmt.query_map(params![repo, size, stage.as_str()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// When `session` waited for an answer to a permission or question, between
+    /// `from_ms` and `to_ms` (an unanswered one lasts until `to_ms`).
+    pub(crate) fn permission_waits(
+        &self,
+        session: &SessionId,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Vec<(i64, i64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT at_ms, kind, body FROM events
+             WHERE session_id = ?1 AND kind IN ('permission_requested', 'permission_resolved')
+               AND at_ms <= ?2
+             ORDER BY seq DESC LIMIT 500",
+        )?;
+        let mut rows = stmt
+            .query_map(params![session.as_str(), to_ms], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        let mut open = std::collections::HashMap::new();
+        let mut waits = vec![];
+        for (at, kind, body) in rows {
+            let body: serde_json::Value = serde_json::from_str(&body)?;
+            let Some(request) = body["request"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            if kind == "permission_requested" {
+                // Decided by a rule on arrival: nobody waited.
+                if body["decided_by"].is_null() {
+                    open.insert(request, at);
+                }
+            } else if let Some(since) = open.remove(&request) {
+                waits.push((since, at));
+            }
+        }
+        waits.extend(open.into_values().map(|since| (since, to_ms)));
+        waits.retain(|(_, end)| *end > from_ms);
+        Ok(waits)
+    }
+
     /// A deleted session's items and their history (in its delete transaction).
     pub(crate) fn delete_work_of(tx: &rusqlite::Connection, session: &SessionId) -> Result<()> {
+        tx.execute(
+            "DELETE FROM work_item_conditions WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
+            [session.as_str()],
+        )?;
         tx.execute(
             "DELETE FROM work_item_outlines WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
             [session.as_str()],

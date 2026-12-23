@@ -12,11 +12,15 @@ use super::{BusMsg, Daemon, Inner, caller::LocalCaller};
 use crate::api::Need;
 use crate::store::SessionRecord;
 use crate::store::work_store::WorkOutline;
+use crate::workload::Gate;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+#[path = "work_left.rs"]
+mod work_left;
 use styr_core::SessionStatus;
 use styr_core::checks::ChecksBrief;
 use styr_core::event::now_ms;
@@ -275,7 +279,8 @@ fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
 /// few; the others aren't sent or read): finished or asking helpers, and the
 /// latest checks run of a helper's session or of its own worktree (not the lead's
 /// folder, which every item shares). Never touches the stage.
-fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
+fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
+    let all_helpers = item.helpers.clone();
     // A brief is visible only to viewers of its helper. A manual outline is
     // the lead's, just like a note, even after the original helper is hidden.
     item.outline = g
@@ -377,7 +382,11 @@ fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
             .unwrap_or_default(),
         latest,
         status,
+        conditions: vec![],
+        time: None,
     };
+    item.derived.conditions = work_left::conditions(g, item);
+    item.derived.time = work_left::estimate(g, workload, item, &all_helpers, now_ms());
 }
 
 /// `wanted` among `items`: an id, a number from `styr work list` (1 = oldest), a
@@ -422,8 +431,10 @@ impl Daemon {
         let g = self.lock();
         let mut items = g.store.work_items(session)?;
         for item in &mut items {
-            derive(&g, &Viewer::OWNER, item);
+            derive(&g, &self.workload, &Viewer::OWNER, item);
         }
+        drop(g);
+        self.settle_conditions(items.iter_mut());
         Ok(items)
     }
 
@@ -447,8 +458,10 @@ impl Daemon {
             i.stage != WorkStage::Dropped || now - i.updated_ms < PHONE_KEEPS_DROPPED_MS
         });
         for item in &mut items {
-            derive(&g, &viewer, item);
+            derive(&g, &self.workload, &viewer, item);
         }
+        drop(g);
+        self.settle_conditions(items.iter_mut());
         Some(items)
     }
 
@@ -469,7 +482,7 @@ impl Daemon {
             let Some(record) = viewer.session(&g, &item.session) else {
                 continue;
             };
-            derive(&g, &viewer, &mut item);
+            derive(&g, &self.workload, &viewer, &mut item);
             let touched = item
                 .derived
                 .latest
@@ -547,6 +560,11 @@ impl Daemon {
                 at_ms: n.at_ms,
             });
         }
+        drop(g);
+        self.settle_conditions(entries.iter_mut().filter_map(|e| match e {
+            WorkEntry::Feature { item, .. } => Some(item),
+            _ => None,
+        }));
         Some((overview_of(entries), related))
     }
 
@@ -753,7 +771,7 @@ impl Daemon {
         let extra = item.helpers.len().saturating_sub(HELPERS_KEPT);
         item.helpers.drain(..extra);
         item.updated_ms = now;
-        g.store.save_work_item_and_outline(item, outline)?;
+        self.save_timed(&g, item, outline)?;
         Ok(Some(parent))
     }
 
@@ -792,14 +810,14 @@ impl Daemon {
         };
         // Each action reads, changes and saves under one lock, so a helper filed
         // meanwhile (or another edit) isn't lost.
-        let items = match action {
+        let mut items = match action {
             WorkAction::List => match &target {
                 Some(session) => self.work_items(session)?,
                 None => {
                     let g = self.lock();
                     let mut items = g.store.all_work_items(LIST_MAX)?;
                     for item in &mut items {
-                        derive(&g, &Viewer::OWNER, item);
+                        derive(&g, &self.workload, &Viewer::OWNER, item);
                     }
                     items
                 }
@@ -826,7 +844,7 @@ impl Daemon {
                         "unknown session {session}"
                     );
                     g.store.save_work_item(&item)?;
-                    derive(&g, &Viewer::OWNER, &mut item);
+                    derive(&g, &self.workload, &Viewer::OWNER, &mut item);
                 }
                 self.work_changed(&session);
                 vec![item]
@@ -884,14 +902,37 @@ impl Daemon {
                         found.commit = one_line(&commit, 64);
                     }
                     found.updated_ms = now_ms();
-                    g.store.save_work_item_and_outline(&found, outline)?;
-                    derive(&g, &Viewer::OWNER, &mut found);
+                    self.save_timed(&g, &found, outline)?;
+                    derive(&g, &self.workload, &Viewer::OWNER, &mut found);
+                    found
+                };
+                self.work_changed(&found.session);
+                vec![found]
+            }
+            WorkAction::Need { ref item, .. }
+            | WorkAction::Report { ref item, .. }
+            | WorkAction::Confirm { ref item, .. } => {
+                ensure!(
+                    !matches!(action, WorkAction::Confirm { .. }) || caller.is_owner(),
+                    "only the owner can confirm a condition; report what you saw with `styr work report`"
+                );
+                let found = {
+                    let g = self.lock();
+                    let mut found = match &target {
+                        Some(session) => find(&g.store.work_items(session)?, item)?.clone(),
+                        None => g.store.work_item(item.trim())?.context(
+                            "name the session with --session <id>, or give the item's full id",
+                        )?,
+                    };
+                    Self::change_conditions(&g, &mut found, action.clone())?;
+                    derive(&g, &self.workload, &Viewer::OWNER, &mut found);
                     found
                 };
                 self.work_changed(&found.session);
                 vec![found]
             }
         };
+        self.settle_conditions(items.iter_mut());
         Ok(Response::WorkItems { items })
     }
 }
@@ -1527,14 +1568,30 @@ mod tests {
         {
             let g = d.lock();
             let mut item = g.store.work_items(&lead).unwrap().remove(0);
-            derive(&g, &Viewer { scope: None, phone: true }, &mut item);
+            derive(
+                &g,
+                &d.workload,
+                &Viewer {
+                    scope: None,
+                    phone: true,
+                },
+                &mut item,
+            );
             assert_eq!(item.title, "secret-project");
             assert_eq!(item.outline, ["Do it"]);
         }
         d.set_sharing(&native, false).unwrap();
         let g = d.lock();
         let mut item = g.store.work_items(&lead).unwrap().remove(0);
-        derive(&g, &Viewer { scope: None, phone: true }, &mut item);
+        derive(
+            &g,
+            &d.workload,
+            &Viewer {
+                scope: None,
+                phone: true,
+            },
+            &mut item,
+        );
         assert_eq!(item.title, NEUTRAL_TITLE);
         assert!(item.outline.is_empty());
     }
@@ -2119,5 +2176,129 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].helpers.len(), 40, "every helper kept");
         assert_eq!(stored[0].note.as_deref(), Some("edit 39"));
+    }
+
+    #[tokio::test]
+    async fn conditions_need_their_named_evidence() {
+        use styr_core::work::ConditionState;
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let add = WorkAction::Add {
+            title: "Menu".into(),
+            stage: None,
+            note: None,
+        };
+        items(
+            d.handle_from_peer(work(add, None, Some("lead")), Some(AGENT))
+                .await,
+        );
+        let need = WorkAction::Need {
+            item: "1".into(),
+            conditions: "checks: Tests pass; device tap test".into(),
+        };
+        items(
+            d.handle_from_peer(work(need, None, Some("lead")), Some(AGENT))
+                .await,
+        );
+        let report = WorkAction::Report {
+            item: "1".into(),
+            condition: "device tap test".into(),
+            text: "tapped it".into(),
+        };
+        let list = items(
+            d.handle_from_peer(work(report, None, Some("lead")), Some(AGENT))
+                .await,
+        );
+        assert_eq!(
+            list[0].derived.conditions[1].state,
+            ConditionState::Reported
+        );
+
+        // An agent can't confirm; the owner can, but not in place of a checks run.
+        let confirm = |condition: &str| WorkAction::Confirm {
+            item: "1".into(),
+            condition: condition.into(),
+            undo: false,
+        };
+        let refused = d
+            .handle_from_peer(work(confirm("2"), None, Some("lead")), Some(AGENT))
+            .await;
+        assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+        let owner = |action| work(action, Some(lead.clone()), None);
+        let refused = d.handle_from_peer(owner(confirm("1")), Some(OWNER)).await;
+        assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+        let list = items(d.handle_from_peer(owner(confirm("2")), Some(OWNER)).await);
+        assert_eq!(list[0].derived.conditions[0].state, ConditionState::Missing);
+        assert_eq!(
+            list[0].derived.conditions[1].state,
+            ConditionState::Verified
+        );
+
+        // Worked on again: the confirmation is out of date.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for stage in [WorkStage::Review, WorkStage::Fixing] {
+            items(
+                d.handle_from_peer(work(set_stage("1", stage), None, Some("lead")), Some(AGENT))
+                    .await,
+            );
+        }
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list[0].derived.conditions[1].state, ConditionState::Stale);
+    }
+
+    #[test]
+    fn time_left_needs_history_and_leaves_out_waiting() {
+        const MIN: i64 = 60_000;
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let now = now_ms();
+        let mut item = WorkItem {
+            id: "w".into(),
+            session: lead.clone(),
+            title: "Menu".into(),
+            stage: WorkStage::Writing,
+            note: None,
+            outline: vec![],
+            helpers: vec![],
+            commit: None,
+            updated_ms: now - 100 * MIN,
+            derived: Default::default(),
+        };
+        let g = d.lock();
+        d.save_timed(&g, &item, None).unwrap();
+        // Ten minutes writing, an hour needing you, five more writing: 15.
+        for (stage, at) in [
+            (WorkStage::NeedsYou, now - 90 * MIN),
+            (WorkStage::Writing, now - 30 * MIN),
+            (WorkStage::Review, now - 25 * MIN),
+        ] {
+            item.stage = stage;
+            item.updated_ms = at;
+            d.save_timed(&g, &item, None).unwrap();
+        }
+        let repo = "/tmp/work-lead";
+        assert_eq!(
+            g.store.stage_times(repo, "", WorkStage::Writing).unwrap(),
+            [15 * MIN]
+        );
+
+        let estimate = |item: &WorkItem| {
+            let mut item = item.clone();
+            derive(&g, &d.workload, &Viewer::OWNER, &mut item);
+            item.derived.time
+        };
+        for n in 0..4 {
+            g.store
+                .add_stage_time(repo, "", WorkStage::Review, 30 * MIN, n)
+                .unwrap();
+            assert!(estimate(&item).is_none(), "thin history says nothing");
+        }
+        g.store
+            .add_stage_time(repo, "", WorkStage::Review, 30 * MIN, 4)
+            .unwrap();
+        let time = estimate(&item).unwrap();
+        // 25 minutes in, of about 30.
+        assert!((time.due_ms - (now + 5 * MIN)).abs() <= MIN, "{time:?}");
+        assert!((time.slow_ms - (now + 20 * MIN)).abs() <= MIN, "{time:?}");
     }
 }

@@ -815,6 +815,24 @@ enum WorkCmd {
         #[arg(long)]
         commit: Option<String>,
     },
+    /// What has to hold before an item is ready: "checks: Tests pass; Device tap
+    /// test". `checks:` marks the one a passing checks run proves; the owner
+    /// confirms the others. "" clears the list.
+    Need { item: String, conditions: String },
+    /// Say what you saw for a condition (its text or number). Shown as your
+    /// claim, never as verified.
+    Report {
+        item: String,
+        condition: String,
+        text: String,
+    },
+    /// Confirm a condition yourself (your own terminal or the app, not an agent).
+    Confirm {
+        item: String,
+        condition: String,
+        #[arg(long)]
+        undo: bool,
+    },
 }
 
 fn parse_work_stage(text: &str) -> Result<styr_core::work::WorkStage, String> {
@@ -847,6 +865,25 @@ fn work(action: Option<WorkCmd>, session: Option<String>) -> Result<()> {
             outline,
             title,
             commit,
+        },
+        WorkCmd::Need { item, conditions } => WorkAction::Need { item, conditions },
+        WorkCmd::Report {
+            item,
+            condition,
+            text,
+        } => WorkAction::Report {
+            item,
+            condition,
+            text,
+        },
+        WorkCmd::Confirm {
+            item,
+            condition,
+            undo,
+        } => WorkAction::Confirm {
+            item,
+            condition,
+            undo,
         },
     };
     let requested_outline = match &action {
@@ -905,6 +942,26 @@ fn work(action: Option<WorkCmd>, session: Option<String>) -> Result<()> {
         }
         if let Some(commit) = &item.commit {
             println!("   commit {commit}");
+        }
+        if let Some(line) = styr_core::work::verified_line(&item.derived.conditions) {
+            println!("   {line}");
+            for (n, c) in item.derived.conditions.iter().enumerate() {
+                println!(
+                    "   {}) {}  [{}]",
+                    n + 1,
+                    c.text,
+                    format!("{:?}", c.state).to_lowercase()
+                );
+                if let Some(evidence) = &c.evidence {
+                    println!("      {evidence}");
+                }
+                if let Some(claim) = &c.claim {
+                    println!("      agent says: {claim}");
+                }
+            }
+        }
+        if let Some(time) = item.derived.time {
+            println!("   {}", time.label(styr_core::event::now_ms()));
         }
     }
     Ok(())

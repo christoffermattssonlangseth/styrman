@@ -356,3 +356,38 @@ import Testing
         #expect(WorkSummary.headerHint(open: true, keyboardUp: true) == "Keeps the work items folded after the keyboard hides")
     }
 }
+
+@Suite struct WorkLeftTests {
+    @Test func conditionsAndTimeDecodeAndReadAsOneLine() throws {
+        let json = #"""
+        {"id":"w","session":"S","title":"Menu","stage":"checks","updated_ms":1,
+         "conditions":[{"text":"Tests pass","kind":"checks","state":"verified","evidence":"Checks: 3 tests pass"},
+                       {"text":"device tap test","kind":"owner","state":"missing"},
+                       {"text":"later","kind":"owner","state":"from-the-future"}],
+         "time":{"due_ms":1200000,"slow_ms":1800000}}
+        """#
+        let item = try JSONDecoder().decode(WorkItem.self, from: Data(json.utf8))
+        #expect(WorkProgress.verifiedLine(item) == "1 of 3 verified · device tap test missing")
+        #expect(item.conditions[2].state == .missing)
+        #expect(item.time?.label(now: Date(timeIntervalSince1970: 0)) == "about 20 min left")
+        #expect(item.time?.label(now: Date(timeIntervalSince1970: 1801)) == "slower than usual")
+        #expect(WorkProgress.rowLine(item, now: Date(timeIntervalSince1970: 0))
+                == "about 20 min left · 1 of 3 verified · device tap test missing")
+    }
+
+    @Test func anOlderDaemonsItemHasNeither() throws {
+        let json = #"{"id":"w","session":"S","title":"Menu","stage":"writing","note":"half done"}"#
+        let item = try JSONDecoder().decode(WorkItem.self, from: Data(json.utf8))
+        #expect(item.conditions.isEmpty)
+        #expect(item.time == nil)
+        #expect(WorkProgress.rowLine(item) == "half done")
+    }
+
+    @Test func confirmEncodes() throws {
+        let data = try JSONEncoder().encode(ClientMsg.workConfirm(session: "S", item: "w", condition: "tap", undo: false))
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["type"] as? String == "work_confirm")
+        #expect(object["item"] as? String == "w")
+        #expect(object["condition"] as? String == "tap")
+    }
+}

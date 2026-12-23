@@ -168,7 +168,12 @@ struct State {
     other_heavy: u32,
     settings: Settings,
     probe: Option<Arc<dyn Probe>>,
+    /// Finished waits of sessions' work (queued, started), for Work time estimates.
+    waited: VecDeque<(SessionId, i64, i64)>,
 }
+
+/// Waits remembered (in memory: a restart forgets them).
+const WAITED_KEPT: usize = 500;
 
 #[derive(Default)]
 pub(crate) struct Gate {
@@ -264,6 +269,22 @@ impl Gate {
         session: Option<SessionId>,
     ) -> Ticket {
         self.enqueue_after(id, kind, label, session, None)
+    }
+
+    /// When `session`'s work waited in the queue, including a wait going on now.
+    pub(crate) fn waits_of(&self, session: &SessionId, now: i64) -> Vec<(i64, i64)> {
+        let state = self.lock();
+        let done = state
+            .waited
+            .iter()
+            .filter(|(s, ..)| s == session)
+            .map(|(_, from, to)| (*from, *to));
+        let going = state
+            .waiting
+            .iter()
+            .filter(|w| w.item.session.as_ref() == Some(session))
+            .map(|w| (w.item.queued_at, now));
+        done.chain(going).collect()
     }
 
     pub(crate) fn enqueue_after(
@@ -523,7 +544,16 @@ fn is_next(state: &State, id: &str) -> bool {
 fn start(gate: &Arc<Gate>, state: &mut State) -> Permit {
     let mut item = state.waiting.pop_front().expect("checked queue head").item;
     let id = item.id.clone();
-    item.started_at = Some(now_ms());
+    let now = now_ms();
+    item.started_at = Some(now);
+    if let Some(session) = &item.session {
+        state
+            .waited
+            .push_back((session.clone(), item.queued_at, now));
+        if state.waited.len() > WAITED_KEPT {
+            state.waited.pop_front();
+        }
+    }
     item.state = WorkloadState::Running;
     state.running.push(Running {
         item,

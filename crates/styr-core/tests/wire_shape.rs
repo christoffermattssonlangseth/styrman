@@ -1449,6 +1449,8 @@ fn work_items_wire_shape() {
                         at_ms: 4,
                     }),
                     status: Some("Testing the delay bounds".into()),
+                    conditions: vec![],
+                    time: None,
                 },
             },
             WorkItem {
@@ -1585,4 +1587,40 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
+}
+
+#[test]
+fn work_conditions_and_time_wire_shape() {
+    use styr_core::work::{WorkDerived, WorkTime, verified_line};
+
+    let new = json!({
+        "conditions": [
+            {"text": "Tests pass", "kind": "checks", "state": "verified",
+             "evidence": "Checks: 3 tests pass", "at_ms": 5},
+            {"text": "device tap test", "kind": "owner", "state": "missing"}
+        ],
+        "time": {"due_ms": 1_200_000, "slow_ms": 1_800_000}
+    });
+    let derived: WorkDerived = serde_json::from_value(new.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&derived).unwrap(), new);
+    assert_eq!(
+        verified_line(&derived.conditions).as_deref(),
+        Some("1 of 2 verified · device tap test missing")
+    );
+    let time: WorkTime = derived.time.unwrap();
+    assert_eq!(time.label(0), "about 20 min left");
+    assert_eq!(time.label(1_300_000), "due about now");
+    assert_eq!(time.label(1_800_001), "slower than usual");
+
+    // Older daemons send neither, and nothing is added for items without them.
+    let old: WorkDerived = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(serde_json::to_value(&old).unwrap(), json!({}));
+
+    let confirm = json!({"type": "work_confirm", "session": "S", "item": "w1",
+                         "condition": "device tap test"});
+    let msg: styr_core::phone::ClientMsg = serde_json::from_value(confirm).unwrap();
+    assert!(matches!(
+        msg,
+        styr_core::phone::ClientMsg::WorkConfirm { undo: false, .. }
+    ));
 }
