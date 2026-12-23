@@ -93,6 +93,16 @@ pub struct Rule {
     pub updated_ms: i64,
 }
 
+/// A finished answer the owner cleared with Done: the session's `spoke_ms` when
+/// they did. It hides that turn only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneMark {
+    pub session: SessionId,
+    pub turn_ms: i64,
+    #[serde(default)]
+    pub marked_ms: i64,
+}
+
 /// A shared note (what rules became): background every agent working in its
 /// scope is given at its start. Agents propose notes; the user adds them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +410,19 @@ pub enum ClientMsg {
     },
     /// Every note and pending proposal (answered with `Notes`).
     GetNotes,
+    /// Every "Done" mark on this Mac (answered with `DoneMarks`).
+    GetDone,
+    /// Clear a finished answer from the Inbox: `turn_ms` is the session's `spoke_ms`
+    /// when the answer was seen. Only that turn is cleared; a later reply, question
+    /// or failed check shows again. Every device gets the new `DoneMarks`.
+    MarkDone {
+        session: SessionId,
+        turn_ms: i64,
+    },
+    /// Take a Done mark back (Undo).
+    UndoDone {
+        session: SessionId,
+    },
     /// A note in `scope` (empty: everywhere; a folder stands for its repo).
     AddNote {
         scope: String,
@@ -1019,6 +1042,10 @@ pub enum ServerMsg {
     /// The size → model table, on `GetSizes`, `SetSize` and `ResetSizes`.
     Sizes {
         table: crate::size::SizeTable,
+    },
+    /// Every Done mark, sent on `GetDone` and whenever one changes.
+    DoneMarks {
+        marks: Vec<DoneMark>,
     },
     /// Every note and pending proposal, sent on `GetNotes` and whenever they change.
     Notes {

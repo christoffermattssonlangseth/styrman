@@ -330,6 +330,10 @@ final class DaemonConnection {
     private(set) var notesLoaded = false
     /// False for a Mac whose Styrman predates notes: Rules shows its old rules.
     private(set) var notesSupported = true
+    /// Answers cleared with Done on this Mac, by session: the turn (`spokeMs`) each hides.
+    private(set) var doneMarks: [String: Int64] = [:]
+    /// False for a Mac whose Styrman predates shared Done marks: Done stays on this device.
+    private(set) var doneSupported = true
     /// The sailing game's boards, by session (each is its workspace's board).
     private(set) var sailBoards: [String: SailBoard] = [:]
     /// False for a Mac whose Styrman predates the sailing board: the game keeps
@@ -1099,6 +1103,7 @@ final class DaemonConnection {
             }
             self.send(.getIdeas)
             self.send(.getNotes)
+            self.send(.getDone)
             self.getJobs()
             self.getSessionBranches()
             self.send(.getBriefs)
@@ -1411,6 +1416,10 @@ final class DaemonConnection {
             }
         case .jobRunDiff(let diff):
             jobRunDiff = diff
+        case .doneMarks(let list):
+            var map: [String: Int64] = [:]
+            for m in list { map[m.session] = max(map[m.session] ?? 0, m.turnMs) }
+            doneMarks = map
         case .notes(let list):
             notes = list
             notesLoaded = true
@@ -1600,6 +1609,11 @@ final class DaemonConnection {
             }
             if Self.jobMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
                 jobsSupported = false
+                break
+            }
+            // A Mac whose Styrman predates shared Done marks: Done stays on this device, no alert.
+            if ["get_done", "mark_done", "undo_done"].contains(where: { message.contains("unknown variant `\($0)`") }) {
+                doneSupported = false
                 break
             }
             // A Mac whose Styrman predates notes: Rules shows its rules, no alert.
@@ -1873,6 +1887,25 @@ final class DaemonConnection {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
         learnApprovals = on
         send(.setLearnApprovals(on: on))
+    }
+
+    // MARK: Done marks
+
+    /// Save Done for the answer that finished at `turnMs`, on the Mac, for every device.
+    func markDone(session: String, turnMs: Int64) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard state == .connected, doneSupported else { return }
+        send(.markDone(session: session, turnMs: turnMs))
+    }
+
+    func undoDone(session: String) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard state == .connected, doneSupported else { return }
+        send(.undoDone(session: session))
     }
 
     // MARK: Notes

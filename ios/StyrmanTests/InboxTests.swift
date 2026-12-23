@@ -7,9 +7,11 @@ import Testing
         _ id: String,
         status: String = "waiting",
         shared: Bool = true,
-        updatedMs: Int64 = 1_000
+        updatedMs: Int64 = 1_000,
+        spokeMs: Int64? = nil
     ) throws -> SessionSummary {
-        let json = #"{"id":"\#(id)","agent":"claude","native_id":"n-\#(id)","cwd":"/tmp/repo","title":"\#(id)","shared":\#(shared),"status":"\#(status)","created_ms":500,"updated_ms":\#(updatedMs),"last_seq":1}"#
+        let spoke = spokeMs.map { #","spoke_ms":\#($0)"# } ?? ""
+        let json = #"{"id":"\#(id)","agent":"claude","native_id":"n-\#(id)","cwd":"/tmp/repo","title":"\#(id)","shared":\#(shared),"status":"\#(status)","created_ms":500,"updated_ms":\#(updatedMs),"last_seq":1\#(spoke)}"#
         return try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
     }
 
@@ -254,6 +256,40 @@ import Testing
         let s1Updated = try session("s1", status: "waiting", updatedMs: 3_001)
         #expect(!reloaded.isCleared(sessionId: "s1", updatedMs: 3_001))
         #expect(InboxFilter.visible([s1Updated], cleared: reloaded).map(\.id) == ["s1"])
+    }
+
+    @Test func doneIsAgainstTheTurnNotTheTitleChange() throws {
+        var cleared = InboxCleared()
+        let answered = try session("s1", updatedMs: 3_000, spokeMs: 2_900)
+        cleared.markDone(sessionId: "s1", updatedMs: answered.doneTurnMs, saveTo: nil)
+        // A title change moves updatedMs only: still cleared.
+        let renamed = try session("s1", updatedMs: 4_000, spokeMs: 2_900)
+        #expect(InboxFilter.visible([renamed], cleared: cleared).isEmpty)
+        // A new reply moves spokeMs: back at once.
+        let replied = try session("s1", updatedMs: 5_000, spokeMs: 5_000)
+        #expect(InboxFilter.visible([replied], cleared: cleared).map(\.id) == ["s1"])
+    }
+
+    @Test func doneNeverHidesAPendingDecision() throws {
+        var cleared = InboxCleared()
+        cleared.markDone(sessionId: "s1", updatedMs: 9_000, saveTo: nil)
+        let approval = try session("s1", status: "needs_approval", updatedMs: 3_000, spokeMs: 2_000)
+        #expect(InboxFilter.visible([approval], cleared: cleared).map(\.id) == ["s1"])
+        let waiting = try session("s1", status: "waiting", updatedMs: 3_000, spokeMs: 2_000)
+        #expect(InboxFilter.visible([waiting], cleared: cleared) { _ in true }.map(\.id) == ["s1"])
+        #expect(InboxFilter.visible([waiting], cleared: cleared).isEmpty)
+    }
+
+    @Test func macMarksMergeForShowingAndUndoRestores() throws {
+        let s1 = try session("s1", updatedMs: 3_000, spokeMs: 3_000)
+        let merged = InboxCleared().merging(["s1": 3_000])
+        #expect(InboxFilter.visible([s1], cleared: merged).isEmpty)
+        // A mark for an older turn leaves a newer answer showing.
+        #expect(InboxFilter.visible([s1], cleared: InboxCleared().merging(["s1": 2_000])).map(\.id) == ["s1"])
+        var cleared = InboxCleared()
+        cleared.markDone(sessionId: "s1", updatedMs: 3_000, saveTo: nil)
+        cleared.undo(sessionId: "s1", previous: nil, saveTo: nil)
+        #expect(InboxFilter.visible([s1], cleared: cleared).map(\.id) == ["s1"])
     }
 
     private func labeledSession(

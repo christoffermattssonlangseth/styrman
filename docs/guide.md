@@ -239,6 +239,8 @@ When an agent ends a turn and its repository changed during that turn (an edit, 
 
 Opening the details or running `styr checks` compares the current checkout with what Styrman observed before and after the check and shows **Checkout matches**, **Checkout has changed since this check**, or **State unknown**.
 
+**Done on an Inbox card** clears that finished answer. Styrman saves it on the Mac against the exact turn (the time the agent last answered or asked), so the card stays cleared on your other phones and Macs too. Renaming the session leaves it cleared. A new reply or question shows the card again at once, and a pending approval or question is never hidden by Done. A bar at the bottom offers **Undo** for six seconds after the tap. With a Mac whose Styrman predates this, Done stays on the device you tapped it on.
+
 The Inbox groups matching latest check failures from live sessions in one repository over the past 24 hours. Tap the group's heading for the earliest failure's output, or tap a branch or session to open its conversation. Each conversation's check row opens that session's own output and shows a hint when other sessions share the failure. If you own or have claimed the earliest session, **Ask one agent to look** lets you confirm sending it a single prompt with the check command, quoted diagnostic, and other affected branches or sessions.
 
 **What runs.** `.styrman/checks.toml` in the repository's root, if there is one:

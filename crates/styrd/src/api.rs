@@ -2448,6 +2448,7 @@ impl Connection {
                     Ok(BusMsg::HumanTasksChanged) => send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
                     Ok(BusMsg::NotesChanged) => self.send_notes_refresh(tx).await?,
+                    Ok(BusMsg::DoneChanged) => send(tx, &self.daemon.done_message()?).await?,
                     Ok(BusMsg::UsageQueueChanged) => {
                         if let Ok(starts) = self.daemon.starts_for(Some(self.device.as_str())) {
                             send(tx, &ServerMsg::UsageQueue { starts }).await?;
@@ -3668,6 +3669,14 @@ impl Connection {
                         ServerMsg::Rules { rules }
                     });
                 self.orchestration_reply(tx, reply).await
+            }
+            // Changes reach every device (this one too) as `DoneMarks`.
+            ClientMsg::GetDone => send(tx, &self.daemon.done_message()?).await,
+            ClientMsg::MarkDone { session, turn_ms } => {
+                action_reply(tx, self.daemon.mark_done(&session, turn_ms)).await
+            }
+            ClientMsg::UndoDone { session } => {
+                action_reply(tx, self.daemon.undo_done(&session)).await
             }
             // Changes reach every phone (this one too) as `Notes`.
             ClientMsg::GetNotes => {
@@ -5196,6 +5205,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::DecideStart { .. }
         | ClientMsg::GetRules
         | ClientMsg::GetNotes
+        | ClientMsg::GetDone
         | ClientMsg::GetAllowRules
         | ClientMsg::GetIdeas
         | ClientMsg::GetBriefs
@@ -5290,6 +5300,9 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
         ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
         ClientMsg::ResendBrief { session } => (Need::Read, Some(session), ""),
+        ClientMsg::MarkDone { session, .. } | ClientMsg::UndoDone { session } => {
+            (Need::Read, Some(session), "")
+        }
         ClientMsg::SetGoalBudget { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }

@@ -1219,6 +1219,8 @@ enum ServerMsg: Decodable, Sendable {
     case routing(RoutingView)
     /// Every shared note and pending proposal on this machine (sent whenever they change).
     case notes([Note])
+    /// Every Done mark on this Mac (sent whenever one changes): answers the owner cleared.
+    case doneMarks([DoneMark])
     /// The sailing game's board for a session's workspace (answers the asking phone only).
     case forms(id: String, reply: RunFormReply)
     case jobs(JobsSnapshot)
@@ -1277,7 +1279,7 @@ enum ServerMsg: Decodable, Sendable {
         case starts, start
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
-        case ids, rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing, reviews
+        case ids, rules, tasks, paused, ideas, briefs, brief, notes, marks, table, report, routing, reviews
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
         case contextPercent = "context_percent", canEdit = "can_edit"
@@ -1438,6 +1440,7 @@ enum ServerMsg: Decodable, Sendable {
             self = .sessionBranchReviewed(try c.decode(SessionBranchResult.self, forKey: .result))
         case "job_run_diff": self = .jobRunDiff(try JobRunDiff(from: decoder))
         case "notes": self = .notes(try c.decode(Lossy<Note>.self, forKey: .notes).values)
+        case "done_marks": self = .doneMarks(try c.decode(Lossy<DoneMark>.self, forKey: .marks).values)
         case "sail_board":
             self = .sailBoard(SailBoard(
                 session: try c.decode(String.self, forKey: .session),
@@ -1559,6 +1562,11 @@ enum ClientMsg: Encodable, Sendable {
     /// Back to the defaults: one agent's sizes, or (nil) every agent's.
     case resetSizes(agent: AgentKind?)
     case getNotes
+    /// Done marks on this Mac (answered with `ServerMsg.doneMarks`).
+    case getDone
+    /// Clear the answer that finished at `turnMs` (the session's `spokeMs`).
+    case markDone(session: String, turnMs: Int64)
+    case undoDone(session: String)
     /// `scope` empty: everywhere; a folder stands for its repo.
     case addNote(scope: String, text: String, pinned: Bool)
     case editNote(id: Int64, text: String?, pinned: Bool?, revision: Int64? = nil)
@@ -1665,6 +1673,7 @@ enum ClientMsg: Encodable, Sendable {
         case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
         case review, markReviewed = "mark_reviewed"
+        case turnMs = "turn_ms"
         case requestId = "request_id"
     }
 
@@ -1905,6 +1914,15 @@ enum ClientMsg: Encodable, Sendable {
             try c.encodeIfPresent(agent?.rawValue, forKey: .agent)
         case .getNotes:
             try c.encode("get_notes", forKey: .type)
+        case .getDone:
+            try c.encode("get_done", forKey: .type)
+        case .markDone(let session, let turnMs):
+            try c.encode("mark_done", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(turnMs, forKey: .turnMs)
+        case .undoDone(let session):
+            try c.encode("undo_done", forKey: .type)
+            try c.encode(session, forKey: .session)
         case .addNote(let scope, let text, let pinned):
             try c.encode("add_note", forKey: .type)
             try c.encode(scope, forKey: .scope); try c.encode(text, forKey: .text); try c.encode(pinned, forKey: .pinned)
