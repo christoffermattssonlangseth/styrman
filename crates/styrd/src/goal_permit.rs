@@ -5,11 +5,15 @@
 //!
 //! The rules are a night's (`night::explore::decide` and `night::guard`), and so is the
 //! start: reading a command's text isn't enough on its own, so only a helper that Styrman
-//! started restricted, in a worktree of its own, works under the permit. An agent that
-//! can't be restricted (agy) starts as always and asks for everything.
+//! started restricted, in a worktree of its own, works under the permit. On top of those
+//! rules a permit covers only what its card lists (`covers`).
 //!
-//! A permit ends when it's revoked, the goal's text changes, the lead ends (a fresh lead
-//! takes it along) or the lead says the goal is done.
+//! Claude helpers only. Codex asks in its own terminal menu, after its hook returned, and
+//! the menu doesn't say how far outside its sandbox a yes reaches; agy can't be
+//! restricted. Both start as always and ask for everything.
+//!
+//! A permit ends for good when it's revoked, the goal's text changes, the lead ends (a
+//! fresh lead takes it along first) or the lead says the goal is done.
 
 use super::night::explore::{
     AttemptGit, Restriction, action_text, restricted_command, restriction, write_night_plugin,
@@ -47,7 +51,7 @@ pub(crate) struct PermitStart {
     permit: String,
     checks: Vec<String>,
     restriction: Restriction,
-    plugin: Option<PathBuf>,
+    plugin: PathBuf,
 }
 
 /// The checks as they'll be matched, or why one can't be in a permit (a night's rules
@@ -55,7 +59,7 @@ pub(crate) struct PermitStart {
 fn permit_checks(checks: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = vec![];
     for check in checks {
-        // Spelled as requests are when they're compared.
+        // Spelled as requests are when they're compared: the whole command counts.
         let check = crate::policy::normalize_prefix(check)
             .context("a check is a command with balanced quotes")?;
         ensure!(
@@ -87,35 +91,15 @@ fn permit_checks(checks: &[String]) -> Result<Vec<String>> {
 }
 
 /// A write to a file that sets up git, an agent or Styrman (see `CONFIG_DIRS`), or one
-/// whose files can't be told.
-fn writes_config(tool: &ToolInfo, worktree: &Path) -> bool {
-    if !matches!(
-        tool.kind,
-        ToolKind::Edit | ToolKind::Delete | ToolKind::Move
-    ) {
-        return false;
-    }
-    let Some(mut paths) = learn::tool_paths(tool) else {
+/// whose files can't be told. `cwd`: where the request runs.
+fn writes_config(tool: &ToolInfo, worktree: &Path, cwd: &Path) -> bool {
+    let Some(paths) = learn::tool_paths(tool) else {
         return true;
     };
-    if let Some(patch) = ["patch", "input", "command"]
-        .iter()
-        .find_map(|k| tool.input.get(*k).and_then(|v| v.as_str()))
-        .or(tool.input.as_str())
-    {
-        paths.extend(
-            styr_adapter_codex::patch_paths(patch)
-                .paths
-                .iter()
-                .map(PathBuf::from),
-        );
-    }
     paths.iter().any(|path| {
         // The worktree itself lies inside a `.git` folder: judge what's below it.
-        let (Some(tree), Some(at)) = (
-            learn::resolve(worktree),
-            learn::resolve(&worktree.join(path)),
-        ) else {
+        let (Some(tree), Some(at)) = (learn::resolve(worktree), learn::resolve(&cwd.join(path)))
+        else {
             return true;
         };
         let Ok(rel) = at.strip_prefix(&tree) else {
@@ -128,32 +112,147 @@ fn writes_config(tool: &ToolInfo, worktree: &Path) -> bool {
     })
 }
 
-/// Whether a permit with these `checks` covers a request of its helper in `worktree`.
-fn covers(checks: &[String], worktree: &Path, tool: &ToolInfo) -> bool {
+/// Whether a request that runs in `cwd` works on the checkout `worktree`: a folder of it,
+/// not of another checkout inside it.
+fn in_checkout(worktree: &Path, cwd: &Path) -> bool {
+    let (Some(tree), Some(at)) = (learn::resolve(worktree), learn::resolve(cwd)) else {
+        return false;
+    };
+    at.is_dir()
+        && at.starts_with(&tree)
+        && at
+            .ancestors()
+            .take_while(|dir| *dir != tree)
+            .all(|dir| dir.join(".git").symlink_metadata().is_err())
+}
+
+/// The words of a command in which the shell would act on nothing: no chaining,
+/// expansion, redirection, globs or escapes outside the quotes that make them text.
+fn literal_words(command: &str) -> Option<Vec<String>> {
+    let mut quote = None;
+    for c in command.chars() {
+        let active = match quote {
+            Some('\'') => false,
+            Some(_) => matches!(c, '$' | '`' | '\\'),
+            None => c.is_control() || ";|&<>()$`\\#*?[]{}~!".contains(c),
+        };
+        if active {
+            return None;
+        }
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+    }
+    guard::words(command)
+}
+
+/// `git add <files>` or `git commit -m <message>`, with no option that does more than
+/// stage files or make a new commit.
+fn commits(command: &str) -> bool {
+    let Some(words) = literal_words(command) else {
+        return false;
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["git", "add", rest @ ..] => {
+            let options = rest.iter().take_while(|w| **w != "--");
+            !rest.is_empty()
+                && options
+                    .filter(|w| w.starts_with('-'))
+                    .all(|w| matches!(*w, "-A" | "--all" | "-u" | "--update" | "-v" | "--verbose"))
+        }
+        ["git", "commit", rest @ ..] => {
+            let mut message = false;
+            let mut rest = rest.iter();
+            while let Some(word) = rest.next() {
+                match *word {
+                    "--" => break,
+                    "--all" | "--quiet" | "--signoff" | "--verbose" => {}
+                    w if w.starts_with("--message=") => message = true,
+                    // `-m`, `-am`, `-q`, …: the message is the next word.
+                    w if w == "--message"
+                        || (w.ends_with('m') && short_options(&w[..w.len() - 1])) =>
+                    {
+                        if rest.next().is_none() {
+                            return false;
+                        }
+                        message = true;
+                    }
+                    w if w.len() > 1 && short_options(w) => {}
+                    w if w.starts_with('-') => return false,
+                    _ => {}
+                }
+            }
+            message
+        }
+        _ => false,
+    }
+}
+
+/// `-`, then only options of `git commit` that take no value and change nothing but the
+/// new commit.
+fn short_options(word: &str) -> bool {
+    word.strip_prefix('-')
+        .is_some_and(|flags| flags.chars().all(|c| "aqsv".contains(c)))
+}
+
+/// Whether a permit with these `checks` covers a request of its helper in `worktree`:
+/// exactly what the goal's card lists, and nothing a night would refuse. `cwd` is the
+/// folder the agent's hook says it runs in.
+fn covers(checks: &[String], worktree: &Path, cwd: &Path, tool: &ToolInfo) -> bool {
     // Claude asking to leave its sandbox for a command is outside the permit, whatever
     // the command.
     if tool
         .input
         .get("dangerouslyDisableSandbox")
         .is_some_and(|v| v != &serde_json::Value::Bool(false) && !v.is_null())
-        || writes_config(tool, worktree)
+        || !in_checkout(worktree, cwd)
     {
         return false;
     }
-    let mut allow = vec![INSIDE_WORKTREE.to_owned()];
-    if tool.kind == ToolKind::Execute {
-        // A check is a command, never the name of a tool.
-        allow.extend_from_slice(checks);
-        // A night's agents may also show files on the phone; not part of a permit.
-        if crate::policy::extract_command(tool).and_then(guard::builtin) == Some("styr show") {
+    let allow = match (tool.kind, tool.name.as_str()) {
+        (ToolKind::Edit, "Edit" | "Write" | "MultiEdit" | "NotebookEdit")
+            if !writes_config(tool, worktree, cwd) =>
+        {
+            vec![INSIDE_WORKTREE.to_owned()]
+        }
+        (ToolKind::Execute, "Bash") => {
+            let Some(command) = crate::policy::extract_command(tool) else {
+                return false;
+            };
+            if commits(command) {
+                vec![]
+            } else if learn::resolve(worktree) == learn::resolve(cwd)
+                && let Some(check) = crate::policy::normalize_prefix(command)
+                && checks.contains(&check)
+            {
+                // The whole command, where the owner would run it: in a subfolder the
+                // same words can run something else.
+                vec![check]
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    // The night's rules judge relative paths from where the request really runs.
+    let mut tool = tool.clone();
+    let Some(input) = tool.input.as_object_mut() else {
+        return false;
+    };
+    for other in ["workdir", "working_directory", "dir"] {
+        if input.contains_key(other) {
             return false;
         }
     }
+    input.insert("cwd".into(), cwd.to_string_lossy().into());
     let rules = Unattended {
         allow,
         ..Default::default()
     };
-    explore::decide(&rules, tool, worktree, None).0
+    explore::decide(&rules, &tool, worktree, None).0
 }
 
 fn checks_text(checks: &[String]) -> String {
@@ -164,13 +263,13 @@ fn checks_text(checks: &[String]) -> String {
         .join(", ")
 }
 
-/// "edit and commit in their own worktree and run `cargo test`"
+/// "edit and commit in their own worktree and run exactly `cargo test`"
 fn scope_text(checks: &[String]) -> String {
     if checks.is_empty() {
         "edit and commit in their own worktree".into()
     } else {
         format!(
-            "edit and commit in their own worktree and run {}",
+            "edit and commit in their own worktree and run exactly {}",
             checks_text(checks)
         )
     }
@@ -214,7 +313,7 @@ impl Daemon {
             lead,
             Level::Info,
             format!(
-                "Asked for a goal permit: helpers may {} without asking. Open the goal to allow it.",
+                "Asked for a goal permit: Claude helpers may {} without asking. Open the goal to allow it.",
                 scope_text(&checks)
             ),
         );
@@ -288,7 +387,7 @@ impl Daemon {
         let scope = scope_text(&checks);
         let message = match state {
             GoalPermitState::Granted => format!(
-                "I allowed the goal permit: helpers you start from now on with `--worktree` may {scope} without asking. Anything else still asks. Carry on with the goal."
+                "I allowed the goal permit: Claude helpers you start from now on with `--worktree` may {scope} without asking. Anything else still asks, and so do Codex and agy helpers. Carry on with the goal."
             ),
             GoalPermitState::Declined => {
                 "I declined the goal permit, so helpers ask as usual. Carry on with the goal."
@@ -310,18 +409,21 @@ impl Daemon {
     }
 
     /// A request from a helper working under a granted permit, answered and logged if the
-    /// permit covers it. None: it asks as usual. Called with the store locked.
+    /// permit covers it. None: it asks as usual. `cwd` is the hook's own. Called with the
+    /// store locked.
     pub(super) fn permit_decision(
         &self,
         store: &crate::store::Store,
         session: &SessionId,
+        cwd: Option<&Path>,
         tool: &ToolInfo,
         options: &[PermissionOption],
     ) -> Result<Option<AutomaticDecision>> {
-        let Some(permit) = store.helper_permit(session)? else {
+        // Without the folder it runs in, a request can't be judged.
+        let (Some(cwd), Some(permit)) = (cwd, store.helper_permit(session)?) else {
             return Ok(None);
         };
-        if !covers(&permit.checks, &permit.worktree, tool) {
+        if !covers(&permit.checks, &permit.worktree, cwd, tool) {
             return Ok(None);
         }
         let Some(outcome) = learn::allow_once(options) else {
@@ -372,7 +474,7 @@ impl Daemon {
     }
 
     /// How a helper `parent` starts would work under its goal's permit: None without a
-    /// granted one, Err(why) for an agent that can't be restricted.
+    /// granted one, Err(why) for an agent that can't work under one.
     pub(super) fn permit_start(
         &self,
         parent: &SessionId,
@@ -389,24 +491,31 @@ impl Daemon {
         else {
             return Ok(None);
         };
-        let help = match agent {
-            AgentKind::Claude | AgentKind::Codex => self.explore.help(agent),
-            _ => None,
-        };
-        let restriction = match restriction(agent, help.as_deref()) {
+        match agent {
+            AgentKind::Claude => {}
+            AgentKind::Codex => {
+                return Ok(Some(Err(
+                    "Codex asks in its own terminal menu, which a permit can't answer".into(),
+                )));
+            }
+            _ => {
+                return Ok(Some(Err(format!(
+                    "{} can't be limited to its worktree",
+                    explore::agent_label(agent)
+                ))));
+            }
+        }
+        let restriction = match restriction(agent, self.explore.help(agent).as_deref()) {
             Ok(restriction) => restriction,
             Err(why) => return Ok(Some(Err(why))),
         };
         // `--restricted` leaves out the user's plugins, so Styrman's hooks come along.
-        let plugin = match agent {
-            AgentKind::Claude => Some(write_night_plugin(
-                &self
-                    .data_dir_path()
-                    .context("no data folder")?
-                    .join("goal-permits/plugin"),
-            )?),
-            _ => None,
-        };
+        let plugin = write_night_plugin(
+            &self
+                .data_dir_path()
+                .context("no data folder")?
+                .join("goal-permits/plugin"),
+        )?;
         Ok(Some(Ok(PermitStart {
             permit: permit.id,
             checks: permit.checks,
@@ -432,13 +541,8 @@ impl Daemon {
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
         let git = AttemptGit::with_shared_store(cwd)?;
-        let command = restricted_command(
-            command,
-            &start.restriction,
-            &git,
-            start.plugin.as_deref(),
-            true,
-        );
+        let command =
+            restricted_command(command, &start.restriction, &git, Some(&start.plugin), true);
         for helper in self.terminals.sessions_of(launch) {
             let added =
                 self.lock()

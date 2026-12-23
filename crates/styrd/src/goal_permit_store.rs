@@ -33,6 +33,27 @@ CREATE TABLE IF NOT EXISTS goal_permit_answers (
     action   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS goal_permit_answers_permit ON goal_permit_answers(permit, at_ms);
+-- An end is written down in the same transaction as what caused it, so nothing the lead
+-- does later (resuming, sharing again) makes the permit good again. A fresh lead takes
+-- the permit over before the old one ends (`move_goal_permit`).
+CREATE TRIGGER IF NOT EXISTS goal_permit_lead_ended AFTER INSERT ON events
+WHEN NEW.kind = 'session_ended'
+  OR (NEW.kind = 'session_started' AND json_extract(NEW.body, '$.start') = 'resume') BEGIN
+    UPDATE goal_permits SET state = 'ended', decided_ms = NEW.at_ms
+    WHERE session = NEW.session_id AND state IN ('proposed', 'granted');
+END;
+-- Not shared any more, or in another terminal: that lead's process is gone.
+CREATE TRIGGER IF NOT EXISTS goal_permit_lead_moved AFTER UPDATE OF shared, launch_id ON sessions
+WHEN (OLD.shared AND NOT NEW.shared)
+  OR (OLD.launch_id IS NOT NULL AND NEW.launch_id IS NOT OLD.launch_id) BEGIN
+    UPDATE goal_permits SET state = 'ended'
+    WHERE session = NEW.id AND state IN ('proposed', 'granted');
+END;
+CREATE TRIGGER IF NOT EXISTS goal_permit_goal_changed AFTER UPDATE OF rev ON briefs
+WHEN NEW.rev IS NOT OLD.rev BEGIN
+    UPDATE goal_permits SET state = 'ended'
+    WHERE session = NEW.session AND state IN ('proposed', 'granted');
+END;
 "#;
 
 /// Answers sent with the goal's card; the audit log keeps them all.
@@ -67,8 +88,8 @@ fn state_of(name: &str) -> GoalPermitState {
 }
 
 impl Store {
-    /// The goal's permit as it stands: it has ended if the goal changed since, or its
-    /// lead ended or stopped sharing.
+    /// The goal's permit as it stands. The triggers in `SCHEMA` write down when it ends;
+    /// it's also over while its goal or lead don't match, whatever the row says.
     pub(crate) fn goal_permit(&self, lead: &SessionId) -> Result<Option<GoalPermit>> {
         let row = self
             .conn
@@ -155,7 +176,9 @@ impl Store {
         now: i64,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE goal_permits SET state = ?2, decided_ms = ?3 WHERE id = ?1",
+            // A permit that is over stays over.
+            "UPDATE goal_permits SET state = ?2, decided_ms = ?3
+             WHERE id = ?1 AND state IN ('proposed', 'granted')",
             params![id, state_name(state), now],
         )?;
         Ok(())
@@ -183,7 +206,7 @@ impl Store {
 
     /// The granted permit `helper` works under. Only the very process Styrman started
     /// restricted counts: a session that ended, or came back in another terminal,
-    /// runs without those limits.
+    /// runs without those limits. Claude only (see `Daemon::permit_start`).
     pub(crate) fn helper_permit(&self, helper: &SessionId) -> Result<Option<HelperPermit>> {
         let row = self
             .conn
@@ -191,7 +214,7 @@ impl Store {
                 "SELECT p.session, h.permit, h.worktree FROM goal_permit_helpers h
                  JOIN goal_permits p ON p.id = h.permit
                  JOIN sessions s ON s.id = h.session AND s.launch_id = h.launch
-                 WHERE h.session = ?1 AND NOT EXISTS (
+                 WHERE h.session = ?1 AND s.agent = 'claude' AND NOT EXISTS (
                      SELECT 1 FROM events WHERE session_id = h.session AND kind = 'session_ended'
                  )",
             )?

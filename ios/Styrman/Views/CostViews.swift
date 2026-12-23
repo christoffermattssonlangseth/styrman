@@ -103,9 +103,9 @@ struct GoalPermitCard: View {
                 .font(.subheadline.weight(.medium))
             if state == .proposed || state == .granted {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Helpers may do this without asking:")
+                    Text("Claude helpers may do this without asking:")
                     ForEach(permit.allowances, id: \.self) { Text("• \($0)") }
-                    Text("Anything else still asks you.")
+                    Text("Anything else still asks you, and so do Codex and agy helpers.")
                 }
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)

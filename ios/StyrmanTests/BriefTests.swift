@@ -98,12 +98,13 @@ import Testing
         let brief = try JSONDecoder().decode(Brief.self, from: Data(#"""
         {"session":"lead","text":"Ship it","rev":1,"updated_ms":1,"sent":{},
          "permit":{"id":"P","state":"granted","checks":["cargo test"],"proposed_ms":1,"decided_ms":2,"answered":2,
-                   "recent":[{"session":"h1","at_ms":3,"action":"cargo test -q"}]}}
+                   "recent":[{"session":"h1","at_ms":3,"action":"cargo test"}]}}
         """#.utf8))
         let permit = try #require(brief.permit)
         #expect(permit.state == .granted)
-        #expect(permit.recent.first?.action == "cargo test -q")
-        #expect(permit.allowances == ["Edit files in their own worktree", "Commit on their own branch", "Run cargo test"])
+        #expect(permit.recent.first?.action == "cargo test")
+        #expect(permit.allowances == ["Edit files in their own worktree", "Commit there (git add, git commit -m)",
+                                       "Run exactly: cargo test"])
         #expect(GoalPermit.statusLine(permit.state, answered: permit.answered) == "Allowed for this goal · 2 requests answered")
         #expect(permit.state(leadEnded: true) == .ended)
         #expect(permit.state(leadEnded: false) == .granted)
