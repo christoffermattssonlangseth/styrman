@@ -689,7 +689,7 @@ individual lines.
 
 If the app fails to stay up twice in a row (it closes within about five seconds of opening), the next launch opens a plain **Safe mode** screen: open approvals and questions, your sessions with their status and last reply as plain text, and a message box. You can also open it yourself by long-pressing the app icon and choosing **Approvals only**, for example when opening a large conversation crashes the app. **Try the full app** goes back.
 
-It talks to your Mac over Tailscale only (no local-network fallback), stores and queues nothing, and needs a Mac whose Styrman is at least as new as the app. A request too long to show in full can only be denied there.
+It reaches your Mac the same ways the app does (Tailscale by name or address, then the local network), works with a Mac that hasn't been updated yet, and stores and queues nothing. A request too long to show in full can't be allowed there.
 
 ## Projects
 

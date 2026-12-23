@@ -31,26 +31,29 @@ struct StyrmanApp: App {
                 liveRoot.appThemeAppearance()
             }
             #else
-            Group {
-                if safeMode.active {
-                    safeRoot
-                } else if let demo {
-                    DemoSessionList(onPair: leaveDemo)
-                        .environment(demo)
-                        .environment(demo.current)
-                } else {
-                    liveRoot
+            // Nothing of the theme around the safe screen: it may be what crashes.
+            if safeMode.active {
+                safeRoot
+            } else {
+                Group {
+                    if let demo {
+                        DemoSessionList(onPair: leaveDemo)
+                            .environment(demo)
+                            .environment(demo.current)
+                    } else {
+                        liveRoot
+                    }
                 }
-            }
-            .tint(Theme.accent)
-            .appThemeAppearance()
-            #if DEBUG
-            .task {
-                if ProcessInfo.processInfo.environment["STYR_DEMO"] == "1", demo == nil {
-                    enterDemo()
+                .tint(Theme.accent)
+                .appThemeAppearance()
+                #if DEBUG
+                .task {
+                    if ProcessInfo.processInfo.environment["STYR_DEMO"] == "1", demo == nil {
+                        enterDemo()
+                    }
                 }
+                #endif
             }
-            #endif
             #endif
         }
         #if targetEnvironment(macCatalyst)

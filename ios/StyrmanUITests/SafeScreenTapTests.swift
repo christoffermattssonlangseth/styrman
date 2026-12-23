@@ -26,4 +26,20 @@ final class SafeScreenTapTests: XCTestCase {
         app.buttons["safe-try-full"].firstMatch.tap()
         XCTAssertTrue(app.buttons["safe-try-full"].waitForNonExistence(timeout: 5), "the full app")
     }
+
+    /// Real process exits: two launches die in the theme's setup, and the third
+    /// shows the safe screen without running it.
+    func testRealProcessExitsOpenItWithoutTheThemeSetup() throws {
+        let app = XCUIApplication()
+        let dying = ["STYR_CRASH_IN_THEME": "1", "STYR_SAFE_SAMPLE": "1", "STYR_NO_PUSH": "1"]
+        for n in 0..<2 {
+            app.launchEnvironment = n == 0 ? dying.merging(["STYR_LAUNCH_FAILURES": "0"]) { $1 } : dying
+            app.launch()
+            XCTAssertTrue(app.wait(for: .notRunning, timeout: 10), "launch \(n + 1) dies")
+        }
+        app.launchEnvironment = dying
+        app.launch()
+        XCTAssertTrue(app.buttons["safe-try-full"].waitForExistence(timeout: 10), "the safe screen")
+        XCTAssertFalse(app.wait(for: .notRunning, timeout: 4), "and it stays up")
+    }
 }

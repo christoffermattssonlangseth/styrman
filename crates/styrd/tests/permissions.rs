@@ -648,6 +648,60 @@ async fn safe_screen_lists_open_requests() {
     d.stop().await;
 }
 
+/// One huge request is cut (and then only deniable); another one is unaffected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safe_screen_snapshot_is_bounded() {
+    let d = daemon(60).await;
+    share(&d, "n1").await;
+    share(&d, "n2").await;
+    let (url, token) = paired_phone(&d).await;
+    let base = http_base(&url);
+    let huge = format!("echo {}", "x".repeat(200_000));
+    let big = spawn_hook(
+        &d,
+        hook(
+            "n1",
+            "PermissionRequest",
+            json!({"tool_name": "Bash", "tool_input": {"command": huge}}),
+        ),
+    );
+    let small = spawn_hook(&d, permission_hook("n2"));
+    let http = reqwest::Client::new();
+    let mut body = String::new();
+    let mut requests = Vec::new();
+    for _ in 0..200 {
+        body = http
+            .get(format!("{base}/v1/safe"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        requests = v["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["requests"].as_array().unwrap().clone())
+            .collect();
+        if requests.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(requests.len(), 2);
+    assert!(body.len() < 40_000, "{}", body.len());
+    let cut = requests.iter().find(|r| r["truncated"] == true).unwrap();
+    assert_eq!(cut["text"].as_str().unwrap().len(), 8_000);
+    let whole = requests.iter().find(|r| r["truncated"] != true).unwrap();
+    assert_eq!(whole["text"], "rm -rf build");
+    big.abort();
+    small.abort();
+    d.stop().await;
+}
+
 /// Images and files from the phone: saved under the data folder, path returned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phone_uploads_a_file_for_a_message() {

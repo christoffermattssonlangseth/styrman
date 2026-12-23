@@ -1,6 +1,6 @@
-// The safe screen's data: `GET /v1/safe`, and the same small HTTP calls the
-// notifications use to answer and reply. Deliberately apart from the app's
-// connection, timelines and caches. Nothing is stored or queued.
+// The safe screen's data and what it does with it (see `SafeClient` for how it
+// reaches the Mac). Deliberately apart from the app's connection, timelines and
+// caches. Nothing is stored or queued.
 
 import Foundation
 import Observation
@@ -54,6 +54,8 @@ struct SafeSnapshot: Decodable, Equatable, Sendable {
     }
 
     let sessions: [Session]
+    /// Sessions the Mac left out to keep this small.
+    var omitted: Int? = nil
 }
 
 /// What is picked and typed for a request's questions.
@@ -95,31 +97,16 @@ struct SafeBackend: Sendable {
     var answer: @Sendable (Credentials, _ session: String, _ request: String, _ option: String) async throws -> Void
     var prompt: @Sendable (Credentials, _ session: String, _ text: String) async throws -> Void
 
-    static let live = SafeBackend(
-        machines: { CredentialStore.loadAll().machines },
-        snapshot: { c in
-            var r = URLRequest(url: c.httpBase.appending(path: "v1/safe"))
-            r.setValue("Bearer \(c.token)", forHTTPHeaderField: "Authorization")
-            r.timeoutInterval = 8
-            let (data, response) = try await URLSession.shared.data(for: r)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 404 {
-                throw QuickAnswer.Failure.status(status, "Update Styrman on this Mac to use this screen.")
-            }
-            guard status == 200 else {
-                throw QuickAnswer.Failure.status(status, "The Mac answered with an error (\(status)).")
-            }
-            return try JSONDecoder().decode(SafeSnapshot.self, from: data)
-        },
-        lastReply: { c, session in
-            try await QuickAnswer.brief(c, session: session, expanded: true).answer
-        },
-        answer: { c, session, request, option in
-            try await QuickAnswer.answer(c, session: session, request: request, option: option)
-        },
-        prompt: { c, session, text in
-            try await QuickAnswer.reply(c, session: session, text: text)
-        })
+    static let live = over(SafeClient())
+
+    static func over(_ client: SafeClient) -> SafeBackend {
+        SafeBackend(
+            machines: { CredentialStore.loadAll().machines },
+            snapshot: { try await client.snapshot($0) },
+            lastReply: { try await client.lastReply($0, session: $1) },
+            answer: { try await client.answer($0, session: $1, request: $2, option: $3) },
+            prompt: { try await client.prompt($0, session: $1, text: $2) })
+    }
 }
 
 @MainActor
@@ -138,9 +125,13 @@ final class SafeModel {
     /// Why the latest answer to a request didn't take, by request.
     private(set) var failures: [String: String] = [:]
     private(set) var sending: Set<String> = []
+    private(set) var omitted: [String: Int] = [:]
     /// Kept here, as is each draft, so a Mac that drops out for a moment loses nothing.
     var answers: [String: SafeAnswers] = [:]
     var drafts: [String: String] = [:]
+    /// What became of the latest message to each session.
+    private(set) var results: [String: String] = [:]
+    private(set) var prompting: Set<String> = []
 
     init(backend: SafeBackend) {
         self.backend = backend
@@ -164,6 +155,7 @@ final class SafeModel {
                 switch result {
                 case .success(let snapshot):
                     machines[i].sessions = snapshot.sessions
+                    omitted[id] = snapshot.omitted.flatMap { $0 > 0 ? $0 : nil }
                     machines[i].problem = nil
                 case .failure(let error):
                     // No stale approvals: what can't be reached isn't offered.
@@ -171,6 +163,24 @@ final class SafeModel {
                     machines[i].problem = "Can't reach \(machines[i].credentials.host). \(error.localizedDescription)"
                 }
             }
+        }
+    }
+
+    func send(_ c: Credentials, session: String) async {
+        let submitted = drafts[session] ?? ""
+        guard !prompting.contains(session),
+              !submitted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        prompting.insert(session)
+        defer { prompting.remove(session) }
+        results[session] = nil
+        do {
+            try await backend.prompt(c, session, submitted)
+            // Only what was sent: something typed meanwhile stays.
+            if drafts[session] == submitted { drafts[session] = nil }
+            results[session] = "Sent ✓"
+        } catch {
+            // The text stays in the box to try again.
+            results[session] = "Not sent: \(error.localizedDescription)"
         }
     }
 
