@@ -48,6 +48,30 @@ enum NextSteps {
         return (text, [])
     }
 
+    /// What to show of a reply as text. Prose before a valid `Next:` list stays and the
+    /// list is left to the buttons. A reply that is only the list shows nothing while the
+    /// buttons are there (they say it); once they are gone (expired, or one was sent) the
+    /// original list returns as plain text, the chosen item marked. nil: show nothing.
+    static func shownText(raw: String, buttonsShown: Bool, chosen: String? = nil) -> String? {
+        let parsed = split(raw)
+        if parsed.steps.isEmpty { return raw }
+        if !parsed.body.isEmpty { return parsed.body }
+        return buttonsShown ? nil : marking(chosen, in: raw)
+    }
+
+    /// `raw` with the bullet that reads `chosen` prefixed by a check mark.
+    static func marking(_ chosen: String?, in raw: String) -> String {
+        guard let chosen else { return raw }
+        var done = false
+        return raw.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            let text = trimmedLine(line)
+            guard !done, let item = parseBullet(text), item == chosen else { return String(line) }
+            done = true
+            let indent = line.prefix { $0 == " " || $0 == "\t" }
+            return "\(indent)\(text.dropLast(item.count))✓ \(item)"
+        }.joined(separator: "\n")
+    }
+
     private static func trimmedLine(_ line: Substring) -> String {
         var s = String(line)
         if s.hasSuffix("\r") { s.removeLast() }

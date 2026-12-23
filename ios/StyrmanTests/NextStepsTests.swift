@@ -70,4 +70,30 @@ import Testing
         #expect(result.body == plain)
         #expect(result.steps.isEmpty)
     }
+
+    @Test func onlyAListShowsJustTheButtonsWhileTheyAreOffered() {
+        let only = "Next:\n- Run the tests\n- Ship it"
+        #expect(NextSteps.shownText(raw: only, buttonsShown: true) == nil)
+        // Expired or sent: the list comes back as text, the chosen item marked.
+        #expect(NextSteps.shownText(raw: only, buttonsShown: false) == only)
+        #expect(NextSteps.shownText(raw: only, buttonsShown: false, chosen: "Ship it")
+                == "Next:\n- Run the tests\n- ✓ Ship it")
+    }
+
+    @Test func introductionStaysAndPlainRepliesAreUntouched() {
+        let prose = "All done.\n\nNext:\n- Run the tests"
+        #expect(NextSteps.shownText(raw: prose, buttonsShown: true) == "All done.")
+        #expect(NextSteps.shownText(raw: prose, buttonsShown: false) == "All done.")
+        let plain = "Two options:\n- A\n- B"
+        #expect(NextSteps.shownText(raw: plain, buttonsShown: true) == plain)
+        // Not a valid list (four items): shown whole, never hidden.
+        let four = "Next:\n- a\n- b\n- c\n- d"
+        #expect(NextSteps.shownText(raw: four, buttonsShown: true) == four)
+    }
+
+    @Test func markingKeepsNumberingAndOnlyTheFirstMatch() {
+        #expect(NextSteps.marking("B", in: "Next:\n1. A\n2. B") == "Next:\n1. A\n2. ✓ B")
+        #expect(NextSteps.marking("A", in: "Next:\n- A\n- A") == "Next:\n- ✓ A\n- A")
+        #expect(NextSteps.marking(nil, in: "Next:\n- A") == "Next:\n- A")
+    }
 }

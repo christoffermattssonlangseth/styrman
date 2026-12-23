@@ -1479,6 +1479,7 @@ struct ReplyView: View {
     @State private var speaker = Speaker.shared
     @State private var copied = false
     @State private var pickedFor: String? = nil
+    @State private var chosenStep: String? = nil
     @Environment(\.terminalLook) private var terminal
     @Environment(\.codeAgentTint) private var codeAgentTint
 
@@ -1487,6 +1488,7 @@ struct ReplyView: View {
         let tint = Theme.color(for: agent)
         let raw = liveReply?.text ?? self.raw
         let parsed = NextSteps.split(raw)
+        // Copy and speech keep the full text; the list of choices is shown once, as buttons.
         let displayText = (!parsed.steps.isEmpty && !parsed.body.isEmpty) ? parsed.body : raw
         let sid = sessionId.isEmpty ? envSessionId : sessionId
         // Only a reply that can show action buttons needs the session summary.
@@ -1498,13 +1500,19 @@ struct ReplyView: View {
             false
         }
 
+        // A reply that is only a Next list: just the buttons while they're offered.
+        let shown = liveReply == nil
+            ? NextSteps.shownText(raw: raw, buttonsShown: showSteps, chosen: chosenStep)
+            : displayText
         VStack(alignment: .leading, spacing: 6) {
-            ReplyText(raw: displayText, selectable: true, sessionReply: true,
-                      codeAgentTint: codeAgentTint, onQuote: quoteDrafts.map { drafts in
-                          { drafts.stageQuote($0, for: sid) }
-                      })
-            .allowsHitTesting(liveReply == nil)
-            .accessibilityHint(liveReply == nil ? "" : "\(agent.displayName) is writing")
+            if let shown {
+                ReplyText(raw: shown, selectable: true, sessionReply: true,
+                          codeAgentTint: codeAgentTint, onQuote: quoteDrafts.map { drafts in
+                              { drafts.stageQuote($0, for: sid) }
+                          })
+                .allowsHitTesting(liveReply == nil)
+                .accessibilityHint(liveReply == nil ? "" : "\(agent.displayName) is writing")
+            }
             if liveReply == nil {
                 // Under every reply, as in the Claude app (a long-press selects text).
                 HStack(spacing: 2) {
@@ -1547,7 +1555,7 @@ struct ReplyView: View {
                 if showSteps {
                     NextStepsBar(steps: parsed.steps, agent: agent) { step in
                         if let connection, !sid.isEmpty, connection.sendPrompt(session: sid, text: step) {
-                            withAnimation(.snappy(duration: 0.2)) { pickedFor = raw }
+                            withAnimation(.snappy(duration: 0.2)) { pickedFor = raw; chosenStep = step }
                         }
                     }
                     .padding(.top, 2)

@@ -71,4 +71,15 @@ import UserNotifications
         #expect(NotificationActionResult.answerUnconfirmed.message == "Answer sent · Unconfirmed")
         #expect(NotificationActionResult.sentWithoutReply.message?.hasPrefix("Answer sent · Unconfirmed.") == true)
     }
+
+    @Test func nextStepRepliesCarryTheirTurn() throws {
+        #expect(NotificationCard.turn(of: "turn-42") == 42)
+        #expect(NotificationCard.turn(of: "req-1") == nil)
+        #expect(NotificationCard.turn(of: nil) == nil)
+        // On the wire: `turn` is present for a button, absent for a typed reply (older Macs).
+        let button = try JSONEncoder().encode(QuickAnswer.ReplyBody(text: "Ship it", turn: 42))
+        #expect(String(decoding: button, as: UTF8.self).contains("\"turn\":42"))
+        let typed = try JSONEncoder().encode(QuickAnswer.ReplyBody(text: "hi", turn: nil))
+        #expect(!String(decoding: typed, as: UTF8.self).contains("turn"))
+    }
 }

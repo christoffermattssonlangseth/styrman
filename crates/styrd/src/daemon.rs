@@ -181,6 +181,8 @@ pub struct Daemon {
     pub auth: crate::auth::Auth,
     pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
     pub auth_throttle: crate::api::AuthThrottle,
+    /// Next-step buttons already sent: (session, turn seq).
+    pub(crate) used_next_steps: Mutex<std::collections::HashSet<(SessionId, u64)>>,
     pub(crate) preview: crate::api::preview::Preview,
     api_urls: Mutex<Vec<String>>,
     /// Local-network fallback: `wss://` URLs and the certificate's SHA-256.
@@ -584,6 +586,7 @@ impl Daemon {
             auth: crate::auth::Auth::default(),
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
             auth_throttle: Default::default(),
+            used_next_steps: Default::default(),
             preview: Default::default(),
             phone_disconnect: broadcast::channel(16).0,
             phone_presence,

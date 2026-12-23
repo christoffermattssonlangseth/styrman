@@ -1568,6 +1568,24 @@ struct UsagePaceTests {
 }
 
 
+@Test func urgentRequestIsTheEarliestRealDeadlineUnderAMinute() {
+    let now = Date(timeIntervalSince1970: 1000)
+    func id(_ c: [(identity: String, expiresAt: Date?)]) -> String? { WaitingRequest.urgentIdentity(c, now: now) }
+    #expect(id([("a", now.addingTimeInterval(42)), ("b", now.addingTimeInterval(20))]) == "b")
+    // 60 s or more away, already past, or no deadline at all: never urgent (age is not a deadline).
+    #expect(id([("a", now.addingTimeInterval(60)), ("b", now.addingTimeInterval(-1)), ("c", nil)]) == nil)
+    #expect(id([]) == nil)
+    #expect(WaitingRequest.urgentLabel(expiresAt: now.addingTimeInterval(41.2), now: now) == "Review first · 42s left")
+}
+
+@Test func commandDraftKeepsRecipientsWhoLeft() {
+    #expect(CommandView.hasDraft("  hi \n"))
+    #expect(!CommandView.hasDraft(" \n"))
+    #expect(CommandView.recipients(picked: "a", also: ["c", "b"]) == ["a", "b", "c"])
+    #expect(CommandView.departed(picked: "a", also: ["b", "c"], running: ["b"]) == ["a", "c"])
+    #expect(CommandView.departed(picked: "a", also: [], running: ["a", "b"]).isEmpty)
+}
+
 @Test func waitingTimeFormatting() {
     let start = Date(timeIntervalSince1970: 100)
     #expect(WaitingRequest.elapsed(since: start, now: start.addingTimeInterval(-1)) == "0 sec")

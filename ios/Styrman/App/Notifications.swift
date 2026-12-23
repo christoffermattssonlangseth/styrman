@@ -252,7 +252,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                 guard let creds = await CredentialStore.machine(for: session, named: machine) else {
                     throw QuickAnswer.Failure.status(0, "None of the paired machines has this session.")
                 }
-                try await QuickAnswer.reply(creds, session: session, text: text)
+                try await QuickAnswer.reply(creds, session: session, text: text,
+                                            turn: picked == nil ? nil : NotificationCard.turn(of: info["request"] as? String))
             } catch {
                 // Your words aren't lost: they're in the notice, to copy.
                 let n = UNMutableNotificationContent()

@@ -22,6 +22,11 @@ struct NotificationCard: Sendable {
     var deny: String?
     var questions: [QuickAnswer.Question] = []
 
+    /// The turn a notification's `request` reference (`turn-<seq>`) names.
+    static func turn(of reference: String?) -> UInt64? {
+        reference?.hasPrefix("turn-") == true ? reference.flatMap { UInt64($0.dropFirst(5)) } : nil
+    }
+
     init(category: String, title: String, body: String, info: [AnyHashable: Any], date: Date) {
         switch category {
         case "TURN", "TURN_FAILED", "TURN_REPLY": kind = .turn
@@ -34,8 +39,7 @@ struct NotificationCard: Sendable {
         machine = info["machine"] as? String
         let reference = info["request"] as? String
         request = kind == .turn ? nil : reference
-        turn = kind == .turn && reference?.hasPrefix("turn-") == true
-            ? reference.flatMap { UInt64($0.dropFirst(5)) } : nil
+        turn = kind == .turn ? Self.turn(of: reference) : nil
         self.date = date
         let header = title.components(separatedBy: " · ")
         agent = header.count > 1 ? header[0] : "Agent"

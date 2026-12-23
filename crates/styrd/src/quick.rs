@@ -108,6 +108,10 @@ fn one_line(text: &str, max: usize) -> Option<String> {
     Some(out)
 }
 
+/// Shown on the phone when an old next-step button is tapped after the session moved on.
+pub const STALE_NEXT_STEP: &str =
+    "that suggestion is out of date: the session has moved on. Open the latest reply to choose again.";
+
 #[derive(Debug, Deserialize)]
 pub struct AnswerBody {
     pub option: String,
@@ -117,6 +121,11 @@ pub struct AnswerBody {
 #[derive(Debug, Deserialize)]
 pub struct PromptBody {
     pub text: String,
+    /// A next-step button's turn (the `turn-<seq>` of its notification): the reply is only
+    /// sent while that turn is still the session's latest, and only once. Older apps
+    /// send none and are not checked.
+    #[serde(default)]
+    pub turn: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -126,6 +135,45 @@ pub struct PermissionAnswer {
 }
 
 impl Daemon {
+    /// Claim the next-step buttons of the turn ending at `turn` of `session`, for one send.
+    /// Refused (with the reason shown on the phone) when anything came after that turn: your
+    /// own message, another turn, or the agent working again; or when a button of that turn
+    /// was already sent (two devices tapping together: the claim is atomic). Release it with
+    /// `release_next_step` if the send then fails.
+    pub fn claim_next_step(&self, session: &SessionId, turn: u64) -> Result<(), String> {
+        let summary = self
+            .summary(session)
+            .map_err(|e| format!("{e:#}"))?
+            .filter(|s| s.shared)
+            .ok_or_else(|| format!("unknown session {session}"))?;
+        let moved_on = summary.status == styr_core::SessionStatus::Working
+            || self
+                .events(session, turn, 5000)
+                .map_err(|e| format!("{e:#}"))?
+                .iter()
+                .any(|e| {
+                    matches!(
+                        e.kind,
+                        EventKind::UserMessage { .. } | EventKind::TurnEnded { .. }
+                    )
+                });
+        if moved_on {
+            return Err(STALE_NEXT_STEP.into());
+        }
+        let mut used = self.used_next_steps.lock().unwrap();
+        if !used.insert((session.clone(), turn)) {
+            return Err("that suggestion was already sent".into());
+        }
+        Ok(())
+    }
+
+    pub fn release_next_step(&self, session: &SessionId, turn: u64) {
+        self.used_next_steps
+            .lock()
+            .unwrap()
+            .remove(&(session.clone(), turn));
+    }
+
     /// The open (or closed) request `request` of shared session `session`.
     pub fn permission_details(
         &self,
