@@ -29,8 +29,8 @@ use styr_core::event::{Event, EventKind, OptionKind, now_ms};
 use styr_core::ids::{AgentKind, RequestId, SessionId};
 use styr_core::ipc::{CheckoutActivity, Response as IpcResponse, SessionSummary};
 use styr_core::phone::{
-    ClientMsg, PHONE_PROTOCOL, PROMPT_RECEIPTS_HEADER, PairRequest, SESSION_ENRICHMENT_HEADER,
-    ServerMsg, SessionEnrichment,
+    ClientMsg, LiveHead, PHONE_PROTOCOL, PROMPT_RECEIPTS_HEADER, PairRequest,
+    SESSION_ENRICHMENT_HEADER, ServerMsg, SessionEnrichment,
 };
 use styr_core::workload::{Workload, WorkloadAction};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -40,6 +40,8 @@ const START_LEAD_ERROR: &str = "start-lead";
 /// The most history one message carries: the phone's WebSocket drops a message
 /// over 1 MiB (and with it the connection, again on every reconnect).
 const PAGE_BYTES: usize = 256 * 1024;
+/// The most sessions one `check_live` looks at.
+const LIVE_CHECK_SESSIONS: usize = 64;
 const HISTORY_PAGE: u32 = 128;
 
 /// `events` in runs of at most about `limit` bytes of JSON (at least one event each).
@@ -2407,6 +2409,7 @@ impl Connection {
                 workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 work_overview_supported: true,
                 request_shown_supported: true,
+                live_check_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -3074,6 +3077,46 @@ impl Connection {
         // Some historical rows may have been pruned or may no longer decode.
         self.subs.insert(session.clone(), last.max(through));
         Ok(())
+    }
+
+    /// Where the asked-for subscriptions stand, after sending (at most one page
+    /// of) what the store has that this connection hasn't: a phone that's still
+    /// behind the answer's `last_seq` lost something on the way.
+    async fn check_live(&mut self, tx: &mut Tx, sessions: Vec<SessionId>) -> anyhow::Result<()> {
+        let mut heads = Vec::new();
+        for session in sessions.into_iter().take(LIVE_CHECK_SESSIONS) {
+            let Some(&sent) = self.subs.get(&session) else {
+                continue;
+            };
+            if self
+                .daemon
+                .check(&self.device, Need::Read, Some(&session))
+                .is_err()
+                || self
+                    .paged
+                    .get(&session)
+                    .is_some_and(|work| work.initial.is_some() || work.through > sent)
+            {
+                continue;
+            }
+            let Some((last_seq, pending)) = self.daemon.phone_subscription(&session)? else {
+                continue;
+            };
+            // Bounded: the socket loop has other work. The next check goes on.
+            let last_seq = last_seq.min(sent.saturating_add(u64::from(HISTORY_PAGE)));
+            if sent < last_seq {
+                self.backfill(tx, &session, last_seq).await?;
+                if !self.subs.contains_key(&session) {
+                    continue;
+                }
+            }
+            heads.push(LiveHead {
+                session,
+                last_seq,
+                open_requests: pending,
+            });
+        }
+        send(tx, &ServerMsg::LiveHeads { heads }).await
     }
 
     /// One bounded read and at most one frame per turn of the socket loop.
@@ -4254,6 +4297,7 @@ impl Connection {
                 Ok(())
             }
 
+            ClientMsg::CheckLive { sessions } => self.check_live(tx, sessions).await,
             ClientMsg::Subscribe {
                 session,
                 prompt_ids,
@@ -5318,6 +5362,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::AddMacWatcher { .. } | ClientMsg::ForgetMacWatch { .. } => (Need::Manage, None, ""),
         ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions
         | ClientMsg::WorkOverviewSubscribe | ClientMsg::WorkOverviewUnsubscribe
+        // Each asked-for session is checked again in `check_live`.
+        | ClientMsg::CheckLive { .. }
         | ClientMsg::Projects
         | ClientMsg::GetUsage
         | ClientMsg::GetUsageQueue

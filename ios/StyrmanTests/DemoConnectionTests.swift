@@ -646,6 +646,211 @@ struct DaemonReconnectTests {
         #expect(retried.first?["id"] as? String == id.uuidString)
     }
 
+    /// A watched, live session "a". `windows`: a Mac with history pages.
+    private func liveSession(_ test: TestConnection, windows: Bool = true, first: Int = 1) async throws
+        -> (TestSocket, SessionTimeline) {
+        let connection = test.connection
+        connection.heartbeatInterval = .milliseconds(20)
+        connection.connect()
+        try await wait { test.sockets.count == 1 }
+        let socket = test.sockets[0]
+        let extra = windows ? #","history_windows_supported":true,"live_check_supported":true"# : ""
+        socket.push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"\#(extra)}"#)
+        socket.sessions(a: 0, b: 0)
+        try await wait { connection.sessionsLoaded }
+        connection.watch("a")
+        try await wait { socket.messages(of: "subscribe").count == 1 }
+        if windows {
+            socket.push(#"{"type":"history_window","session":"a","window_from_seq":1,"last_seq":0,"events":[],"complete":true}"#)
+        } else {
+            socket.subscribed("a", at: 0)
+        }
+        let timeline = connection.timeline(for: "a")
+        try await wait { timeline.isLive }
+        if first > 0 {
+            socket.push(Self.live(Self.event("a", first, "one")))
+            try await wait { timeline.lastSeq == UInt64(first) }
+        }
+        return (socket, timeline)
+    }
+
+    private static func page(_ before: Int, next: Int, _ events: [String]) -> String {
+        #"{"type":"history_page","session":"a","before_seq":\#(before),"next_before_seq":\#(next),"events":[\#(events.joined(separator: ","))]}"#
+    }
+
+    private static func permission(_ seq: Int, _ request: String) -> String {
+        #"{"session":"a","seq":\#(seq),"at_ms":\#(seq),"source":"hook","kind":{"type":"permission_requested","request":"\#(request)","tool":{"name":"Bash","kind":"execute","title":"ls","input":{}},"options":[]}}"#
+    }
+
+    private static func heads(_ last: Int, open: [(String, Int)] = []) -> String {
+        let requests = open.map { #"{"session":"a","request":"\#($0.0)","seq":\#($0.1)}"# }.joined(separator: ",")
+        return #"{"type":"live_heads","heads":[{"session":"a","last_seq":\#(last),"open_requests":[\#(requests)]}]}"#
+    }
+
+    private func pages(_ socket: TestSocket) -> [[Int]] {
+        socket.messages(of: "get_history_page").map { [$0["before_seq"] as? Int ?? 0, $0["limit"] as? Int ?? 0] }
+    }
+
+    @Test(arguments: [true, false])
+    func aMissingLiveEventIsAskedForAgainWithoutReconnecting(arrives: Bool) async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test)
+
+        socket.push(Self.live(Self.event("a", 3, "three")))
+        try await wait { !pages(socket).isEmpty }
+        #expect(pages(socket) == [[3, 1]])
+        #expect(timeline.lastSeq == 1 && timeline.isLive)
+
+        socket.push(Self.page(3, next: 2, arrives ? [Self.event("a", 2, "two")] : []))
+        try await wait { timeline.lastSeq == 3 }
+        #expect(timeline.historyIncomplete == !arrives)
+
+        socket.push(Self.live(Self.event("a", 4, "four")))
+        try await wait { timeline.lastSeq == 4 }
+        #expect(socket.messages(of: "subscribe").count == 1 && pages(socket).count == 1)
+        #expect(test.sockets.count == 1 && !socket.closed)
+    }
+
+    @Test(arguments: [true, false])
+    func theFirstEventOfAnEmptyConversationCanBeRecovered(laterEvent: Bool) async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test, first: 0)
+
+        if laterEvent {
+            socket.push(Self.live(Self.event("a", 2, "two")))
+        } else {
+            test.connection.appResumed()
+            try await wait { !socket.pings.isEmpty }
+            socket.pings.last?(true)
+            try await wait { !socket.messages(of: "check_live").isEmpty }
+            socket.push(Self.heads(1))
+        }
+        try await wait { !pages(socket).isEmpty }
+        #expect(pages(socket) == [[2, 1]])
+        #expect(timeline.lastSeq == 0)
+        socket.push(Self.page(2, next: 1, [Self.event("a", 1, "one")]))
+        try await wait { timeline.lastSeq == (laterEvent ? 2 : 1) }
+        #expect(!timeline.historyIncomplete)
+    }
+
+    @Test(arguments: [true, false])
+    func aRepairWithNoAnswerGivesUp(windows: Bool) async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        test.connection.repairTimeout = .milliseconds(100)
+        let (socket, timeline) = try await liveSession(test, windows: windows)
+
+        socket.push(Self.live(Self.event("a", 3, "three")))
+        try await wait { timeline.lastSeq == 3 }
+        #expect(timeline.historyIncomplete)
+        socket.push(Self.live(Self.event("a", 4, "four")))
+        try await wait { timeline.lastSeq == 4 }
+        #expect(!socket.closed)
+    }
+
+    @Test func aLongGapIsFetchedInBoundedPages() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test)
+
+        socket.push(Self.live(Self.event("a", 200, "later")))
+        try await wait { !pages(socket).isEmpty }
+        #expect(pages(socket) == [[130, 128]])
+        socket.push(Self.page(130, next: 2, (2..<130).map { Self.event("a", $0, "e") }))
+        try await wait { pages(socket).count == 2 }
+        #expect(timeline.lastSeq == 129)
+        #expect(pages(socket).last == [200, 70])
+        // Cut to size: the lower part is asked for next.
+        socket.push(Self.page(200, next: 160, (160..<200).map { Self.event("a", $0, "e") }))
+        try await wait { pages(socket).count == 3 }
+        #expect(pages(socket).last == [160, 30])
+        socket.push(Self.page(160, next: 130, (130..<160).map { Self.event("a", $0, "e") }))
+        try await wait { timeline.lastSeq == 200 }
+        #expect(!timeline.historyIncomplete && socket.messages(of: "subscribe").count == 1)
+    }
+
+    @Test func aRepairedHistoryStaysOnDisk() async throws {
+        let test = try TestConnection(cacheLimit: 1 << 20)
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test)
+
+        socket.push(Self.live(Self.event("a", 3, "three")))
+        try await wait { !pages(socket).isEmpty }
+        socket.push(Self.page(3, next: 2, [Self.event("a", 2, "two")]))
+        socket.push(Self.live(Self.event("a", 4, "four")))
+        try await wait { timeline.lastSeq == 4 }
+        let key = SessionEventCache.Key(machine: test.credentials.deviceId, session: "a")
+        var stored = await test.cache.load(key)
+        for _ in 0..<100 where stored.head != 4 {
+            try await Task.sleep(for: .milliseconds(10))
+            stored = await test.cache.load(key)
+        }
+        #expect(stored.head == 4)
+        #expect(stored.events.map(\.seq) == [1, 2, 3, 4])
+    }
+
+    @Test func theLiveCheckFindsAMissingLastEvent() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test)
+
+        // Coming back to the app pings, and the pong asks where things stand.
+        test.connection.appResumed()
+        try await wait { !socket.pings.isEmpty }
+        socket.pings.last?(true)
+        try await wait { !socket.messages(of: "check_live").isEmpty }
+        #expect(socket.messages(of: "check_live").first?["sessions"] as? [String] == ["a"])
+        socket.push(Self.heads(1))
+        socket.push(Self.heads(2))
+        try await wait { !pages(socket).isEmpty }
+        #expect(pages(socket) == [[3, 1]])
+        socket.push(Self.page(3, next: 2, [Self.event("a", 2, "two")]))
+        try await wait { timeline.lastSeq == 2 }
+        #expect(!timeline.historyIncomplete)
+    }
+
+    @Test func aMissingCardIsAddedWithoutReloadingAndAClosedOneRetired() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, timeline) = try await liveSession(test)
+
+        socket.push(Self.live(Self.permission(2, "stale")))
+        try await wait { timeline.hasPermission("stale") }
+        // 3 can't be had; "lost" was asked in it.
+        socket.push(Self.live(Self.event("a", 4, "four")))
+        try await wait { !pages(socket).isEmpty }
+        socket.push(Self.page(4, next: 3, []))
+        try await wait { timeline.lastSeq == 4 }
+        #expect(timeline.historyIncomplete)
+        let rows = timeline.items.count
+
+        socket.push(Self.heads(4, open: [("lost", 3)]))
+        try await wait { pages(socket).count == 2 }
+        #expect(pages(socket).last == [4, 1])
+        #expect(timeline.openPermissions.isEmpty)
+        socket.push(Self.page(4, next: 3, [Self.permission(3, "lost")]))
+        try await wait { timeline.openPermissions.map(\.request) == ["lost"] }
+        #expect(timeline.items.count == rows + 1 && timeline.isLive)
+        #expect(socket.messages(of: "subscribe").count == 1)
+    }
+
+    @Test func theLiveCheckCoversMoreSessionsThanOneMessage() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let (socket, _) = try await liveSession(test)
+        for n in 0..<70 {
+            test.connection.timeline(for: "s\(n)").isLive = true
+        }
+        test.connection.appResumed()
+        try await wait { !socket.pings.isEmpty }
+        socket.pings.last?(true)
+        try await wait { socket.messages(of: "check_live").count == 2 }
+        let sizes = socket.messages(of: "check_live").map { ($0["sessions"] as? [String])?.count }
+        #expect(sizes == [64, 7])
+    }
+
     @Test(arguments: [false, true], [false, true])
     func onlinePromptKeepsAnUnwatchedSubscriptionThroughItsOutcome(watchDuringSend: Bool,
                                                                     refusesPrompt: Bool) async throws {

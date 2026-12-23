@@ -671,6 +671,12 @@ pub enum ClientMsg {
         session: SessionId,
         on: bool,
     },
+    /// Compare what the phone holds for these subscribed sessions with the Mac
+    /// (answered with `LiveHeads`; `live_check_supported` in `Hello`). Events
+    /// the Mac hasn't sent this connection yet go out ahead of the answer.
+    CheckLive {
+        sessions: Vec<SessionId>,
+    },
     Subscribe {
         session: SessionId,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1069,6 +1075,16 @@ pub enum PromptStatus {
     Gone,
 }
 
+/// Where a subscribed session stands on the Mac.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveHead {
+    pub session: SessionId,
+    pub last_seq: u64,
+    /// Open permissions and questions, as of the session's latest event.
+    #[serde(default)]
+    pub open_requests: Vec<PendingRequest>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -1293,6 +1309,9 @@ pub enum ServerMsg {
         /// `request_shown` is understood.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         request_shown_supported: bool,
+        /// `CheckLive` is answered.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live_check_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,
@@ -1347,6 +1366,11 @@ pub enum ServerMsg {
         before_seq: u64,
         next_before_seq: u64,
         events: Vec<Event>,
+    },
+    /// Answers `CheckLive`. Sessions this connection isn't subscribed to, or
+    /// whose history is still on its way, are left out.
+    LiveHeads {
+        heads: Vec<LiveHead>,
     },
     /// History is complete up to `last_seq`; live `event`s follow.
     Subscribed {

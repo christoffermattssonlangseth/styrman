@@ -1159,6 +1159,28 @@ struct PendingCard: Decodable, Equatable, Sendable {
     let seq: UInt64
 }
 
+/// Where a subscribed session stands on the Mac (answers `check_live`).
+struct LiveHead: Decodable, Equatable, Sendable {
+    let session: String
+    let lastSeq: UInt64
+    let openRequests: [PendingCard]
+
+    enum CodingKeys: String, CodingKey {
+        case session, lastSeq = "last_seq", openRequests = "open_requests"
+    }
+
+    init(session: String, lastSeq: UInt64, openRequests: [PendingCard] = []) {
+        (self.session, self.lastSeq, self.openRequests) = (session, lastSeq, openRequests)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        session = try c.decode(String.self, forKey: .session)
+        lastSeq = try c.decode(UInt64.self, forKey: .lastSeq)
+        openRequests = try c.decodeIfPresent([PendingCard].self, forKey: .openRequests) ?? []
+    }
+}
+
 enum ServerMsg: Decodable, Sendable {
     case hello(protocolVersion: Int, daemonVersion: String, deviceId: String, host: String, warnings: [String], usageSupported: Bool, lan: LanRoute?, resumeSupported: Bool = false, shellSupported: Bool = false, projectsSupported: Bool = false, checkoutPeersSupported: Bool = false, notifyRepliesSupported: Bool = false, historyWindowsSupported: Bool = false, promptRecallSupported: Bool = false, workloadSupported: Bool = false, typeNowSupported: Bool = false)
     case sessions([SessionSummary])
@@ -1175,6 +1197,7 @@ enum ServerMsg: Decodable, Sendable {
     case macWatchGrant(MacWatchGrant)
     case events(session: String, events: [Event])
     case subscribed(session: String, lastSeq: UInt64, pending: [PendingCard] = [])
+    case liveHeads([LiveHead])
     case historyWindow(session: String, from: UInt64, head: UInt64, events: [Event], complete: Bool)
     case historyPage(session: String, before: UInt64, next: UInt64, events: [Event])
     case event(Event)
@@ -1274,7 +1297,7 @@ enum ServerMsg: Decodable, Sendable {
         case promptRecallSupported = "prompt_recall_supported", atMs = "at_ms", recalled, reason, retryable
         case state, recallable
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
-        case type, `protocol`, host, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
+        case type, `protocol`, host, heads, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case review, pendingRequests = "pending_requests"
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
@@ -1334,6 +1357,7 @@ enum ServerMsg: Decodable, Sendable {
         case "checkout_peers": self = .checkoutPeers(id: try c.decode(String.self, forKey: .id), peers: try c.decode([CheckoutPeer].self, forKey: .peers))
         case "session_removed": self = .sessionRemoved(id: try c.decode(String.self, forKey: .id))
         case "events": self = .events(session: try c.decode(String.self, forKey: .session), events: try c.decode(Lossy<Event>.self, forKey: .events).values)
+        case "live_heads": self = .liveHeads(try c.decode(Lossy<LiveHead>.self, forKey: .heads).values)
         case "subscribed":
             self = .subscribed(session: try c.decode(String.self, forKey: .session),
                                lastSeq: try c.decode(UInt64.self, forKey: .lastSeq),
@@ -1530,6 +1554,7 @@ enum ClientMsg: Encodable, Sendable {
     case subscribe(session: String, sinceSeq: UInt64, tail: UInt32? = nil, background: Bool = false,
                    promptIDs: [String] = [])
     case getHistoryPage(session: String, beforeSeq: UInt64, limit: UInt32)
+    case checkLive(sessions: [String])
     case unsubscribe(session: String)
     case resolvePermission(session: String, request: String, option: String)
     case sendPrompt(session: String, text: String, id: String? = nil)
@@ -1674,7 +1699,7 @@ enum ClientMsg: Encodable, Sendable {
     private enum K: String, CodingKey {
         case batch, retry, promptIDs = "prompt_ids"
         case type, id, on, finished, kind, session, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
-        case tail, background, beforeSeq = "before_seq", limit
+        case tail, background, beforeSeq = "before_seq", limit, sessions
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case limitCents = "limit_cents", reservePercent = "reserve_percent"
         case confirmedMenu = "confirmed_menu"
@@ -1740,6 +1765,8 @@ enum ClientMsg: Encodable, Sendable {
             try c.encodeIfPresent(tail, forKey: .tail)
             if background { try c.encode(background, forKey: .background) }
             if !promptIDs.isEmpty { try c.encode(promptIDs, forKey: .promptIDs) }
+        case .checkLive(let sessions):
+            try c.encode("check_live", forKey: .type); try c.encode(sessions, forKey: .sessions)
         case .getHistoryPage(let s, let before, let limit):
             try c.encode("get_history_page", forKey: .type); try c.encode(s, forKey: .session)
             try c.encode(before, forKey: .beforeSeq); try c.encode(limit, forKey: .limit)
