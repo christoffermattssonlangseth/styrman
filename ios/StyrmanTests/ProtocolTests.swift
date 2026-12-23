@@ -1731,4 +1731,22 @@ struct QuietReportProtocolTests {
         #expect(try JSONSerialization.jsonObject(with: data) as? [String: String]
             == ["type": "dismiss_quiet_report", "id": "Q"])
     }
+
+    @Test func macWatchDecodesAndEncodes() throws {
+        let decoder = JSONDecoder()
+        guard case .macWatch(let info) = try decoder.decode(ServerMsg.self, from: Data(#"{"type":"mac_watch","id":"A"}"#.utf8)) else {
+            Issue.record("expected mac watch info")
+            return
+        }
+        #expect(info == MacWatchInfo(id: "A", canPush: false, watches: [], watchers: []))
+        let grant = #"{"type":"mac_watch_grant","grant":{"watcher":"B","watched":"A","token":"t","urls":["http://b:1"]}}"#
+        guard case .macWatchGrant(let value) = try decoder.decode(ServerMsg.self, from: Data(grant.utf8)) else {
+            Issue.record("expected a grant")
+            return
+        }
+        let data = try JSONEncoder().encode(ClientMsg.addMacWatcher(value))
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["type"] as? String == "add_mac_watcher")
+        #expect((object["grant"] as? [String: Any])?["watched"] as? String == "A")
+    }
 }

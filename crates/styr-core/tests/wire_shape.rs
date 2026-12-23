@@ -1690,3 +1690,45 @@ fn quiet_report_wire_shape() {
         json!({"type": "dismiss_quiet_report", "id": "Q"})
     );
 }
+
+#[test]
+fn mac_watch_wire_shape() {
+    use styr_core::quiet::{MacBeatReply, MacWatchGrant};
+    let grant = MacWatchGrant {
+        watcher: "B".into(),
+        watched: "A".into(),
+        token: "t".into(),
+        urls: vec!["http://b:1".into()],
+    };
+    let value = json!({"watcher": "B", "watched": "A", "token": "t", "urls": ["http://b:1"]});
+    for (msg, expected) in [
+        (
+            ClientMsg::CreateMacWatch { id: "A".into(), host: "Mac".into() },
+            json!({"type": "create_mac_watch", "id": "A", "host": "Mac"}),
+        ),
+        (
+            ClientMsg::AddMacWatcher { grant: grant.clone() },
+            json!({"type": "add_mac_watcher", "grant": value}),
+        ),
+        (
+            ClientMsg::ForgetMacWatch { id: "A".into() },
+            json!({"type": "forget_mac_watch", "id": "A"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(msg).unwrap(), expected);
+    }
+    assert_eq!(
+        serde_json::to_value(ServerMsg::MacWatchGrant { grant }).unwrap(),
+        json!({"type": "mac_watch_grant", "grant": value})
+    );
+    assert_eq!(
+        serde_json::from_value::<ServerMsg>(json!({"type": "mac_watch", "id": "A"})).unwrap(),
+        ServerMsg::MacWatch {
+            id: "A".into(),
+            can_push: false,
+            watches: vec![],
+            watchers: vec![],
+        }
+    );
+    assert_eq!(serde_json::to_value(MacBeatReply::default()).unwrap(), json!({}));
+}

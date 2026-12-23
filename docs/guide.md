@@ -116,11 +116,13 @@ In team mode, listed people act as the first active local owner. Slack can answe
 
 ## Your Mac went quiet
 
-If a Mac stops answering while agents are working (asleep, frozen, offline or without power), your phone is told within about five minutes: "*Mac* went quiet · Stopped answering at 15:36. 4 agents were working." When the Mac is back, one card at the top of the session list shows which of those agents resumed (still there) and which died (process gone, session ended, or stopped with an error). Tap a row to open its session; close the card when you're done with it.
+If a Mac stops answering while agents are working (asleep, frozen, offline or without power), your phone is told within about four minutes: "*Mac* went quiet · Stopped answering at 15:36. 4 agents were working." When the Mac is back, one card at the top of the session list shows which of those agents resumed (still there) and which died (process gone, session ended, or stopped with an error). Tap a row to open its session; close the card when you're done with it.
 
-- **The alert needs the push relay.** A Mac can't report its own silence, so the relay holds a timer that the Mac pushes back every minute while shared sessions are working. Register with `styr push relay <url>`, also if the Mac sends its other notifications with its own APNs key. If you run your own relay, deploy it again (`cd relay && npx wrangler deploy`). Without a relay you still get the card.
-- **What the relay gets:** the alert's title and text (the Mac's name, the time and the number of agents), and the push tokens of the owner's phones. No session names, folders or content.
-- The alert goes to the owner's phones with notifications on, at most once every 30 minutes per Mac. Only shared sessions count.
+- **It takes two Macs.** Paired Macs watch each other: while agents work, a Mac sends the others a short heartbeat every minute, and one that hears nothing for three minutes pushes your phone itself, once per outage. With only one Mac you get the card but no alert.
+- **Setting up:** both Macs need this version of Styrman, and the watching one needs push set up (`styr push setup`, its own APNs key). Then open the updated app once while it is connected to both: it introduces them. They must reach each other the way your phone reaches them (Tailscale). Forgetting a Mac in the app ends the watching; a Mac that was offline then may keep its side until you remove it there too.
+- **What goes between the Macs:** the Mac's name and the number of agents at work. The token one gets for the other can only send that heartbeat.
+- The alert goes to the owner's phones with notifications on, at most once every 30 minutes per Mac. Only shared sessions count. A watching Mac that loses its own connection to a healthy Mac will report it as quiet.
+- A push relay, if you registered one with `styr push relay <url>`, can hold the same timer for a Mac. It is not needed.
 - Stopping or restarting Styrman on purpose (`styr service restart`, shutting the Mac down) sends no alert. Closing the lid while agents work does.
 
 ## Antigravity (agy)

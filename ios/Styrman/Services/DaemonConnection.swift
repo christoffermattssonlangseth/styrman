@@ -197,6 +197,8 @@ final class DaemonConnection {
     private(set) var catchUp: CatchUpSummary?
     /// Set after this Mac was quiet, until dismissed.
     private(set) var quietReport: QuietReport?
+    /// Which Macs this one watches and reports to (owners only).
+    @ObservationIgnored private(set) var macWatch: MacWatchInfo?
     /// This Mac's morning brief, once asked for (`requestMorningBrief`).
     private(set) var morningBrief: MorningBrief?
     /// False when this Mac's Styrman predates the morning brief.
@@ -661,6 +663,7 @@ final class DaemonConnection {
     }
 
     func forget() {
+        machines?.unlinkMacs(self)
         disconnect()
         cancelCacheLoads()
         if let creds = credentials {
@@ -916,6 +919,7 @@ final class DaemonConnection {
         req.setValue("1", forHTTPHeaderField: "Styr-Prompt-Receipts")
         req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
         req.setValue("1", forHTTPHeaderField: "Styr-Request-Shown")
+        req.setValue("1", forHTTPHeaderField: "Styr-Mac-Watch")
         let socket: any DaemonSocket
         if let makeSocket {
             socket = makeSocket(req)
@@ -1190,6 +1194,8 @@ final class DaemonConnection {
             // Asked on every connection: the Mac may have been upgraded since the last one.
             // The Mac sends it again after hello while it still stands.
             quietReport = nil
+            machines?.forgetMacLinkRequests(self)
+            macWatch = nil
             autoFreshConfirmed = false
             autoFreshCanEdit = false
             autoFreshSettingsSupported = true
@@ -1473,6 +1479,11 @@ final class DaemonConnection {
                 && summary.sessionIDs.allSatisfy { session($0)?.shared == true } ? summary : nil
         case .quietReport(let report):
             quietReport = report
+        case .macWatch(let info):
+            macWatch = info
+            machines?.linkMacs()
+        case .macWatchGrant(let grant):
+            machines?.deliver(grant)
         case .morningBrief(let brief):
             morningBrief = brief
         case .ideas(let list):
@@ -1749,6 +1760,10 @@ final class DaemonConnection {
         pendingDigestSinceMs = nil
         digest = nil
     }
+
+    func createMacWatch(id: String, host: String) { send(.createMacWatch(id: id, host: host)) }
+    func addMacWatcher(_ grant: MacWatchGrant) { send(.addMacWatcher(grant)) }
+    func forgetMacWatch(id: String) { send(.forgetMacWatch(id: id)) }
 
     func dismissQuietReport() {
         guard let report = quietReport else { return }

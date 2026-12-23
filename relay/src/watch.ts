@@ -49,6 +49,8 @@ interface Armed {
 }
 
 export async function setWatch(storage: WatchStorage, req: WatchRequest, now: number): Promise<void> {
+  // Arming and disarming both count: a delivery still in flight is then out of date.
+  await storage.put("generation", ((await storage.get<number>("generation")) ?? 0) + 1);
   if ("disarm" in req) {
     await storage.delete("watch");
     await storage.deleteAlarm();
@@ -65,10 +67,12 @@ export async function fireWatch(storage: WatchStorage, send: (p: QuietPush) => P
   if (!armed) return;
   await storage.delete("watch");
   await storage.put("fired", now);
+  const generation = await storage.get<number>("generation");
   const sent = await Promise.all(armed.pushes.map((p) => send(p).catch(() => false)));
   const failed = armed.pushes.filter((_, i) => !sent[i]);
-  // A beat that arrived while sending has armed a new watch; leave that one alone.
-  if (!failed.length || armed.tries + 1 >= WATCH.retries || (await storage.get("watch"))) return;
+  // A beat or a disarm that arrived while sending wins.
+  if (!failed.length || armed.tries + 1 >= WATCH.retries) return;
+  if ((await storage.get<number>("generation")) !== generation) return;
   await storage.put("watch", { pushes: failed, tries: armed.tries + 1 } satisfies Armed);
   await storage.setAlarm(now + WATCH.retryMs);
 }

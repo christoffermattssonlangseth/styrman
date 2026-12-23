@@ -50,3 +50,14 @@ test("a fired watch sends once, retries failures, and does not repeat for a whil
   await setWatch(s, req, 300_000);
   assert.equal(s.alarm, 240_000 + WATCH.repeatMs);
 });
+
+test("a disarm during a failing delivery is not undone by the retry", async () => {
+  const s = storage();
+  const req = parseWatch({ after_secs: 240, pushes: [push] });
+  assert.ok(typeof req === "object");
+  await setWatch(s, req, 0);
+  await fireWatch(s, async () => (await setWatch(s, { disarm: true }, 240_000), false), 240_000);
+  let sent = 0;
+  await fireWatch(s, async () => (sent++, true), 300_000);
+  assert.equal(sent, 0);
+});

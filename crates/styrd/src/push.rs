@@ -773,6 +773,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "DECK"
             | "TASK"
             | "TASK_DUE"
+            | "MAC_QUIET"
             | "HANDOFF"
             | "BRIEF"
             | "BUDGET"
@@ -838,7 +839,9 @@ impl Daemon {
                 continue;
             }
             // An agent update is about this Mac: for its owner's phones, like admin news.
-            let can_receive = if n.category == Some("BRIEF") {
+            let can_receive = if n.category == Some("MAC_QUIET") {
+                self.sees_quiet_report(&d.id)
+            } else if n.category == Some("BRIEF") {
                 self.can_receive_brief_push(&d.id).unwrap_or(false)
             } else if n.category == Some("ADMIN") {
                 self.can_receive_admin_request(&d.id, n.request.as_deref())
