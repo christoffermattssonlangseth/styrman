@@ -1440,6 +1440,8 @@ struct TimelineRow: View, Equatable {
             SharedFileRow(file: f, sessionId: sessionId)
         case .checks(_, let brief):
             ChecksRow(brief: brief, sessionId: sessionId)
+        case .goalReport(_, let card):
+            GoalReportCard(item: card, sessionId: sessionId, agent: agent)
         case .notice(_, let text, _, _) where ContinuationLink(text) != nil:
             if let link = ContinuationLink(text) {
                 Button { machines?.open(session: link.session) } label: {

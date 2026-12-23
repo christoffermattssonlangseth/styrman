@@ -1712,3 +1712,44 @@ private final class FreshDecisionPeer: LocalDaemon {
         #expect(!allowed && none == nil && why == "no")
     }
 }
+
+@Suite struct GoalReportTests {
+    private static let report = #"{"type":"goal_report","outcome":"Sign-in works again","bullets":["Fixed"],"goal_rev":1,"spent_cents":310,"limit_cents":1000,"decision":"Install it?","choices":["Install it","Not yet"],"after":{"file":"a-after.png","name":"after.png","mime":"image/png","bytes":7}}"#
+
+    private func said(_ seq: UInt64, _ text: String) throws -> Event {
+        try decode(Event.self, event(seq, #"{"type":"user_message","text":"\#(text)","origin":{"from":"terminal"}}"#))
+    }
+
+    @MainActor
+    private func cards(_ timeline: SessionTimeline) -> [GoalReportItem] {
+        timeline.items.compactMap { if case .goalReport(_, let card) = $0 { card } else { nil } }
+    }
+
+    @Test func decodes() throws {
+        guard case .goalReport(let report) = try decode(EventKind.self, Self.report) else {
+            Issue.record("wrong case")
+            return
+        }
+        #expect(report.outcome == "Sign-in works again" && report.bullets == ["Fixed"])
+        #expect(report.costLine == "$3.10 of $10.00")
+        #expect(report.checks == nil && report.before == nil && report.after?.name == "after.png")
+        guard case .goalReport(let bare) = try decode(EventKind.self, #"{"type":"goal_report","outcome":"Done"}"#) else {
+            Issue.record("wrong case")
+            return
+        }
+        #expect(bare.choices.isEmpty && bare.costLine == nil)
+    }
+
+    @MainActor
+    @Test func onlyAChosenAnswerOrANewerReportClosesTheDecision() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        timeline.apply([try decode(Event.self, event(1, Self.report))])
+        timeline.apply([try said(2, "what changed?")])
+        #expect(cards(timeline).map(\.offersChoices) == [true])
+        timeline.apply([try said(3, "Not yet")])
+        #expect(cards(timeline).map(\.answer) == ["Not yet"])
+        timeline.apply([try decode(Event.self, event(4, Self.report))])
+        timeline.apply([try decode(Event.self, event(5, Self.report))])
+        #expect(cards(timeline).map(\.offersChoices) == [false, false, true])
+    }
+}

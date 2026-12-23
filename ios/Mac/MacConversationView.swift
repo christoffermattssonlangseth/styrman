@@ -557,6 +557,9 @@ private struct MacTimelineRow: View {
         case .checks(_, let brief):
             ChecksRow(brief: brief, sessionId: sessionId)
 
+        case .goalReport(_, let card):
+            GoalReportCard(item: card, sessionId: sessionId, agent: agent)
+
         case .tool(_, let t):
             HStack(spacing: 6) {
                 Image(systemName: Theme.symbol(for: t.tool.kind))

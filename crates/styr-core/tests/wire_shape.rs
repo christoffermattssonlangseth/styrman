@@ -612,6 +612,9 @@ fn every_variant_roundtrips_and_names_match_tag() {
             message: "boom".into(),
             fatal: true,
         },
+        EventKind::GoalReport {
+            report: Box::default(),
+        },
     ];
     for k in samples {
         let v = serde_json::to_value(&k).unwrap();
@@ -1585,4 +1588,44 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
+}
+
+#[test]
+fn goal_report_shape() {
+    use styr_core::goal_report::{GoalReport, ReportImage};
+    let report = GoalReport {
+        outcome: "Sign-in works again".into(),
+        bullets: vec!["Token refresh no longer races".into()],
+        goal_rev: 2,
+        checks: None,
+        spent_cents: Some(310),
+        spend_partial: false,
+        limit_cents: Some(1000),
+        decision: Some("Install it?".into()),
+        choices: vec!["Install it".into(), "Not yet".into()],
+        before: None,
+        after: Some(ReportImage {
+            file: "a1-after.png".into(),
+            name: "after.png".into(),
+            mime: "image/png".into(),
+            bytes: 7,
+        }),
+    };
+    assert_eq!(report.cost_line().as_deref(), Some("$3.10 of $10.00"));
+    roundtrip(
+        &EventKind::GoalReport {
+            report: Box::new(report),
+        },
+        json!({
+            "type": "goal_report",
+            "outcome": "Sign-in works again",
+            "bullets": ["Token refresh no longer races"],
+            "goal_rev": 2,
+            "spent_cents": 310,
+            "limit_cents": 1000,
+            "decision": "Install it?",
+            "choices": ["Install it", "Not yet"],
+            "after": {"file": "a1-after.png", "name": "after.png", "mime": "image/png", "bytes": 7}
+        }),
+    );
 }

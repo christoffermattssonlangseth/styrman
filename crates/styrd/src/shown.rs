@@ -19,6 +19,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 use styr_core::event::{EventKind, EventSource};
+use styr_core::goal_report::ReportImage;
 use styr_core::ids::SessionId;
 use styr_core::ipc::SessionUpdate;
 
@@ -77,6 +78,12 @@ fn folder(data_dir: &Path, session: &SessionId) -> PathBuf {
         .join(crate::uploads::safe_name(session.as_str()))
 }
 
+fn tidy_caption(caption: Option<String>) -> Option<String> {
+    caption
+        .map(|c| c.trim().to_owned())
+        .filter(|c| !c.is_empty())
+}
+
 impl Daemon {
     /// Show `path` on the phone in `session` (shared). Returns the copy's name.
     pub fn show_file(
@@ -96,6 +103,32 @@ impl Daemon {
         caption: Option<String>,
         hints: &crate::daemon::results::Hints,
     ) -> Result<String> {
+        let (s, kept) = self.keep_shown(session, path, caption.clone(), hints)?;
+        let native = styr_core::ids::NativeSessionRef::new(s.agent, s.native_id.clone());
+        let file = kept.file.clone();
+        self.ingest(
+            &SessionUpdate::for_native(native),
+            EventSource::Daemon,
+            vec![EventKind::FileShared {
+                file: kept.file,
+                name: kept.name,
+                mime: kept.mime,
+                bytes: kept.bytes,
+                caption: tidy_caption(caption),
+            }],
+        )?;
+        Ok(file)
+    }
+
+    /// Copy `path` where the phone can fetch it and keep it as a result, without
+    /// adding a timeline row.
+    pub(crate) fn keep_shown(
+        &self,
+        session: &SessionId,
+        path: &Path,
+        caption: Option<String>,
+        hints: &crate::daemon::results::Hints,
+    ) -> Result<(styr_core::ipc::SessionSummary, ReportImage)> {
         let Some(s) = self.summary(session)?.filter(|s| s.shared) else {
             bail!("this session isn't shared with the phone; type /styr in it first");
         };
@@ -132,26 +165,18 @@ impl Daemon {
         let file = format!("{tag}-{}", crate::uploads::safe_name(&name));
         std::fs::copy(path, dir.join(&file))
             .with_context(|| format!("couldn't copy {}", path.display()))?;
-        let caption = caption
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty());
+        let caption = tidy_caption(caption);
         // Kept as a result with its provenance (the lab notebook). Never stops the show.
-        if let Err(e) = self.record_result(&s, path, mime, caption.clone(), hints) {
+        if let Err(e) = self.record_result(&s, path, mime, caption, hints) {
             tracing::warn!(path = %path.display(), "couldn't save the result: {e:#}");
         }
-        let native = styr_core::ids::NativeSessionRef::new(s.agent, s.native_id.clone());
-        self.ingest(
-            &SessionUpdate::for_native(native),
-            EventSource::Daemon,
-            vec![EventKind::FileShared {
-                file: file.clone(),
-                name,
-                mime: mime.into(),
-                bytes: meta.len(),
-                caption,
-            }],
-        )?;
-        Ok(file)
+        let kept = ReportImage {
+            file,
+            name,
+            mime: mime.into(),
+            bytes: meta.len(),
+        };
+        Ok((s, kept))
     }
 
     /// A shown file's bytes and type, for the phone.

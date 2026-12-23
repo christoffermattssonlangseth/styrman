@@ -269,6 +269,7 @@ targets:
       - path: Styrman/Views/TaskView.swift
       - path: Styrman/Views/TaskRows.swift
       - path: Styrman/Views/ClaimViews.swift
+      - path: Styrman/Views/GoalReportCard.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).mac

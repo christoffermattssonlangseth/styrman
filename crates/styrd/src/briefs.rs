@@ -272,24 +272,38 @@ impl Daemon {
         path
     }
 
-    fn goal_usage(
+    /// The goal's sessions: its lead, earlier leads, added members and all
+    /// their helpers.
+    pub(super) fn goal_sessions<'a>(
+        store: &super::Store,
+        lead: &SessionId,
+        parents: &HashMap<SessionId, SessionId>,
+        sessions: &'a [styr_core::ipc::SessionSummary],
+    ) -> Result<Vec<&'a SessionId>> {
+        let mut members = store.goal_added_members(lead)?;
+        members.extend(store.goal_prior_leads(lead)?);
+        members.insert(lead.clone());
+        Ok(sessions
+            .iter()
+            .filter(|session| {
+                Self::goal_ancestry(&session.id, parents)
+                    .iter()
+                    .any(|id| members.contains(*id))
+            })
+            .map(|session| &session.id)
+            .collect())
+    }
+
+    pub(super) fn goal_usage(
         store: &mut super::Store,
         prices: &super::tokens::Prices,
         lead: &SessionId,
         parents: &HashMap<SessionId, SessionId>,
         sessions: &[styr_core::ipc::SessionSummary],
     ) -> Result<TokenUsage> {
-        let mut members = store.goal_added_members(lead)?;
-        members.extend(store.goal_prior_leads(lead)?);
-        members.insert(lead.clone());
         let mut rows = Vec::new();
-        for session in sessions {
-            if Self::goal_ancestry(&session.id, parents)
-                .iter()
-                .any(|id| members.contains(*id))
-            {
-                rows.extend(store.summary_token_totals(&session.id, i64::MAX)?);
-            }
+        for session in Self::goal_sessions(store, lead, parents, sessions)? {
+            rows.extend(store.summary_token_totals(session, i64::MAX)?);
         }
         Ok(super::tokens::breakdown(prices, rows).0.unwrap_or_default())
     }

@@ -384,6 +384,11 @@ pub enum Request {
         size: crate::size::TaskSize,
         limit_cents: Option<i64>,
     },
+    /// The Lead's end-of-goal report (`styr goal report`), answered with `Ok`.
+    GoalReport {
+        launch_id: String,
+        report: crate::goal_report::GoalReportDraft,
+    },
     /// Continue a session's work with another agent in its folder (`styr handoff`);
     /// `to: None` picks the agent with the most room.
     Handoff {

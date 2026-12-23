@@ -159,6 +159,11 @@ pub enum EventKind {
         #[serde(flatten)]
         brief: crate::checks::ChecksBrief,
     },
+    /// The Lead's one-screen report of a finished goal (`styr goal report`).
+    GoalReport {
+        #[serde(flatten)]
+        report: Box<crate::goal_report::GoalReport>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,6 +235,7 @@ impl EventKind {
             Self::TaskStarted { .. } => "task_started",
             Self::Error { .. } => "error",
             Self::Checks { .. } => "checks",
+            Self::GoalReport { .. } => "goal_report",
         }
     }
 }

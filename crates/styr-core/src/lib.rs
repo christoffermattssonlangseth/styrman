@@ -15,6 +15,7 @@ pub mod event;
 pub mod ids;
 pub mod ipc;
 pub mod forms;
+pub mod goal_report;
 pub mod jobs;
 pub mod branches;
 pub mod mail;

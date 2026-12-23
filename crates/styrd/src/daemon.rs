@@ -76,6 +76,8 @@ mod auto_helpers;
 pub(crate) mod briefs;
 #[path = "goal_limits.rs"]
 pub(crate) mod goal_limits;
+#[path = "goal_report.rs"]
+mod goal_report;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -1747,6 +1749,7 @@ impl Daemon {
                         | EventKind::Notice { .. }
                         | EventKind::TaskEnded { .. }
                         | EventKind::FileShared { .. }
+                        | EventKind::GoalReport { .. }
                         | EventKind::Error { fatal: false, .. }
                 )
             })
@@ -7167,6 +7170,15 @@ impl Daemon {
                     .context("run this inside a shared Lead session")?;
                 self.adopt_goal(&lead.id, size, limit_cents)
                     .map(|(revision, budget)| Response::GoalAdopted { revision, budget })
+            }
+            Request::GoalReport { launch_id, report } => {
+                let caller = self.local_caller(peer_pid, Some(&launch_id));
+                let lead = caller
+                    .launch()?
+                    .and_then(|launch| self.session_of_launch(launch))
+                    .context("run this inside a shared Lead session")?;
+                self.file_goal_report(&lead.id, report)
+                    .map(|()| Response::Ok)
             }
             Request::Budget => Ok(Response::Budget {
                 budget: self.budget(),

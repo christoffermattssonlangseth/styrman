@@ -606,6 +606,41 @@ fn notification_for_event(
             collapse_id: Some(format!("perm-{session}")),
             request: Some(request.to_string()),
         }),
+        // One push per goal: the outcome, then what styrd knows about it.
+        EventKind::GoalReport { report } => {
+            let mut body = if details {
+                utf16_prefix(&report.outcome, 140).to_owned()
+            } else {
+                "A goal report is ready".into()
+            };
+            let mut facts = Vec::new();
+            if let Some(checks) = &report.checks {
+                facts.push(
+                    match checks.state {
+                        ChecksState::Passed => "checks passed",
+                        ChecksState::Running => "checks running",
+                        _ => "checks failed",
+                    }
+                    .to_owned(),
+                );
+            }
+            facts.extend(report.cost_line());
+            if report.decision.is_some() {
+                facts.push("needs a decision".into());
+            }
+            if !facts.is_empty() {
+                body.push('\n');
+                body.push_str(&facts.join(" · "));
+            }
+            Some(Notification {
+                title,
+                body,
+                session: Some(session.clone()),
+                category: Some("GOAL_REPORT"),
+                collapse_id: Some(format!("goal-report-{session}")),
+                request: None,
+            })
+        }
         EventKind::TurnEnded {
             reason,
             last_message,
@@ -774,6 +809,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "BRIEF"
             | "BUDGET"
             | "GOAL_LIMIT"
+            | "GOAL_REPORT"
             | "JOB"
             | "USAGE_DECISION"
             | "USAGE_RESULT",
@@ -1119,6 +1155,9 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
     // Sessions whose current turn another agent asked for (`styr ask`): its reply goes
     // back to that agent, so its end isn't news for you. Approvals still notify.
     let mut asked_by_agent = HashSet::new();
+    // Sessions whose current turn filed a goal report: that push is the news, so
+    // the turn's end doesn't send a second one.
+    let mut reported = HashSet::new();
     while let Some(mut ev) = events.next(&daemon, &mut stop).await {
         Daemon::redact_unscoped_permission_explanations(std::slice::from_mut(&mut ev));
         // A session that just ran out of budget: one push, with who could go on.
@@ -1146,6 +1185,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             continue;
         }
         if matches!(ev.kind, EventKind::TurnStarted { .. }) {
+            reported.remove(&ev.session);
             turn_started.insert(ev.session.clone(), Instant::now());
             continue;
         }
@@ -1162,6 +1202,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             EventKind::PermissionRequested { .. }
                 | EventKind::TurnEnded { .. }
                 | EventKind::SharingChanged { shared: true }
+                | EventKind::GoalReport { .. }
         ) {
             continue;
         }
@@ -1192,6 +1233,21 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             EventKind::SharingChanged { .. } => summary.helper_of.is_some(),
             _ => false,
         };
+        match &ev.kind {
+            EventKind::GoalReport { .. } => {
+                reported.insert(ev.session.clone());
+            }
+            EventKind::TurnEnded { reason, .. } => {
+                if reported.remove(&ev.session)
+                    && *reason == TurnEndReason::EndTurn
+                    && !summary.notify_replies
+                {
+                    turn_started.remove(&ev.session);
+                    continue;
+                }
+            }
+            _ => {}
+        }
         let notify_every_reply = summary.notify_replies
             && matches!(&ev.kind, EventKind::TurnEnded { reason, .. }
                 if !matches!(reason, TurnEndReason::Interrupted | TurnEndReason::Failed));
@@ -1493,6 +1549,25 @@ mod tests {
             reason,
             last_message: Some("Fixed the flaky test.\nDetails…".into()),
         }
+    }
+
+    #[test]
+    fn a_goal_report_pushes_its_outcome_and_facts() {
+        let s = SessionId::new("S");
+        let report = EventKind::GoalReport {
+            report: Box::new(styr_core::goal_report::GoalReport {
+                outcome: "Sign-in works again".into(),
+                spent_cents: Some(310),
+                limit_cents: Some(1000),
+                decision: Some("Install it?".into()),
+                ..Default::default()
+            }),
+        };
+        let n = notification_for(&report, &s, "Claude", "styrman", true, None).unwrap();
+        assert_eq!(n.category, Some("GOAL_REPORT"));
+        assert_eq!(n.body, "Sign-in works again\n$3.10 of $10.00 · needs a decision");
+        let quiet = notification_for(&report, &s, "Claude", "styrman", false, None).unwrap();
+        assert!(quiet.body.starts_with("A goal report is ready\n"), "{}", quiet.body);
     }
 
     #[test]

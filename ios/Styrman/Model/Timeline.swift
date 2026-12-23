@@ -97,12 +97,14 @@ enum TimelineItem: Identifiable, Hashable, Sendable {
     case file(id: String, SharedFile)
     /// The project's checks after the turn; updated in place as the run ends.
     case checks(id: String, ChecksBrief)
+    /// The Lead's report of a finished goal, as one card.
+    case goalReport(id: String, GoalReportItem)
 
     var id: String {
         switch self {
         case .divider(let id, _, _), .user(let id, _, _, _, _), .assistant(let id, _, _), .tool(let id, _),
              .permission(let id, _), .plan(let id, _), .notice(let id, _, _, _), .file(let id, _),
-             .checks(let id, _), .reasoning(let id, _): id
+             .checks(let id, _), .reasoning(let id, _), .goalReport(let id, _): id
         }
     }
 }
@@ -815,6 +817,8 @@ final class SessionTimeline {
     /// When each tool call first showed up (to place text read from the transcript).
     @ObservationIgnored private var toolSeen: [String: Date] = [:]
     @ObservationIgnored private var planIndex: Int?
+    /// The newest goal report, to mark its decision answered or replaced.
+    @ObservationIgnored private var goalReportIndex: Int?
 
     init(sessionId: String) { self.sessionId = sessionId }
 
@@ -1169,6 +1173,7 @@ final class SessionTimeline {
         turnEnded = rebuilt.turnEnded
         toolSeen = rebuilt.toolSeen
         planIndex = rebuilt.planIndex
+        goalReportIndex = rebuilt.goalReportIndex
         _hasContent = rebuilt._hasContent
         followUpTurns = rebuilt.followUpTurns
         windowEvents = rebuilt.windowEvents
@@ -1232,6 +1237,7 @@ final class SessionTimeline {
         messageIndex.removeAll()
         toolSeen.removeAll()
         planIndex = nil
+        goalReportIndex = nil
         holdUntil.removeAll()
         recentReplies.removeAll()
         lastPreview = nil
@@ -1357,6 +1363,7 @@ final class SessionTimeline {
         func shift(_ d: inout [String: Int]) { for (k, v) in d where v >= i { d[k] = v + 1 } }
         shift(&toolIndex); shift(&permissionIndex); shift(&messageIndex)
         if let p = planIndex, p >= i { planIndex = p + 1 }
+        if let g = goalReportIndex, g >= i { goalReportIndex = g + 1 }
         if let r = reasoningIndex, r >= i { reasoningIndex = r + 1 }
         if liveReply != nil, liveReplyIndex > i { liveReplyIndex += 1 }
     }
@@ -1536,6 +1543,11 @@ final class SessionTimeline {
                                                                     promptId: promptId) {
                 pending.remove(at: index)
             }
+            if let i = goalReportIndex, case .goalReport(let iid, var card) = items[i], card.offersChoices,
+               card.report.choices.contains(text) {
+                card.answer = text
+                items[i] = .goalReport(id: iid, card)
+            }
             let appPrompt = e.appPromptRead && fromPhone && promptId != nil
             append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at,
                          readAt: appPrompt && e.atMs > 0 ? e.at : nil), to: &items)
@@ -1640,6 +1652,14 @@ final class SessionTimeline {
             } else {
                 append(.checks(id: key, brief), to: &items)
             }
+            return true
+        case .goalReport(let report):
+            if let i = goalReportIndex, case .goalReport(let iid, var card) = items[i] {
+                card.superseded = true
+                items[i] = .goalReport(id: iid, card)
+            }
+            goalReportIndex = items.count
+            append(.goalReport(id: key, GoalReportItem(report: report)), to: &items)
             return true
         case .error(let message, _):
             append(.notice(id: key, text: message, warning: true), to: &items)

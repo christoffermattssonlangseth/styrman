@@ -531,6 +531,20 @@ In your Lead session, send `Take this goal: …` with the outcome you want and t
 
 Goal Briefs adopted in Lead goal mode default to $2 for small, $8 for medium, and $20 for large, with 25% held for review. The Lead chooses a size and defaults to medium. Include the limit as a dollar amount, for example `$12.50`, in your goal message to override it. Use `styr config goal-budget` to view the defaults, `styr config goal-budget medium 12.50` to change a size limit, `styr config goal-budget reserve 30` to change the reserve, or `styr config goal-budget reset` to restore the defaults. Changes apply to newly adopted Lead goals. Helpers the Lead or its crew start through Styrman, and their ladder retries, cap at medium. Starts you make directly from the phone or your own terminal can still use large.
 
+### Goal report
+
+When a goal ends, the Lead files one report instead of a long reply. It shows in the Lead's session as one card: the outcome in one line, up to three bullets, checks, cost against the goal's limit, optional before and after pictures, and at most one decision with a button for each answer. Tapping a button sends that answer to the Lead as your message. The push shows the outcome line (with push details off, only that a report is ready), and replaces the "finished" push for that turn unless the session notifies on every reply.
+
+The agent writes the outcome, bullets, decision and pictures. Styrman fills in the rest from what it recorded: checks are the latest run of each of the goal's sessions since the goal was set, and a failed one is shown even if another passed; cost is the goal's estimated spend. "No checks ran" means just that.
+
+```sh
+styr goal report "Sign-in works again" --bullet "Token refresh no longer races" \
+  --decision "Install it?" --choice "Install it" --choice "Not yet" \
+  --before before.png --after after.png
+```
+
+It runs only inside a shared Lead session that has a Goal Brief.
+
 ### Work strip
 
 A session that starts helpers gets a **Work** strip above its conversation, one line such as "3 in progress · 1 ready to install". Tap it to see one row per feature, with its stage (writing, review, fixing, checks, ready, installed, needs you, dropped) and a note. Tap a row for its helper sessions (tap one to open it) and its commit. The strip is collapsed by default and only shown on sessions that have work items. Open, it shows up to six rows, the ones needing you first; the Work list has the rest. Phones only see shared sessions and helpers, and in team mode only those in their workspaces.

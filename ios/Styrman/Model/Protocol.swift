@@ -607,6 +607,8 @@ enum EventKind: Sendable, Hashable {
     case fileShared(SharedFile)
     /// styrd ran the project's checks after the turn ("Done, checked").
     case checks(ChecksBrief)
+    /// The Lead's report of a finished goal (`styr goal report`).
+    case goalReport(GoalReport)
     case error(message: String, fatal: Bool)
     case unknown(type: String)
 }
@@ -696,6 +698,8 @@ extension EventKind: Decodable {
                                           caption: s(.caption)))
         case "checks":
             self = .checks(try ChecksBrief(from: decoder))
+        case "goal_report":
+            self = .goalReport(try GoalReport(from: decoder))
         case "error":
             self = .error(message: try c.decode(String.self, forKey: .message), fatal: (try? c.decode(Bool.self, forKey: .fatal)) ?? false)
         default:
