@@ -1,22 +1,31 @@
 use super::*;
-use std::{cell::Cell, os::unix::fs::symlink};
+use std::{
+    cell::{Cell, RefCell},
+    os::unix::fs::{PermissionsExt, symlink},
+};
 use styr_core::{
     event::{EventKind, EventSource},
     ids::{AgentKind, DeviceId, NativeSessionRef},
     ipc::SessionUpdate,
 };
 
+type Probe = Box<dyn FnMut(usize, &[PathBuf]) -> Option<HashSet<PathBuf>>>;
+
+#[derive(Default)]
 struct FakeHost {
     /// How many more times the disk reads as low.
     low: Cell<usize>,
     used: Vec<PathBuf>,
+    probes: Cell<usize>,
+    /// Stands in for the process check; gets the call's number, from 0.
+    probe: RefCell<Option<Probe>>,
 }
 
-impl Default for FakeHost {
-    fn default() -> Self {
+impl FakeHost {
+    fn probing(probe: impl FnMut(usize, &[PathBuf]) -> Option<HashSet<PathBuf>> + 'static) -> Self {
         Self {
-            low: Cell::new(0),
-            used: Vec::new(),
+            probe: RefCell::new(Some(Box::new(probe))),
+            ..Default::default()
         }
     }
 }
@@ -28,8 +37,17 @@ impl Host for FakeHost {
         Some(if low > 0 { 1 } else { MIN_FREE * 2 })
     }
 
-    fn in_use(&self, _: &[PathBuf]) -> Option<HashSet<PathBuf>> {
-        Some(self.used.iter().cloned().collect())
+    fn in_use(&self, dirs: &[PathBuf]) -> Option<HashSet<PathBuf>> {
+        let call = self.probes.replace(self.probes.get() + 1);
+        if let Some(probe) = self.probe.borrow_mut().as_mut() {
+            return probe(call, dirs);
+        }
+        Some(
+            dirs.iter()
+                .filter(|d| self.used.contains(d))
+                .cloned()
+                .collect(),
+        )
     }
 }
 
@@ -178,7 +196,7 @@ async fn an_ended_sessions_folder_goes_and_nothing_else_does() {
     assert!(alive.folder.join("target/out").exists());
     assert!(foreign.exists());
     assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "mine");
-    assert_eq!(f.daemon.registry().unwrap().len(), 1);
+    assert_eq!(f.daemon.registry().unwrap().folders.len(), 1);
 }
 
 #[tokio::test]
@@ -233,7 +251,7 @@ async fn a_folder_someone_else_replaced_is_left_alone() {
     f.sweep(NEXT_DAY, &FakeHost::default());
     assert!(moved.join("target/out").exists());
     assert!(fs::symlink_metadata(&launched.folder).is_ok());
-    assert!(f.daemon.registry().unwrap().is_empty());
+    assert!(f.daemon.registry().unwrap().folders.is_empty());
 }
 
 #[tokio::test]
@@ -247,6 +265,143 @@ async fn a_session_continued_in_the_same_terminal_keeps_the_folder() {
     f.event(&first.session, EventKind::SessionEnded { reason: None });
     f.sweep(NEXT_DAY, &FakeHost::default());
     assert!(first.folder.join("target/out").exists());
+}
+
+/// Another directory takes the folder's place between the check and the removal.
+#[tokio::test]
+async fn a_folder_swapped_in_during_the_sweep_is_not_deleted() {
+    for symlinked in [false, true] {
+        let f = Fixture::new();
+        let launched = f.launch();
+        f.end(&launched);
+        let (path, moved, other) = (
+            launched.folder.clone(),
+            f.dir.path().join("moved"),
+            f.dir.path().join("other"),
+        );
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("file"), "mine").unwrap();
+        let (from, aside, theirs) = (path.clone(), moved.clone(), other.clone());
+        let host = FakeHost::probing(move |call, _| {
+            if call == 0 {
+                fs::rename(&from, &aside).unwrap();
+                if symlinked {
+                    symlink(&theirs, &from).unwrap();
+                } else {
+                    fs::rename(&theirs, &from).unwrap();
+                }
+            }
+            Some(HashSet::new())
+        });
+        f.sweep(0, &host);
+        assert_eq!(fs::read_to_string(path.join("file")).unwrap(), "mine");
+        assert!(moved.join("target/out").exists());
+    }
+}
+
+#[tokio::test]
+async fn a_folder_without_its_marker_is_left_alone() {
+    let f = Fixture::new();
+    let launched = f.launch();
+    fs::write(launched.folder.join(MARKER), "someone else").unwrap();
+    f.end(&launched);
+    f.sweep(0, &FakeHost::default());
+    assert!(launched.folder.join("target/out").exists());
+}
+
+/// A build that starts after the first process check, seen by the one made after
+/// the folder was moved aside; or that check can't tell.
+#[tokio::test]
+async fn a_folder_used_after_the_first_check_is_put_back() {
+    for unsure in [false, true] {
+        for ended in [false, true] {
+            let f = Fixture::new();
+            let launched = f.launch();
+            if ended {
+                f.end(&launched);
+            }
+            let host = FakeHost::probing(move |call, dirs| match call {
+                0 => Some(HashSet::new()),
+                _ if unsure => None,
+                _ => Some(HashSet::from([dirs[0].clone()])),
+            });
+            f.sweep(NEXT_DAY, &host);
+            assert!(launched.folder.join("target/out").exists());
+            let registry = f.daemon.registry().unwrap();
+            assert!(registry.trash.is_empty());
+            assert_eq!(registry.folders.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_busy_folder_that_cannot_go_back_waits_until_it_is_unused() {
+    let f = Fixture::new();
+    let launched = f.launch();
+    let new_build = launched.folder.join("target/new");
+    let written = new_build.clone();
+    let host = FakeHost::probing(move |call, dirs| {
+        if call == 0 {
+            return Some(HashSet::new());
+        }
+        fs::write(&written, "new").unwrap();
+        Some(dirs.iter().cloned().collect())
+    });
+    f.sweep(NEXT_DAY, &host);
+    let aside = f.daemon.registry().unwrap().trash;
+    let aside = &aside.values().next().unwrap().path;
+    assert!(aside.join("target/out").exists());
+
+    f.sweep(0, &FakeHost::probing(|_, _| None));
+    assert!(aside.exists(), "unsure whether it is used");
+
+    f.sweep(0, &FakeHost::default());
+    assert!(!aside.exists());
+    assert!(new_build.exists());
+    assert!(f.daemon.registry().unwrap().trash.is_empty());
+}
+
+#[test]
+fn an_existing_folder_is_not_taken_over_as_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("build");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let mode = || fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+    fs::write(root.join("theirs"), "").unwrap();
+    assert!(prepare_root(&root).is_err());
+    assert!(!root.join(ROOT_MARKER).exists());
+    assert_eq!(mode(), 0o755);
+
+    fs::remove_file(root.join("theirs")).unwrap();
+    prepare_root(&root).unwrap();
+    assert_eq!(mode(), 0o755);
+    fs::write(root.join("later"), "").unwrap();
+    prepare_root(&root).unwrap();
+}
+
+#[test]
+fn a_partial_process_list_is_not_trusted() {
+    let out = b"p7\nfcwd\nn/tmp/x\n";
+    assert_eq!(
+        lsof_paths(true, out, b"", 7),
+        Some(vec![PathBuf::from("/tmp/x")])
+    );
+    assert_eq!(lsof_paths(false, out, b"", 7), None);
+    assert_eq!(
+        lsof_paths(true, out, b"Output information may be incomplete.", 7),
+        None
+    );
+    assert_eq!(lsof_paths(true, out, b"", 8), None);
+
+    // One of this user's processes whose working folder can't be read.
+    let proc = tempfile::tempdir().unwrap();
+    let process = proc.path().join("12");
+    fs::create_dir(&process).unwrap();
+    fs::write(process.join("cwd"), "not a link").unwrap();
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    assert_eq!(proc_paths(proc.path(), me), None);
 }
 
 #[test]
@@ -265,4 +420,17 @@ fn a_folder_a_process_works_in_is_in_use() {
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(found, Some(HashSet::from([used])));
+}
+
+#[test]
+fn an_open_file_is_found_after_its_folder_is_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (before, after) = (root.join("before"), root.join("after"));
+    fs::create_dir(&before).unwrap();
+    let held = fs::File::create(before.join("lock")).unwrap();
+    fs::rename(&before, &after).unwrap();
+    let found = SystemHost.in_use(std::slice::from_ref(&after));
+    drop(held);
+    assert_eq!(found, Some(HashSet::from([after])));
 }

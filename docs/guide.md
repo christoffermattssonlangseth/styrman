@@ -407,8 +407,10 @@ every minute and cleans up, so agents don't need to delete anything:
   are emptied too, the longest idle first.
 
 A folder is left alone while its session works (or waits for an approval) and
-while a process has files open in it. Styrman only removes folders it made and
-recorded, and never follows symlinks out of them. The first build in a fresh
+while a process works in it or has files open in it, or when Styrman can't tell.
+Styrman only removes folders it made and recorded (each carries a
+`.styrman-folder` file), and never follows symlinks out of them. An existing
+folder is used for them only if it is empty or Styrman made it. The first build in a fresh
 folder starts from nothing, so it takes longer.
 
 `styr workload` shows the total size ("Build folders: 38.0 GB"), as does the
