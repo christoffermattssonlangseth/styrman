@@ -504,14 +504,62 @@ struct ChecksRun: Decodable, Sendable {
         }
     }
 
+    /// A batch rehearsal (`styr rehearse`): named commits merged onto a temporary
+    /// checkout of a base, then the base's checks. Newer daemons only.
+    struct Rehearsal: Decodable, Hashable, Sendable {
+        struct Ref: Decodable, Hashable, Sendable {
+            let name: String
+            let commit: String
+        }
+        struct Conflict: Decodable, Hashable, Sendable {
+            let item: String
+            let files: [String]
+            let message: String?
+
+            enum CodingKeys: String, CodingKey { case item, files, message }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                item = try c.decode(String.self, forKey: .item)
+                files = (try? c.decode([String].self, forKey: .files)) ?? []
+                message = try? c.decode(String.self, forKey: .message)
+            }
+        }
+        let base: Ref
+        let items: [Ref]
+        let merged: Int
+        let conflict: Conflict?
+        let notRun: [String]
+        let confined: String?
+        /// Why the verdict no longer holds (the base or an item moved).
+        let expired: String?
+
+        enum CodingKeys: String, CodingKey {
+            case base, items, merged, conflict, confined, expired
+            case notRun = "not_run"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            base = try c.decode(Ref.self, forKey: .base)
+            items = (try? c.decode([Ref].self, forKey: .items)) ?? []
+            merged = (try? c.decode(Int.self, forKey: .merged)) ?? 0
+            conflict = try? c.decode(Conflict.self, forKey: .conflict)
+            notRun = (try? c.decode([String].self, forKey: .notRun)) ?? []
+            confined = try? c.decode(String.self, forKey: .confined)
+            expired = try? c.decode(String.self, forKey: .expired)
+        }
+    }
+
     let brief: ChecksBrief
     let root: String
     let commands: [Command]
     let output: String
     let truncated: Bool
     let freshness: Freshness?
+    let rehearsal: Rehearsal?
 
-    enum CodingKeys: String, CodingKey { case root, commands, output, truncated, freshness }
+    enum CodingKeys: String, CodingKey { case root, commands, output, truncated, freshness, rehearsal }
 
     init(from decoder: Decoder) throws {
         brief = try ChecksBrief(from: decoder)
@@ -521,6 +569,7 @@ struct ChecksRun: Decodable, Sendable {
         output = (try? c.decode(String.self, forKey: .output)) ?? ""
         truncated = (try? c.decode(Bool.self, forKey: .truncated)) ?? false
         freshness = try? c.decode(Freshness.self, forKey: .freshness)
+        rehearsal = try? c.decode(Rehearsal.self, forKey: .rehearsal)
     }
 }
 

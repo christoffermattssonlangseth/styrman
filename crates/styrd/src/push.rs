@@ -1774,6 +1774,7 @@ mod tests {
             output: String::new(),
             truncated: false,
             freshness: None,
+            rehearsal: None,
         };
         let mut store = crate::store::Store::open(&database).unwrap();
         store.save_checks_run(&run, Some(ev.seq), None).unwrap();

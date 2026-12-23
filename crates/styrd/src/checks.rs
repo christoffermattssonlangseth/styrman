@@ -1298,6 +1298,34 @@ pub(crate) fn checkout_freshness(root: &Path, baseline: Option<&str>) -> ChecksF
     }
 }
 
+/// Put what `execute` returned into a finished run: state, counts, summary, the
+/// failure's diagnostic (read in `root`, where it ran) and the output's tail.
+pub(crate) fn record_outcome(run: &mut ChecksRun, plan: &Plan, out: &mut Outcome, root: &Path) {
+    let (passed, failed) = out.tally.counts();
+    let b = &mut run.brief;
+    b.state = out.state;
+    b.passed = passed;
+    b.failed = failed;
+    b.duration_ms = Some(out.duration.as_millis() as u64);
+    b.summary = plan.config_error.clone().unwrap_or_else(|| {
+        summarize(
+            out.state,
+            passed,
+            failed,
+            out.failing.as_ref(),
+            plan.timeout_secs,
+        )
+    });
+    b.failure = out
+        .diagnostic
+        .take()
+        .and_then(|(command, diagnostic, failed)| {
+            checks_failure(root, command, diagnostic, failed)
+        });
+    run.output = out.tail.text();
+    run.truncated = out.tail.truncated();
+}
+
 // ------------------------------------------------------------------ debounce
 
 /// A run to do: for a session's turn, or by hand.
@@ -1757,10 +1785,11 @@ impl Daemon {
             output: String::new(),
             truncated: false,
             freshness: None,
+            rehearsal: None,
         };
         self.checks_publish(&run, job, None);
         let mut baseline = None;
-        let out = if plan.commands.is_empty() {
+        let mut out = if plan.commands.is_empty() {
             let mut tail = Tail::new(MAX_LINES);
             tail.push(plan.diagnostic().unwrap_or("nothing to run"));
             Outcome {
@@ -1791,26 +1820,7 @@ impl Daemon {
             }
             out
         };
-        let (passed, failed) = out.tally.counts();
-        let b = &mut run.brief;
-        b.state = out.state;
-        b.passed = passed;
-        b.failed = failed;
-        b.duration_ms = Some(out.duration.as_millis() as u64);
-        b.summary = plan.config_error.clone().unwrap_or_else(|| {
-            summarize(
-                out.state,
-                passed,
-                failed,
-                out.failing.as_ref(),
-                plan.timeout_secs,
-            )
-        });
-        b.failure = out.diagnostic.and_then(|(command, diagnostic, failed)| {
-            checks_failure(root, command, diagnostic, failed)
-        });
-        run.output = out.tail.text();
-        run.truncated = out.tail.truncated();
+        record_outcome(&mut run, plan, &mut out, root);
         self.checks_publish(&run, job, baseline.as_deref());
         self.checks_send_back(&run, &out.tail);
         run
@@ -1904,6 +1914,17 @@ impl Daemon {
         let StoredChecksRun { mut run, baseline } = stored
             .filter(|r| r.run.session.as_ref() == Some(session))
             .context("no such run")?;
+        if run.rehearsal.is_some() {
+            // Expired once the base or an item points elsewhere.
+            let task = tokio::task::spawn_blocking(move || {
+                super::rehearse::refresh(&mut run);
+                run
+            });
+            return tokio::time::timeout(FRESHNESS_WAIT, task)
+                .await
+                .context("the rehearsal's branches took too long to read")?
+                .context("couldn't read the rehearsal's branches");
+        }
         let freshness = if let Some(baseline) = baseline {
             let root = run.root.clone();
             let task =

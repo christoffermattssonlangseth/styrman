@@ -59,6 +59,7 @@ fn check(id: &SessionId, paths: &Paths, run: &str, state: ChecksState) -> Checks
         output: "historical output".repeat(100),
         truncated: false,
         freshness: None,
+        rehearsal: None,
     }
 }
 

@@ -236,6 +236,7 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
         output: String::new(),
         truncated: false,
         freshness: None,
+        rehearsal: None,
     };
     store
         .save_checks_run(&check("result", ChecksState::Failed, now - 570), None, None)

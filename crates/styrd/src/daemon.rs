@@ -153,6 +153,8 @@ pub(crate) mod night;
 pub(crate) mod results;
 #[path = "repos.rs"]
 mod repos;
+#[path = "rehearse.rs"]
+pub(crate) mod rehearse;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
 #[path = "session_updates.rs"]
@@ -6659,6 +6661,31 @@ impl Daemon {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
                 .map(|report| Response::Checks { report })
+            }
+            Request::Rehearse {
+                folder,
+                base,
+                items,
+                launch_id,
+            } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let caller = daemon.local_caller(peer_pid, launch_id.as_deref());
+                    let launch = caller.launch()?;
+                    daemon.rehearse(&folder, base.as_deref(), &items, launch)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map(|run| Response::Rehearsal { run })
+            }
+            Request::RehearsalStatus { run } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || daemon.rehearsal(&run))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map(|run| Response::Rehearsal { run })
             }
             Request::ShowFile {
                 launch_id,

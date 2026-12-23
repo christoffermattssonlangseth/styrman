@@ -1309,6 +1309,7 @@ mod tests {
                 output: String::new(),
                 truncated: false,
                 freshness: None,
+                rehearsal: None,
             };
         let tree_root = d
             .lock()

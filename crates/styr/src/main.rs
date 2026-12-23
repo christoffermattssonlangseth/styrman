@@ -40,6 +40,7 @@ mod mail;
 mod forms;
 mod night;
 mod restart;
+mod rehearse;
 mod repos;
 mod results;
 mod service;
@@ -561,6 +562,24 @@ enum Cmd {
         /// The folder (default: this one).
         #[arg(long, global = true)]
         dir: Option<std::path::PathBuf>,
+    },
+    /// Rehearse a batch before merging it: merge the named branches or commits,
+    /// in order, onto a temporary checkout of the base, and run the base's checks
+    /// there once (confined, through the workload queue). Changes no branch; exit
+    /// status 1 on a conflict or a failing check.
+    Rehearse {
+        /// Branches or commits to combine, in merge order.
+        #[arg(required_unless_present = "status")]
+        items: Vec<String>,
+        /// The branch to combine them on (default: the checkout's branch).
+        #[arg(long)]
+        base: Option<String>,
+        /// The repository's folder (default: this one).
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// Show an earlier rehearsal and whether its verdict still holds.
+        #[arg(long, value_name = "RUN", conflicts_with_all = ["items", "base", "dir"])]
+        status: Option<String>,
     },
     /// Crash, hang and memory reports the phone app sent (newest first).
     Diagnostics {
@@ -2041,6 +2060,12 @@ fn main() -> Result<()> {
         }
         Cmd::Check => checks::quiet()?,
         Cmd::Checks { action, dir } => checks::run(action, dir)?,
+        Cmd::Rehearse {
+            items,
+            base,
+            dir,
+            status,
+        } => rehearse::run(items, base, dir, status)?,
         Cmd::Voice { action } => match action {
             None => voice::status()?,
             Some(VoiceCmd::Setup) => voice::setup()?,
