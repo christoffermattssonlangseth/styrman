@@ -203,7 +203,8 @@ recipient rules. `TASK` and `TASK_DUE` pushes carry the task ID in `request`.
 The wait command polls the daemon and exits when all items are answered, a deck
 is cancelled or expires, or its timeout elapses (default 600 seconds). It exits
 0 when the task is answered, 3 when it was returned for revision, and 1 when it
-was cancelled, expired or timed out. Plain output includes a short list of current answers. With `--json`,
+was cancelled, expired or timed out. Only the owner's terminal and the posting
+session see that a task was returned; to other local callers it is cancelled. Plain output includes a short list of current answers. With `--json`,
 the task summary includes `answers_path` and an `answers` array containing the
 objects from `answers.jsonl` in log order, including edits and undos.
 
@@ -219,7 +220,9 @@ The file and wait command remain the source of truth.
 `styr task return <id> --reason <text>` (owner's own terminal only) closes an
 open compare, form or approve task that an agent session posted, and gives that
 session the reason: through its `styr task wait`, as the `--notify` prompt, or,
-when it did neither, as a prompt to the posting session.
+when it did neither, as a prompt to the posting session. An older `styr task wait`
+only says the task was cancelled, so its session gets the prompt too. Returning
+releases any claim on the task.
 `--replaces <id>` posts the revised version. The original must have been
 returned, must have been posted by the same session (or post from the owner's
 own terminal), and can have one replacement. Use a new folder without an
@@ -382,9 +385,9 @@ workspace). The phone must keep assets in memory only
 - `POST /v1/tasks/{id}/claim` (no body) → InboxClaim.
 - `POST /v1/tasks/{id}/unclaim` → `{"cleared":true}`.
 - `POST /v1/tasks/{id}/handoff` `{"to_person_id":"p-2","note":"optional"}` → InboxClaim.
-- `POST /v1/tasks/{id}/return` `{"reason":"Include the baseline"}` → TaskSummary. Same
-  permissions as answering. Returns 400 if the task is closed or can't be returned, or the
-  reason is empty or longer than 500 characters.
+- `POST /v1/tasks/{id}/return` `{"reason":"Include the baseline"}` → TaskSummary. In
+  team mode, only the owner's devices may. Returns 400 for anyone else, if the task is closed
+  or can't be returned, or if the reason is empty or longer than 500 characters.
 - WebSocket `{"type":"tasks_changed"}` (daemon → phone; optional `ids`, omitted when empty): the
   task queue changed (a task was posted, answered, claimed, released, handed off, cancelled,
   closed or deleted, or it became overdue or expired), so refetch `GET /v1/tasks`. It carries

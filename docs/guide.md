@@ -250,9 +250,9 @@ reason goes to the agent session that posted it. Nothing new lands in anyone's
 Inbox until that agent posts a revised version.
 
 For the agent, `styr task wait` prints the reason and exits with code 3 (0 is
-answered; 1 is cancelled, expired or timed out). If it is no longer waiting,
-Styrman sends the reason to its session as a prompt. It then posts the new
-version from a new folder:
+answered; 1 is cancelled, expired or timed out). If it is no longer waiting, or
+its `styr` is too old to show the reason, Styrman sends the reason to its
+session as a prompt. It then posts the new version from a new folder:
 
 ```sh
 styr task ./revised --type compare --replaces <id>
@@ -264,9 +264,10 @@ replacement, posted by the same agent session or from your terminal. You can
 return the replacement too.
 
 Pick and swipe tasks, tasks you post from your own terminal, and tasks posted
-over HTTP can't be returned; cancel them instead. In a team, whoever may answer
-the task may return it, and the reason shows on the new card only to people who
-can also see the original. Older apps show a returned task as cancelled.
+over HTTP can't be returned; cancel them instead. In a team, only the owner can
+return a task. That releases a teammate's claim on it, and the reason shows on
+the new card only to people who can also see the original. Older apps show a
+returned task as cancelled.
 
 See [the folder and answer contract](card-deck.md#tasks-for-people). Generic
 task screens are a follow-up; plain swipe batches still work in the deck screen.

@@ -6808,19 +6808,22 @@ impl Daemon {
             Request::HumanTaskStatus { id } => {
                 let d = self.clone();
                 tokio::task::spawn_blocking(move || {
-                    let status = d.task_status_with_path(&id)?;
-                    if status.0.returned.is_some() {
-                        d.note_return_read(&id, peer_pid);
-                    }
-                    Ok(status)
+                    d.task_status_with_path(&id, &d.task_reader(peer_pid))
                 })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map(|(task, answers_path)| Response::HumanTask {
+                    task,
+                    answers_path: Some(answers_path),
+                })
+            }
+            Request::HumanTaskReturnRead { id } => {
+                let d = self.clone();
+                tokio::task::spawn_blocking(move || d.note_return_read(&id, peer_pid))
                     .await
                     .map_err(anyhow::Error::from)
-                    .and_then(|r| r)
-                    .map(|(task, answers_path)| Response::HumanTask {
-                        task,
-                        answers_path: Some(answers_path),
-                    })
+                    .map(|()| Response::Ok)
             }
             req @ (Request::HumanTaskQueue { .. }
             | Request::HumanTaskClaim { .. }

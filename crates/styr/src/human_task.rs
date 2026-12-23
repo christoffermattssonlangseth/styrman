@@ -115,6 +115,9 @@ pub(crate) fn wait(id: String, timeout: u64, json: bool) -> Result<()> {
     if let Some(message) = returned_message(&task) {
         eprintln!("{message}");
         std::io::Write::flush(&mut std::io::stdout())?;
+        // The reason is out, so the daemon needn't also send it as a prompt.
+        // If this fails, the agent just hears it twice.
+        let _ = super::call(return_receipt(&task));
         std::process::exit(EXIT_RETURNED);
     }
     bail!(
@@ -132,6 +135,12 @@ pub(crate) fn wait(id: String, timeout: u64, json: bool) -> Result<()> {
 /// `styr task wait` exits with this when the task came back for revision. Every
 /// other unfinished end (cancelled, expired, timed out) is an ordinary error, 1.
 pub(crate) const EXIT_RETURNED: i32 = 3;
+
+fn return_receipt(task: &TaskSummary) -> Request {
+    Request::HumanTaskReturnRead {
+        id: task.id.clone(),
+    }
+}
 
 /// Why the task came back, and what to do next; `None` unless it was returned.
 fn returned_message(task: &TaskSummary) -> Option<String> {
@@ -393,6 +402,10 @@ mod tests {
             by: "Pat".into(),
             at_ms: 1,
         });
+        assert_eq!(
+            return_receipt(&task),
+            Request::HumanTaskReturnRead { id: "task".into() }
+        );
         let message = returned_message(&task).unwrap();
         assert!(message.contains("by Pat: Include the baseline image"));
         assert!(message.contains("--type pick --replaces task"));

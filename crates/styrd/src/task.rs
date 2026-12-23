@@ -367,6 +367,23 @@ impl Record {
     }
 }
 
+/// Whose return reasons and links a local caller may read.
+pub(super) enum TaskReader {
+    Owner,
+    Session(styr_core::ids::SessionId),
+    Other,
+}
+
+impl TaskReader {
+    fn can_read(&self, r: &Record<TaskItem>) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Session(id) => r.poster_session.as_ref() == Some(id),
+            Self::Other => false,
+        }
+    }
+}
+
 impl Record<TaskItem> {
     fn options(&self) -> TaskOptions {
         self.task.clone().unwrap_or(TaskOptions {
@@ -516,6 +533,9 @@ impl Record<TaskItem> {
         &self,
         store: &Store,
     ) -> Result<Option<styr_core::team::InboxClaim>> {
+        if self.returned.is_some() {
+            return Ok(None); // Returning releases it, even before the row is cleared.
+        }
         let mut claim = store.get_claim(self.claim_kind(), &self.id)?;
         if self.task.is_some()
             && let Some(c) = &claim
@@ -1180,9 +1200,10 @@ impl Daemon {
             old.returned.is_some(),
             "task {id} wasn't returned for revision, so it can't be replaced"
         );
-        if let (_, Some(new)) = self.linked_tasks(&old)? {
-            anyhow::bail!("task {id} already has a replacement: {}", new.id);
-        }
+        ensure!(
+            self.linked_tasks(&old)?.1.is_none(),
+            "task {id} already has a replacement"
+        );
         Ok(old)
     }
 
@@ -1286,12 +1307,27 @@ impl Daemon {
         })
     }
     pub fn task_status(self: &std::sync::Arc<Self>, id: &str) -> Result<TaskSummary> {
-        self.task_status_with_path(id).map(|(summary, _)| summary)
+        self.task_status_with_path(id, &TaskReader::Owner)
+            .map(|(summary, _)| summary)
     }
 
+    /// The local caller, from its process ancestry only.
+    pub(super) fn task_reader(&self, pid: Option<u32>) -> TaskReader {
+        match self.local_origin(pid) {
+            Ok(super::caller::Origin::Human) => TaskReader::Owner,
+            Ok(super::caller::Origin::Agent(Some(binding))) => self
+                .task_caller(&binding.launch)
+                .map_or(TaskReader::Other, |s| TaskReader::Session(s.id)),
+            _ => TaskReader::Other,
+        }
+    }
+
+    /// Any local caller may read a task's state. Why it was returned is for the
+    /// owner and the session that posted it, and a link for who may read both.
     pub(super) fn task_status_with_path(
         self: &Arc<Self>,
         id: &str,
+        reader: &TaskReader,
     ) -> Result<(TaskSummary, PathBuf)> {
         let operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
@@ -1300,12 +1336,16 @@ impl Daemon {
         let (predecessor, successor) = self.linked_tasks(&r)?;
         let mut summary = r.summary_with_count(&self.lock().store, count)?;
         summary.notice = notice;
-        r.add_links(
-            &mut summary,
-            predecessor.as_ref(),
-            successor.as_ref(),
-            |_| Ok(true),
-        )?;
+        if reader.can_read(&r) {
+            r.add_links(
+                &mut summary,
+                predecessor.as_ref(),
+                successor.as_ref(),
+                |other| Ok(reader.can_read(other)),
+            )?;
+        } else {
+            summary.returned = None;
+        }
         drop(operation);
         if summary.state != DeckState::Open
             && r.options().notify.is_some()
@@ -1880,6 +1920,16 @@ impl Daemon {
             if state == DeckState::Open {
                 continue;
             }
+            // A stop or a store error right after a return can leave its claim.
+            if r.returned.is_some()
+                && self
+                    .lock()
+                    .store
+                    .clear_claim(r.claim_kind(), &r.id)
+                    .is_ok_and(|cleared| cleared)
+            {
+                self.tasks_queue_changed();
+            }
             let closed = r.closed_ms.unwrap_or_else(|| {
                 if state == DeckState::Expired {
                     r.expiry_ms()
@@ -1944,6 +1994,7 @@ impl Daemon {
         let operation = self.tasks.operation.lock().unwrap();
         let mut r = self.task_record(id)?;
         let count = self.task_count(&r, true);
+        let mut reader = TaskReader::Owner;
         if let Some(launch) = launch {
             let caller = self.task_caller(launch).context(
                 "no active caller session; run this from the posting agent session or your own terminal"
@@ -1966,6 +2017,7 @@ impl Daemon {
                 allowed,
                 "only the owner or poster can cancel; run this from the posting agent session or your own terminal"
             );
+            reader = TaskReader::Session(caller.id.clone());
         }
         ensure!(
             r.progress(count).state == DeckState::Open,
@@ -1978,7 +2030,8 @@ impl Daemon {
             self.cancel_task_record(&mut r)?;
         }
         drop(operation);
-        self.task_status(id)
+        self.task_status_with_path(id, &reader)
+            .map(|(summary, _)| summary)
     }
 
     fn cancel_task_record(&self, r: &mut Record<TaskItem>) -> Result<()> {
@@ -1992,6 +2045,7 @@ impl Daemon {
 
     /// Close an agent's open task as returned for revision. The reason goes back to
     /// the session that posted it: through its `styr task wait`, or as a prompt.
+    /// Only the owner may: the text can end up steering that session.
     pub(crate) fn return_task(
         self: &Arc<Self>,
         id: &str,
@@ -2027,8 +2081,8 @@ impl Daemon {
             if let ClaimActor::Device(device) = &actor {
                 ensure!(r.visible(&g.store, person.as_ref())?, "no task");
                 ensure!(
-                    person.as_ref().is_none_or(|p| p.role >= Role::Member),
-                    "viewers cannot return tasks"
+                    person.as_ref().is_none_or(|p| p.role == Role::Owner),
+                    "only the owner can return a task for revision"
                 );
                 let grant = r.active_claim(&g.store)?.and_then(|claim| claim.coverage);
                 (_, audit) = Self::covered_task_answer(
@@ -2059,6 +2113,15 @@ impl Daemon {
         // One atomic save closes the task and records the reason, so a restart
         // from here on still finds the poster to notify.
         self.cancel_task_record(&mut r)?;
+        // The task is closed whatever happens here; `prune_tasks` retries it.
+        let cleared = self.lock().store.clear_claim(r.claim_kind(), &r.id);
+        match cleared {
+            Ok(true) => self.tasks_queue_changed(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(task = %r.id, %error, "could not clear a returned task's claim");
+            }
+        }
         if let Some(ids) = self.tasks.pending.lock().unwrap().as_mut() {
             ids.insert(r.id.clone());
         }
@@ -2080,13 +2143,11 @@ impl Daemon {
         Ok(summary)
     }
 
-    /// `styr task wait` in the posting session just read the return, so it needs
-    /// no prompt about it as well (unless it asked for one with `--notify`).
+    /// `styr task wait` in the posting session says it showed the return, so it
+    /// needs no prompt about it as well (unless it asked for one with `--notify`).
+    /// A status read alone doesn't count: an older CLI drops the reason.
     pub(super) fn note_return_read(&self, id: &str, pid: Option<u32>) {
-        let Ok(super::caller::Origin::Agent(Some(binding))) = self.local_origin(pid) else {
-            return;
-        };
-        let Some(session) = self.task_caller(&binding.launch).map(|s| s.id) else {
+        let TaskReader::Session(session) = self.task_reader(pid) else {
             return;
         };
         let _operation = self.tasks.operation.lock().unwrap();
@@ -2195,7 +2256,7 @@ impl Daemon {
             && r.visible(&g.store, person.as_ref())?)
     }
 }
-/// Offered to a viewer who could also answer it (`task_answer` has the same rules).
+/// Offered to the owner only, as `return_task` requires.
 fn returnable(
     r: &Record<TaskItem>,
     summary: &TaskSummary,
@@ -2203,7 +2264,7 @@ fn returnable(
 ) -> Option<bool> {
     (summary.state == DeckState::Open
         && r.can_return()
-        && person.is_none_or(|p| p.role >= Role::Member))
+        && person.is_none_or(|p| p.role == Role::Owner))
     .then_some(true)
 }
 
@@ -4766,13 +4827,44 @@ mod tests {
         let queue = d.task_queue(Some(&people[1]), false).unwrap();
         assert!(queue.iter().any(|t| t.id == team.id && t.revises.is_none()));
 
-        assert_eq!(seen(&people[1]).returnable, Some(true));
-        assert_eq!(seen(&people[2]).returnable, None);
-        assert!(
-            d.return_task(&team.id, "no", ClaimActor::Device("viewer"))
-                .is_err()
-        );
-        d.return_task(&team.id, "yes", ClaimActor::Device("ann"))
+        // The text can reach the agent as a prompt: members may answer, not return.
+        assert_eq!(seen(&people[0]).returnable, Some(true));
+        for person in &people[1..] {
+            assert_eq!(seen(person).returnable, None);
+            let error = d
+                .return_task(&team.id, "no", ClaimActor::Device(&person.id))
+                .unwrap_err();
+            assert!(error.to_string().contains("only the owner"), "{error}");
+        }
+        assert_eq!(d.task_status(&team.id).unwrap().state, DeckState::Open);
+
+        // Returning releases a teammate's claim, so everyone who can see the
+        // replacement also sees what it revises.
+        let ann = |id: &str| d.claim_task(ClaimActor::Device("ann"), id.into());
+        ann(&team.id).unwrap();
+        d.return_task(&team.id, "Label the axes", ClaimActor::LocalOwner)
             .unwrap();
+        let claim = || d.lock().store.get_claim(ClaimKind::Task, &team.id).unwrap();
+        assert_eq!(claim(), None);
+        let next = post("next", TaskRoute::Team("w".into()), Some(team.id.clone()));
+        let revises = |p: &Person| {
+            let detail = d.task_detail(&next.id, Some(p)).unwrap();
+            detail.summary.revises.map(|old| old.reason)
+        };
+        for person in &people {
+            assert_eq!(revises(person).as_deref(), Some("Label the axes"));
+        }
+
+        // Stopped between closing the task and clearing the claim: the leftover
+        // hides nothing, and the first pass after a restart removes it.
+        d.lock()
+            .store
+            .upsert_claim(ClaimKind::Task, &team.id, "ann", "ann", 0, None)
+            .unwrap();
+        assert!(claim().is_some());
+        assert_eq!(revises(&people[2]).as_deref(), Some("Label the axes"));
+        assert_eq!(seen(&people[0]).claim, None);
+        d.notify_completed_tasks();
+        assert_eq!(claim(), None);
     }
 }
