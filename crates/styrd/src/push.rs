@@ -1,6 +1,7 @@
 //! Phone notifications through APNs and FCM, directly or through the push relay.
 
 use crate::checkpoints::TurnDiffStat;
+use crate::daemon::roundup::Delivery;
 use crate::daemon::{BusMsg, Daemon};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -293,7 +294,7 @@ impl Pusher {
         }
     }
 
-    async fn send_to_device(
+    pub(crate) async fn send_to_device(
         &self,
         device: &crate::store::DeviceRecord,
         token: &str,
@@ -776,7 +777,8 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "GOAL_LIMIT"
             | "JOB"
             | "USAGE_DECISION"
-            | "USAGE_RESULT",
+            | "USAGE_RESULT"
+            | crate::daemon::roundup::CATEGORY,
         ) => d.notify,
         Some(_) => d.notify && d.notify_finished,
     }
@@ -830,48 +832,16 @@ impl Daemon {
             let (Some(token), false) = (d.push_token.clone(), d.revoked) else {
                 continue;
             };
-            if !include_connected && self.is_device_live(&d.id) {
+            // An app that's open shows it already. A finish that's being held is kept all
+            // the same: its round-up counts the answers still waiting by then.
+            if !include_connected && self.is_device_live(&d.id) && !self.holds_finish(&d.id, n) {
                 continue;
             }
-            // An agent update is about this Mac: for its owner's phones, like admin news.
-            let can_receive = if n.category == Some("BRIEF") {
-                self.can_receive_brief_push(&d.id).unwrap_or(false)
-            } else if n.category == Some("ADMIN") {
-                self.can_receive_admin_request(&d.id, n.request.as_deref())
-            } else if n.category == Some("AGENT_UPDATE") {
-                self.can_receive_admin(&d.id)
-            } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
-                self.can_receive_usage(&d.id, n.request.as_deref())
-            } else if matches!(n.category, Some("TASK" | "TASK_DUE")) {
-                let daemon = self.clone();
-                let device = d.id.clone();
-                let id = n.request.clone();
-                let due = n.category == Some("TASK_DUE");
-                tokio::task::spawn_blocking(move || {
-                    id.is_some_and(|id| {
-                        daemon
-                            .can_receive_task_push(&device, &id, due)
-                            .unwrap_or(false)
-                    })
-                })
-                .await
-                .unwrap_or(false)
-            } else if n.category == Some("JOB") {
-                // A job run is for those who see its repository's jobs, with or
-                // without a session (a run that couldn't start has none).
-                self.can_receive_job_push(&d.id, n.request.as_deref()).unwrap_or_else(|error| {
-                    tracing::warn!(%error, device = %d.id, "could not resolve job push recipients");
-                    false
-                })
-            } else {
-                self.can_receive_notification(
-                    &d.id, n.session.as_ref(), n.decision_request(), n.category == Some("TURN"), n.category == Some("QUESTION"),
-                ).unwrap_or_else(|error| {
-                    tracing::warn!(%error, device = %d.id, "could not resolve notification recipients");
-                    false
-                })
-            };
-            if !wants(&d, n.category) || !can_receive || !n.request_is_open(self) {
+            if !wants(&d, n.category)
+                || !self.can_receive_push(&d.id, n).await
+                || !n.request_is_open(self)
+                || !self.push_goes_now(&d.id, n)
+            {
                 continue;
             }
             let r = pusher.send_to_device(&d, &token, n, detailed).await;
@@ -886,6 +856,48 @@ impl Daemon {
             results.push((d.id, r));
         }
         results
+    }
+
+    /// Whether `n` is for the person this phone belongs to.
+    pub(crate) async fn can_receive_push(self: &Arc<Self>, device: &str, n: &Notification) -> bool {
+        // An agent update is about this Mac: for its owner's phones, like admin news.
+        if n.category == Some("BRIEF") {
+            self.can_receive_brief_push(device).unwrap_or(false)
+        } else if n.category == Some("ADMIN") {
+            self.can_receive_admin_request(device, n.request.as_deref())
+        } else if n.category == Some("AGENT_UPDATE") {
+            self.can_receive_admin(device)
+        } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
+            self.can_receive_usage(device, n.request.as_deref())
+        } else if matches!(n.category, Some("TASK" | "TASK_DUE")) {
+            let daemon = self.clone();
+            let device = device.to_owned();
+            let id = n.request.clone();
+            let due = n.category == Some("TASK_DUE");
+            tokio::task::spawn_blocking(move || {
+                id.is_some_and(|id| {
+                    daemon
+                        .can_receive_task_push(&device, &id, due)
+                        .unwrap_or(false)
+                })
+            })
+            .await
+            .unwrap_or(false)
+        } else if n.category == Some("JOB") {
+            // A job run is for those who see its repository's jobs, with or
+            // without a session (a run that couldn't start has none).
+            self.can_receive_job_push(device, n.request.as_deref()).unwrap_or_else(|error| {
+                tracing::warn!(%error, %device, "could not resolve job push recipients");
+                false
+            })
+        } else {
+            self.can_receive_notification(
+                device, n.session.as_ref(), n.decision_request(), n.category == Some("TURN"), n.category == Some("QUESTION"),
+            ).unwrap_or_else(|error| {
+                tracing::warn!(%error, %device, "could not resolve notification recipients");
+                false
+            })
+        }
     }
 
     /// Batch posts by route; count only tasks still visible to each recipient.
@@ -923,6 +935,21 @@ impl Daemon {
                 crate::daemon::task::task_notification(first, eligible.len(), collapse_id, deck);
             if !wants(&d, n.category) {
                 continue;
+            }
+            match self.push_delivery(&d.id, &n) {
+                Delivery::Now => {}
+                Delivery::Drop => continue,
+                Delivery::Hold => {
+                    // One by one, so the round-up counts those still open then.
+                    let held = eligible.iter().all(|task| {
+                        let id = format!("task-{}", task.id);
+                        let one = crate::daemon::task::task_notification(task, 1, &id, deck);
+                        !self.push_goes_now(&d.id, &one)
+                    });
+                    if held {
+                        continue;
+                    }
+                }
             }
             if let SendResult::BadToken(_) = pusher.send_to_device(&d, &token, &n, None).await {
                 let _ = self.forget_push_token(&d);
@@ -991,6 +1018,9 @@ impl Daemon {
                 {
                     continue;
                 }
+            }
+            if !self.push_goes_now(&d.id, n) {
+                continue;
             }
             let r = pusher.send_to_device(&d, &token, n, None).await;
             match &r {

@@ -1586,3 +1586,60 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
 }
+
+#[test]
+fn push_plan_wire_shape() {
+    use std::collections::BTreeMap;
+    use styr_core::phone::{AlertKind, PushLevel};
+    let levels = BTreeMap::from([
+        ("finished".to_owned(), PushLevel::RoundUp),
+        ("updates".to_owned(), PushLevel::Never),
+    ]);
+    let wire_levels = json!({"finished":"round_up", "updates":"never"});
+    for (msg, shape) in [
+        (ClientMsg::GetPushPlan, json!({"type":"get_push_plan"})),
+        (
+            ClientMsg::SetPushLevels { levels: levels.clone(), times: vec!["12:00".into()] },
+            json!({"type":"set_push_levels", "levels":wire_levels, "times":["12:00"]}),
+        ),
+        (
+            ClientMsg::BundleFinishes { minutes: 30 },
+            json!({"type":"bundle_finishes", "minutes":30}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), shape);
+        assert_eq!(serde_json::from_value::<ClientMsg>(shape).unwrap(), msg);
+    }
+    let plan = ServerMsg::PushPlan {
+        levels,
+        times: vec!["12:00".into()],
+        bundle_until_ms: Some(5),
+    };
+    let wire = json!({"type":"push_plan", "levels":wire_levels, "times":["12:00"], "bundle_until_ms":5});
+    assert_eq!(serde_json::to_value(&plan).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), plan);
+
+    // Kinds and levels of a newer app: kept apart, and never held back.
+    let newer: ClientMsg = serde_json::from_value(
+        json!({"type":"set_push_levels", "levels":{"finished":"now", "jobs":"weekly", "later":"never"}}),
+    )
+    .unwrap();
+    let ClientMsg::SetPushLevels { levels, times } = newer else {
+        panic!("wrong message")
+    };
+    assert!(times.is_empty());
+    assert_eq!(levels["finished"], PushLevel::Now);
+    assert_eq!(levels["jobs"], PushLevel::Now);
+    assert_eq!(serde_json::to_value(PushLevel::Now).unwrap(), "now");
+    let kinds = AlertKind::ALL.map(AlertKind::as_str);
+    assert_eq!(
+        kinds,
+        ["approvals", "failures", "finished", "shared", "jobs", "nights", "tasks", "usage", "updates", "brief"]
+    );
+    // Old daemons don't say they know it.
+    let hello = json!({"type":"hello", "protocol":1, "daemon_version":"0", "device_id":"D", "host":"mac"});
+    assert!(matches!(
+        serde_json::from_value(hello).unwrap(),
+        ServerMsg::Hello { push_levels_supported: false, .. }
+    ));
+}

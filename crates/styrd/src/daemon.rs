@@ -108,6 +108,8 @@ pub(crate) mod pipeline;
 mod projects;
 #[path = "reviews.rs"]
 pub(crate) mod reviews;
+#[path = "roundup.rs"]
+pub(crate) mod roundup;
 #[path = "sail.rs"]
 pub(crate) mod sail;
 pub use crate::policy;
@@ -202,6 +204,8 @@ pub struct Daemon {
     pending_shares: Mutex<HashMap<String, bool>>,
     pub(crate) peer_state: crate::peers::Peers,
     pusher: std::sync::RwLock<Option<Arc<crate::push::Pusher>>>,
+    /// A phone changed its push levels or its bundle: look at the held alerts now.
+    roundup_wake: tokio::sync::Notify,
     pub(crate) slack: slack::Slack,
     data_dir: Mutex<Option<std::path::PathBuf>>,
     token_prices: Mutex<tokens::PriceCache>,
@@ -602,6 +606,7 @@ impl Daemon {
             pending_shares: Mutex::new(HashMap::new()),
             peer_state: Default::default(),
             pusher: Default::default(),
+            roundup_wake: Default::default(),
             slack: Default::default(),
             data_dir: Mutex::new(None),
             token_prices: Mutex::new(tokens::PriceCache::default()),

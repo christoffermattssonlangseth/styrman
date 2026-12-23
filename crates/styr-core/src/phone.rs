@@ -287,6 +287,72 @@ pub struct Task {
     pub position: i64,
 }
 
+/// The kinds of alert a phone can set a level for (`SetPushLevels`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AlertKind {
+    /// Permissions, questions and team administration requests.
+    Approvals,
+    /// Failed turns, sessions out of budget, stopped goals, usage decisions.
+    Failures,
+    /// A turn finished and the session waits for you.
+    Finished,
+    /// A session was shared.
+    Shared,
+    Jobs,
+    Nights,
+    /// Tasks, card decks and hand-offs.
+    Tasks,
+    /// How a usage decision turned out.
+    Usage,
+    /// Agent versions checked after an update.
+    Updates,
+    /// The morning brief.
+    Brief,
+}
+
+impl AlertKind {
+    pub const ALL: [Self; 10] = [
+        Self::Approvals,
+        Self::Failures,
+        Self::Finished,
+        Self::Shared,
+        Self::Jobs,
+        Self::Nights,
+        Self::Tasks,
+        Self::Usage,
+        Self::Updates,
+        Self::Brief,
+    ];
+
+    /// Its key in `levels`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approvals => "approvals",
+            Self::Failures => "failures",
+            Self::Finished => "finished",
+            Self::Shared => "shared",
+            Self::Jobs => "jobs",
+            Self::Nights => "nights",
+            Self::Tasks => "tasks",
+            Self::Usage => "usage",
+            Self::Updates => "updates",
+            Self::Brief => "brief",
+        }
+    }
+}
+
+/// When a kind of alert is pushed. A level this version doesn't know is `Now`, so
+/// nothing is held back by mistake.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushLevel {
+    RoundUp,
+    Never,
+    #[default]
+    #[serde(other)]
+    Now,
+}
+
 /// Push provider used by the paired phone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -625,6 +691,23 @@ pub enum ClientMsg {
         finished: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reminder_minutes: Option<u32>,
+    },
+    /// This phone's push levels, answered with `PushPlan`.
+    GetPushPlan,
+    /// Replace this phone's push levels and round-up times. A level only narrows what
+    /// `SetNotifications` lets through; a kind left out is `Now`. Answered with `PushPlan`.
+    SetPushLevels {
+        /// By `AlertKind::as_str`; unknown kinds are ignored.
+        #[serde(default)]
+        levels: BTreeMap<String, PushLevel>,
+        /// When round-ups go out, "HH:MM" by this Mac's clock.
+        #[serde(default)]
+        times: Vec<String>,
+    },
+    /// Hold ordinary finished turns for `minutes`, then push one count of those still
+    /// waiting. 0 ends a running bundle now. Answered with `PushPlan`.
+    BundleFinishes {
+        minutes: u32,
     },
     /// A Live Activity push token: `kind` "update" (the running activity's) or "start"
     /// (push-to-start). No token clears it.
@@ -1080,6 +1163,17 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The receiving phone's push levels (reply to `GetPushPlan`, `SetPushLevels` and
+    /// `BundleFinishes`). Kinds that aren't listed are `Now`.
+    PushPlan {
+        #[serde(default)]
+        levels: BTreeMap<String, PushLevel>,
+        #[serde(default)]
+        times: Vec<String>,
+        /// Finished turns are being bundled until then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bundle_until_ms: Option<TimestampMs>,
+    },
     /// Reply to `GetAutoFreshDefault` and after `SetAutoFreshDefault`.
     AutoFreshDefault {
         enabled: bool,
@@ -1182,6 +1276,9 @@ pub enum ServerMsg {
         /// `work_overview_subscribe` is understood.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         work_overview_supported: bool,
+        /// `get_push_plan`, `set_push_levels` and `bundle_finishes` are understood.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        push_levels_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,

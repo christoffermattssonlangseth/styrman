@@ -43,6 +43,7 @@ struct SettingsView: View {
                 .onChange(of: reminderMinutes) { _, minutes in
                     for connection in machines.all { connection.reminderMinutes = minutes }
                 }
+            BundleFinishesSection()
             ForEach(machines.all, id: \.credentials?.deviceId) { connection in
                 MachineSettings(
                     connection: connection,
@@ -273,6 +274,7 @@ private struct MachineSettings: View {
             Toggle("When a turn finishes", isOn: $notifyFinished)
                 .onChange(of: notifyFinished) { _, on in connection.notifyFinished = on }
                 .disabled(!notify)
+            PushLevelsRow(connection: connection, enabled: notify)
             if connection.autoFreshSettingsSupported, connection.autoFreshConfirmed {
                 Toggle("Hand off automatically in new sessions", isOn: Binding(
                     get: { connection.autoFreshDefault },

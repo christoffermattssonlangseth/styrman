@@ -344,6 +344,8 @@ final class DaemonConnection {
     private(set) var allowRulesSupported = true
     /// Whether sessions with no setting of their own hand off when context gets full (daemon-side).
     private(set) var autoFreshDefault = false
+    /// This device's push levels, as the Mac last confirmed them; nil when it doesn't have them.
+    private(set) var pushPlan: PushPlan?
     /// The Mac has answered with the value above on this connection.
     private(set) var autoFreshConfirmed = false
     /// This device may change the default (owner only); from the same answer.
@@ -1194,6 +1196,11 @@ final class DaemonConnection {
             resetOlderClosedTasks()
             state = .connected
             self.workloadSupported = workloadSupported
+            if Self.helloSays("push_levels_supported", in: frame) {
+                send(.getPushPlan)
+            } else {
+                pushPlan = nil
+            }
             if Self.helloSays("work_overview_supported", in: frame) {
                 // The daemon answers at once; that list replaces this one.
                 send(.workOverviewSubscribe)
@@ -1423,6 +1430,8 @@ final class DaemonConnection {
             } else {
                 finishGlance(requestId, .failure(ScreenGlanceError(error ?? "Couldn't capture the screen.")))
             }
+        case .pushPlan(let plan):
+            pushPlan = plan
         case .autoFreshDefault(let enabled, let percent, let canEdit):
             autoFreshDefault = enabled
             autoFreshContextPercent = percent
@@ -2568,6 +2577,18 @@ final class DaemonConnection {
 
     private func sendNotificationSettings() {
         if state == .connected { send(.setNotifications(on: notify, finished: notifyFinished, reminderMinutes: reminderMinutes)) }
+    }
+
+    /// Ask the Mac to keep these levels; what's shown is what it confirms.
+    func setPushLevels(_ plan: PushPlan) {
+        guard state == .connected, pushPlan != nil else { return }
+        send(.setPushLevels(levels: plan.levels, times: plan.times))
+    }
+
+    /// Hold ordinary finished turns for `minutes`, then get one push (0: end it now).
+    func bundleFinishes(minutes: Int) {
+        guard state == .connected, pushPlan != nil else { return }
+        send(.bundleFinishes(minutes: minutes))
     }
 
     private func registerPush() {

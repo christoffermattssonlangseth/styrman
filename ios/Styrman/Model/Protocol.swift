@@ -1233,6 +1233,8 @@ enum ServerMsg: Decodable, Sendable {
     case allowRules([AllowRule], enabled: Bool)
     /// Whether sessions without their own setting hand off when context gets full, and at what percent.
     case autoFreshDefault(enabled: Bool, contextPercent: Double, canEdit: Bool)
+    /// This device's push levels on that machine.
+    case pushPlan(PushPlan)
     /// The answer to `requestScreenGlance`; `image` fetches the JPEG once.
     case screenGlance(requestId: String, ok: Bool, image: String?, error: String?)
     /// After you allowed `request`: the offer to always allow its kind.
@@ -1446,6 +1448,7 @@ enum ServerMsg: Decodable, Sendable {
                 place: try? c.decodeIfPresent(Int.self, forKey: .place)))
         case "allow_rules": self = .allowRules(try c.decode(Lossy<AllowRule>.self, forKey: .rules).values,
                                                enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true)
+        case "push_plan": self = .pushPlan(try PushPlan(from: decoder))
         case "auto_fresh_default":
             self = .autoFreshDefault(enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false,
                                      contextPercent: (try? c.decodeIfPresent(Double.self, forKey: .contextPercent)) ?? 60,
@@ -1627,6 +1630,10 @@ enum ClientMsg: Encodable, Sendable {
     case freshSession(session: String)
     case setAutoFreshDefault(enabled: Bool)
     case getAutoFreshDefault
+    case getPushPlan
+    case setPushLevels(levels: [String: PushLevel], times: [String])
+    /// Hold finished turns that long, then one push; 0 ends it now.
+    case bundleFinishes(minutes: Int)
     /// One still picture of the Mac's screen (owner only).
     case requestScreenGlance(requestId: String)
     case dismissLongSession(session: String)
@@ -1663,7 +1670,7 @@ enum ClientMsg: Encodable, Sendable {
         case miles, coins, size, choice, bias, replacement, offer, fresh, enabled
         case tzOffsetMinutes = "tz_offset_minutes"
         case stateFolder = "state_folder"
-        case reminderMinutes = "reminder_minutes"
+        case reminderMinutes = "reminder_minutes", levels, times, minutes
         case review, markReviewed = "mark_reviewed"
         case requestId = "request_id"
     }
@@ -1745,6 +1752,15 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("set_auto_fresh_default", forKey: .type); try c.encode(enabled, forKey: .enabled)
         case .getAutoFreshDefault:
             try c.encode("get_auto_fresh_default", forKey: .type)
+        case .getPushPlan:
+            try c.encode("get_push_plan", forKey: .type)
+        case .setPushLevels(let levels, let times):
+            try c.encode("set_push_levels", forKey: .type)
+            try c.encode(levels, forKey: .levels)
+            try c.encode(times, forKey: .times)
+        case .bundleFinishes(let minutes):
+            try c.encode("bundle_finishes", forKey: .type)
+            try c.encode(minutes, forKey: .minutes)
         case .requestScreenGlance(let requestId):
             try c.encode("request_screen_glance", forKey: .type); try c.encode(requestId, forKey: .requestId)
         case .freshSession(let s):

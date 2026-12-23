@@ -294,6 +294,7 @@ impl Store {
         conn.execute_batch(branch_store::SCHEMA)?;
         conn.execute_batch(size_store::SCHEMA)?;
         conn.execute_batch(usage_store::SCHEMA)?;
+        conn.execute_batch(roundup_store::SCHEMA)?;
         conn.execute_batch(task_token_store::SCHEMA)?;
         // v3: APNs device tokens.
         let has_push: bool = conn
@@ -3581,6 +3582,8 @@ pub(crate) mod size_store;
 mod task_token_store;
 #[path = "usage_store.rs"]
 mod usage_store;
+#[path = "roundup_store.rs"]
+pub(crate) mod roundup_store;
 
 #[path = "forms_store.rs"]
 pub(crate) mod forms_store;
