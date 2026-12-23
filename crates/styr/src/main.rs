@@ -48,6 +48,7 @@ mod slack;
 mod unread_menus;
 mod usage_cli;
 mod voice;
+mod turn;
 mod workload;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -267,6 +268,16 @@ enum Cmd {
     Jobs {
         #[command(subcommand)]
         action: Option<jobs::JobsCmd>,
+    },
+    /// Run one heavy command (a build or test run) when the Mac's workload queue
+    /// has room: `styr turn -- cargo test`. It waits for its place, runs, frees it.
+    Turn {
+        /// What to show in `styr workload` (default: the command).
+        #[arg(long)]
+        label: Option<String>,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     /// Show or manage this Mac's checks, job runs and night runs.
     Workload {
@@ -1553,6 +1564,7 @@ fn main() -> Result<()> {
         Cmd::Night { action } => night::run(action)?,
         Cmd::Forms { action } => forms::run(action)?,
         Cmd::Jobs { action } => jobs::run(action)?,
+        Cmd::Turn { label, command } => turn::run(label, command)?,
         Cmd::Workload { action } => workload::run(action)?,
         Cmd::Results {
             action,

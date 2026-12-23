@@ -1113,6 +1113,12 @@ impl Daemon {
             self.prompts.release(&view.id);
         }
         if let Some(reply) = plan.reply {
+            // A job's builds already run in its slot: no point suggesting `styr turn`.
+            if matches!(reply, HookDecision::ToolHint(_))
+                && self.workload.manages_agent(&view.id, update.cwd.as_deref())
+            {
+                return Ok(HookDecision::PassThrough);
+            }
             return Ok(reply);
         }
         if let (true, Some(WaitFor::NextPrompt { timeout })) = (shared_now, &plan.wait) {
@@ -6619,6 +6625,33 @@ impl Daemon {
             } => Ok(Response::Workload {
                 workload: self.workload.snapshot(),
             }),
+            Request::Turn { action } => {
+                use styr_core::workload::TurnAction;
+                let gone = || anyhow::anyhow!("That place in the queue is gone (canceled, or the daemon restarted). Run the command again.");
+                let turn = match action {
+                    TurnAction::Enter { label, command, cwd } => self.workload.turn_enter(
+                        label,
+                        command,
+                        cwd.as_deref().map(std::path::Path::new),
+                        peer_pid,
+                    ),
+                    TurnAction::Poll { id } => {
+                        self.workload.turn_poll(&id, peer_pid).await.ok_or_else(gone)?
+                    }
+                    TurnAction::Leave { id } => {
+                        self.workload.turn_leave(&id);
+                        styr_core::workload::TurnStatus {
+                            id,
+                            state: styr_core::workload::TurnState::Passthrough,
+                            ahead: 0,
+                            waiting_on: None,
+                            held: None,
+                            queued_ms: 0,
+                        }
+                    }
+                };
+                Ok(Response::Turn { turn })
+            }
             Request::Workload { action } => {
                 anyhow::ensure!(
                     self.caller_is_owner(peer_pid),

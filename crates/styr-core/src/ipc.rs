@@ -74,6 +74,10 @@ pub enum Request {
     Workload {
         action: crate::workload::WorkloadAction,
     },
+    /// `styr turn`: a place in the workload queue for one command run outside the daemon.
+    Turn {
+        action: crate::workload::TurnAction,
+    },
     Projects,
     AddProject {
         path: String,
@@ -855,6 +859,9 @@ fn default_limit() -> u32 {
 pub enum Response {
     Workload {
         workload: crate::workload::Workload,
+    },
+    Turn {
+        turn: crate::workload::TurnStatus,
     },
     NotifyReplies {
         on: bool,

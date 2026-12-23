@@ -46,6 +46,21 @@ struct WorkloadTests {
         #expect(fields["paused"] as? Bool == false)
     }
 
+    @Test func turnItemsCarryTheirCommandAndOldOnesDecodeWithout() throws {
+        let json = #"""
+        {"type":"workload","items":[
+          {"id":"t","kind":"checks","label":"cargo test","queued_at":1,"state":"waiting","command":"cargo test -p styrd"},
+          {"id":"c","kind":"checks","label":"Harbor","queued_at":1,"state":"running"}
+        ],"paused":false,"other_heavy":0}
+        """#
+        guard case .workload(let snapshot) = try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)) else {
+            Issue.record("Expected workload")
+            return
+        }
+        #expect(snapshot.items.first?.command == "cargo test -p styrd")
+        #expect(snapshot.items.last?.command == nil)
+    }
+
     @Test func connectionSubscribesWhileOpenAndAfterReconnect() throws {
         let peer = WorkloadTestPeer()
         let connection = DaemonConnection(local: peer)

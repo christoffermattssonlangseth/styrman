@@ -827,6 +827,8 @@ impl Shell {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
+        // The run owns the workload slot: a `styr turn` inside it goes straight through.
+        cmd.env(styr_core::workload::TURN_SLOT_ENV, "1");
         cmd
     }
 }

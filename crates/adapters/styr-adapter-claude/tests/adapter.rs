@@ -476,3 +476,34 @@ fn background_shell_start_and_stop_are_recorded() {
     ));
     // Ending it is the daemon's job (`with_stopped_tasks`), tested in the unit tests.
 }
+
+#[test]
+fn bare_heavy_build_gets_a_hint_never_a_block() {
+    let a = ClaudeAdapter::default();
+    let pre = |command: &str| RawHook {
+        agent: AgentKind::Claude,
+        event: "PreToolUse".into(),
+        payload: json!({"session_id":"s1","cwd":"/r","tool_name":"Bash","tool_use_id":"t1",
+            "tool_input":{"command":command}}),
+        launched_by_styr: false,
+        agent_pid: None,
+        launch_id: None,
+        agent_version: None,
+        hook_timeout_secs: None,
+    };
+    let hook = pre("cargo test -p styrd");
+    let plan = a.on_hook(&hook, &view(&hook, true, &[])).unwrap();
+    let Some(HookDecision::ToolHint(text)) = plan.reply.clone() else {
+        panic!("expected a hint, got {:?}", plan.reply);
+    };
+    assert!(text.contains("styr turn -- cargo test -p styrd") && text.contains("not blocked"));
+    let out = a.render_reply(&hook, &HookDecision::ToolHint(text)).unwrap();
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert!(out.get("decision").is_none() && out["hookSpecificOutput"].get("permissionDecision").is_none());
+    // The tool call is still recorded.
+    assert!(matches!(plan.events.last(), Some(EventKind::ToolCall { .. })));
+    for quiet in ["ls -la", "styr turn -- cargo test", "cargo fmt"] {
+        let hook = pre(quiet);
+        assert!(a.on_hook(&hook, &view(&hook, true, &[])).unwrap().reply.is_none());
+    }
+}

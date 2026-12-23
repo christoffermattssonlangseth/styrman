@@ -1586,3 +1586,45 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
 }
+
+#[test]
+fn turn_wire_shape() {
+    use styr_core::workload::{TurnAction, TurnState, TurnStatus};
+    for wire in [
+        json!({"op":"turn","action":{"action":"enter","label":"cargo test","command":"cargo test","cwd":"/r"}}),
+        json!({"op":"turn","action":{"action":"enter","label":"l","command":"c"}}),
+        json!({"op":"turn","action":{"action":"poll","id":"T"}}),
+        json!({"op":"turn","action":{"action":"leave","id":"T"}}),
+    ] {
+        let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
+    let reply = json!({"result":"turn","turn":{"id":"T","state":"queued","ahead":2,
+        "waiting_on":"cargo test","held":"Workload paused","queued_ms":5}});
+    let decoded: Response = serde_json::from_value(reply.clone()).unwrap();
+    assert!(matches!(&decoded, Response::Turn { turn }
+        if turn.state == TurnState::Queued && turn.ahead == 2));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
+    let bare = TurnStatus { id: "T".into(), state: TurnState::Running, ahead: 0,
+        waiting_on: None, held: None, queued_ms: 0 };
+    assert_eq!(serde_json::to_value(bare).unwrap(),
+        json!({"id":"T","state":"running","ahead":0,"queued_ms":0}));
+    let _ = TurnAction::Poll { id: "T".into() };
+}
+
+#[test]
+fn workload_item_command_is_additive() {
+    // An item from an older daemon has no command; a turn's item stays kind "checks".
+    let old = json!({"type":"workload","items":[
+        {"id":"C","kind":"checks","label":"Repo","queued_at":1,"state":"waiting"}],
+        "paused":false,"other_heavy":0});
+    let msg: ServerMsg = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&msg).unwrap(), old);
+    let new = json!({"type":"workload","items":[
+        {"id":"T","kind":"checks","label":"cargo test","queued_at":1,"state":"waiting","command":"cargo test"}],
+        "paused":false,"other_heavy":0});
+    let msg: ServerMsg = serde_json::from_value(new.clone()).unwrap();
+    assert!(matches!(&msg, ServerMsg::Workload { workload }
+        if workload.items[0].command.as_deref() == Some("cargo test")));
+    assert_eq!(serde_json::to_value(&msg).unwrap(), new);
+}

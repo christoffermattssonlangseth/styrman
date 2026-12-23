@@ -114,7 +114,7 @@ private struct WorkloadView: View {
         HStack {
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(item.label).foregroundStyle(Theme.textPrimary)
-                Text(item.kind.label).font(.caption).foregroundStyle(Theme.textSecondary)
+                Text(item.command ?? item.kind.label).font(.caption).foregroundStyle(Theme.textSecondary)
             }
             Spacer()
             Text(min(item.timeOrigin, .now), style: .timer)
