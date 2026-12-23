@@ -1163,6 +1163,8 @@ enum ServerMsg: Decodable, Sendable {
     case sessionRemoved(id: String)
     /// The card for a Mac that stopped answering; nil takes it away.
     case quietReport(QuietReport?)
+    case macWatch(MacWatchInfo)
+    case macWatchGrant(MacWatchGrant)
     case events(session: String, events: [Event])
     case subscribed(session: String, lastSeq: UInt64, pending: [PendingCard] = [])
     case historyWindow(session: String, from: UInt64, head: UInt64, events: [Event], complete: Bool)
@@ -1270,6 +1272,7 @@ enum ServerMsg: Decodable, Sendable {
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case ids, rules, tasks, paused, ideas, briefs, brief, notes, table, report, routing, reviews
+        case grant, watches, watchers, canPush = "can_push"
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
         case contextPercent = "context_percent", canEdit = "can_edit"
@@ -1445,6 +1448,13 @@ enum ServerMsg: Decodable, Sendable {
             self = .allowSuggestion(session: try c.decode(String.self, forKey: .session),
                                     request: try c.decode(String.self, forKey: .request),
                                     suggestion: try c.decode(AllowSuggestion.self, forKey: .suggestion))
+        case "mac_watch":
+            self = .macWatch(MacWatchInfo(
+                id: try c.decode(String.self, forKey: .id),
+                canPush: (try? c.decodeIfPresent(Bool.self, forKey: .canPush)) ?? false,
+                watches: (try? c.decodeIfPresent([String].self, forKey: .watches)) ?? [],
+                watchers: (try? c.decodeIfPresent([String].self, forKey: .watchers)) ?? []))
+        case "mac_watch_grant": self = .macWatchGrant(try c.decode(MacWatchGrant.self, forKey: .grant))
         case "quiet_report": self = .quietReport(try c.decodeIfPresent(QuietReport.self, forKey: .report))
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
@@ -1497,6 +1507,9 @@ enum ClientMsg: Encodable, Sendable {
     case getUsage
     case getUsageQueue
     case dismissQuietReport(id: String)
+    case createMacWatch(id: String, host: String)
+    case addMacWatcher(MacWatchGrant)
+    case forgetMacWatch(id: String)
     case decideStart(id: String, choice: UsageStartChoice)
     case subscribe(session: String, sinceSeq: UInt64, tail: UInt32? = nil, background: Bool = false,
                    promptIDs: [String] = [])
@@ -1648,6 +1661,7 @@ enum ClientMsg: Encodable, Sendable {
         case repo, key, pinned, job, run, sha256, worktree, worktrees, action
         case miles, coins, size, choice, bias, replacement, offer, fresh, enabled
         case tzOffsetMinutes = "tz_offset_minutes"
+        case grant, host
         case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
         case review, markReviewed = "mark_reviewed"
@@ -1690,6 +1704,13 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("list_sessions", forKey: .type)
         case .dismissQuietReport(let id):
             try c.encode("dismiss_quiet_report", forKey: .type); try c.encode(id, forKey: .id)
+        case .createMacWatch(let id, let host):
+            try c.encode("create_mac_watch", forKey: .type); try c.encode(id, forKey: .id)
+            try c.encode(host, forKey: .host)
+        case .addMacWatcher(let grant):
+            try c.encode("add_mac_watcher", forKey: .type); try c.encode(grant, forKey: .grant)
+        case .forgetMacWatch(let id):
+            try c.encode("forget_mac_watch", forKey: .type); try c.encode(id, forKey: .id)
         case .subscribe(let s, let since, let tail, let background, let promptIDs):
             try c.encode("subscribe", forKey: .type); try c.encode(s, forKey: .session); try c.encode(since, forKey: .sinceSeq)
             try c.encodeIfPresent(tail, forKey: .tail)

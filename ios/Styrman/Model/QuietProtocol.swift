@@ -23,3 +23,22 @@ struct QuietReport: Decodable, Equatable, Sendable {
         case id, host, agents, quietSinceMs = "quiet_since_ms", backMs = "back_ms"
     }
 }
+
+/// A Mac's part in Macs watching each other.
+struct MacWatchInfo: Equatable, Sendable {
+    let id: String
+    /// It has a way to push, so it can watch.
+    let canPush: Bool
+    /// Macs whose heartbeats it accepts.
+    let watches: [String]
+    /// Macs it reports to.
+    let watchers: [String]
+}
+
+/// Passed from the watching Mac to the watched one, unchanged.
+struct MacWatchGrant: Codable, Equatable, Sendable {
+    let watcher: String
+    let watched: String
+    let token: String
+    let urls: [String]
+}

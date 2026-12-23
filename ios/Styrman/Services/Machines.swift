@@ -462,6 +462,44 @@ final class Machines {
         workOverviewChanged()
     }
 
+    /// Grants asked for and not yet seen to have arrived ("watched>watcher").
+    @ObservationIgnored private var macLinksAsked: Set<String> = []
+
+    /// Paired Macs watch each other, so one can say when another stops answering.
+    /// They have no link of their own: this device, paired with both, introduces them.
+    func linkMacs() {
+        for watcher in all {
+            guard watcher.state == .connected, let by = watcher.macWatch, by.canPush else { continue }
+            for other in all where other !== watcher {
+                guard other.state == .connected, let of = other.macWatch, of.id != by.id,
+                      !of.watchers.contains(by.id) || !by.watches.contains(of.id),
+                      macLinksAsked.insert("\(of.id)>\(by.id)").inserted else { continue }
+                watcher.createMacWatch(id: of.id, host: other.host)
+            }
+        }
+    }
+
+    func deliver(_ grant: MacWatchGrant) {
+        all.first { $0.macWatch?.id == grant.watched }?.addMacWatcher(grant)
+    }
+
+    /// A Mac connected again: what it says now is what counts.
+    func forgetMacLinkRequests(_ c: DaemonConnection) {
+        guard let id = c.macWatch?.id else { return }
+        macLinksAsked = macLinksAsked.filter { !$0.split(separator: ">").contains(Substring(id)) }
+    }
+
+    /// Before a machine is forgotten: it and the others stop watching each other.
+    func unlinkMacs(_ c: DaemonConnection) {
+        guard let gone = c.macWatch?.id else { return }
+        forgetMacLinkRequests(c)
+        for other in all where other !== c {
+            guard let id = other.macWatch?.id, id != gone else { continue }
+            other.forgetMacWatch(id: gone)
+            c.forgetMacWatch(id: id)
+        }
+    }
+
     /// A machine was forgotten.
     func drop(_ c: DaemonConnection) {
         all.removeAll { $0 === c }

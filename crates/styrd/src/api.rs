@@ -422,6 +422,10 @@ pub fn router_with_catch_up_gap(
             );
     }
     r.route("/v1/ws", get(ws).layer(Extension(catch_up_gap)))
+        .route(
+            "/v1/mac-watch",
+            post(mac_beat).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
         .route("/v1/reauth/challenge", post(reauth_challenge))
         .route(
             "/v1/reauth",
@@ -1763,6 +1767,25 @@ async fn prompt_from_notification(
     }
 }
 
+/// Another Mac's heartbeat. Its token (from the owner's phone) does nothing else.
+async fn mac_beat(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(beat): Json<styr_core::quiet::MacBeat>,
+) -> Response {
+    let reply = bearer(&headers)
+        .and_then(|t| t.split_once('.'))
+        .map(|(id, token)| st.daemon.receive_mac_beat(id, token, &beat, now_ms()));
+    match reply {
+        Some(Ok(Some(reply))) => Json(reply).into_response(),
+        Some(Err(error)) => {
+            tracing::warn!(%error, "recording a Mac's heartbeat");
+            self::error(StatusCode::INTERNAL_SERVER_ERROR, "could not record the heartbeat")
+        }
+        _ => self::error(StatusCode::UNAUTHORIZED, "unknown watch token"),
+    }
+}
+
 async fn ws(
     State(st): State<AppState>,
     Extension(catch_up_gap): Extension<Duration>,
@@ -1785,6 +1808,9 @@ async fn ws(
     let session_enrichment = headers
         .get(SESSION_ENRICHMENT_HEADER)
         .is_some_and(|value| value == "1");
+    let mac_watch = headers
+        .get(styr_core::phone::MAC_WATCH_HEADER)
+        .is_some_and(|value| value == "1");
     let prompt_receipts = headers
         .get(PROMPT_RECEIPTS_HEADER)
         .is_some_and(|value| value == "1");
@@ -1799,6 +1825,7 @@ async fn ws(
                 st,
                 device.clone(),
                 session_enrichment,
+                mac_watch,
                 prompt_receipts,
                 terminal_fallback_keys,
                 catch_up_gap,
@@ -1919,6 +1946,7 @@ struct Connection {
     device: String,
     catch_up_gap: Duration,
     session_enrichment: bool,
+    mac_watch: bool,
     prompt_receipts: bool,
     terminal_fallback_keys: bool,
     last_rules: Option<Vec<styr_core::phone::Rule>>,
@@ -2125,6 +2153,7 @@ impl Connection {
         st: AppState,
         device: String,
         session_enrichment: bool,
+        mac_watch: bool,
         prompt_receipts: bool,
         terminal_fallback_keys: bool,
         catch_up_gap: Duration,
@@ -2137,6 +2166,7 @@ impl Connection {
             device,
             catch_up_gap,
             session_enrichment,
+            mac_watch,
             prompt_receipts,
             terminal_fallback_keys,
             last_rules: None,
@@ -2321,6 +2351,9 @@ impl Connection {
             },
         )
         .await?;
+        if self.mac_watch && self.daemon.sees_quiet_report(&self.device) {
+            send(tx, &self.daemon.mac_watch_message()?).await?;
+        }
         // Only when there is one: the app forgets the card at every hello.
         if self.daemon.sees_quiet_report(&self.device)
             && let Some(report) = self.daemon.quiet_report()
@@ -4035,6 +4068,26 @@ impl Connection {
                 }
                 Ok(())
             }
+            ClientMsg::CreateMacWatch { id, host } => {
+                if self.daemon.sees_quiet_report(&self.device) {
+                    let grant = self.daemon.create_mac_watch(&id, &host)?;
+                    send(tx, &ServerMsg::MacWatchGrant { grant }).await?;
+                }
+                Ok(())
+            }
+            ClientMsg::AddMacWatcher { grant } => {
+                if self.daemon.sees_quiet_report(&self.device) {
+                    self.daemon.add_mac_watcher(grant)?;
+                    send(tx, &self.daemon.mac_watch_message()?).await?;
+                }
+                Ok(())
+            }
+            ClientMsg::ForgetMacWatch { id } => {
+                if self.daemon.sees_quiet_report(&self.device) {
+                    self.daemon.forget_mac_watch(&id)?;
+                }
+                Ok(())
+            }
             ClientMsg::AddProject { path, name } => {
                 self.project_update(tx, self.daemon.add_project(&path, name.as_deref()))
                     .await
@@ -5143,7 +5196,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::Forms { .. } => (Need::Read, None, ""),
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. }
-        | ClientMsg::DismissQuietReport { .. } => (Need::Manage, None, ""),
+        | ClientMsg::DismissQuietReport { .. } | ClientMsg::CreateMacWatch { .. }
+        | ClientMsg::AddMacWatcher { .. } | ClientMsg::ForgetMacWatch { .. } => (Need::Manage, None, ""),
         ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions
         | ClientMsg::WorkOverviewSubscribe | ClientMsg::WorkOverviewUnsubscribe
         | ClientMsg::Projects

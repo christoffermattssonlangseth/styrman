@@ -16,6 +16,8 @@ use crate::ipc::{CheckoutPeer, SessionSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// "1": the phone wants `ServerMsg::MacWatch` after hello.
+pub const MAC_WATCH_HEADER: &str = "styr-mac-watch";
 pub const PHONE_PROTOCOL: u32 = 1;
 /// WebSocket upgrade header. A value of "1" opts into staged initial snapshots.
 pub const SESSION_ENRICHMENT_HEADER: &str = "styr-session-enrichment";
@@ -316,6 +318,19 @@ pub enum ClientMsg {
     WorkloadUnsubscribe,
     /// Put away the "went quiet" card (`ServerMsg::QuietReport`).
     DismissQuietReport {
+        id: String,
+    },
+    /// Let the Mac `id` report to this one (`ServerMsg::MacWatchGrant`).
+    CreateMacWatch {
+        id: String,
+        host: String,
+    },
+    /// Report this Mac's heartbeats to the Mac that issued the grant.
+    AddMacWatcher {
+        grant: crate::quiet::MacWatchGrant,
+    },
+    /// Stop watching, and stop reporting to, the Mac `id`.
+    ForgetMacWatch {
         id: String,
     },
     /// Get `work_overview` now and whenever it changes (only if `hello` says
@@ -986,6 +1001,23 @@ pub enum PromptStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
+    /// This Mac's part in Macs watching each other (owner's phones that ask with
+    /// `MAC_WATCH_HEADER`).
+    MacWatch {
+        id: String,
+        /// It has a way to push, so it can watch.
+        #[serde(default)]
+        can_push: bool,
+        /// Macs whose heartbeats it accepts.
+        #[serde(default)]
+        watches: Vec<String>,
+        /// Macs it reports to.
+        #[serde(default)]
+        watchers: Vec<String>,
+    },
+    MacWatchGrant {
+        grant: crate::quiet::MacWatchGrant,
+    },
     /// What happened to the agents working when this Mac stopped answering.
     /// Sent to the owner's phones; `None` takes the card away.
     QuietReport {
