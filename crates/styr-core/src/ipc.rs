@@ -583,6 +583,11 @@ pub enum Request {
     HumanTaskStatus {
         id: String,
     },
+    /// `styr task wait` in the posting session showed why the task was returned,
+    /// so the session needs no prompt about it. Older CLIs never send this.
+    HumanTaskReturnRead {
+        id: String,
+    },
     HumanTaskQueue {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         closed: Option<usize>,

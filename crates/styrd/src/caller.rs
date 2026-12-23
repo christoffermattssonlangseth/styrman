@@ -689,6 +689,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::team::ClaimActor;
     use crate::store::Store;
     use std::{path::Path, sync::Arc};
     use styr_core::{
@@ -698,7 +699,7 @@ mod tests {
         forms::{FormsRequest, FormsResponse},
         ids::{AgentKind, NativeSessionRef, SessionId},
         ipc::{Request, Response, SessionUpdate},
-        task::{TaskOptions, TaskRoute, TaskType},
+        task::{TaskOptions, TaskRoute, TaskSummary, TaskType},
     };
 
     const OWNER: u32 = 4_200_001;
@@ -762,6 +763,34 @@ mod tests {
             labels: DeckLabels::parse("right=yes,left=no").unwrap(),
             launch_id,
         }
+    }
+
+    /// Post a new one-item compare task, optionally as a replacement.
+    fn compare(root: &Path, name: &str, launch: Option<&str>, replaces: Option<&str>) -> Request {
+        let folder = root.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(
+            folder.join("items.json"),
+            r#"[{"id":"one","a":{"text":"A"},"b":{"text":"B"}}]"#,
+        )
+        .unwrap();
+        let mut request = task(&folder, launch.map(Into::into));
+        if let Request::HumanTaskCreate { options, .. } = &mut request {
+            options.kind = TaskType::Compare;
+            options.replaces = replaces.map(Into::into);
+        }
+        request
+    }
+
+    fn status(id: &str) -> Request {
+        Request::HumanTaskStatus { id: id.into() }
+    }
+
+    fn task_of(response: Response) -> TaskSummary {
+        let Response::HumanTask { task, .. } = response else {
+            panic!("{response:?}");
+        };
+        task
     }
 
     fn ask(launch_id: Option<String>, to: &SessionId) -> Request {
@@ -1183,21 +1212,8 @@ mod tests {
         let (root, daemon) = daemon();
         let own = session(&daemon, "own");
         session(&daemon, "other");
-        let folder = root.path().join("task");
-        std::fs::create_dir(&folder).unwrap();
-        std::fs::write(
-            folder.join("items.json"),
-            r#"[{"id":"one","a":{"text":"A"},"b":{"text":"B"}}]"#,
-        )
-        .unwrap();
-        let mut post = task(&folder, Some("own".into()));
-        if let Request::HumanTaskCreate { options, .. } = &mut post {
-            options.kind = TaskType::Compare;
-        }
-        let Response::HumanTask { task, .. } = daemon.handle_from_peer(post, Some(AGENT)).await
-        else {
-            panic!("post");
-        };
+        let request = compare(root.path(), "task", Some("own"), None);
+        let task = task_of(daemon.handle_from_peer(request, Some(AGENT)).await);
         let send_back = |launch_id| Request::HumanTaskReturn {
             id: task.id.clone(),
             reason: "Add a scale bar".into(),
@@ -1218,23 +1234,20 @@ mod tests {
             daemon.notify_completed_tasks();
             daemon.task_record(&task.id).unwrap()
         };
-        // Someone else reading the status doesn't count as telling the poster.
-        for pid in [OWNER, OTHER_WRAPPER] {
-            let status = Request::HumanTaskStatus {
-                id: task.id.clone(),
-            };
-            daemon.handle_from_peer(status, Some(pid)).await;
-            assert!(!pending().notified);
-        }
-        let status = Request::HumanTaskStatus {
+        let seen = task_of(daemon.handle_from_peer(status(&task.id), Some(AGENT)).await);
+        assert_eq!(seen.returned.unwrap().reason, "Add a scale bar");
+        // Reading the status isn't proof the reason was shown, and nobody but
+        // the poster can say it was.
+        assert!(!pending().notified);
+        let receipt = Request::HumanTaskReturnRead {
             id: task.id.clone(),
         };
-        let Response::HumanTask { task: seen, .. } =
-            daemon.handle_from_peer(status, Some(AGENT)).await
-        else {
-            panic!("status");
-        };
-        assert_eq!(seen.returned.unwrap().reason, "Add a scale bar");
+        for pid in [Some(OWNER), Some(OTHER_WRAPPER), Some(UNBOUND_AGENT), None] {
+            daemon.handle_from_peer(receipt.clone(), pid).await;
+            assert!(!pending().notified);
+        }
+        let response = daemon.handle_from_peer(receipt, Some(AGENT)).await;
+        assert_eq!(response, Response::Ok);
         assert!(pending().notified);
         assert!(
             daemon
@@ -1242,5 +1255,75 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn an_older_task_wait_still_gets_the_reason_as_a_prompt() {
+        let (root, daemon) = daemon();
+        let own = session(&daemon, "own");
+        let request = compare(root.path(), "task", Some("own"), None);
+        let task = task_of(daemon.handle_from_peer(request, Some(AGENT)).await);
+        daemon
+            .return_task(&task.id, "Add a scale bar", ClaimActor::LocalOwner)
+            .unwrap();
+        // It polls the status, sees a cancelled task and sends no receipt.
+        let seen = task_of(daemon.handle_from_peer(status(&task.id), Some(AGENT)).await);
+        assert_eq!(seen.state, DeckState::Cancelled);
+        let prompt = daemon
+            .wait_for_prompt(&own, std::time::Duration::from_secs(30))
+            .await
+            .expect("the reason arrives as a prompt after the grace period");
+        assert!(prompt.text.contains("Add a scale bar"));
+    }
+
+    #[tokio::test]
+    async fn status_shows_a_return_and_its_links_only_to_the_owner_and_poster() {
+        let (root, daemon) = daemon();
+        session(&daemon, "own");
+        session(&daemon, "other");
+        let post = async |name: &str, launch: Option<&str>, pid: u32, replaces: Option<&str>| {
+            let request = compare(root.path(), name, launch, replaces);
+            task_of(daemon.handle_from_peer(request, Some(pid)).await)
+        };
+        let read = async |id: &str, pid: Option<u32>| {
+            task_of(daemon.handle_from_peer(status(id), pid).await)
+        };
+        let strangers = [Some(OTHER_WRAPPER), Some(UNBOUND_AGENT), None];
+        let send_back = |id: &str| {
+            daemon
+                .return_task(id, "secret", ClaimActor::LocalOwner)
+                .unwrap()
+        };
+
+        let first = post("first", Some("own"), AGENT, None).await;
+        send_back(&first.id);
+        let second = post("second", Some("own"), AGENT, Some(&first.id)).await;
+        for pid in [OWNER, AGENT] {
+            let old = read(&first.id, Some(pid)).await;
+            assert_eq!(old.returned.unwrap().reason, "secret");
+            assert_eq!(old.successor.as_ref(), Some(&second.id));
+            let new = read(&second.id, Some(pid)).await;
+            assert_eq!(new.revises.unwrap().id, first.id);
+        }
+        for pid in strangers {
+            let old = read(&first.id, pid).await;
+            assert_eq!(old.state, DeckState::Cancelled, "the state stays readable");
+            assert_eq!((old.returned, old.successor), (None, None));
+            assert_eq!(read(&second.id, pid).await.revises, None);
+        }
+
+        // The owner replaced this one: its poster may read only its own side.
+        send_back(&second.id);
+        let third = post("third", None, OWNER, Some(&second.id)).await;
+        let old = read(&second.id, Some(AGENT)).await;
+        assert_eq!(old.returned.unwrap().reason, "secret");
+        assert_eq!(old.successor, None);
+        assert_eq!(read(&third.id, Some(AGENT)).await.revises, None);
+        let new = read(&third.id, Some(OWNER)).await;
+        assert_eq!(new.revises.unwrap().id, second.id);
+        let again = compare(root.path(), "fourth", Some("own"), Some(&second.id));
+        let response = daemon.handle_from_peer(again, Some(AGENT)).await;
+        assert!(!format!("{response:?}").contains(&third.id));
+        refused(response, "already has a replacement");
     }
 }

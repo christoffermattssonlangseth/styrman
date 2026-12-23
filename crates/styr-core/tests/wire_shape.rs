@@ -1140,8 +1140,11 @@ fn human_task_wire_shapes() {
     let parsed: TaskOptions = serde_json::from_value(options.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), options);
     let give_back = json!({"op":"human_task_return","id":"task","reason":"Include the baseline"});
-    let parsed: Request = serde_json::from_value(give_back.clone()).unwrap();
-    assert_eq!(serde_json::to_value(parsed).unwrap(), give_back);
+    let receipt = json!({"op":"human_task_return_read","id":"task"});
+    for shape in [give_back, receipt] {
+        let parsed: Request = serde_json::from_value(shape.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), shape);
+    }
     let digest = json!({"type":"digest","since_ms":0,"items":[],"tasks":[wire["task"].clone()]});
     let old_digest = json!({"type":"digest","since_ms":0,"items":[]});
     for shape in [digest, old_digest] {
