@@ -3640,7 +3640,7 @@ impl Connection {
         }
         match msg {
             ClientMsg::RequestShown { session, id } => {
-                self.daemon.request_shown(&session, &id);
+                self.daemon.request_shown(&self.device, &session, &id);
                 Ok(())
             }
             ClientMsg::WorkOverviewSubscribe => {
