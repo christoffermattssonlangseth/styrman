@@ -160,6 +160,12 @@ pub(crate) struct SavedMenuAnswer {
     menu_id: Option<RequestId>,
     #[serde(default)]
     expires_at_ms: i64,
+    /// A restart dropped the phone's wait before the journaled deadline.
+    #[serde(default)]
+    abandoned: bool,
+    /// Confirmed after the timeout, within the grace window.
+    #[serde(default)]
+    late: bool,
 }
 
 impl SavedMenuAnswer {
@@ -206,6 +212,9 @@ pub(crate) fn forget_menu_answers(
 pub const MENU_GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
 /// Return an unconfirmed answer before the notification action's HTTP timeout.
 const MENU_ANSWER_TIMEOUT: Duration = Duration::from_secs(7);
+/// A "sent" this soon after the timeout still corrects a card that closed
+/// without an answer: the menu left the screen because of the phone's keys.
+const MENU_LATE_SENT_GRACE: Duration = Duration::from_secs(30);
 /// Keep an expired handoff available to reconcile a delayed wrapper report.
 const MENU_OUTCOME_RETENTION: Duration = Duration::from_secs(300);
 
@@ -1936,6 +1945,8 @@ impl Daemon {
                         interactive,
                         menu_id: menu_id.clone(),
                         expires_at_ms,
+                        abandoned: false,
+                        late: false,
                     },
                     reply: Some(send),
                 },
@@ -2061,6 +2072,14 @@ impl Daemon {
         let first_confirmation = !saved.confirmed;
         if first_confirmation {
             saved.confirmed = true;
+            // The wrapper says "sent" only if it wrote before any key typed in
+            // the terminal (otherwise the menu is stale), so the phone answered.
+            // Judged from the journal alone: a restart or a timeout task that
+            // hasn't run yet must not change the answer.
+            let now = styr_core::event::now_ms();
+            let grace = MENU_LATE_SENT_GRACE.as_millis() as i64;
+            saved.late = (saved.abandoned || now >= saved.expires_at_ms)
+                && now <= saved.expires_at_ms.saturating_add(grace);
             if let Some(audit) = &mut saved.audit {
                 audit.at_ms = styr_core::event::now_ms();
             }
@@ -2077,7 +2096,7 @@ impl Daemon {
             &saved.request,
             saved.outcome(),
             Resolver::Phone(saved.device),
-            ResolutionWrite::menu(saved.audit.as_ref(), &key, saved.decided_by),
+            ResolutionWrite::menu(saved.audit.as_ref(), &key, saved.decided_by).late(saved.late),
         ) {
             Ok(recorded) => recorded,
             Err(error) => {
@@ -2119,8 +2138,13 @@ impl Daemon {
         self: &Arc<Self>,
         answers: Vec<(RequestId, SavedMenuAnswer)>,
     ) {
-        for (attempt, answer) in answers {
+        for (attempt, mut answer) in answers {
             if !answer.confirmed {
+                answer.abandoned = true;
+                let key = format!("{MENU_ANSWER_PREFIX}{attempt}");
+                if let Err(error) = self.save_menu_confirmation(&key, &answer) {
+                    tracing::warn!(%error, %attempt, "could not mark terminal handoff abandoned");
+                }
                 self.retire_menu_dispatch(attempt, answer.expires_at_ms);
             } else if let Err(error) =
                 self.finish_menu_answer(&answer.launch, &attempt, TerminalMenuOutcome::Sent)
@@ -3615,6 +3639,151 @@ mod tests {
             OptionKind::RejectOnce
         );
         assert_eq!(option_kind("Yes, proceed (y)"), OptionKind::AllowOnce);
+    }
+
+    /// A dispatched answer to a fresh menu, on a store that can be reopened.
+    async fn dispatched(
+        path: &std::path::Path,
+    ) -> (
+        Arc<Daemon>,
+        NativeSessionRef,
+        SessionId,
+        RequestId,
+        RequestId,
+    ) {
+        let d = Daemon::open(crate::store::Store::open(path).unwrap(), vec![]).unwrap();
+        let (native, session, request) = report_run_menu(&d);
+        {
+            let answer = d.answer_permission(&session, &request, "opt-0", "phone".into());
+            tokio::pin!(answer);
+            assert!(futures_util::poll!(&mut answer).is_pending());
+        }
+        let Some(TerminalAction::AnswerMenu { attempt, .. }) = d.attach_terminal("L", false).await
+        else {
+            panic!("expected a dispatched answer");
+        };
+        (d, native, session, request, attempt)
+    }
+
+    /// Move the journaled deadline to `ago_ms` before now.
+    fn expired(d: &Daemon, attempt: &RequestId, ago_ms: i64) {
+        let key = format!("{MENU_ANSWER_PREFIX}{attempt}");
+        let mut saved = d.saved_menu_answer(&key).unwrap().unwrap();
+        saved.expires_at_ms = styr_core::event::now_ms() - ago_ms;
+        assert!(d.save_menu_confirmation(&key, &saved).unwrap());
+    }
+
+    fn turn_interrupted(d: &Daemon, native: &NativeSessionRef) {
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Hook,
+            vec![EventKind::TurnEnded {
+                turn: None,
+                reason: styr_core::event::TurnEndReason::Interrupted,
+                last_message: None,
+            }],
+        )
+        .unwrap();
+    }
+
+    fn answered_by_phone(outcomes: &[PermissionOutcome]) -> bool {
+        matches!(outcomes,
+            [PermissionOutcome::Cancelled, PermissionOutcome::Selected { option, .. }]
+            if option == "opt-0")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_sent_is_judged_by_the_journaled_deadline_across_a_restart() {
+        // (restart, how long past the deadline, corrected)
+        for (restart, past_ms, corrected) in [
+            (true, None, true),
+            (true, Some(1_000), true),
+            (true, Some(40_000), false),
+            // The timeout task hasn't run: the attempt is still pending.
+            (false, Some(1_000), true),
+            (false, Some(40_000), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            let (mut d, native, session, request, attempt) = dispatched(&path).await;
+            if let Some(past_ms) = past_ms {
+                expired(&d, &attempt, past_ms);
+            }
+            if restart {
+                drop(d);
+                d = Daemon::open(crate::store::Store::open(&path).unwrap(), vec![]).unwrap();
+            } else {
+                d.terminal_prompt("L", None, None).unwrap();
+                turn_interrupted(&d, &native);
+            }
+            assert_eq!(
+                resolution_events(&d, &session, &request),
+                [PermissionOutcome::Cancelled]
+            );
+            d.finish_menu_answer("L", &attempt, TerminalMenuOutcome::Sent)
+                .unwrap();
+            let outcomes = resolution_events(&d, &session, &request);
+            assert_eq!(
+                answered_by_phone(&outcomes),
+                corrected,
+                "restart={restart} past={past_ms:?}: {outcomes:?}"
+            );
+            assert_eq!(outcomes.len(), 1 + usize::from(corrected));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsharing_ends_a_cards_correction_even_after_resharing() {
+        use styr_core::audit::{AuditEntry, AuditKind};
+        for report_while_unshared in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            let d = Daemon::open(crate::store::Store::open(&path).unwrap(), vec![]).unwrap();
+            let (native, session, request) = report_run_menu(&d);
+            {
+                let answer = d.answer_permission_with_audit(
+                    &session,
+                    &request,
+                    "opt-0",
+                    "phone".into(),
+                    Some(AuditEntry::new(AuditKind::Approve, "opt-0").person("owner")),
+                );
+                tokio::pin!(answer);
+                assert!(futures_util::poll!(&mut answer).is_pending());
+            }
+            let Some(TerminalAction::AnswerMenu { attempt, .. }) =
+                d.attach_terminal("L", false).await
+            else {
+                panic!("expected a dispatched answer");
+            };
+            expired(&d, &attempt, 1_000);
+            let share = |shared| {
+                d.ingest(
+                    &SessionUpdate::for_native(native.clone()),
+                    EventSource::Daemon,
+                    vec![EventKind::SharingChanged { shared }],
+                )
+                .unwrap();
+            };
+            let report = || {
+                d.finish_menu_answer("L", &attempt, TerminalMenuOutcome::Sent)
+                    .unwrap();
+            };
+            share(false);
+            if report_while_unshared {
+                report();
+                share(true);
+            } else {
+                share(true);
+                report();
+            }
+            assert_eq!(
+                resolution_events(&d, &session, &request),
+                [PermissionOutcome::Cancelled]
+            );
+            let reader = crate::store::Store::open(&path).unwrap();
+            assert_eq!(reader.audit_entries(0, 10, Some("owner")).unwrap().len(), 1);
+        }
     }
 }
 

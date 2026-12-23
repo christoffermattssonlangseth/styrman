@@ -363,6 +363,8 @@ impl Store {
                 "SELECT 1 FROM events INDEXED BY events_resolution_request
              WHERE session_id = ?1 AND kind = 'permission_resolved'
                AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.request') END) = ?2
+               AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.outcome.outcome') END)
+                   IS NOT 'cancelled'
                AND seq > ?3 AND seq < ?4",
             )?
             .exists(params![
@@ -372,6 +374,58 @@ impl Store {
                 resolution.seq
             ])?;
         Ok((!duplicate).then_some(seq))
+    }
+
+    /// The answer that replaced a "cancelled" resolution (a late terminal
+    /// confirmation), wherever it falls. `request_seq` is the request it closed.
+    pub(crate) fn resolution_correction(
+        &self,
+        resolution: &ResolutionRef,
+        request: &str,
+        request_seq: i64,
+    ) -> Result<Option<ResolutionRef>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT a.at_ms, a.seq,
+                    CASE WHEN json_valid(a.body) THEN json_extract(a.body, '$.outcome.outcome') END,
+                    CASE WHEN json_valid(a.body) THEN json_extract(a.body, '$.by.by') END,
+                    CASE WHEN json_valid(a.body) THEN json_extract(a.body, '$.by.device') END,
+                    a.source
+             FROM events a INDEXED BY events_resolution_request
+             WHERE a.session_id = ?1 AND a.kind = 'permission_resolved'
+               AND (CASE WHEN json_valid(a.body) THEN json_extract(a.body, '$.request') END) = ?2
+               AND (CASE WHEN json_valid(a.body) THEN json_extract(a.body, '$.outcome.outcome') END)
+                   IS NOT 'cancelled'
+               AND a.seq > ?3
+               AND NOT EXISTS (SELECT 1 FROM events q
+                   WHERE q.session_id = a.session_id AND q.kind = 'permission_requested'
+                     AND (CASE WHEN json_valid(q.body) THEN json_extract(q.body, '$.request') END) = ?2
+                     AND q.seq > ?4 AND q.seq < a.seq)
+             ORDER BY a.seq LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    resolution.session.as_str(),
+                    request,
+                    resolution.seq,
+                    request_seq
+                ],
+                |r| {
+                    Ok(ResolutionRef {
+                        at_ms: r.get(0)?,
+                        session: resolution.session.clone(),
+                        seq: r.get(1)?,
+                        request: Some(request.to_owned()),
+                        outcome: r.get(2)?,
+                        resolver: r.get(3)?,
+                        device: r.get(4)?,
+                        source: r.get(5)?,
+                        cursor: None,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub(crate) fn catch_up_event(

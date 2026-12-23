@@ -304,6 +304,8 @@ pub(crate) struct ResolutionWrite<'a> {
     key: Option<&'a str>,
     decided_by: Option<PermissionDecision>,
     committed: bool,
+    /// May replace a "cancelled" resolution: the answer's confirmation came late.
+    late: bool,
 }
 
 impl<'a> ResolutionWrite<'a> {
@@ -317,7 +319,13 @@ impl<'a> ResolutionWrite<'a> {
             key: Some(key),
             decided_by,
             committed: false,
+            late: false,
         }
+    }
+
+    pub(crate) fn late(mut self, late: bool) -> Self {
+        self.late = late;
+        self
     }
 }
 
@@ -1894,6 +1902,7 @@ impl Daemon {
                             None
                         });
                 }
+                let mut correction = false;
                 let closing = if let EventKind::PermissionResolved {
                     request, outcome, ..
                 } = &kind
@@ -1903,8 +1912,24 @@ impl Daemon {
                         was_open && inner.store.permission_resolved(&rec.id, request)?;
                     let unshared_dispatch =
                         !shared && matches!(outcome, PermissionOutcome::SentUnconfirmed { .. });
+                    // The card closed as "cancelled" while the phone's answer was
+                    // still unreported: record the answer over it. Any other
+                    // resolution (another answer, the terminal's) stands.
+                    // Unsharing since the request ends that: re-sharing
+                    // doesn't bring the old answer back.
+                    correction = shared
+                        && (!was_open || already_resolved)
+                        && resolution_write.as_ref().is_some_and(|write| write.late)
+                        && matches!(
+                            inner.store.goal_permission_outcome(&rec.id, request)?,
+                            Some(PermissionOutcome::Cancelled)
+                        )
+                        && match inner.store.permission_seq(&rec.id, request)? {
+                            Some(seq) => !inner.store.unshared_since(&rec.id, seq)?,
+                            None => false,
+                        };
                     // A stale confirmation can still need its dispatch journal retired.
-                    if !was_open || already_resolved || unshared_dispatch {
+                    if !correction && (!was_open || already_resolved || unshared_dispatch) {
                         if let Some(write) = resolution_write.as_ref()
                             && let Some(key) = write.key
                         {
@@ -1946,10 +1971,16 @@ impl Daemon {
                         let (audit, key) = resolution_write
                             .as_ref()
                             .map_or((None, None), |write| (write.audit, write.key));
-                        let event = match inner
-                            .store
-                            .append_with_audit(&rec.id, source, kind, now, audit, key)
-                        {
+                        let appended = if correction {
+                            inner
+                                .store
+                                .append_correction(&rec.id, source, kind, now, audit, key)
+                        } else {
+                            inner
+                                .store
+                                .append_with_audit(&rec.id, source, kind, now, audit, key)
+                        };
+                        let event = match appended {
                             Ok(event) => event,
                             Err(error) => {
                                 if self.terminals.release_screen_request(&rec.id, &request) {
