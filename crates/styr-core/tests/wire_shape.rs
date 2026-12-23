@@ -1586,3 +1586,42 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
 }
+
+#[test]
+fn usage_pace_gear_and_keep_free_shapes() {
+    use styr_core::budget::{FreeRule, Gear, GearMode, PaceForecast, PaceView, UsageSettings};
+    // Old daemons send no `pace`; old apps ignore it.
+    let old: ServerMsg =
+        serde_json::from_value(json!({"type": "usage", "providers": []})).unwrap();
+    assert!(matches!(old, ServerMsg::Usage { pace: None, .. }));
+    let msg = ServerMsg::Usage {
+        providers: vec![],
+        budget: None,
+        pace: Some(PaceView {
+            gear: GearMode::Auto,
+            effective: Gear::Eco,
+            forecasts: vec![PaceForecast {
+                agent: "claude".into(),
+                exhausts_at_ms: Some(10),
+                resets_at_ms: 20,
+            }],
+            free: Some(FreeRule { claude_percent: 25, codex_percent: 15, until_ms: 30 }),
+        }),
+    };
+    let wire = serde_json::to_value(&msg).unwrap();
+    assert_eq!(
+        wire["pace"],
+        json!({
+            "gear": "auto", "effective": "eco",
+            "forecasts": [{"agent": "claude", "exhausts_at_ms": 10, "resets_at_ms": 20}],
+            "free": {"claude_percent": 25, "codex_percent": 15, "until_ms": 30}
+        })
+    );
+    // Settings keep their old shape until a gear or rule is set.
+    assert_eq!(
+        serde_json::to_value(UsageSettings::default()).unwrap(),
+        json!({"reserve_percent": 70, "wait_minutes": 180, "timeout_minutes": 10})
+    );
+    let old: UsageSettings = serde_json::from_value(json!({"reserve_percent": 50})).unwrap();
+    assert_eq!((old.gear, old.free), (GearMode::Normal, None));
+}

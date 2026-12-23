@@ -8,6 +8,7 @@ use crate::store::size_store::SizeRecord;
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::Path;
+use styr_core::budget::{FreeRule, Gear, GearMode};
 use styr_core::checks::ChecksState;
 use styr_core::event::{EventKind, TurnEndReason};
 use styr_core::ids::{AgentKind, SessionId};
@@ -317,6 +318,31 @@ pub(super) fn cap_goal_helper(table: &SizeTable, agent: AgentKind, choice: &mut 
     choice.substitution = Some(GOAL_HELPER_CAP_NOTICE.into());
 }
 
+pub(super) const ECO_NOTICE: &str = "Eco gear: helper one size smaller.";
+
+/// Eco gear: a helper's size goes one step down (large → medium → small), with that
+/// size's model and effort for `agent`. False when it can't (small, or no size).
+pub(super) fn eco_step_down(table: &SizeTable, agent: AgentKind, choice: &mut SizeChoice) -> bool {
+    let smaller = match choice.size {
+        Some(TaskSize::Large) => TaskSize::Medium,
+        Some(TaskSize::Medium) => TaskSize::Small,
+        _ => return false,
+    };
+    let entry = table.entry(agent, smaller);
+    choice.size = Some(smaller);
+    choice.why = format!("{smaller} task → {}", entry.describe());
+    choice.routing_reason = Some(format!(
+        "{smaller} → {} {} (eco)",
+        styr_core::size::short_agent(agent),
+        entry.describe()
+    ));
+    choice.model = entry.model;
+    choice.effort = entry.effort;
+    choice.model_explicit = false;
+    choice.substitution = Some(ECO_NOTICE.into());
+    true
+}
+
 /// Default starts have neither flags nor a size record.
 pub(crate) fn launch_choice(choice: SizeChoice) -> Option<SizeChoice> {
     (choice.size.is_some()
@@ -522,8 +548,29 @@ impl Daemon {
             "reserve" if value <= 100 => settings.reserve_percent = value as u8,
             "wait-minutes" if value <= 7 * 24 * 60 => settings.wait_minutes = value,
             "timeout-minutes" if (1..=1440).contains(&value) => settings.timeout_minutes = value,
+            // 0 normal, 1 eco, 2 auto.
+            "gear" if value <= 2 => {
+                settings.gear = [GearMode::Normal, GearMode::Eco, GearMode::Auto][value as usize]
+            }
+            "keep-claude" | "keep-codex" if value <= 100 => {
+                let mut rule = settings.free.unwrap_or_default();
+                if key == "keep-claude" {
+                    rule.claude_percent = value as u8;
+                } else {
+                    rule.codex_percent = value as u8;
+                }
+                settings.free = Some(rule);
+            }
+            // The rule's end, in epoch seconds; 0 removes the rule.
+            "keep-until" => {
+                settings.free = (value != 0).then(|| FreeRule {
+                    until_ms: i64::from(value) * 1000,
+                    ..settings.free.unwrap_or_default()
+                });
+            }
             _ => anyhow::bail!(
-                "usage settings: reserve 0–100, wait-minutes 0–10080, timeout-minutes 1–1440"
+                "usage settings: reserve 0–100, wait-minutes 0–10080, timeout-minutes 1–1440, \
+                 gear 0–2, keep-claude/keep-codex 0–100, keep-until epoch seconds"
             ),
         }
         g.store
@@ -718,8 +765,18 @@ impl Daemon {
         if choice.size.is_none() && !helper {
             return Ok((agent, launch_choice(choice)));
         }
+        let mut choice = choice;
         let probe = choice.size.is_some_and(|s| s >= TaskSize::Medium);
         let budget = self.budget_for_start(agent, probe);
+        // Eco gear (off unless turned on): helpers one size smaller, and the agent with
+        // more room this week when it has clearly more. Named models are left alone.
+        let eco = helper
+            && !named_model
+            && choice.size.is_some()
+            && self.usage_settings().gear_now(&budget) == Gear::Eco;
+        if eco && !choice.model_explicit {
+            eco_step_down(&self.size_table(), agent, &mut choice);
+        }
         let near = helper
             .then(|| self.reserve_reason(agent, &budget))
             .flatten()
@@ -729,6 +786,26 @@ impl Daemon {
                     .iter()
                     .find(|r| r.agent == crate::budget::agent_name(agent))
                     .and_then(|r| super::jobs::near_limit_at(r, budget.at_ms, 0.90))
+            })
+            .or_else(|| {
+                if !eco {
+                    return None;
+                }
+                let per_day = |a: AgentKind| {
+                    let name = crate::budget::agent_name(a);
+                    budget
+                        .agents
+                        .iter()
+                        .find(|r| r.agent == name)
+                        .map(|r| r.per_day(budget.at_ms))
+                };
+                let other = self.pick_for_start_for(agent, helper, false, &budget, &eligible)?;
+                (per_day(other)? > per_day(agent)? * 1.25).then(|| {
+                    format!(
+                        "eco gear: {} has more room this week",
+                        styr_core::size::short_agent(other)
+                    )
+                })
             });
         let (actual, choice) = if let Some(why) =
             near.filter(|_| !named_model && choice.size.is_some())
@@ -799,7 +876,8 @@ impl Daemon {
                 budget.agents.iter().any(|r| {
                     r.agent == *name
                         && r.verified
-                        && (!unattended || self.usage_settings().reserve_reason(r).is_none())
+                        && (!unattended
+                            || self.usage_settings().reserve_reason_at(r, budget.at_ms).is_none())
                 })
             })
             .collect();
@@ -1780,6 +1858,91 @@ mod tests {
             d.choose_size_for(AgentKind::Claude, &model, None, true)
                 .is_ok()
         );
+    }
+
+    fn claude_budget(now: i64, five_hour_used: f64, weekly_used: f64) -> styr_core::budget::Budget {
+        use styr_core::budget::{AgentBudget, Budget, BudgetWindow};
+        let mut claude = AgentBudget::new("claude");
+        for (kind, used, reset) in [
+            ("5h", five_hour_used, 3_600_000),
+            ("weekly", weekly_used, 3 * 86_400_000),
+        ] {
+            claude.add(BudgetWindow {
+                kind: kind.into(),
+                used_fraction: used,
+                resets_at_ms: Some(now + reset),
+                source: "karv".into(),
+                observed_at_ms: now,
+                confidence: Default::default(),
+            });
+        }
+        Budget {
+            at_ms: now,
+            agents: vec![claude],
+        }
+    }
+
+    #[test]
+    fn eco_gear_gives_helpers_a_smaller_size_and_normal_changes_nothing() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        // 4 days into the week at 80% used: empty well before the reset.
+        d.budget.lock().unwrap().fixture = Some(claude_budget(now, 0.1, 0.8));
+        d.set_usage_setting("reserve", 100).unwrap(); // the old Claude weekly threshold, out of the way
+        let large = SizeRequest::sized(Some(SizeAsk::Large));
+        let size_of = |helper: bool| {
+            let (_, choice) = d.choose_size_for(AgentKind::Claude, &large, None, helper).unwrap();
+            choice.unwrap()
+        };
+        // Default gear (Normal): as before.
+        assert_eq!(size_of(true).size, Some(TaskSize::Large));
+        d.set_usage_setting("gear", 1).unwrap();
+        let eco = size_of(true);
+        assert_eq!(eco.size, Some(TaskSize::Medium));
+        assert!(eco.why.contains("medium"), "{}", eco.why);
+        assert_eq!(eco.substitution.as_deref(), Some(ECO_NOTICE));
+        // Your own sessions are never slowed.
+        assert_eq!(size_of(false).size, Some(TaskSize::Large));
+        // A named model is left alone.
+        let named = SizeRequest {
+            model: Some("opus".into()),
+            ..large.clone()
+        };
+        let (_, choice) = d.choose_size_for(AgentKind::Claude, &named, None, true).unwrap();
+        assert_eq!(choice.unwrap().model.as_deref(), Some("opus"));
+        // Auto follows the forecast: on track means Normal.
+        d.set_usage_setting("gear", 2).unwrap();
+        assert_eq!(size_of(true).size, Some(TaskSize::Medium));
+        d.budget.lock().unwrap().fixture = Some(claude_budget(now, 0.1, 0.1));
+        assert_eq!(size_of(true).size, Some(TaskSize::Large));
+    }
+
+    #[test]
+    fn keep_free_rule_holds_helpers_until_it_ends_and_leaves_user_sessions() {
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        d.budget.lock().unwrap().fixture = Some(claude_budget(now, 0.8, 0.1));
+        let model = SizeRequest {
+            model: Some("sonnet".into()),
+            ..SizeRequest::default()
+        };
+        assert!(d.choose_size_for(AgentKind::Claude, &model, None, true).is_ok());
+        d.set_usage_setting("keep-claude", 25).unwrap();
+        d.set_usage_setting("keep-codex", 15).unwrap();
+        d.set_usage_setting("keep-until", (now / 1000 + 3600) as u32).unwrap();
+        let err = d
+            .choose_size_for(AgentKind::Claude, &model, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("20% of its 5h window free"), "{err}");
+        assert!(d.choose_size_for(AgentKind::Claude, &model, None, false).is_ok());
+        // Room above the floor releases it; removing the rule does too.
+        d.budget.lock().unwrap().fixture = Some(claude_budget(now, 0.5, 0.1));
+        assert!(d.choose_size_for(AgentKind::Claude, &model, None, true).is_ok());
+        d.budget.lock().unwrap().fixture = Some(claude_budget(now, 0.8, 0.1));
+        d.set_usage_setting("keep-until", 0).unwrap();
+        assert!(d.usage_settings().free.is_none());
+        assert!(d.choose_size_for(AgentKind::Claude, &model, None, true).is_ok());
     }
 
     #[test]

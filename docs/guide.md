@@ -912,6 +912,30 @@ styr new auto -C ~/work/x "fix the flaky test"   # start whoever has room; says 
 - **Picking.** `auto` takes the agent with the most room in its tightest window among those installed and verified (`styr agents`). An agent with no figures counts as half full: it beats one at 94% but not one at 20%. An agent that's out is never picked.
 - **Not yet.** agy's own quota figures come only through Karv; the screen-only Claude message "Usage limit reached · Continuing automatically at …" in a terminal isn't read.
 
+### Weekly pace, gears and keeping capacity free
+
+The app's **Usage** screen opens with a **Weekly pace** card, and `styr usage` prints the same line under each agent: *"Claude: at this pace, empty Thu 14:00, resets Sat 09:00."* (or *"… lasts until it resets Sat 09:00"* when the week is on track). It projects this week's use so far to the reset, and says nothing for an agent until there is enough to go on: a fresh weekly reading with a known reset, at least 12 hours into the week and at least 3% used.
+
+**Gears** steer helpers (agents that other agents start), never your own sessions:
+
+```sh
+styr config usage                 # settings, gear and any keep-free rule
+styr config usage gear normal     # the default: nothing changes
+styr config usage gear eco        # helpers one size smaller (large → medium → small), and the agent with clearly more room this week
+styr config usage gear auto       # Eco while an agent is forecast to run out 12+ hours before its reset, else Normal
+```
+
+Eco leaves a helper started with a named model alone. It reuses the size table (`styr config sizes`) for the smaller size and says "Eco gear: helper one size smaller." on the session.
+
+**Keep capacity free** is a temporary rule for an evening session: *keep 25% of Claude and 15% of Codex free until 18:00*.
+
+```sh
+styr config usage keep 25 15 18:00   # CLAUDE% CODEX% until the next 18:00 (0 = no floor for that agent)
+styr config usage keep off
+```
+
+While it runs, unattended starts (helpers, jobs, nights, queued starts) hold when an agent's 5-hour window (the tightest window if there is none) has less than its floor free, or has no fresh reading. The start fails with the reason, as the Claude weekly reserve does today; your own manual starts go ahead. Running agents keep spending and meters lag, so the floor is approximate. Both settings are off until you set them, and the app shows them but they are set on the Mac.
+
 ## Pick the model by task size
 
 Whoever hands out work (you, or an agent starting a helper) says how big it is, and Styrman starts the agent with a model and effort to match, through the agent's own launch flags: `claude --model … --effort …`, `codex -m … -c model_reasoning_effort=…`, `agy --model=… --effort=…`. It never types `/model` into a session and never changes an agent's own settings (Claude Code's `/model` would save the choice as your default everywhere).

@@ -3300,6 +3300,19 @@ fn usage(json: bool) -> Result<()> {
             a.agent,
             a.line(b.at_ms, audit::local_time)
         );
+        if let Some(f) = a.weekly_forecast(b.at_ms) {
+            println!(
+                "       {}",
+                f.sentence(
+                    match a.agent.as_str() {
+                        "claude" => "Claude",
+                        "codex" => "Codex",
+                        other => other,
+                    },
+                    audit::local_weekday_time
+                )
+            );
+        }
         if let Some(o) = a.out.as_ref() {
             println!(
                 "       said: {} [{}, {}]",
@@ -3543,16 +3556,69 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
         "usage" => {
-            let set = match (value, rest) {
-                (None, []) => None,
-                (Some(name), [value]) => Some((name.to_owned(), value.parse()?)),
-                _ => bail!("expected `styr config usage [reserve|wait-minutes|timeout-minutes VALUE]`"),
+            // Each pair is one setting for the daemon (`styr config usage gear eco`,
+            // `keep 25 15 18:00`: keep 25% of Claude and 15% of Codex free until 18:00).
+            let sets: Vec<(String, u32)> = match (value, rest) {
+                (None, []) => vec![],
+                (Some("gear"), [mode]) => {
+                    let mode = styr_core::budget::GearMode::parse(mode)
+                        .context("gear is normal, eco or auto")?;
+                    vec![("gear".into(), mode as u32)]
+                }
+                (Some("keep"), [off]) if off == "off" => vec![("keep-until".into(), 0)],
+                (Some("keep"), [claude, codex, until]) => {
+                    let pct = |s: &String| {
+                        s.trim_end_matches('%')
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|p| *p <= 100)
+                            .context("percent between 0 and 100")
+                    };
+                    let (h, m) = until
+                        .split_once(':')
+                        .and_then(|(h, m)| Some((h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)))
+                        .filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m))
+                        .context("time as HH:MM")?;
+                    let now = (styr_core::event::now_ms() / 1000) as i64;
+                    let at = audit::next_local_clock(h, m, now).context("cannot read the clock")?;
+                    vec![
+                        ("keep-claude".into(), pct(claude)?),
+                        ("keep-codex".into(), pct(codex)?),
+                        ("keep-until".into(), u32::try_from(at)?),
+                    ]
+                }
+                (Some(name @ ("reserve" | "wait-minutes" | "timeout-minutes")), [value]) => {
+                    vec![(name.to_owned(), value.parse()?)]
+                }
+                _ => bail!(
+                    "expected `styr config usage [reserve|wait-minutes|timeout-minutes VALUE | gear normal|eco|auto | keep CLAUDE% CODEX% HH:MM | keep off]`"
+                ),
             };
-            let Response::UsageConfig { settings } = call(Request::UsageConfig { set })? else {
-                bail!("unexpected response");
-            };
+            // One request per setting; an empty list is a plain read.
+            let mut requests: Vec<Option<(String, u32)>> = sets.into_iter().map(Some).collect();
+            if requests.is_empty() {
+                requests.push(None);
+            }
+            let mut settings = None;
+            for set in requests {
+                let Response::UsageConfig { settings: s } = call(Request::UsageConfig { set })?
+                else {
+                    bail!("unexpected response");
+                };
+                settings = Some(s);
+            }
+            let settings = settings.context("no reply from styrd")?;
             println!("Claude weekly reserve threshold {}%\nWait limit {} min\nDecision timeout {} min",
                 settings.reserve_percent, settings.wait_minutes, settings.timeout_minutes);
+            println!("Gear {}", settings.gear.as_str());
+            if let Some(rule) = settings.free.filter(|r| r.until_ms > styr_core::event::now_ms()) {
+                println!(
+                    "Keeping {}% of Claude and {}% of Codex free until {}",
+                    rule.claude_percent,
+                    rule.codex_percent,
+                    audit::local_time(rule.until_ms)
+                );
+            }
             Ok(())
         }
 
