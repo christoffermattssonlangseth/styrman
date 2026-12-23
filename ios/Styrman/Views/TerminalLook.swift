@@ -85,6 +85,13 @@ private struct AppThemeAppearance: ViewModifier {
             .background {
                 if theme.isCode { Theme.canvas.ignoresSafeArea() }
             }
+            #if DEBUG
+            // UI test of safe mode: the process dies with the theme set up.
+            .onAppear {
+                guard ProcessInfo.processInfo.environment["STYR_CRASH_IN_THEME"] == "1" else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(1) }
+            }
+            #endif
     }
 }
 

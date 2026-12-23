@@ -23,7 +23,7 @@ final class SafeMode {
         // UI tests: as if this many launches had failed; or straight to the screen.
         let environment = ProcessInfo.processInfo.environment
         if let n = environment["STYR_LAUNCH_FAILURES"].flatMap(Int.init) {
-            UserDefaults.standard.set(n, forKey: LaunchGuard.key)
+            launches.seed(n)
         }
         if environment["STYR_SAFE"] == "1" {
             active = true

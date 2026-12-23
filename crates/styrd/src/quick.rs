@@ -54,6 +54,13 @@ pub struct SessionBrief {
 #[derive(Debug, Serialize)]
 pub struct SafeSnapshot {
     pub sessions: Vec<SafeSession>,
+    /// Sessions left out to keep this small (none that is asking something).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub omitted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -76,7 +83,7 @@ pub struct SafeRequest {
     /// The tool's input, for requests whose one line leaves things out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// `detail` was cut short: the phone then doesn't offer to allow it.
+    /// Something was cut or left out: the phone then doesn't offer to allow it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     pub options: Vec<PermissionOption>,
@@ -84,8 +91,75 @@ pub struct SafeRequest {
     pub questions: Option<serde_json::Value>,
 }
 
-/// The most of a tool's input the safe screen gets, in characters.
-const SAFE_DETAIL_CHARS: usize = 16_000;
+/// Bounds on what the safe screen gets (the app applies the same ones when it
+/// reads an older daemon over the WebSocket). Text is counted in characters.
+const SAFE_TEXT_CHARS: usize = 8_000;
+const SAFE_QUESTIONS_BYTES: usize = 16_000;
+const SAFE_LABEL_CHARS: usize = 200;
+const SAFE_OPTIONS: usize = 8;
+/// Once requests have used this much, the rest are shown as a short stub.
+const SAFE_TOTAL_CHARS: usize = 120_000;
+const SAFE_STUB_CHARS: usize = 300;
+const SAFE_REQUESTS: usize = 100;
+const SAFE_SESSIONS: usize = 100;
+
+/// Cut `text` to `max` characters; true if it was longer.
+fn clip(text: &mut String, max: usize) -> bool {
+    let Some((at, _)) = text.char_indices().nth(max) else {
+        return false;
+    };
+    text.truncate(at);
+    true
+}
+
+/// One request within the bounds, and what it counts towards the total.
+fn safe_request(
+    id: RequestId,
+    d: PermissionDetails,
+    input: &serde_json::Value,
+    spent: usize,
+) -> anyhow::Result<(SafeRequest, usize)> {
+    let stub = spent >= SAFE_TOTAL_CHARS;
+    let max = if stub { SAFE_STUB_CHARS } else { SAFE_TEXT_CHARS };
+    let mut text = d.text;
+    let mut truncated = clip(&mut text, max);
+    let questions_absent = d.questions.is_none();
+    let mut questions = d.questions;
+    let mut questions_len = 0;
+    if let Some(q) = &questions {
+        questions_len = serde_json::to_string(q)?.len();
+        if stub || questions_len > SAFE_QUESTIONS_BYTES {
+            questions = None;
+            questions_len = 0;
+            truncated = true;
+        }
+    }
+    // Questions are already there in full.
+    let mut detail = (questions_absent && !input.is_null() && !stub)
+        .then(|| serde_json::to_string_pretty(input))
+        .transpose()?;
+    if let Some(detail) = &mut detail {
+        truncated |= clip(detail, SAFE_TEXT_CHARS);
+    }
+    truncated |= stub && !input.is_null();
+    let mut options = d.options;
+    options.truncate(SAFE_OPTIONS);
+    for option in &mut options {
+        truncated |= clip(&mut option.label, SAFE_LABEL_CHARS);
+    }
+    let size = text.len() + questions_len + detail.as_ref().map_or(0, String::len);
+    Ok((
+        SafeRequest {
+            id,
+            text,
+            detail,
+            truncated,
+            options,
+            questions,
+        },
+        size,
+    ))
+}
 
 /// The trailing `Next:` list of an answer: a `Next:` header (markdown heading or
 /// emphasis allowed) then 1 to 3 bullets of at most 120 characters, and nothing
@@ -209,53 +283,58 @@ impl Daemon {
     pub fn safe_snapshot(&self) -> anyhow::Result<SafeSnapshot> {
         let mut summaries = self.summaries(false)?;
         summaries.retain(|s| s.shared);
-        summaries.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
-        let mut sessions = Vec::with_capacity(summaries.len());
+        // Those asking something first, so the bounds cut the others.
+        summaries.sort_by_key(|s| {
+            (
+                s.status != styr_core::SessionStatus::NeedsApproval,
+                std::cmp::Reverse(s.updated_ms),
+            )
+        });
+        let mut sessions = Vec::new();
+        let (mut spent, mut count, mut omitted) = (0, 0, 0);
         for s in summaries {
             let mut requests = Vec::new();
             for id in self.open_request_ids(&s.id) {
+                if count == SAFE_REQUESTS {
+                    break;
+                }
                 let Some(d) = self.permission_details(&s.id, &id)? else {
                     continue;
                 };
                 let Some((tool, _)) = self.permission_record(&s.id, &id)? else {
                     continue;
                 };
-                // A shell command and questions are already there in full.
-                let mut detail = (d.questions.is_none() && !tool.input.is_null())
-                    .then(|| serde_json::to_string_pretty(&tool.input))
-                    .transpose()?;
-                let mut truncated = false;
-                if let Some(text) = &mut detail
-                    && let Some((at, _)) = text.char_indices().nth(SAFE_DETAIL_CHARS)
-                {
-                    text.truncate(at);
-                    truncated = true;
-                }
-                requests.push(SafeRequest {
-                    id,
-                    text: d.text,
-                    detail,
-                    truncated,
-                    options: d.options,
-                    questions: d.questions,
-                });
+                let (request, size) = safe_request(id, d, &tool.input, spent)?;
+                spent += size;
+                count += 1;
+                requests.push(request);
+            }
+            if requests.is_empty() && sessions.len() >= SAFE_SESSIONS {
+                omitted += 1;
+                continue;
+            }
+            let mut repo = s
+                .cwd
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "session".into());
+            clip(&mut repo, SAFE_LABEL_CHARS);
+            let mut name = s.name.or(s.title);
+            if let Some(name) = &mut name {
+                clip(name, SAFE_LABEL_CHARS);
             }
             sessions.push(SafeSession {
                 agent: crate::peers::agent_label(s.agent).to_owned(),
-                repo: s
-                    .cwd
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "session".into()),
-                name: s.name.or(s.title),
+                repo,
+                name,
                 status: s.status,
                 accepts_prompts: s.accepts_prompts,
                 requests,
                 id: s.id,
             });
         }
-        Ok(SafeSnapshot { sessions })
+        Ok(SafeSnapshot { sessions, omitted })
     }
 
     /// A shared session in a few words (see `SessionBrief`).

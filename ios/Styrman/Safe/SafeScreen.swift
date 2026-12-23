@@ -35,6 +35,9 @@ struct SafeScreen: View {
                         } else if machine.sessions.isEmpty && machine.problem == nil {
                             Text("No shared sessions.").foregroundStyle(.secondary)
                         }
+                        if let omitted = model.omitted[machine.id] {
+                            Text("\(omitted) more sessions not shown.").foregroundStyle(.secondary)
+                        }
                         ForEach(machine.sessions) { session in
                             // By value: the screen stays open if the row goes for a moment.
                             NavigationLink(value: SafeTarget(credentials: machine.credentials, session: session)) {
@@ -136,7 +139,7 @@ private struct SafeRequestSection: View {
                     }
                 }
                 if request.truncated == true {
-                    Text("Too long to show here, so it can only be denied. Allow it on the Mac.")
+                    Text("Too long to show here in full, so it can't be allowed here. Allow it on the Mac.")
                         .font(.caption)
                 }
                 if request.offered.isEmpty {
@@ -172,8 +175,6 @@ private struct SafeSessionView: View {
     @State private var reply: String?
     @State private var problem: String?
     @State private var loading = true
-    @State private var sending = false
-    @State private var result: String?
 
     private var draft: String { model.drafts[session.id] ?? "" }
 
@@ -196,13 +197,13 @@ private struct SafeSessionView: View {
                         get: { draft },
                         set: { model.drafts[session.id] = $0 }), axis: .vertical)
                         .accessibilityIdentifier("safe-message")
-                    Button("Send") { Task { await send() } }
-                        .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Send") { Task { await model.send(credentials, session: session.id) } }
+                        .disabled(model.prompting.contains(session.id) || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("safe-send")
                 } else {
                     Text("This session can't take messages from the phone.").foregroundStyle(.secondary)
                 }
-                if let result { Text(result).font(.caption) }
+                if let result = model.results[session.id] { Text(result).font(.caption) }
             }
         }
         .navigationTitle(session.title)
@@ -219,20 +220,6 @@ private struct SafeSessionView: View {
             problem = error.localizedDescription
         }
         loading = false
-    }
-
-    private func send() async {
-        sending = true
-        defer { sending = false }
-        result = nil
-        do {
-            try await model.backend.prompt(credentials, session.id, draft)
-            model.drafts[session.id] = nil
-            result = "Sent ✓"
-        } catch {
-            // The text stays in the box to try again.
-            result = "Not sent: \(error.localizedDescription)"
-        }
     }
 }
 
