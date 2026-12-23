@@ -268,6 +268,7 @@ async fn run_daemon(
             let follower = tokio::spawn(follow::run(daemon.clone(), stop_rx.clone()));
             let tokens = tokio::spawn(daemon::tokens::run(daemon.clone(), stop_rx.clone()));
             let long_sessions = tokio::spawn(daemon::long_sessions::run(daemon.clone(), stop_rx.clone()));
+            let circles = tokio::spawn(daemon::circles::run(daemon.clone(), stop_rx.clone()));
             let agent_watch = tokio::spawn(daemon::agent_watch::run(daemon.clone(), stop_rx.clone()));
             let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
             let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
@@ -297,6 +298,7 @@ async fn run_daemon(
             let _ = follower.await;
             let _ = tokens.await;
             let _ = long_sessions.await;
+            let _ = circles.await;
             let _ = agent_watch.await;
             let _ = brief_push.await;
             let _ = jobs.await;

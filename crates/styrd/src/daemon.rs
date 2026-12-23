@@ -143,6 +143,8 @@ mod edit_overlaps;
 pub(crate) mod forms;
 #[path = "jobs.rs"]
 pub(crate) mod jobs;
+#[path = "circles.rs"]
+pub(crate) mod circles;
 #[path = "ladder.rs"]
 pub(crate) mod ladder;
 #[path = "long_sessions.rs"]
@@ -2271,6 +2273,7 @@ impl Daemon {
             self.publish_ingests(&rec.id, ready);
         }
         if turn_ended {
+            self.circles_turn_ended(&rec.id);
             self.daily_restart_turn_ended(&rec.id);
         }
         if usage_ended

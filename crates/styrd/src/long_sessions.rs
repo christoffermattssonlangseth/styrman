@@ -761,6 +761,7 @@ impl Daemon {
             .filter(|s| s.shared)
             .context("unknown session")?;
         ensure!(s.status != SessionStatus::Done, "the session has ended");
+        self.circles_prompt(id, &prompt.device)?;
         ensure!(
             s.accepts_prompts,
             "This session wasn't started through Styrman, so it can't take messages from the phone. Start it again in a new terminal tab after `styr setup`."

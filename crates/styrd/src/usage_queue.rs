@@ -856,6 +856,9 @@ impl Daemon {
         }
         if let Some(parent) = launch.parent {
             self.remember_helper(&parent, agent, &id);
+            if read_only {
+                self.mark_circles_read_only(&id);
+            }
             self.note_helper_work(&parent, &id, brief.as_deref(), read_only);
             if capped {
                 self.record_launch_notice(&parent, sizes::GOAL_HELPER_CAP_NOTICE.into());
