@@ -23,7 +23,7 @@ import Testing
           {"id":"broken"}
         ]}
         """#
-        guard case .workItems(let session, let items) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
+        guard case .workItems(let session, let items, _) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
             Issue.record("Expected work items")
             return
         }
@@ -43,11 +43,52 @@ import Testing
         #expect(items[1].helpers.isEmpty && items[1].note == nil && !items[1].helpersFinished)
 
         let empty = #"{"type":"work_items","session":"S","items":[]}"#
-        guard case .workItems(_, let none) = try JSONDecoder().decode(ServerMsg.self, from: Data(empty.utf8)) else {
+        guard case .workItems(_, let none, _) = try JSONDecoder().decode(ServerMsg.self, from: Data(empty.utf8)) else {
             Issue.record("Expected work items")
             return
         }
         #expect(none.isEmpty)
+    }
+
+    /// The frame pinned by `lead_wait_wire_shape` in Rust.
+    @Test func decodesWhatALeadWaitsFor() throws {
+        func wait(_ json: String) throws -> LeadWait? {
+            guard case .workItems(_, _, let wait) = try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)) else {
+                Issue.record("Expected work items")
+                return nil
+            }
+            return wait
+        }
+        let found = try #require(try wait(#"""
+        {"type":"work_items","session":"S","items":[],"wait":{"id":"w","state":"waiting","created_ms":1,
+         "deadline_ms":1764000000000,"items":[
+          {"kind":"helper","id":"H1","label":"Codex (app)","outcome":"done"},
+          {"kind":"check","id":"R","label":"Checks (app)","outcome":"pending"},
+          {"kind":"deploy","id":"D","label":"Deploy","outcome":"paused"}]}}
+        """#))
+        #expect(found.items.map(\.label) == ["Codex (app)", "Checks (app)", "Deploy"])
+        #expect(found.items.map(\.outcome) == [.done, .pending, .unknown])
+        #expect(found.deadlineMs == 1_764_000_000_000)
+        #expect(WorkSummary.header([], wait: found) == "waiting for 1 of 3 results")
+        #expect(WorkSummary.header([item("a", .review)], wait: found) == "1 in progress · waiting for 1 of 3 results")
+        #expect(WorkSummary.header([item("a", .review)], wait: nil) == "1 in progress", "unchanged without a wait")
+
+        #expect(try wait(#"{"type":"work_items","session":"S","items":[]}"#) == nil, "an older daemon")
+        #expect(try wait(#"{"type":"work_items","session":"S","items":[],"wait":{"id":1}}"#) == nil, "unreadable: no wait, not an error")
+    }
+
+    @Test func aLeadsWaitFollowsTheDaemonAndClears() {
+        let connection = DaemonConnection(local: DemoConnection(replyDelay: .milliseconds(1)))
+        let work = connection.work(for: "S")
+        let wait = LeadWait(items: [.init(label: "Codex (app)", outcome: .pending)], deadlineMs: 5)
+        connection.receiveLocal(.workItems(session: "S", items: [], wait: wait))
+        #expect(work.wait == wait)
+        connection.receiveLocal(.workItems(session: "S", items: []))
+        #expect(work.wait == nil)
+        connection.receiveLocal(.workItems(session: "S", items: [], wait: wait))
+        work.awaitingSubscription = true
+        connection.receiveLocal(.subscribed(session: "S", lastSeq: 0))
+        #expect(work.wait == nil, "a subscription without a list clears it")
     }
 
     @Test func workOutlineShowsOnlyStepsAndTheMostRecentNote() throws {
@@ -102,7 +143,7 @@ import Testing
           {"id":"w2","session":"S","title":"U","stage":"installed","asking":"H2","updated_ms":1}
         ]}
         """#
-        guard case .workItems(_, let items) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
+        guard case .workItems(_, let items, _) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
             Issue.record("Expected work items")
             return
         }
@@ -150,7 +191,7 @@ import Testing
           "steps":[{"stage":"writing","at_ms":1},{"stage":"review","at_ms":2},{"stage":"later","at_ms":3}],
           "latest":{"text":"Codex: Running tests","at_ms":4},"status":"Running the tests"}]}
         """#
-        guard case .workItems(_, let items) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
+        guard case .workItems(_, let items, _) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
             Issue.record("Expected work items")
             return
         }

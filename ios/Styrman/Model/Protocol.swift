@@ -830,6 +830,51 @@ struct SessionEnrichment: Decodable, Sendable {
     }
 }
 
+/// What a Lead waits for before Styrman wakes it (`styr lead wait`), while it waits.
+struct LeadWait: Decodable, Sendable, Equatable {
+    enum Outcome: String, Sendable {
+        case pending, done, failed, cancelled
+        /// An outcome from a newer daemon.
+        case unknown
+    }
+
+    struct Item: Decodable, Sendable, Equatable {
+        let label: String
+        let outcome: Outcome
+
+        init(label: String, outcome: Outcome) {
+            self.label = label
+            self.outcome = outcome
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            label = try c.decode(String.self, forKey: .label)
+            outcome = Outcome(rawValue: try c.decode(String.self, forKey: .outcome)) ?? .unknown
+        }
+
+        private enum CodingKeys: String, CodingKey { case label, outcome }
+    }
+
+    let items: [Item]
+    let deadlineMs: Int64
+    var deadline: Date { Date(timeIntervalSince1970: Double(deadlineMs) / 1000) }
+    var open: Int { items.filter { $0.outcome == .pending }.count }
+
+    init(items: [Item], deadlineMs: Int64) {
+        self.items = items
+        self.deadlineMs = deadlineMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = (try? c.decodeIfPresent(Lossy<Item>.self, forKey: .items))?.values ?? []
+        deadlineMs = try c.decode(Int64.self, forKey: .deadlineMs)
+    }
+
+    private enum CodingKeys: String, CodingKey { case items, deadlineMs = "deadline_ms" }
+}
+
 /// A feature a session is working on, a row of its Work strip (`styr work`).
 struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     enum Stage: String, Sendable, CaseIterable {
@@ -1179,8 +1224,9 @@ enum ServerMsg: Decodable, Sendable {
     case promptRecalled(session: String, id: String, recalled: Bool, reason: String?, retryable: Bool = false)
     case promptStatus(session: String, id: String, PromptQueueStatus)
     case promptReviews(session: String, reviews: [PromptReview])
-    /// A session's work items (its Work strip); replaces the previous list.
-    case workItems(session: String, items: [WorkItem])
+    /// A session's work items (its Work strip) and what it waits for, if it is a Lead
+    /// that does; replaces the previous list.
+    case workItems(session: String, items: [WorkItem], wait: LeadWait? = nil)
     case workOverview(WorkOverview)
     /// `id`: the prompt it's about, if any.
     case error(String, id: String? = nil)
@@ -1281,7 +1327,7 @@ enum ServerMsg: Decodable, Sendable {
         case workspace, entries, place, run, branches, result
         case enabled, request, suggestion, reply
         case contextPercent = "context_percent", canEdit = "can_edit"
-        case sinceMs = "since_ms", items
+        case sinceMs = "since_ms", items, wait
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
         case requestId = "request_id", ok, image, error
@@ -1382,7 +1428,8 @@ enum ServerMsg: Decodable, Sendable {
             self = .workOverview((try? WorkOverview(from: decoder)) ?? WorkOverview())
         case "work_items":
             self = .workItems(session: try c.decode(String.self, forKey: .session),
-                              items: (try? c.decodeIfPresent(Lossy<WorkItem>.self, forKey: .items))?.values ?? [])
+                              items: (try? c.decodeIfPresent(Lossy<WorkItem>.self, forKey: .items))?.values ?? [],
+                              wait: (try? c.decodeIfPresent(LeadWait.self, forKey: .wait)) ?? nil)
         case "error": self = .error(try c.decode(String.self, forKey: .message),
                                     id: try c.decodeIfPresent(String.self, forKey: .id))
         case "folders": self = .folders(try c.decode(FolderListing.self, forKey: .listing))

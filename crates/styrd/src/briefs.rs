@@ -272,7 +272,7 @@ impl Daemon {
         path
     }
 
-    fn goal_usage(
+    pub(super) fn goal_usage(
         store: &mut super::Store,
         prices: &super::tokens::Prices,
         lead: &SessionId,

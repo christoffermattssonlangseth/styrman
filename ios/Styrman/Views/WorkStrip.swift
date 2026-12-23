@@ -6,7 +6,8 @@ import UIKit
 /// The features a session is working on, above its conversation: one line ("3 in
 /// progress · 1 ready to install"), tap for a row per item, tap a row for its
 /// details (stage, note, helper sessions, commit). Shown only when the session
-/// has items: helpers it started, or `styr work add`. Observes this session's
+/// has items: helpers it started, or `styr work add`; or while a Lead waits for
+/// results (`styr lead wait`). Observes this session's
 /// items only (`SessionWork`), never the session list.
 struct WorkStrip: View {
     @Environment(\.textSizing) private var textSizing
@@ -44,8 +45,8 @@ struct WorkStrip: View {
 
     @ViewBuilder private var content: some View {
         let items = WorkSummary.visible(work.items)
-        if !items.isEmpty {
-            let line = WorkSummary.line(items)
+        if !items.isEmpty || work.wait != nil {
+            let line = WorkSummary.header(items, wait: work.wait)
             VStack(spacing: 0) {
                 Divider().overlay(Theme.hairline)
                 Button {
@@ -78,6 +79,7 @@ struct WorkStrip: View {
                     // inside. (`frame(maxHeight:)` would fill the cap with space.)
                     HeightCap(max: WorkSummary.openMaxHeight) { ScrollView {
                         VStack(spacing: 0) {
+                            if let wait = work.wait { LeadWaitRows(wait: wait) }
                             let rows = WorkSummary.expandedRows(items)
                             // The latest line only when there's room: few rows.
                             ForEach(rows) { item in
@@ -126,6 +128,31 @@ extension WorkStrip {
     /// The agents of an item's helpers, for their coloured dots (up to four).
     fileprivate func helperAgents(_ item: WorkItem) -> [AgentKind] {
         item.helpers.prefix(4).compactMap { connection.session($0)?.agent }
+    }
+}
+
+/// What a Lead waits for: a row per result, with the ones already in.
+struct LeadWaitRows: View {
+    let wait: LeadWait
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(wait.items.enumerated()), id: \.offset) { _, item in
+                HStack(spacing: 6) {
+                    Text(item.label).font(.caption).foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text(WorkSummary.waitOutcome(item.outcome)).font(.caption2)
+                        .foregroundStyle(item.outcome == .failed ? Theme.attention : Theme.textSecondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            Text("Wakes the Lead by \(WorkProgress.time(wait.deadline)) at the latest")
+                .font(.caption2).foregroundStyle(Theme.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 4)
+        .accessibilityIdentifier("lead-wait")
     }
 }
 
@@ -202,6 +229,25 @@ enum WorkSummary {
         if ready > 0 { parts.append("\(ready) ready to install") }
         if installed > 0 { parts.append("\(installed) installed") }
         return parts.joined(separator: " · ")
+    }
+
+    /// The items' line, then "waiting for 2 of 3 results" while a Lead waits.
+    static func header(_ items: [WorkItem], wait: LeadWait?) -> String {
+        guard let wait else { return line(items) }
+        let waiting = wait.open == 0
+            ? "results are in"
+            : "waiting for \(wait.open) of \(wait.items.count) results"
+        return items.isEmpty ? waiting : "\(line(items)) · \(waiting)"
+    }
+
+    static func waitOutcome(_ outcome: LeadWait.Outcome) -> String {
+        switch outcome {
+        case .pending: "Waiting"
+        case .done: "Done"
+        case .failed: "Failed"
+        case .cancelled: "Cancelled"
+        case .unknown: ""
+        }
     }
 
     /// The stage as the row says it: "Helper finished" while styrd leaves a

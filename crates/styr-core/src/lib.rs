@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod forms;
 pub mod jobs;
 pub mod branches;
+pub mod lead_wait;
 pub mod mail;
 pub mod morning;
 pub mod night;

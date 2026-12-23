@@ -200,7 +200,7 @@ impl Runaway {
             Origin::Remote(device) => {
                 let device = device.as_str();
                 !device.starts_with(AGENT_DEVICE_PREFIX)
-                    && !matches!(device, "pipeline" | "jobs" | "night" | "checks")
+                    && !matches!(device, "pipeline" | "jobs" | "night" | "checks" | "lead-wait")
             }
         };
         if human {

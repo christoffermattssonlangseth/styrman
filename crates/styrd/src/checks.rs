@@ -2018,6 +2018,17 @@ impl Daemon {
         self.checks_report(folder, root.as_deref())
     }
 
+    /// The run a repository's next result comes from: the queued follow-up (it sees
+    /// the latest edits), else the one going on.
+    pub(super) fn current_checks_run(&self, root: &Path) -> Option<String> {
+        let state = self.checks.state();
+        let runs = state.repos.0.get(root)?;
+        Some(match &runs.next {
+            Some((_, ticket)) => ticket.id().to_owned(),
+            None => runs.active.clone(),
+        })
+    }
+
     fn checks_report(&self, folder: &Path, root: Option<&Path>) -> Result<ChecksReport> {
         let send_back = self.lock().store.meta(SEND_BACK_KEY)?.as_deref() == Some("on");
         let Some(root) = root else {
