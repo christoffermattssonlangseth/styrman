@@ -28,6 +28,7 @@ pub mod screen_glance;
 pub mod shells;
 pub mod shown;
 pub mod speech;
+mod status_line;
 pub mod store;
 pub mod terminals;
 pub mod uploads;

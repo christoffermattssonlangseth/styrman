@@ -29,6 +29,7 @@ pub mod resume;
 pub mod routing;
 pub mod size;
 pub mod status;
+pub mod status_line;
 pub mod tailscale;
 pub mod team;
 pub mod terminal_menu;

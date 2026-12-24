@@ -1586,3 +1586,22 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
 }
+
+#[test]
+fn status_line_wire_shape() {
+    use styr_core::status_line::StatusLine;
+    let wire = json!({
+        "text": "1 thing needs you. 2 are moving and nothing is ready.",
+        "needs_you": 1,
+        "moving": 2,
+        "ready": 0,
+        "lead": "L1",
+        "oldest": {"session":"S1","request":"R1","spoken":"Codex wants to run a command.","since_ms":1000},
+        "at_ms": 2000
+    });
+    let line: StatusLine = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(line).unwrap(), wire);
+    // Fields are additive: a shorter answer still parses.
+    let bare: StatusLine = serde_json::from_value(json!({"text": "Nothing."})).unwrap();
+    assert!(bare.lead.is_none() && bare.oldest.is_none());
+}
