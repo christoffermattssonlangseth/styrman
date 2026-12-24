@@ -499,6 +499,7 @@ pub fn router_with_catch_up_gap(
         )
         .route("/v1/live", get(live_snapshot))
         .route("/v1/safe", get(safe_snapshot))
+        .route("/v1/status-line", get(status_line))
         .route("/v1/brief/{session}", get(session_brief))
         .route("/v1/upload/{session}", post(upload))
         .route("/v1/file/{session}/{file}", get(shown_file))
@@ -1323,6 +1324,24 @@ async fn safe_snapshot(State(st): State<AppState>, headers: HeaderMap) -> Respon
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "could not load the sessions",
+            )
+        }
+    }
+}
+
+/// What Siri and the Action button are told (see `status_line`).
+async fn status_line(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let (device, _) = match authed(&st, &headers, Need::Read, None) {
+        Ok(auth) => auth,
+        Err(r) => return r,
+    };
+    match st.daemon.status_line(&device) {
+        Ok(line) => Json(line).into_response(),
+        Err(e) => {
+            tracing::warn!("status line failed: {e:#}");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not load session status",
             )
         }
     }

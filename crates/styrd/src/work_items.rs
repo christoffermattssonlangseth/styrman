@@ -605,6 +605,26 @@ impl Daemon {
         };
         self.work_changed(&session);
         Ok(())
+
+    }
+
+    /// Which of these sessions (each with the folder it is in now) this phone may
+    /// see: the Work list's rule, for what is read out of them elsewhere.
+    pub(crate) fn phone_visible_sessions<'a>(
+        &self,
+        device: &str,
+        sessions: impl Iterator<Item = (&'a SessionId, Option<&'a Path>)>,
+    ) -> HashSet<SessionId> {
+        let g = self.lock();
+        let Some(viewer) = Viewer::of_phone(&g, device) else {
+            return HashSet::new();
+        };
+        sessions
+            .filter(|(id, cwd)| {
+                viewer.session(&g, id).is_some() && cwd.is_none_or(|c| viewer.sees_path(c))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     fn work_changed(&self, session: &SessionId) {

@@ -197,6 +197,20 @@ Every row opens its session (where the approval or question is) or deck. It cove
 - **On the Mac:** `styr brief` prints it (`--hours 8` for another span, `--json` for scripts).
 - **The push:** `styr config brief-time 08:00` sends "Morning brief: 4 sessions worked, 2 waiting for you, 1 broke" once a day at that time; `off` (the default) turns it off. It's sent only when there's more than standing warnings in it, follows the phone's notification setting, goes to the owner's phones (team members get a tasks-only brief), and is skipped if the Mac slept through the time by three hours.
 
+## Siri and the Action button
+
+The iPhone app has three shortcuts. They answer by voice without opening the app, and you find them in the Shortcuts app under Styrman.
+
+| Say | What happens |
+|---|---|
+| "Hey Siri, ask Styrman what's going on" | Two sentences: how much needs you, how much is moving and how much is ready. |
+| "Hey Siri, tell the Styrman Lead" | Siri asks what to say, then sends it to your running Lead. The phone must be unlocked, as for replying from a notification. If the Lead isn't running, nothing is sent. |
+| "Hey Siri, what needs me in Styrman" | Reads the request that has waited longest. You answer it in the app: Siri never approves anything. |
+
+For the iPhone's Action button, open Settings > Action Button, choose **Shortcut** and pick one of the three.
+
+The phone asks your Mac directly. If it can't be reached you hear the last answer, with the time it was from. An agent's own words (questions, commands, code, file paths) are never read aloud: you hear who is asking and open the app to read it. The folder's name is spoken. With several Macs, all three use the one the app is showing; a message is never passed to another Mac's Lead. In a team, you only hear about your workspaces, and only the owner can tell the Lead something. The Mac needs a matching Styrman version.
+
 ## Mail (read-only)
 
 Connect mailboxes from your own terminal on the Mac that runs styrd. Mail setup requires the macOS Keychain.
