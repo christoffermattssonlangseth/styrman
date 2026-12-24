@@ -1822,3 +1822,33 @@ fn push_plan_wire_shape() {
         ServerMsg::Hello { push_levels_supported: false, .. }
     ));
 }
+
+#[test]
+fn done_marks_wire_shape() {
+    let wire = json!({"type": "mark_done", "session": "S1", "turn_ms": 5000});
+    let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(&msg, ClientMsg::MarkDone { turn_ms: 5000, .. }));
+    assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    let undo = json!({"type": "undo_done", "session": "S1"});
+    let msg: ClientMsg = serde_json::from_value(undo.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), undo);
+    assert_eq!(
+        serde_json::to_value(ClientMsg::GetDone).unwrap(),
+        json!({"type": "get_done"})
+    );
+    let with_check = json!({"type": "mark_done", "session": "S1", "turn_ms": 5000, "failed_run": "R9"});
+    let msg: ClientMsg = serde_json::from_value(with_check.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), with_check);
+    let undo_turn = json!({"type": "undo_done", "session": "S1", "turn_ms": 5000});
+    let msg: ClientMsg = serde_json::from_value(undo_turn.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), undo_turn);
+    let marks = json!({"type": "done_marks", "marks": [{"session": "S1", "turn_ms": 5000, "marked_ms": 6000, "failed_run": "R9"}]});
+    let msg: ServerMsg = serde_json::from_value(marks.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), marks);
+    // An older daemon's mark without marked_ms still parses.
+    let old: ServerMsg = serde_json::from_value(
+        json!({"type": "done_marks", "marks": [{"session": "S1", "turn_ms": 5000}]}),
+    )
+    .unwrap();
+    assert!(matches!(old, ServerMsg::DoneMarks { marks } if marks[0].marked_ms == 0));
+}

@@ -2532,6 +2532,7 @@ impl Connection {
                     Ok(BusMsg::HumanTasksChanged) => send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?,
                     Ok(BusMsg::IdeasChanged) => send(tx, &self.daemon.ideas_message()?).await?,
                     Ok(BusMsg::NotesChanged) => self.send_notes_refresh(tx).await?,
+                    Ok(BusMsg::DoneChanged) => send(tx, &self.daemon.done_message_for(&self.device)?).await?,
                     Ok(BusMsg::UsageQueueChanged) => {
                         if let Ok(starts) = self.daemon.starts_for(Some(self.device.as_str())) {
                             send(tx, &ServerMsg::UsageQueue { starts }).await?;
@@ -2586,6 +2587,7 @@ impl Connection {
                         send(tx, &ServerMsg::TasksChanged { ids: vec![] }).await?;
                         send(tx, &self.daemon.ideas_message()?).await?;
                         self.send_notes_refresh(tx).await?;
+                        send(tx, &self.daemon.done_message_for(&self.device)?).await?;
                         for (shell, owner) in std::mem::take(&mut self.shells) {
                             if self.can_view_shell(&owner) {
                                 if self.daemon.shells.attach(&shell, &owner).is_ok() {
@@ -3796,6 +3798,14 @@ impl Connection {
                         ServerMsg::Rules { rules }
                     });
                 self.orchestration_reply(tx, reply).await
+            }
+            // Changes reach every device (this one too) as `DoneMarks`.
+            ClientMsg::GetDone => send(tx, &self.daemon.done_message_for(&self.device)?).await,
+            ClientMsg::MarkDone { session, turn_ms, failed_run } => {
+                action_reply(tx, self.daemon.mark_done(&session, turn_ms, failed_run.as_deref())).await
+            }
+            ClientMsg::UndoDone { session, turn_ms } => {
+                action_reply(tx, self.daemon.undo_done(&session, turn_ms)).await
             }
             // Changes reach every phone (this one too) as `Notes`.
             ClientMsg::GetNotes => {
@@ -5389,6 +5399,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::DecideStart { .. }
         | ClientMsg::GetRules
         | ClientMsg::GetNotes
+        | ClientMsg::GetDone
         | ClientMsg::GetAllowRules
         | ClientMsg::GetIdeas
         | ClientMsg::GetBriefs
@@ -5487,6 +5498,10 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetPipelinePaused { .. } => (Need::Approve, None, ""),
         ClientMsg::ProposeNote { .. } => (Need::Propose, None, ""),
         ClientMsg::ResendBrief { session } => (Need::Read, Some(session), ""),
+        // Changes what the session's owner sees: steering rights, not reading.
+        ClientMsg::MarkDone { session, .. } | ClientMsg::UndoDone { session, .. } => {
+            (Need::Reply, Some(session), "")
+        }
         ClientMsg::SetGoalBudget { session, .. }
         | ClientMsg::SetGoalPermit { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::SetBrief { session, .. }

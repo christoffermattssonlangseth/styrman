@@ -33,6 +33,7 @@ pub enum BusMsg {
     ClaimsChanged,
     IdeasChanged,
     NotesChanged,
+    DoneChanged,
     /// A recurring job or one of its runs changed (docs/jobs.md).
     JobsChanged,
     ProjectsChanged,
@@ -105,6 +106,8 @@ mod mail;
 pub(crate) mod morning;
 #[path = "notes.rs"]
 pub(crate) mod notes;
+#[path = "done.rs"]
+pub(crate) mod done;
 pub(crate) mod phone_presence;
 #[path = "pipeline.rs"]
 pub(crate) mod pipeline;

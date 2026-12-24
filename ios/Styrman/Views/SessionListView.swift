@@ -672,9 +672,8 @@ struct SessionListView: View {
         let cleared = InboxCleared.load()
         return max(WaitingRequest.count(in: machines),
                    machines.all.filter { $0.state == .connected }.reduce(0) { count, connection in
-                       count + connection.inboxCandidates.count {
-                           !cleared.isCleared(sessionId: $0.id, updatedMs: $0.updatedMs)
-                       }
+                       let shown = cleared.merging(Array(connection.doneMarks.values))
+                       return count + connection.inboxCandidates.count { $0.status == .needsApproval || !shown.isCleared($0) }
                    })
             + machines.digestItems.count
             + machines.branchInbox.count + machines.jobInbox.count + machines.jobFileInbox.count

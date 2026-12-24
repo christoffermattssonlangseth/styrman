@@ -9,10 +9,15 @@ import SwiftUI
 struct InboxCleared: Equatable {
     static let defaultsKey = "inbox.cleared"
 
-    private(set) var timestamps: [String: Int64]
+    static let failedRunsKey = "inbox.clearedFailedRuns"
 
-    init(timestamps: [String: Int64] = [:]) {
+    private(set) var timestamps: [String: Int64]
+    /// The failed checks run each cleared answer showed: a different failure shows it again.
+    private(set) var failedRuns: [String: String]
+
+    init(timestamps: [String: Int64] = [:], failedRuns: [String: String] = [:]) {
         self.timestamps = timestamps
+        self.failedRuns = failedRuns
     }
 
     static func load(from defaults: UserDefaults = .standard) -> InboxCleared {
@@ -25,12 +30,14 @@ struct InboxCleared: Equatable {
                 map[k] = n.int64Value
             }
         }
-        return InboxCleared(timestamps: map)
+        return InboxCleared(timestamps: map,
+                            failedRuns: defaults.dictionary(forKey: failedRunsKey) as? [String: String] ?? [:])
     }
 
     func save(to defaults: UserDefaults = .standard) {
         let boxed = timestamps.mapValues { NSNumber(value: $0) }
         defaults.set(boxed, forKey: Self.defaultsKey)
+        defaults.set(failedRuns, forKey: Self.failedRunsKey)
     }
 
     func isCleared(sessionId: String, updatedMs: Int64) -> Bool {
@@ -38,9 +45,104 @@ struct InboxCleared: Equatable {
         return updatedMs <= seen
     }
 
-    mutating func markDone(sessionId: String, updatedMs: Int64, saveTo defaults: UserDefaults? = .standard) {
-        timestamps[sessionId] = updatedMs
+    /// Done marks saved on the Macs, added to what this device cleared. For showing only,
+    /// never saved here: Undo on any device removes the Mac's mark.
+    func merging(_ marks: [String: Int64]) -> InboxCleared {
+        var out = self
+        for (id, turn) in marks { out.timestamps[id] = max(out.timestamps[id] ?? 0, turn) }
+        return out
+    }
+
+    func merging(_ marks: [DoneMark]) -> InboxCleared {
+        var out = self
+        for m in marks where m.turnMs >= (out.timestamps[m.session] ?? 0) {
+            out.timestamps[m.session] = m.turnMs
+            out.failedRuns[m.session] = m.failedRun
+        }
+        return out
+    }
+
+    /// Take a Done back on this device: back to what it was before (or nothing).
+    mutating func undo(sessionId: String, previous: Int64?, previousFailedRun: String? = nil,
+                       saveTo defaults: UserDefaults? = .standard) {
+        timestamps[sessionId] = previous
+        failedRuns[sessionId] = previous == nil ? nil : previousFailedRun
         if let defaults { save(to: defaults) }
+    }
+
+    /// Whether Done hides this session: its own turn only, and not a failed check it hadn't seen.
+    func isCleared(_ session: SessionSummary) -> Bool {
+        guard let seen = timestamps[session.id] else { return false }
+        return DoneRule.hides(turnMs: seen, failedRun: failedRuns[session.id], session: session)
+    }
+
+    mutating func markDone(sessionId: String, updatedMs: Int64, failedRun: String? = nil,
+                           saveTo defaults: UserDefaults? = .standard) {
+        timestamps[sessionId] = updatedMs
+        failedRuns[sessionId] = failedRun
+        if let defaults { save(to: defaults) }
+    }
+}
+
+/// A Done tap that can still be taken back (the Undo bar).
+struct DoneUndo: Equatable {
+    let session: String
+    let title: String
+    /// What this device had cleared before, to put back.
+    let previous: Int64?
+    let previousFailedRun: String?
+    /// The turn this tap cleared: Undo removes only that turn's mark on the Mac.
+    let turnMs: Int64
+    let at: Date
+}
+
+enum InboxDone {
+    /// Clear `session`'s answer: here at once, then on its Mac for every device.
+    @MainActor
+    static func mark(_ session: SessionSummary, cleared: inout InboxCleared, undo: inout DoneUndo?,
+                     machines: Machines) {
+        let previous = cleared.timestamps[session.id]
+        let previousRun = cleared.failedRuns[session.id]
+        let turn = session.doneTurnMs
+        let failedRun = DoneRule.failedRun(of: session)
+        cleared.markDone(sessionId: session.id, updatedMs: turn, failedRun: failedRun,
+                         saveTo: machines.isDemo ? nil : .standard)
+        undo = DoneUndo(session: session.id, title: InboxLabel.primary(session), previous: previous,
+                        previousFailedRun: previousRun, turnMs: turn, at: Date())
+        if !machines.isDemo {
+            machines.connection(for: session.id).markDone(session: session.id, turnMs: turn, failedRun: failedRun)
+        }
+    }
+
+    @MainActor
+    static func undo(_ undo: DoneUndo, cleared: inout InboxCleared, machines: Machines) {
+        cleared.undo(sessionId: undo.session, previous: undo.previous, previousFailedRun: undo.previousFailedRun,
+                     saveTo: machines.isDemo ? nil : .standard)
+        if !machines.isDemo {
+            machines.connection(for: undo.session).undoDone(session: undo.session, turnMs: undo.turnMs)
+        }
+    }
+}
+
+/// "Marked Done · Undo", shown a few seconds after a Done tap.
+private struct DoneUndoBar: View {
+    let undo: DoneUndo
+    let action: () -> Void
+
+    var body: some View {
+        HStack(spacing: Theme.Spacing.md) {
+            Text("Marked \(undo.title) done")
+                .font(.subheadline)
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+            Button("Undo", action: action)
+                .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: false))
+        }
+        .padding(.horizontal, Theme.Spacing.lg)
+        .padding(.vertical, Theme.Spacing.sm)
+        .background(.regularMaterial, in: Capsule())
+        .padding(.bottom, Theme.Spacing.lg)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
 
@@ -107,9 +209,10 @@ enum InboxFilter {
     ) -> [SessionSummary] {
         sessions
             .compactMap { s -> (session: SessionSummary, urgent: Bool)? in
-                guard s.shared, s.status != .done, s.status.needsUser,
-                      !cleared.isCleared(sessionId: s.id, updatedMs: s.updatedMs) else { return nil }
+                guard s.shared, s.status != .done, s.status.needsUser else { return nil }
                 let urgent = hasOpenPermission(s) || s.status == .needsApproval
+                // Done clears one finished answer, never a pending decision.
+                guard urgent || !cleared.isCleared(s) else { return nil }
                 // Helpers and workers answer other agents: here only when they ask you.
                 guard (s.helperOf == nil && !s.worker) || urgent else { return nil }
                 return (s, urgent)
@@ -179,6 +282,8 @@ struct InboxProjection {
         cleared: InboxCleared, claimFilter: InboxClaimFilter
     ) -> (items: [SessionSummary], permissions: [String: PermissionItem]) {
         var permissions: [String: PermissionItem] = [:]
+        // What the owner cleared on the Macs, from any device, counts too.
+        let cleared = cleared.merging(connected.flatMap { Array($0.doneMarks.values) })
         let sessions = InboxFilter.visible(connected.flatMap(\.sessions), cleared: cleared) { session in
             let connection = machines.connection(for: session.id)
             // A live request can arrive before the summary changes to Needs Approval.
@@ -242,6 +347,7 @@ struct InboxView: View {
     var initialClaimFilter: InboxClaimFilter = .all
 
     @State private var cleared = InboxCleared()
+    @State private var doneUndo: DoneUndo?
     @State private var presentedDeck: (deck: DeckSummary, connection: DaemonConnection)?
     @AppStorage(HiddenDecks.key) private var hiddenDeckIds = ""
     @State private var showReviewedDecks = false
@@ -590,8 +696,7 @@ struct InboxView: View {
                                 openWaitingSession: open,
                                 markDone: {
                                     withAnimation(Theme.Motion.snappy) {
-                                        cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs,
-                                                         saveTo: machines.isDemo ? nil : .standard)
+                                        InboxDone.mark(session, cleared: &cleared, undo: &doneUndo, machines: machines)
                                     }
                                 },
                                 openClaim: {
@@ -622,13 +727,27 @@ struct InboxView: View {
         let activeView = savedViews.first { $0.id == selectedViewId }
         Group {
             if let activeView {
-                SavedViewList(view: activeView, cleared: $cleared, claimFilter: $claimFilter,
+                SavedViewList(view: activeView, cleared: $cleared, doneUndo: $doneUndo, claimFilter: $claimFilter,
                               activeClaimTarget: $activeClaimTarget, open: open)
             } else {
                 allInbox
             }
         }
         .background(Theme.canvas)
+        .overlay(alignment: .bottom) {
+            if let undo = doneUndo {
+                DoneUndoBar(undo: undo) {
+                    withAnimation(Theme.Motion.snappy) {
+                        InboxDone.undo(undo, cleared: &cleared, machines: machines)
+                        doneUndo = nil
+                    }
+                }
+                .task(id: undo) {
+                    try? await Task.sleep(for: .seconds(6))
+                    if !Task.isCancelled { withAnimation(Theme.Motion.snappy) { doneUndo = nil } }
+                }
+            }
+        }
         .navigationTitle(activeView?.name ?? "Inbox")
         .toolbar {
             ToolbarItem(placement: .primaryAction) { viewsMenu(active: activeView) }
@@ -1023,7 +1142,7 @@ private struct InboxCard: View {
             Button("Done", action: markDone)
                 .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: stacked))
                 .fixedSize(horizontal: !stacked, vertical: false)
-                .help("Hide until this session updates")
+                .help("Hide this answer until the session replies or asks again")
         }
     }
 
@@ -1125,6 +1244,7 @@ private struct SavedViewList: View {
     @Environment(Machines.self) private var machines
     let view: SavedInboxView
     @Binding var cleared: InboxCleared
+    @Binding var doneUndo: DoneUndo?
     @Binding var claimFilter: InboxClaimFilter
     @Binding var activeClaimTarget: ClaimTarget?
     let open: (String) -> Void
@@ -1242,8 +1362,7 @@ private struct SavedViewList: View {
             openWaitingSession: { id in pending = nil; open(id) },
             markDone: {
                 withAnimation(Theme.Motion.snappy) {
-                    cleared.markDone(sessionId: session.id, updatedMs: session.updatedMs,
-                                     saveTo: machines.isDemo ? nil : .standard)
+                    InboxDone.mark(session, cleared: &cleared, undo: &doneUndo, machines: machines)
                 }
             },
             openClaim: {

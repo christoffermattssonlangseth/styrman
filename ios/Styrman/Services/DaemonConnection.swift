@@ -338,6 +338,16 @@ final class DaemonConnection {
     private(set) var notesLoaded = false
     /// False for a Mac whose Styrman predates notes: Rules shows its old rules.
     private(set) var notesSupported = true
+    /// Answers cleared with Done on this Mac, by session: the turn (`spokeMs`) each hides.
+    private(set) var doneMarks: [String: DoneMark] = [:]
+    /// False for a Mac whose Styrman predates shared Done marks: Done stays on this device.
+    private(set) var doneSupported = true
+    /// True once this Mac has sent its marks: it understands Done.
+    private(set) var doneKnown = false
+    /// Done taps and Undos made while not connected (or before the Mac answered), sent
+    /// once it has sent its marks, so devices don't diverge.
+    @ObservationIgnored private var pendingDone: [String: DoneMark] = [:]
+    @ObservationIgnored private var pendingUndo: [String: Int64] = [:]
     /// The sailing game's boards, by session (each is its workspace's board).
     private(set) var sailBoards: [String: SailBoard] = [:]
     /// False for a Mac whose Styrman predates the sailing board: the game keeps
@@ -1152,6 +1162,7 @@ final class DaemonConnection {
             }
             self.send(.getIdeas)
             self.send(.getNotes)
+            self.send(.getDone)
             self.getJobs()
             self.getSessionBranches()
             self.send(.getBriefs)
@@ -1495,6 +1506,13 @@ final class DaemonConnection {
             }
         case .jobRunDiff(let diff):
             jobRunDiff = diff
+        case .doneMarks(let list):
+            var map: [String: DoneMark] = [:]
+            for m in list where m.turnMs >= (map[m.session]?.turnMs ?? 0) { map[m.session] = m }
+            doneMarks = map
+            doneSupported = true
+            doneKnown = true
+            flushPendingDone()
         case .notes(let list):
             notes = list
             notesLoaded = true
@@ -1694,6 +1712,13 @@ final class DaemonConnection {
             }
             if Self.jobMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
                 jobsSupported = false
+                break
+            }
+            // A Mac whose Styrman predates shared Done marks: Done stays on this device, no alert.
+            if ["get_done", "mark_done", "undo_done"].contains(where: { message.contains("unknown variant `\($0)`") }) {
+                doneSupported = false
+                pendingDone = [:]
+                pendingUndo = [:]
                 break
             }
             // A Mac whose Styrman predates notes: Rules shows its rules, no alert.
@@ -1984,6 +2009,48 @@ final class DaemonConnection {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
         learnApprovals = on
         send(.setLearnApprovals(on: on))
+    }
+
+    // MARK: Done marks
+
+    /// Save Done for the answer that finished at `turnMs`, on the Mac, for every device.
+    func markDone(session: String, turnMs: Int64, failedRun: String? = nil) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard doneSupported else { return }
+        pendingUndo[session] = nil
+        guard state == .connected, doneKnown else {
+            pendingDone[session] = DoneMark(session: session, turnMs: turnMs, failedRun: failedRun)
+            return
+        }
+        send(.markDone(session: session, turnMs: turnMs, failedRun: failedRun))
+    }
+
+    func undoDone(session: String, turnMs: Int64? = nil) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard doneSupported else { return }
+        // Never sent: just forget it.
+        if let queued = pendingDone[session], turnMs == nil || queued.turnMs == turnMs {
+            pendingDone[session] = nil
+            return
+        }
+        guard state == .connected, doneKnown else {
+            if let turnMs { pendingUndo[session] = turnMs }
+            return
+        }
+        send(.undoDone(session: session, turnMs: turnMs))
+    }
+
+    private func flushPendingDone() {
+        guard state == .connected else { return }
+        let undo = pendingUndo, done = pendingDone
+        pendingUndo = [:]
+        pendingDone = [:]
+        for (session, turn) in undo { send(.undoDone(session: session, turnMs: turn)) }
+        for (_, mark) in done { send(.markDone(session: mark.session, turnMs: mark.turnMs, failedRun: mark.failedRun)) }
     }
 
     // MARK: Notes

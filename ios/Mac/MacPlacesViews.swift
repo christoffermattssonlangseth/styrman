@@ -6,11 +6,17 @@ struct MacInboxView: View {
     @Environment(MacAppState.self) private var appState
     @State private var selectedJob: JobRun?
     @State private var selectedJobConnection: DaemonConnection?
+    /// The last Done tap, offered for Undo for a few seconds.
+    @State private var lastDone: (session: String, turnMs: Int64, title: String, connection: DaemonConnection)?
 
     private var waiting: [(DaemonConnection, SessionSummary)] {
         var rows: [(DaemonConnection, SessionSummary)] = []
         for conn in machines.all where conn.state == .connected {
             for s in conn.sessions where s.status == .needsApproval || s.status == .waiting || s.status == .error {
+                // Done on any device clears a finished answer, never a pending decision.
+                if s.status == .waiting, let mark = conn.doneMarks[s.id],
+                   conn.existingTimeline(for: s.id)?.openPermissions.isEmpty != false,
+                   DoneRule.hides(turnMs: mark.turnMs, failedRun: mark.failedRun, session: s) { continue }
                 rows.append((conn, s))
             }
         }
@@ -29,6 +35,20 @@ struct MacInboxView: View {
         let catchUpInbox = machines.catchUpInbox
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if let done = lastDone {
+                    HStack {
+                        Text("Marked \(done.title) done").font(.callout)
+                        Button("Undo") {
+                            done.connection.undoDone(session: done.session, turnMs: done.turnMs)
+                            lastDone = nil
+                        }
+                        .controlSize(.small)
+                    }
+                    .task(id: done.session + String(done.turnMs)) {
+                        try? await Task.sleep(for: .seconds(6))
+                        if !Task.isCancelled { lastDone = nil }
+                    }
+                }
                 ForEach(catchUpInbox, id: \.key) { entry in
                     CatchUpCard(summary: entry.summary, connection: entry.connection,
                                 machine: machines.several ? entry.connection.host : nil) { id in
@@ -81,6 +101,16 @@ struct MacInboxView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                if session.status == .waiting, tl?.openPermissions.isEmpty != false {
+                                    Button("Done") {
+                                        let turn = session.doneTurnMs
+                                        conn.markDone(session: session.id, turnMs: turn,
+                                                      failedRun: DoneRule.failedRun(of: session))
+                                        lastDone = (session.id, turn, session.name ?? session.repoName, conn)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
                                 Button("Open") {
                                     appState.selection = .session(session.id)
                                 }

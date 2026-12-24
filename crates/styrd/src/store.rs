@@ -684,6 +684,9 @@ impl Store {
         // and each scope's rule copied into one note once.
         conn.execute_batch(notes_store::SCHEMA)?;
         conn.execute_batch(notes_store::CONTEXT_SCHEMA)?;
+        // Done marks (done_store.rs): a new table, created if missing.
+        conn.execute_batch(done_store::SCHEMA)?;
+        done_store::upgrade(&conn)?;
         // The sailing game's board (sail_store.rs): a new table, created if missing.
         conn.execute_batch(sail_store::SCHEMA)?;
         // Work items, a session's Work strip (work_store.rs): created if missing.
@@ -3618,6 +3621,9 @@ mod project_store;
 
 #[path = "notes_store.rs"]
 pub(crate) mod notes_store;
+
+#[path = "done_store.rs"]
+pub(crate) mod done_store;
 
 #[path = "sail_store.rs"]
 pub(crate) mod sail_store;
