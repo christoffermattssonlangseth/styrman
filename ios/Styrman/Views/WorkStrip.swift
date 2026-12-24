@@ -579,7 +579,7 @@ private struct WorkConditionsSection: View {
                 }
             }
             Spacer(minLength: 4)
-            if condition.kind == "owner" {
+            if condition.kind == "owner" && connection.canConfirmWork {
                 Button(verified ? "Undo" : "Confirm") {
                     connection.confirmWork(item, condition: condition.text, undo: verified)
                 }

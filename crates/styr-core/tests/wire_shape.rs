@@ -1595,7 +1595,7 @@ fn work_conditions_and_time_wire_shape() {
 
     let new = json!({
         "conditions": [
-            {"text": "Tests pass", "kind": "checks", "state": "verified",
+            {"text": "Tests pass", "kind": "checks", "check": "tests", "state": "verified",
              "evidence": "Checks: 3 tests pass", "at_ms": 5},
             {"text": "device tap test", "kind": "owner", "state": "missing"}
         ],
@@ -1617,10 +1617,10 @@ fn work_conditions_and_time_wire_shape() {
     assert_eq!(serde_json::to_value(&old).unwrap(), json!({}));
 
     let confirm = json!({"type": "work_confirm", "session": "S", "item": "w1",
-                         "condition": "device tap test"});
+                         "condition": "device tap test", "commit": "abc123"});
     let msg: styr_core::phone::ClientMsg = serde_json::from_value(confirm).unwrap();
     assert!(matches!(
         msg,
-        styr_core::phone::ClientMsg::WorkConfirm { undo: false, .. }
+        styr_core::phone::ClientMsg::WorkConfirm { undo: false, commit: Some(_), .. }
     ));
 }

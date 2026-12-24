@@ -334,6 +334,22 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The first and last thing `session` did between `from_ms` and `to_ms`.
+    pub(crate) fn event_span(
+        &self,
+        session: &SessionId,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<Option<(i64, i64)>> {
+        let (first, last): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT min(at_ms), max(at_ms) FROM events
+             WHERE session_id = ?1 AND at_ms BETWEEN ?2 AND ?3",
+            params![session.as_str(), from_ms, to_ms],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(first.zip(last))
+    }
+
     /// When `session` waited for an answer to a permission or question, between
     /// `from_ms` and `to_ms` (an unanswered one lasts until `to_ms`).
     pub(crate) fn permission_waits(

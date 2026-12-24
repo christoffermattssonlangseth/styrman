@@ -1642,7 +1642,7 @@ enum ClientMsg: Encodable, Sendable {
     case workloadUnsubscribe
     case workOverviewSubscribe
     /// The owner confirms (or takes back) a Work item's manual condition.
-    case workConfirm(session: String, item: String, condition: String, undo: Bool)
+    case workConfirm(session: String, item: String, condition: String, undo: Bool, commit: String? = nil)
     case workloadMoveFirst(id: String)
     case workloadCancel(id: String)
     case workloadPause(paused: Bool)
@@ -1720,7 +1720,7 @@ enum ClientMsg: Encodable, Sendable {
 
     private enum K: String, CodingKey {
         case batch, retry, promptIDs = "prompt_ids"
-        case type, id, on, finished, kind, session, item, condition, undo, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
+        case type, id, on, finished, kind, session, item, condition, undo, commit, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case limitCents = "limit_cents", reservePercent = "reserve_percent"
@@ -2006,12 +2006,13 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("workload_unsubscribe", forKey: .type)
         case .workOverviewSubscribe:
             try c.encode("work_overview_subscribe", forKey: .type)
-        case .workConfirm(let session, let item, let condition, let undo):
+        case .workConfirm(let session, let item, let condition, let undo, let commit):
             try c.encode("work_confirm", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(item, forKey: .item)
             try c.encode(condition, forKey: .condition)
             try c.encode(undo, forKey: .undo)
+            try c.encodeIfPresent(commit, forKey: .commit)
         case .workloadMoveFirst(let id):
             try c.encode("workload_move_first", forKey: .type)
             try c.encode(id, forKey: .id)

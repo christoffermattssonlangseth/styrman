@@ -151,6 +151,9 @@ pub enum ConditionState {
 pub struct WorkCondition {
     pub text: String,
     pub kind: ConditionKind,
+    /// The check a `checks` condition needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
     pub state: ConditionState,
     /// The checks run or the owner's confirmation behind the state.
     #[serde(default, skip_serializing_if = "Option::is_none")]

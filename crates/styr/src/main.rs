@@ -815,9 +815,10 @@ enum WorkCmd {
         #[arg(long)]
         commit: Option<String>,
     },
-    /// What has to hold before an item is ready: "checks: Tests pass; Device tap
-    /// test". `checks:` marks the one a passing checks run proves; the owner
-    /// confirms the others. "" clears the list.
+    /// What has to hold before an item is ready: "checks(tests): Tests pass;
+    /// Device tap test". `checks(<name>):` marks one that a passing run of that
+    /// check (.styrman/checks.toml) proves; the owner confirms the others. ""
+    /// clears the list.
     Need { item: String, conditions: String },
     /// Say what you saw for a condition (its text or number). Shown as your
     /// claim, never as verified.

@@ -3569,6 +3569,7 @@ impl Connection {
                 item,
                 condition,
                 undo,
+                commit,
             } => {
                 action_reply(
                     tx,
@@ -3578,6 +3579,7 @@ impl Connection {
                         &item,
                         condition,
                         undo,
+                        commit,
                     ),
                 )
                 .await
@@ -5204,7 +5206,7 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
     match msg {
         ClientMsg::Forms { request: styr_core::forms::PhoneFormRequest::Run { form, .. }, .. } => (Need::Start, None, &form.repo),
         ClientMsg::Forms { .. } => (Need::Read, None, ""),
-        ClientMsg::WorkConfirm { session, .. } => (Need::Approve, Some(session), ""),
+        ClientMsg::WorkConfirm { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. } => (Need::Manage, None, ""),
         ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions

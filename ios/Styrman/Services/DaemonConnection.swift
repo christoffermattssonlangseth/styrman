@@ -1687,11 +1687,15 @@ final class DaemonConnection {
         send(.resendBrief(session: session))
     }
 
+    /// In team mode only the owner confirms (the daemon enforces it).
+    var canConfirmWork: Bool { isTeamOwner || (teamModeKnown && !teamModeSupported) }
+
     /// The owner confirms (or takes back) a Work item's manual condition. The
     /// item comes back updated.
     func confirmWork(_ item: WorkItem, condition: String, undo: Bool = false) {
         guard state == .connected else { return }
-        send(.workConfirm(session: item.session, item: item.id, condition: condition, undo: undo))
+        send(.workConfirm(session: item.session, item: item.id, condition: condition, undo: undo,
+                          commit: item.commit))
     }
 
     func setGoalBudget(session: String, limitCents: Int64?, reservePercent: Int) {

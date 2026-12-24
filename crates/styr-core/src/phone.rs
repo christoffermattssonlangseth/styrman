@@ -326,6 +326,9 @@ pub enum ClientMsg {
         condition: String,
         #[serde(default)]
         undo: bool,
+        /// The item's commit as the phone showed it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
     },
     WorkloadMoveFirst {
         id: String,

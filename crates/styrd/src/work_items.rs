@@ -2194,7 +2194,7 @@ mod tests {
         );
         let need = WorkAction::Need {
             item: "1".into(),
-            conditions: "checks: Tests pass; device tap test".into(),
+            conditions: "checks(tests): Tests pass; device tap test".into(),
         };
         items(
             d.handle_from_peer(work(need, None, Some("lead")), Some(AGENT))
@@ -2244,6 +2244,219 @@ mod tests {
         }
         let list = d.work_items(&lead).unwrap();
         assert_eq!(list[0].derived.conditions[1].state, ConditionState::Stale);
+    }
+
+    /// In team mode an approver sees the item but can't confirm for the owner,
+    /// and a phone showing an older commit can't confirm the newer one.
+    #[tokio::test]
+    async fn phone_confirm_is_the_owners_and_for_the_shown_commit() {
+        use crate::policy::{Mode, Role};
+        use styr_core::work::ConditionState;
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_team_mode(Mode::Team).unwrap();
+        store.add_workspace("ours", "Ours", &folder, 0).unwrap();
+        for (person, role) in [("ann", Role::Approver), ("olle", Role::Owner)] {
+            let device = format!("{person}-phone");
+            store.add_person(person, person, role, 0).unwrap();
+            store
+                .insert_device(&device, person, device.as_bytes(), 0)
+                .unwrap();
+            store
+                .link_device_to_person(&device, Some(person))
+                .unwrap();
+            store
+                .set_workspace_person("ours", person, true, false)
+                .unwrap();
+        }
+        let d = Daemon::open(store, vec![]).unwrap();
+        let lead = session(&d, "lead", folder.to_str().unwrap());
+        let mut item = item_of(&lead, "menu", &[]);
+        item.commit = Some("bbb".into());
+        {
+            let g = d.lock();
+            g.store.save_work_item(&item).unwrap();
+            let need = WorkAction::Need {
+                item: "menu".into(),
+                conditions: "device tap test".into(),
+            };
+            Daemon::change_conditions(&g, &mut item, need).unwrap();
+        }
+        let confirm = |device: &str, commit: &str| {
+            d.phone_work_confirm(
+                device,
+                &lead,
+                "menu",
+                "device tap test".into(),
+                false,
+                Some(commit.into()),
+            )
+        };
+        let state = || d.work_items(&lead).unwrap()[0].derived.conditions[0].state;
+        assert!(d.phone_work_items("ann-phone", &lead).is_some());
+        assert!(confirm("ann-phone", "bbb").is_err());
+        assert!(confirm("olle-phone", "aaa").is_err());
+        assert_eq!(state(), ConditionState::Missing);
+        confirm("olle-phone", "bbb").unwrap();
+        assert_eq!(state(), ConditionState::Verified);
+    }
+
+    /// A passing run proves only the condition that names one of its checks, and
+    /// only at the item's commit.
+    #[test]
+    fn checks_condition_needs_its_named_check_at_the_items_commit() {
+        use styr_core::checks::{CheckCommand, ChecksBrief};
+        use styr_core::work::ConditionState;
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let first = git(&["rev-parse", "HEAD"]);
+
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let helper = session(&d, "h1", root.to_str().unwrap());
+        let mut item = item_of(&lead, "menu", &[&helper]);
+        let baseline = crate::daemon::checks::fingerprint(&root)
+            .and_then(|f| f.complete())
+            .unwrap();
+        {
+            let mut g = d.lock();
+            let run = ChecksRun {
+                brief: ChecksBrief {
+                    run: "r".into(),
+                    state: ChecksState::Passed,
+                    summary: "3 tests pass".into(),
+                    passed: Some(3),
+                    failed: None,
+                    started_ms: 1,
+                    duration_ms: None,
+                    inferred: false,
+                    failure: None,
+                },
+                session: Some(helper.clone()),
+                root: root.clone(),
+                commands: vec![CheckCommand {
+                    name: "tests".into(),
+                    run: "true".into(),
+                }],
+                output: String::new(),
+                truncated: false,
+                freshness: None,
+            };
+            g.store
+                .save_checks_run(&run, None, Some(&baseline))
+                .unwrap();
+            g.store.save_work_item(&item).unwrap();
+            let need = WorkAction::Need {
+                item: "menu".into(),
+                conditions: "checks(tests): Tests pass; checks(ui): iPhone UI tap test".into(),
+            };
+            Daemon::change_conditions(&g, &mut item, need).unwrap();
+            let unnamed = WorkAction::Need {
+                item: "menu".into(),
+                conditions: "checks: Tests pass".into(),
+            };
+            assert!(Daemon::change_conditions(&g, &mut item, unnamed).is_err());
+        }
+        let states = |commit: Option<&str>| {
+            let mut item = item.clone();
+            item.commit = commit.map(str::to_owned);
+            derive(&d.lock(), &d.workload, &Viewer::OWNER, &mut item);
+            d.settle_conditions([&mut item].into_iter());
+            item.derived
+                .conditions
+                .iter()
+                .map(|c| c.state)
+                .collect::<Vec<_>>()
+        };
+        use ConditionState::{Missing, Stale, Verified};
+        assert_eq!(states(None), [Verified, Missing]);
+        assert_eq!(states(Some(&first[..10])), [Verified, Missing]);
+        assert_eq!(states(Some("0123abc")), [Stale, Missing]);
+    }
+
+    #[test]
+    fn removed_conditions_keep_their_evidence() {
+        use styr_core::work::ConditionState;
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let mut item = item_of(&lead, "menu", &[]);
+        let g = d.lock();
+        g.store.save_work_item(&item).unwrap();
+        let mut need = |conditions: &str| {
+            let action = WorkAction::Need {
+                item: "menu".into(),
+                conditions: conditions.into(),
+            };
+            Daemon::change_conditions(&g, &mut item, action).unwrap();
+            let mut item = item.clone();
+            derive(&g, &d.workload, &Viewer::OWNER, &mut item);
+            item.derived.conditions
+        };
+        need("tap test");
+        let mut confirmed = item_of(&lead, "menu", &[]);
+        let action = WorkAction::Confirm {
+            item: "menu".into(),
+            condition: "1".into(),
+            undo: false,
+        };
+        Daemon::change_conditions(&g, &mut confirmed, action).unwrap();
+        let mut need = |conditions: &str| {
+            let action = WorkAction::Need {
+                item: "menu".into(),
+                conditions: conditions.into(),
+            };
+            Daemon::change_conditions(&g, &mut confirmed, action).unwrap();
+            let mut item = confirmed.clone();
+            derive(&g, &d.workload, &Viewer::OWNER, &mut item);
+            item.derived.conditions
+        };
+        assert_eq!(need("renamed").len(), 1);
+        assert_eq!(need(""), vec![]);
+        let back = need("other; tap test");
+        assert_eq!(back[0].state, ConditionState::Missing);
+        assert_eq!(back[1].state, ConditionState::Verified);
+    }
+
+    #[test]
+    fn waits_count_only_while_nobody_works_and_survive_a_restart() {
+        use super::work_left::idle_waits;
+        // One helper: its own wait. Two at once: only where both stood still.
+        let one = idle_waits(&[(Some((0, 100)), vec![(10, 40)])]);
+        assert_eq!(one, [(10, 40)]);
+        let two = idle_waits(&[
+            (Some((0, 100)), vec![(10, 40)]),
+            (Some((0, 30)), vec![]),
+        ]);
+        assert_eq!(two, [(30, 40)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let waiter = SessionId::from("waiter");
+        let gate = Arc::new(Gate::default());
+        gate.configure(dir.path());
+        drop(gate.enqueue(
+            "c".into(),
+            styr_core::workload::WorkloadKind::Checks,
+            "Repo".into(),
+            Some(waiter.clone()),
+        ));
+        let after = Arc::new(Gate::default());
+        after.configure(dir.path());
+        assert_eq!(after.waits_of(&waiter, now_ms()).len(), 1);
     }
 
     #[test]

@@ -389,5 +389,13 @@ import Testing
         #expect(object["type"] as? String == "work_confirm")
         #expect(object["item"] as? String == "w")
         #expect(object["condition"] as? String == "tap")
+        #expect(object["commit"] == nil)
+    }
+
+    @Test func confirmCarriesTheShownCommit() throws {
+        let data = try JSONEncoder().encode(
+            ClientMsg.workConfirm(session: "S", item: "w", condition: "tap", undo: false, commit: "abc123"))
+        let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object["commit"] as? String == "abc123")
     }
 }

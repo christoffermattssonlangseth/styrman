@@ -550,14 +550,14 @@ An agent can only change its own session's items. From your own terminal, `--ses
 **What's left.** An item can carry completion conditions, up to eight:
 
 ```sh
-styr work need 2 "checks: Tests pass; Device tap test"
+styr work need 2 "checks(tests): Tests pass; Device tap test"
 styr work report 2 "Device tap test" "opened the menu in the simulator"
 styr work confirm 2 "Device tap test"     # your own terminal or the app, never an agent
 ```
 
-The row then reads "1 of 2 verified · Device tap test missing", and the item's details list each condition with its evidence. A `checks:` condition (one per item) is verified only by a passing "Done, checked" run of a helper's session or worktree whose checkout hasn't changed since; it proves what your configured checks cover and nothing more. Every other condition is yours to confirm (**Confirm** in the details). What an agent reports is shown as "Agent says" and never counts. A confirmation or report goes out of date when the item returns to writing or fixing, or its commit changes.
+The row then reads "1 of 2 verified · Device tap test missing", and the item's details list each condition with its evidence. A `checks(<name>):` condition names one of your "Done, checked" checks (`.styrman/checks.toml`, or the guessed `tests`). It is verified only by a passing run that included that check, from a helper's session or worktree that hasn't changed since. Once the item has a commit, that checkout must also be clean and at that commit. It proves what the check covers and nothing more. Every other condition is yours to confirm (**Confirm** in the details; in team mode only the owner). A confirmation made from a phone that still shows an older commit is refused. What an agent reports is shown as "Agent says" and never counts. A confirmation or report goes out of date when the item returns to writing or fixing, or its commit changes. Taking a condition off the list keeps what was said about it, so listing it again with the same text brings it back.
 
-**Time left.** While an item is writing, in review, fixing or in checks, its row can say "about 20 min left" or "slower than usual". This comes from how long that stage took before in the same repository at the same task size, leaving out time it waited for you or in the build queue. Nothing is shown until there are five past examples, while it needs you, or after its helpers have stopped (except in checks). Only the durations are kept when a session is deleted.
+**Time left.** While an item is writing, in review, fixing or in checks, its row can say "about 20 min left" or "slower than usual". This comes from how long that stage took before in the same repository at the same task size, leaving out time it waited for you or in the build queue (with several helpers, only while none of them was working). Nothing is shown until there are five past examples, while it needs you, or after its helpers have stopped (except in checks). Only the durations are kept when a session is deleted.
 
 ### Work list
 
