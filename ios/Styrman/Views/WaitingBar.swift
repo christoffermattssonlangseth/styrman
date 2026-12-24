@@ -28,6 +28,35 @@ struct WaitingRequest: Identifiable {
         requests.first { $0.session.id != showingSession }
     }
 
+    /// The real deadline the daemon sent; never guessed from age.
+    var expiresAt: Date? { permission?.expiresAt }
+
+    /// A request that closes within this many seconds is offered ahead of an older one.
+    static let urgentWithin: TimeInterval = 60
+
+    /// The identity of the candidate with the earliest deadline still ahead and under
+    /// `within` seconds away; nil when none (a missing deadline never counts).
+    static func urgentIdentity(_ candidates: [(identity: String, expiresAt: Date?)], now: Date,
+                               within: TimeInterval = urgentWithin) -> String? {
+        candidates
+            .compactMap { c in c.expiresAt.map { (c.identity, $0) } }
+            .filter { $0.1 > now && $0.1.timeIntervalSince(now) < within }
+            .min { $0.1 < $1.1 }?.0
+    }
+
+    /// A newer request (not `first`, outside the session on screen) about to expire.
+    /// The Inbox order and the oldest-first pick are unchanged.
+    static func urgent(_ requests: [WaitingRequest], showingSession: String?, first: WaitingRequest?,
+                       now: Date) -> WaitingRequest? {
+        let visible = requests.filter { $0.session.id != showingSession && $0.identity != first?.identity }
+        guard let id = urgentIdentity(visible.map { ($0.identity, $0.expiresAt) }, now: now) else { return nil }
+        return visible.first { $0.identity == id }
+    }
+
+    static func urgentLabel(expiresAt: Date, now: Date) -> String {
+        "Review first · \(max(0, Int(expiresAt.timeIntervalSince(now).rounded(.up))))s left"
+    }
+
     static func elapsed(since: Date, now: Date) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(since)))
         if seconds < 60 { return "\(seconds) sec" }
@@ -77,6 +106,7 @@ struct WaitingBar: View {
         VStack(spacing: 0) {
             if let first {
                 TimelineView(.periodic(from: .now, by: 15)) { context in
+                  VStack(spacing: 0) {
                     HStack(spacing: 8) {
                         AgentSquareAvatar(agent: first.session.agent, size: 24, radius: 6)
                         VStack(alignment: .leading, spacing: 2) {
@@ -130,6 +160,11 @@ struct WaitingBar: View {
                         try? await Task.sleep(for: .milliseconds(700))
                         withAnimation(.easeInOut(duration: 0.3)) { highlighted = false }
                     }
+                    if let urgent = WaitingRequest.urgent(requests, showingSession: showingSession, first: first,
+                                                          now: context.date) {
+                        UrgentReviewRow(request: urgent, review: review)
+                    }
+                  }
                 }
                 .id(first.identity)
                 .transition(.opacity)
@@ -175,6 +210,41 @@ private struct ReportsShown: ViewModifier {
     private func report() {
         guard inFront, let request else { return }
         connection.reportShown(session: session, request: request)
+    }
+}
+
+/// "Review first · 42s left": a newer request that expires before the oldest one is reached.
+/// Its own view so the countdown ticks each second without redrawing the bar.
+private struct UrgentReviewRow: View {
+    let request: WaitingRequest
+    let review: (WaitingRequest) -> Void
+
+    var body: some View {
+        if let expiresAt = request.expiresAt {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let label = WaitingRequest.urgentLabel(expiresAt: expiresAt, now: context.date)
+                // Past its deadline the row is gone, not a tappable "0s left".
+                if context.date < expiresAt {
+                Button { review(request) } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "timer")
+                        Text(label).monospacedDigit()
+                        Text("· \(request.session.name ?? request.session.title ?? request.session.repoName)")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.attention)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 32)
+                    .background(Theme.surface)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(label), \(request.session.agent.displayName) \(request.session.name ?? request.session.repoName)")
+                }
+            }
+        }
     }
 }
 

@@ -22,6 +22,17 @@ struct NotificationCard: Sendable {
     var deny: String?
     var questions: [QuickAnswer.Question] = []
 
+    /// The turn a notification's `request` reference (`turn-<seq>`) names.
+    static func turn(of reference: String?) -> UInt64? {
+        reference?.hasPrefix("turn-") == true ? reference.flatMap { UInt64($0.dropFirst(5)) } : nil
+    }
+
+    /// Whether a brief's next steps are the ones of notification turn `turn`.
+    static func stepsBelong(to turn: UInt64?, brief: QuickAnswer.Brief) -> Bool {
+        guard let turn, let briefTurn = brief.nextStepsTurn else { return false }
+        return turn == briefTurn
+    }
+
     init(category: String, title: String, body: String, info: [AnyHashable: Any], date: Date) {
         switch category {
         case "TURN", "TURN_FAILED", "TURN_REPLY": kind = .turn
@@ -34,8 +45,7 @@ struct NotificationCard: Sendable {
         machine = info["machine"] as? String
         let reference = info["request"] as? String
         request = kind == .turn ? nil : reference
-        turn = kind == .turn && reference?.hasPrefix("turn-") == true
-            ? reference.flatMap { UInt64($0.dropFirst(5)) } : nil
+        turn = kind == .turn ? Self.turn(of: reference) : nil
         self.date = date
         let header = title.components(separatedBy: " · ")
         agent = header.count > 1 ? header[0] : "Agent"
@@ -66,11 +76,14 @@ struct NotificationCard: Sendable {
         agent = brief.agent
         guard kind == .turn else { return }
         canReply = brief.acceptsPrompts ?? canReply
-        steps = Array((brief.nextSteps ?? steps).prefix(3))
+        // Buttons only for the very turn this notification names, and only from a Mac that
+        // checks the turn it is sent back with.
+        let bound = Self.stepsBelong(to: turn, brief: brief)
+        steps = bound ? Array((brief.nextSteps ?? steps).prefix(3)) : []
         if let answer = brief.answer, !answer.isEmpty {
             incomplete = brief.answerTruncated == true
             let split = NextSteps.split(answer)
-            if canReply, !incomplete, !split.steps.isEmpty {
+            if canReply, !incomplete, !split.steps.isEmpty, bound {
                 text = split.body
                 steps = split.steps
             } else {

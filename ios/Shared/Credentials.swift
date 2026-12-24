@@ -211,6 +211,9 @@ enum QuickAnswer {
         let acceptsPrompts: Bool?
         /// The options its latest answer ends with (a `Next:` list); older Macs don't say.
         let nextSteps: [String]?
+        /// The turn (its `turn-<seq>` number) those options belong to; Macs that can
+        /// refuse a stale choice say so here, older ones don't.
+        let nextStepsTurn: UInt64?
         let answer: String?
         let answerTruncated: Bool?
 
@@ -218,21 +221,29 @@ enum QuickAnswer {
             case agent, repo, asked, line, status
             case acceptsPrompts = "accepts_prompts"
             case nextSteps = "next_steps"
+            case nextStepsTurn = "next_steps_turn"
             case answer
             case answerTruncated = "answer_truncated"
         }
     }
 
     /// A reply typed into a notification (styrd's `/v1/prompt/{session}`).
-    static func reply(_ c: Credentials, session: String, text: String) async throws {
+    /// `turn` is set for a next-step button: the Mac refuses it once that turn is no longer
+    /// the session's latest, or when the choice was already sent. Older Macs ignore it.
+    static func reply(_ c: Credentials, session: String, text: String, turn: UInt64? = nil) async throws {
         var r = URLRequest(url: c.httpBase.appending(path: "v1/prompt").appending(path: session))
         r.setValue("Bearer \(c.token)", forHTTPHeaderField: "Authorization")
         r.timeoutInterval = 10
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        r.httpBody = try JSONEncoder().encode(["text": text])
+        r.httpBody = try JSONEncoder().encode(ReplyBody(text: text, turn: turn))
         let (data, resp) = try await URLSession.shared.data(for: r)
         try check(data, resp)
+    }
+
+    struct ReplyBody: Encodable, Equatable {
+        let text: String
+        var turn: UInt64?
     }
 
     static func brief(_ c: Credentials, session: String, expanded: Bool = false,

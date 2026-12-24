@@ -3708,11 +3708,90 @@ impl Daemon {
         id: Option<String>,
         app: bool,
     ) -> Result<crate::prompts::Delivery> {
-        use crate::prompts::Delivery;
-        use styr_core::phone::PromptStatus;
         let text = text.trim();
         anyhow::ensure!(!text.is_empty(), "empty prompt");
         let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        self.send_prompt_gated(session, text, device, id, app)
+    }
+
+    /// A next-step button's reply. Freshness and the once-only claim are decided under
+    /// the prompt gate, the same lock every other prompt is accepted under, so no prompt
+    /// can be accepted between the check and the enqueue. The claim is stored (it
+    /// survives a restart) and released if the prompt is not accepted.
+    pub fn send_next_step(
+        &self,
+        session: &SessionId,
+        text: &str,
+        device: styr_core::ids::DeviceId,
+        turn: u64,
+    ) -> Result<crate::prompts::Delivery> {
+        let text = text.trim();
+        anyhow::ensure!(!text.is_empty(), "empty prompt");
+        let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        self.claim_next_step(session, turn)
+            .map_err(|message| anyhow::anyhow!(message))?;
+        let result = self.send_prompt_gated(session, text, device, None, false);
+        if result.is_err() {
+            let _ = self.lock().store.release_next_step(session, turn);
+        }
+        result
+    }
+
+    /// Claim the next-step buttons of the turn ending at `turn` of `session` (call under
+    /// `prompt_gate`; see `send_next_step`). Refused when anything came after that turn:
+    /// your own message, another turn, the agent working again, or a prompt already
+    /// accepted but not yet picked up; or when a button of that turn was already sent
+    /// (stored, so it holds across a restart and across devices).
+    fn claim_next_step(&self, session: &SessionId, turn: u64) -> Result<(), String> {
+        let summary = self
+            .summary(session)
+            .map_err(|e| format!("{e:#}"))?
+            .filter(|s| s.shared)
+            .ok_or_else(|| format!("unknown session {session}"))?;
+        // Claim first: a second tap says "already sent", not "out of date" (the first
+        // one's own prompt is queued by then).
+        if !self
+            .lock()
+            .store
+            .claim_next_step(session, turn)
+            .map_err(|e| format!("{e:#}"))?
+        {
+            return Err("that suggestion was already sent".into());
+        }
+        let moved_on = summary.status == styr_core::SessionStatus::Working
+            || self
+                .events(session, turn, 5000)
+                .map_err(|e| format!("{e:#}"))?
+                .iter()
+                .any(|e| {
+                    matches!(
+                        e.kind,
+                        styr_core::event::EventKind::UserMessage { .. }
+                            | styr_core::event::EventKind::TurnEnded { .. }
+                    )
+                })
+            || self
+                .lock()
+                .store
+                .has_queued_prompts(session)
+                .map_err(|e| format!("{e:#}"))?;
+        if moved_on {
+            let _ = self.lock().store.release_next_step(session, turn);
+            return Err(crate::quick::STALE_NEXT_STEP.into());
+        }
+        Ok(())
+    }
+
+    fn send_prompt_gated(
+        &self,
+        session: &SessionId,
+        text: &str,
+        device: styr_core::ids::DeviceId,
+        id: Option<String>,
+        app: bool,
+    ) -> Result<crate::prompts::Delivery> {
+        use crate::prompts::Delivery;
+        use styr_core::phone::PromptStatus;
         if let Some(key) = id.as_deref() {
             {
                 let g = self.lock();

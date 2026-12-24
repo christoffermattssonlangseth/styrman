@@ -121,7 +121,7 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
             }
         case let id where id.hasPrefix("STEP_"):
             if let index = Int(id.dropFirst("STEP_".count)), card.steps.indices.contains(index) {
-                await send(.reply(card.steps[index]))
+                await send(.step(card.steps[index]))
             }
         default:
             return .dismissAndForwardAction
@@ -144,6 +144,8 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
     private enum Submission {
         case reply(String)
+        /// A next-step button: carries its turn so a stale one is refused.
+        case step(String)
         case answer(String, NotificationActionResult)
         case denyWithReply(String, String)
     }
@@ -163,6 +165,9 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
             switch submission {
             case .reply(let text):
                 try await QuickAnswer.reply(target, session: session, text: text)
+                result = .sent
+            case .step(let text):
+                try await QuickAnswer.reply(target, session: session, text: text, turn: card.turn)
                 result = .sent
             case .answer(let option, let success):
                 guard let request = card.request else { throw URLError(.badURL) }

@@ -42,6 +42,11 @@ pub struct SessionBrief {
     /// notification.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<String>,
+    /// The finished turn (its `TurnEnded` seq) those options belong to. A phone attaches
+    /// buttons to a notification only when this is the turn the notification names, and
+    /// sends it back so the Mac can refuse a stale choice. Older Macs omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_steps_turn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -221,6 +226,10 @@ fn one_line(text: &str, max: usize) -> Option<String> {
     Some(out)
 }
 
+/// Shown on the phone when an old next-step button is tapped after the session moved on.
+pub const STALE_NEXT_STEP: &str =
+    "that suggestion is out of date: the session has moved on. Open the latest reply to choose again.";
+
 #[derive(Debug, Deserialize)]
 pub struct AnswerBody {
     pub option: String,
@@ -230,6 +239,11 @@ pub struct AnswerBody {
 #[derive(Debug, Deserialize)]
 pub struct PromptBody {
     pub text: String,
+    /// A next-step button's turn (the `turn-<seq>` of its notification): the reply is only
+    /// sent while that turn is still the session's latest, and only once. Older apps
+    /// send none and are not checked.
+    #[serde(default)]
+    pub turn: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -366,10 +380,14 @@ impl Daemon {
         });
         // Its latest answer, for the options it ends with: only once it's waiting.
         let mut answer: Option<String> = None;
+        let mut answer_turn: Option<u64> = None;
         if expanded || s.status == styr_core::SessionStatus::Waiting {
             for e in &events {
                 match &e.kind {
-                    EventKind::UserMessage { .. } => answer = None,
+                    EventKind::UserMessage { .. } => {
+                        answer = None;
+                        answer_turn = None;
+                    }
                     EventKind::AssistantMessage { text, mode, .. } => {
                         answer = Some(match (mode, answer.take()) {
                             (styr_core::event::TextMode::Delta, Some(prev)) => prev + text,
@@ -379,7 +397,11 @@ impl Daemon {
                     EventKind::TurnEnded {
                         last_message: Some(m),
                         ..
-                    } => answer = Some(m.clone()),
+                    } => {
+                        answer = Some(m.clone());
+                        answer_turn = Some(e.seq);
+                    }
+                    EventKind::TurnEnded { .. } => answer_turn = Some(e.seq),
                     _ => {}
                 }
             }
@@ -393,6 +415,7 @@ impl Daemon {
             one_line(&a, 160)
         });
         let next_steps = answer.as_deref().map(next_steps).unwrap_or_default();
+        let next_steps_turn = answer_turn.filter(|_| !next_steps.is_empty());
         let mut answer = answer.filter(|_| expanded);
         let mut answer_truncated = false;
         if let Some(text) = &mut answer
@@ -414,6 +437,7 @@ impl Daemon {
             status: s.status,
             accepts_prompts: s.accepts_prompts,
             next_steps,
+            next_steps_turn,
             answer,
             answer_truncated,
         }))

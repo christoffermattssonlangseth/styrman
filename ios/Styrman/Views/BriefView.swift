@@ -669,6 +669,7 @@ private struct BriefMemberRow: View {
     @State private var expanded = false
     @State private var replyID: UUID?
     @State private var pickedStepsFor: String? = nil
+    @State private var chosenStep: String? = nil
 
     private var replyStatus: BriefReplyStatus? {
         guard let replyID else { return nil }
@@ -828,11 +829,14 @@ private struct BriefMemberRow: View {
                 && member.status != .working
                 && pickedStepsFor != text
                 && !showingReplyStatus
+            let shown = NextSteps.shownText(raw: text, buttonsShown: showSteps, chosen: chosenStep)
             VStack(alignment: .leading, spacing: 8) {
-                ReplyText(raw: bodyText, selectable: true)
-                    .lineLimit(expanded ? nil : 8)
-                    .frame(maxHeight: expanded ? nil : 210, alignment: .top)
-                    .clipped()
+                if let shown {
+                    ReplyText(raw: shown, selectable: true)
+                        .lineLimit(expanded ? nil : 8)
+                        .frame(maxHeight: expanded ? nil : 210, alignment: .top)
+                        .clipped()
+                }
                 if needsMore {
                     Button(expanded ? "Less" : "More") {
                         withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
@@ -846,6 +850,7 @@ private struct BriefMemberRow: View {
                         if sendReply(step) {
                             withAnimation(.snappy(duration: 0.2)) {
                                 pickedStepsFor = text
+                                chosenStep = step
                             }
                         }
                     }

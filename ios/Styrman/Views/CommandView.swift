@@ -17,6 +17,8 @@ struct CommandView: View {
     @State private var picked: String?
     /// Others the next message also goes to (⇧-click on the Mac).
     @State private var also: Set<String> = []
+    /// Names of the agents the draft was addressed to, kept after one ends so it can be named.
+    @State private var labels: [String: String] = [:]
     @FocusState private var focused: Bool
 
     private var connected: Bool { machines.all.contains { $0.state == .connected } }
@@ -78,6 +80,7 @@ struct CommandView: View {
                             .foregroundStyle(Theme.attention)
                     }
                     composer
+                    departedNotice
                     if let s = pickedSession { LatestReply(session: s) { open(s.id) } }
                     tiles
                 }
@@ -88,13 +91,22 @@ struct CommandView: View {
         }
         .background(Theme.canvas.ignoresSafeArea())
         .onAppear {
+            rememberLabels()
             if pickedSession == nil { picked = order.first?.id }
             focused = true
         }
         .onChange(of: order.map(\.id)) { _, ids in
-            if let p = picked, !ids.contains(p) { picked = ids.first }
-            if picked == nil { picked = ids.first }
-            also.formIntersection(ids)
+            rememberLabels()
+            // A draft keeps who it was written for; an agent that left is flagged (see
+            // `departed`), not swapped for another. Without a draft, move on as before.
+            if Self.hasDraft(text) {
+                if picked == nil { picked = ids.first }
+            } else {
+                repairPicks(ids)
+            }
+        }
+        .onChange(of: Self.hasDraft(text)) { _, drafting in
+            if !drafting { repairPicks(order.map(\.id)) }
         }
         // The menu bar's ⌘1…⌘9 and ⌘↑/⌘↓ move the highlight here.
         .onChange(of: machines.macCommand?.id) { _, _ in
@@ -117,8 +129,49 @@ struct CommandView: View {
         } else {
             picked = id
             also.remove(id)
+            // Picking someone is the explicit retarget: those who left are dropped.
+            also.formIntersection(order.map(\.id))
         }
         focused = true
+    }
+
+    static func hasDraft(_ text: String) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func rememberLabels() {
+        for s in order { labels[s.id] = Self.label(s) }
+    }
+
+    /// The old rule, when nothing is being written: the first agent stands in for a gone one.
+    private func repairPicks(_ ids: [String]) {
+        if let p = picked, !ids.contains(p) { picked = ids.first }
+        if picked == nil { picked = ids.first }
+        also.formIntersection(ids)
+    }
+
+    /// Who the draft is for, in the order chosen.
+    static func recipients(picked: String?, also: Set<String>) -> [String] {
+        [picked].compactMap { $0 } + also.sorted()
+    }
+
+    /// Intended recipients no longer running.
+    static func departed(picked: String?, also: Set<String>, running: [String]) -> [String] {
+        recipients(picked: picked, also: also).filter { !running.contains($0) }
+    }
+
+    private var departed: [String] {
+        guard Self.hasDraft(text) else { return [] }
+        return Self.departed(picked: picked, also: also, running: order.map(\.id))
+    }
+
+    /// Explicit retarget: forget those who left; the first agent left takes their place
+    /// when nobody else was addressed.
+    private func dropDeparted() {
+        let gone = Set(departed)
+        also.subtract(gone)
+        if let p = picked, gone.contains(p) { picked = also.sorted().first ?? order.first?.id }
+        if let p = picked { also.remove(p) }
     }
 
     private var header: some View {
@@ -181,6 +234,25 @@ struct CommandView: View {
         .frame(maxWidth: 720)
     }
 
+    /// Under the box: who the draft was for and has left. Nothing is sent to anyone else.
+    @ViewBuilder
+    private var departedNotice: some View {
+        let gone = departed
+        if !gone.isEmpty {
+            let names = gone.map { labels[$0] ?? "An agent" }.joined(separator: ", ")
+            VStack(alignment: .leading, spacing: 6) {
+                Label("\(names) ended. Your draft is still addressed to \(gone.count == 1 ? "it" : "them"); it won't go to anyone else.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.attention)
+                Button("Send it to someone else", action: dropDeparted)
+                    .font(.footnote.weight(.semibold))
+                    .disabled(order.isEmpty)
+            }
+            .frame(maxWidth: 720, alignment: .leading)
+        }
+    }
+
     private var placeholder: String {
         if !connected { return "Write an idea for later…" }
         guard let s = targets.first else { return order.isEmpty ? "No running agents" : "Pick an agent below" }
@@ -210,10 +282,24 @@ struct CommandView: View {
             text = ""
             return
         }
-        for s in targets {
-            _ = machines.connection(for: s.id).sendPrompt(session: s.id, text: text)
+        var delivered: [String] = []
+        for s in targets where machines.connection(for: s.id).sendPrompt(session: s.id, text: text) {
+            delivered.append(s.id)
         }
-        text = ""
+        // Anyone the draft was for and it did not reach (they left, or the send was
+        // refused) keeps it: the text stays, addressed to just them.
+        let unsent = Self.unsent(Self.recipients(picked: picked, also: also), delivered: delivered)
+        if unsent.isEmpty {
+            text = ""
+        } else {
+            picked = unsent.first
+            also = Set(unsent.dropFirst())
+        }
+    }
+
+    /// The intended recipients a send did not reach, in order.
+    static func unsent(_ intended: [String], delivered: [String]) -> [String] {
+        intended.filter { !delivered.contains($0) }
     }
 
     // MARK: The tiles

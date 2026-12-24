@@ -1802,9 +1802,15 @@ async fn prompt_from_notification(
         person.as_ref(),
         &session,
         &body.text,
-        || {
-            st.daemon
-                .send_prompt(&session, &body.text, device.as_str().into(), None)
+        || match body.turn {
+            // A next-step button: freshness is decided where the prompt is accepted.
+            Some(turn) => {
+                st.daemon
+                    .send_next_step(&session, &body.text, device.as_str().into(), turn)
+            }
+            None => st
+                .daemon
+                .send_prompt(&session, &body.text, device.as_str().into(), None),
         },
     ) {
         Ok(delivery) => {

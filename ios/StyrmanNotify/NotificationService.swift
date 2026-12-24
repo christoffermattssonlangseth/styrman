@@ -166,7 +166,8 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                         content.userInfo["original_category"] = unchanged.categoryIdentifier
                         content.categoryIdentifier = "TURN_REPLY"
                         // It ended with options: each a button (sent as your reply).
-                        if let steps = b.nextSteps, !steps.isEmpty {
+                        if let steps = b.nextSteps, !steps.isEmpty,
+                           NotificationCard.stepsBelong(to: NotificationCard.turn(of: unchanged.userInfo["request"] as? String), brief: b) {
                             content.userInfo["steps"] = Array(steps.prefix(3))
                             #if targetEnvironment(macCatalyst)
                             content.categoryIdentifier = NextStepCategories.add(Array(steps.prefix(3)))
