@@ -150,6 +150,41 @@ pub struct UsageReport {
     pub today: Vec<SessionCost>,
     /// Dearest sessions in the last 7 local days (today included).
     pub week: Vec<SessionCost>,
+    /// This Mac fills in the per-repo rows (an empty list then means no usage, not an old Mac).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repos_reported: bool,
+    /// Spend per repo since local midnight (worktrees grouped under their repo), dearest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos_today: Vec<RepoSpend>,
+    /// Spend per repo over the last 7 local days, dearest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos_week: Vec<RepoSpend>,
+}
+
+/// One repo's estimated spend on this Mac (the "All Macs" view merges these).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RepoSpend {
+    /// Folder name of the main checkout.
+    pub name: String,
+    /// The main checkout on this Mac.
+    pub path: String,
+    /// A normalised `origin` URL: two Macs' repos are the same only when this matches.
+    /// None (no remote) means this repo is never combined across Macs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    /// Checkouts (the main one and linked worktrees) with usage in the period.
+    #[serde(default)]
+    pub checkouts: u32,
+    #[serde(default)]
+    pub claude: TokenUsage,
+    #[serde(default)]
+    pub codex: TokenUsage,
+    /// Any other agent (antigravity).
+    #[serde(default)]
+    pub other: TokenUsage,
+    /// The costliest sessions in this repo (at most 5).
+    #[serde(default)]
+    pub sessions: Vec<SessionCost>,
 }
 
 #[cfg(test)]

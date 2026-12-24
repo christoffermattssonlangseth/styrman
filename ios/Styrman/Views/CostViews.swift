@@ -156,10 +156,23 @@ struct GoalPermitCard: View {
 /// Estimated spend: the last 14 days, per model, and the dearest sessions today and this week.
 struct CostUsageContent: View {
     let connection: DaemonConnection
+    /// "All Macs" is offered when more than one Mac is paired.
+    @State private var allMacs = false
 
     var body: some View {
         Form {
-            if connection.costReportUnsupported {
+            if let machines = connection.machines, machines.several {
+                Section {
+                    Picker("Scope", selection: $allMacs) {
+                        Text("This Mac").tag(false)
+                        Text("All Macs").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                }
+            }
+            if allMacs, let machines = connection.machines, machines.several {
+                AllMacsSpendSections(machines: machines)
+            } else if connection.costReportUnsupported {
                 Section {
                     Text("Update Styrman on \(connection.host.isEmpty ? "the Mac" : connection.host) to see estimated spend here.")
                         .foregroundStyle(.secondary)
@@ -174,7 +187,12 @@ struct CostUsageContent: View {
                 Text(CostFormat.note + " A trailing + means some tokens had no price configured, so the real figure is higher.")
             }
         }
-        .onAppear { connection.getUsageReport() }
+        .onAppear {
+            connection.getUsageReport()
+            if let machines = connection.machines, machines.several {
+                for c in machines.all where c !== connection { c.getUsageReport() }
+            }
+        }
     }
 }
 

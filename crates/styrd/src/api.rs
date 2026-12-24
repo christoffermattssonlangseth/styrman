@@ -3980,9 +3980,11 @@ impl Connection {
                 send(tx, &ServerMsg::Sizes { table }).await
             }
             ClientMsg::GetUsageReport { tz_offset_minutes } => {
-                let d = self.daemon.clone();
+                let (d, person) = (self.daemon.clone(), actor.cloned());
                 let reply =
-                    match tokio::task::spawn_blocking(move || d.usage_report(tz_offset_minutes))
+                    match tokio::task::spawn_blocking(move || {
+                        d.usage_report_for(tz_offset_minutes, person.as_ref())
+                    })
                         .await
                     {
                         Ok(r) => r.map(|report| ServerMsg::UsageReport { report }),
