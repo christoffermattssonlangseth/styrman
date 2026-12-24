@@ -523,7 +523,7 @@ pub(crate) fn process_started() -> i64 {
     *PROCESS_STARTED
 }
 
-fn problem(
+pub(crate) fn problem(
     events: &[styr_core::event::Event],
     since: i64,
     now: i64,

@@ -1319,6 +1319,9 @@ fn native_of(s: &styr_core::ipc::SessionSummary) -> SessionUpdate {
 impl Daemon {
     /// Type the next queued phone prompt into the session's terminal, if it's safe now.
     pub fn pump_terminal(&self, session: &SessionId) -> bool {
+        if self.circles_paused(session) {
+            return false;
+        }
         let Some((native, status)) = self.pump_state(session) else {
             return false;
         };

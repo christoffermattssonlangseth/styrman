@@ -378,7 +378,7 @@ impl Prompts {
         }
     }
 
-    fn register(&self, session: &SessionId) -> (u64, oneshot::Receiver<Option<QueuedPrompt>>) {
+    fn register(&self, session: &SessionId, hold: bool) -> (u64, oneshot::Receiver<Option<QueuedPrompt>>) {
         let (tx, rx) = oneshot::channel();
         let mut g = self.lock();
         g.next_gen += 1;
@@ -388,7 +388,7 @@ impl Prompts {
         }
         // A prompt can arrive between checking the queue and registering the hook.
         // Take it while holding the same lock used to install the waiter.
-        if let Some(prompt) = g.queues.get_mut(session).and_then(take_batch) {
+        if let Some(prompt) = g.queues.get_mut(session).filter(|_| !hold).and_then(take_batch) {
             let _ = tx.send(Some(prompt));
         } else {
             g.waiters.insert(session.clone(), (generation, tx));
@@ -442,16 +442,18 @@ impl Daemon {
     ) -> Option<QueuedPrompt> {
         let (generation, rx) = {
             let _gate = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
-            if self.prompts.queued(session) != 0 {
+            // A paused helper keeps what is queued until it is resumed.
+            let paused = self.circles_paused(session);
+            if self.prompts.queued(session) != 0 && !paused {
                 self.hold_queued_cache_locked(session, false);
             }
-            while let Some(p) = self.prompts.take_queued(session) {
+            while !paused && let Some(p) = self.prompts.take_queued(session) {
                 if let Some(p) = self.still_waiting_prompt(session, p) {
                     return Some(p);
                 }
             }
             // Prompts meant for a terminal wrapper that has gone away come this way.
-            if !self.terminals.is_live(session) {
+            if !paused && !self.terminals.is_live(session) {
                 if !self.terminals.queued(session).is_empty() {
                     self.hold_queued_cache_locked(session, true);
                 }
@@ -461,7 +463,7 @@ impl Daemon {
                     }
                 }
             }
-            self.prompts.register(session)
+            self.prompts.register(session, paused)
         };
         self.wake_pipeline();
         let mut guard = WaitGuard {
@@ -606,8 +608,8 @@ mod tests {
     fn a_newer_wait_releases_the_older() {
         let ps = Prompts::default();
         let s = SessionId::from("S");
-        let (_, mut old) = ps.register(&s);
-        let (_, mut new) = ps.register(&s);
+        let (_, mut old) = ps.register(&s, false);
+        let (_, mut new) = ps.register(&s, false);
         assert_eq!(old.try_recv(), Ok(None), "old waiter released");
         assert_eq!(ps.submit(&s, p("hi")), Delivery::Delivered);
         assert_eq!(new.try_recv(), Ok(Some(p("hi"))));
@@ -617,7 +619,7 @@ mod tests {
     fn a_prompt_for_a_vanished_waiter_is_queued() {
         let ps = Prompts::default();
         let s = SessionId::from("S");
-        let (_, rx) = ps.register(&s);
+        let (_, rx) = ps.register(&s, false);
         drop(rx);
         assert_eq!(ps.submit(&s, p("hi")), Delivery::Queued(1));
     }
@@ -628,7 +630,7 @@ mod tests {
         let s = SessionId::from("S");
         assert!(ps.take_queued(&s).is_none());
         assert_eq!(ps.submit(&s, p("first")), Delivery::Queued(1));
-        let (_, mut waiter) = ps.register(&s);
+        let (_, mut waiter) = ps.register(&s, false);
         assert_eq!(waiter.try_recv(), Ok(Some(p("first"))));
         assert_eq!(ps.queued(&s), 0);
     }

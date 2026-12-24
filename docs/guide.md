@@ -707,6 +707,10 @@ Agent sessions can reach each other with `styr ask` or `styr send`. A pair can e
 
 If a peer picks up your `styr ask` before the wait runs out, Styrman watches for its reply for up to 12 more hours and sends it back as a message in your shared session. A newer ask to the same peer replaces that follow-up.
 
+### Helpers going in circles
+
+Styrman watches every helper an agent started (not your own sessions, and not ladder runs, which have their own check) for three signs of going in circles: the same error three times, 15 minutes without progress, and $3 spent with no file changed. A command that is still running counts as progress, and helpers started `--read-only` (research, review) are left out of the spending rule. On a hit, Styrman never interrupts a turn or discards work. When the turn ends it adds a warning to the helper's timeline and holds the helper: only its Lead or you can send it anything. The Lead gets a message saying what was seen. It may retry once by sending the helper a clearer instruction, which resumes it, or reassign or drop the task. You get a push only when the helper has no Lead, or when it was resumed once and went in circles again. A message from you in the helper always resumes it. The $3 and 15-minute limits are fixed, not settings.
+
 ### Approvals that learn
 
 Styrman counts how you answer approvals, per repo. When you've allowed the same kind of request in a repo five times and never denied it, the app offers it right under the card you just answered (and in the Inbox): *You've allowed `cargo test` 6 times in styrman. Always allow it here?*

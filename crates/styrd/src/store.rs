@@ -2278,6 +2278,19 @@ impl Store {
     /// Up to `limit` events after `since_seq`. A row that no longer decodes (written
     /// by a newer or broken build) is skipped and logged, never an error: one bad
     /// row must not break every backfill.
+    /// Where to read the events of a window that began at `since_ms`: just before
+    /// its first event, but never more than `tail` events behind the newest.
+    pub fn window_start_seq(&self, session: &SessionId, since_ms: i64, tail: u64) -> Result<u64> {
+        let (first, last): (Option<i64>, Option<i64>) = self.conn.query_row(
+            "SELECT MIN(CASE WHEN at_ms >= ?2 THEN seq END), MAX(seq) FROM events WHERE session_id = ?1",
+            params![session.as_str(), since_ms],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let last = last.unwrap_or(0).max(0) as u64;
+        let first = first.map_or(last, |f| (f.max(1) - 1) as u64);
+        Ok(first.max(last.saturating_sub(tail)))
+    }
+
     pub fn events_since(
         &self,
         session: &SessionId,
