@@ -194,7 +194,7 @@ The iPhone app has three shortcuts. They answer by voice without opening the app
 
 For the iPhone's Action button, open Settings > Action Button, choose **Shortcut** and pick one of the three.
 
-The phone asks your Mac directly. If it can't be reached you hear the last answer, with the time it was from. Commands, code and file paths are never read aloud, but a question an agent asked is, so mind who is listening. With several Macs, status and requests come from the one the app is showing; a message goes to that Mac's Lead, or else another Mac's. The Mac needs a matching Styrman version.
+The phone asks your Mac directly. If it can't be reached you hear the last answer, with the time it was from. An agent's own words (questions, commands, code, file paths) are never read aloud: you hear who is asking and open the app to read it. The folder's name is spoken. With several Macs, all three use the one the app is showing; a message is never passed to another Mac's Lead. In a team, you only hear about your workspaces, and only the owner can tell the Lead something. The Mac needs a matching Styrman version.
 
 ## Mail (read-only)
 

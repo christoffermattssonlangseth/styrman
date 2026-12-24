@@ -988,7 +988,7 @@ final class DaemonConnection {
         return Credentials.httpBase(of: activeURL)
     }
 
-    static func isTailscaleIP(_ url: URL) -> Bool {
+    nonisolated static func isTailscaleIP(_ url: URL) -> Bool {
         guard url.scheme == "ws", let host = url.host() else { return false }
         let parts = host.split(separator: ".").compactMap { UInt8($0) }
         return parts.count == 4 && parts[0] == 100 && parts[1] & 0xc0 == 64

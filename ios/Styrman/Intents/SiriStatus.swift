@@ -117,7 +117,7 @@ enum SiriStatus {
         var r = URLRequest(url: machine.httpBase.appending(path: "v1/status-line"))
         r.setValue("Bearer \(c.token)", forHTTPHeaderField: "Authorization")
         r.timeoutInterval = timeout
-        guard let (data, response) = try? await URLSession.shared.data(for: r) else {
+        guard let (data, response) = try? await SiriTransport.data(for: r) else {
             return .failure(.unreachable)
         }
         switch (response as? HTTPURLResponse)?.statusCode {
@@ -165,34 +165,39 @@ enum SiriStatus {
 
     // MARK: Telling the Lead
 
-    /// Send `text` to the running Lead: the shown Mac's, else another paired Mac's.
-    static func tellLead(_ text: String) async -> String {
+    /// Send `text` to the running Lead of the Mac the app is showing. Never another
+    /// Mac's: its Lead runs other work, and the speaker couldn't tell.
+    static func tellLead(
+        _ text: String,
+        paired: Paired = CredentialStore.loadAll(),
+        fetch: @Sendable (Credentials) async throws -> Reached = { try await SiriStatus.fetch($0) },
+        send: @Sendable (Credentials, String, String) async throws -> Void = { machine, lead, text in
+            try await QuickAnswer.reply(machine, session: lead, text: text) {
+                try await SiriTransport.data(for: $0)
+            }
+        }
+    ) async -> String {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "There was nothing to send." }
-        let paired = CredentialStore.loadAll()
         guard let shown = paired.shown else { return SiriAnswer.notPaired }
-        let machines = [shown] + paired.machines.filter { $0.deviceId != shown.deviceId }
-        let reached = await withTaskGroup(of: Reached?.self) { group in
-            for c in machines {
-                group.addTask { try? await fetch(c) }
-            }
-            var all: [Reached] = []
-            for await found in group {
-                if let found { all.append(found) }
-            }
-            return all
+        let name = shown.host
+        let target: Reached
+        do {
+            target = try await fetch(shown)
+        } catch Failure.outdated {
+            return "Update Styrman on \(name) to use this. Nothing was sent."
+        } catch Failure.refused {
+            return "\(name) refused this phone, so nothing was sent."
+        } catch {
+            return "I couldn't reach \(name), so nothing was sent."
         }
-        if reached.isEmpty { return "I couldn't reach your Mac, so nothing was sent." }
-        let target = machines.lazy.compactMap { c in
-            reached.first { $0.machine.deviceId == c.deviceId && $0.line.lead != nil }
-        }.first
-        guard let target, let lead = target.line.lead else {
-            return "The Lead isn't running, so nothing was sent."
+        guard let lead = target.line.lead else {
+            return "The Lead isn't running on \(name), so nothing was sent."
         }
         // One attempt only: trying another address could send it twice.
         do {
-            try await QuickAnswer.reply(target.machine, session: lead, text: text)
-            return "Sent to the Lead."
+            try await send(target.machine, lead, text)
+            return "Sent to the Lead on \(name)."
         } catch let error as QuickAnswer.Failure {
             return "Not sent. \(error.localizedDescription)"
         } catch {

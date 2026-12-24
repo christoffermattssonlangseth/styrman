@@ -6,6 +6,7 @@
 use crate::api::Need;
 use crate::daemon::Daemon;
 use crate::peers::agent_label;
+use crate::policy::Role;
 use std::collections::HashMap;
 use styr_core::SessionStatus;
 use styr_core::event::{EventKind, ToolInfo, ToolKind, now_ms};
@@ -14,17 +15,15 @@ use styr_core::ipc::SessionSummary;
 use styr_core::status_line::{OldestRequest, StatusLine};
 use styr_core::work::{WorkEntry, WorkGroup};
 
-/// A question is cut to this many characters before it is read aloud.
-const SPOKEN_QUESTION: usize = 200;
-const SPOKEN_OPTIONS: usize = 4;
-
 impl Daemon {
     pub fn status_line(&self, device: &str) -> anyhow::Result<StatusLine> {
-        let may_read = |id: &SessionId| self.check(device, Need::Read, Some(id)).is_ok();
         let (sessions, pending) = self.phone_snapshot(false)?;
+        // `Need::Read` ignores the session: team workspaces are the Work list's rule.
+        let allowed =
+            self.phone_visible_sessions(device, sessions.iter().map(|s| (&s.id, s.cwd.as_deref())));
         let visible: HashMap<SessionId, SessionSummary> = sessions
             .into_iter()
-            .filter(|s| s.shared && may_read(&s.id))
+            .filter(|s| s.shared && allowed.contains(&s.id))
             .map(|s| (s.id.clone(), s))
             .collect();
 
@@ -77,9 +76,12 @@ impl Daemon {
                 .count() as u32;
         }
 
+        // The Lead is its owner's: a team member or approver isn't offered it.
         let lead = self.live_lead()?.filter(|id| {
             visible.get(id).is_some_and(|s| s.accepts_prompts)
-                && self.check(device, Need::Reply, Some(id)).is_ok()
+                && self
+                    .check(device, Need::Reply, Some(id))
+                    .is_ok_and(|person| person.is_none_or(|p| p.role == Role::Owner))
         });
         Ok(StatusLine {
             text: sentences(needs_you, moving, ready),
@@ -109,30 +111,16 @@ fn sentences(needs_you: u32, moving: u32, ready: u32) -> String {
     format!("{needs} {rest}")
 }
 
-/// Who is asking and for what. Commands, paths and diffs are never included.
+/// Who is asking and for what kind of thing. The agent's own words (questions,
+/// choices, commands, paths) are never included: they are read in the app.
 fn describe(summary: &SessionSummary, tool: &ToolInfo) -> String {
     let agent = agent_label(summary.agent);
     let who = match summary.cwd.as_ref().and_then(|p| p.file_name()) {
         Some(repo) => format!("{agent} in {}", repo.to_string_lossy()),
         None => agent.to_owned(),
     };
-    if tool.name == "AskUserQuestion"
-        && let Some(first) = tool.input["questions"].get(0)
-        && let Some(question) = first["question"].as_str()
-    {
-        let mut out = format!("{who} asks: {}", end_sentence(&speakable(question)));
-        let options: Vec<String> = first["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|o| o["label"].as_str())
-            .take(SPOKEN_OPTIONS)
-            .map(speakable)
-            .collect();
-        if !options.is_empty() {
-            out.push_str(&format!(" The choices are: {}.", options.join(", ")));
-        }
-        return out;
+    if tool.name == "AskUserQuestion" {
+        return format!("{who} has a question. Open Styrman to read it.");
     }
     let want = match tool.kind {
         ToolKind::Execute => "wants to run a command",
@@ -143,52 +131,6 @@ fn describe(summary: &SessionSummary, tool: &ToolInfo) -> String {
         _ => "needs your approval",
     };
     format!("{who} {want}.")
-}
-
-fn end_sentence(text: &str) -> String {
-    if text.ends_with(['.', '?', '!', '…']) {
-        text.to_owned()
-    } else {
-        format!("{text}.")
-    }
-}
-
-/// An agent's words without the code in them: fenced blocks are dropped, and inline
-/// code, links, paths and flags become "something".
-fn speakable(text: &str) -> String {
-    let mut plain = String::new();
-    // Odd parts of a split on backticks are code.
-    for (i, block) in text.split("```").enumerate() {
-        if i % 2 == 1 {
-            continue;
-        }
-        for (j, part) in block.split('`').enumerate() {
-            plain.push_str(if j % 2 == 1 { " something " } else { part });
-        }
-    }
-    let words: Vec<&str> = plain
-        .split_whitespace()
-        .map(|word| {
-            let bare = word.trim_end_matches(['.', ',', '?', '!', ':', ';', ')']);
-            let code = bare.contains("://")
-                || bare.contains("::")
-                || bare.contains('\\')
-                || bare.contains("()")
-                || bare.contains('=')
-                || bare.contains('_')
-                || bare.starts_with(['/', '~'])
-                || bare.starts_with("--")
-                || (bare.contains('/') && bare.contains('.'));
-            if code { "something" } else { word }
-        })
-        .collect();
-    let line = words.join(" ");
-    if line.chars().count() <= SPOKEN_QUESTION {
-        return line;
-    }
-    let cut: String = line.chars().take(SPOKEN_QUESTION).collect();
-    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
-    format!("{cut}…")
 }
 
 #[cfg(test)]
@@ -209,18 +151,5 @@ mod tests {
             sentences(2, 0, 2),
             "2 things need you. Nothing is moving and 2 are ready."
         );
-    }
-
-    #[test]
-    fn code_is_not_read_aloud() {
-        assert_eq!(
-            speakable("Run `rm -rf build` or edit src/main.rs with --force?"),
-            "Run something or edit something with something"
-        );
-        assert_eq!(
-            speakable("Keep this and/or that?"),
-            "Keep this and/or that?"
-        );
-        assert_eq!(speakable("Use this?\n```sh\nsecret\n```"), "Use this?");
     }
 }

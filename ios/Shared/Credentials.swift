@@ -224,14 +224,17 @@ enum QuickAnswer {
     }
 
     /// A reply typed into a notification (styrd's `/v1/prompt/{session}`).
-    static func reply(_ c: Credentials, session: String, text: String) async throws {
+    static func reply(
+        _ c: Credentials, session: String, text: String,
+        send: (URLRequest) async throws -> (Data, URLResponse) = { try await URLSession.shared.data(for: $0) }
+    ) async throws {
         var r = URLRequest(url: c.httpBase.appending(path: "v1/prompt").appending(path: session))
         r.setValue("Bearer \(c.token)", forHTTPHeaderField: "Authorization")
         r.timeoutInterval = 10
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try JSONEncoder().encode(["text": text])
-        let (data, resp) = try await URLSession.shared.data(for: r)
+        let (data, resp) = try await send(r)
         try check(data, resp)
     }
 
