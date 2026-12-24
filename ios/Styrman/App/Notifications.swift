@@ -39,8 +39,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             openPendingDeck()
             openPendingTask()
             openPendingJob()
+            if pendingInbox, let machines {
+                pendingInbox = false
+                machines.requestedInbox = true
+            }
         }
     }
+    /// A round-up was tapped before the machines existed (the tap launched the app).
+    private var pendingInbox = false
     /// A tapped notification's session (and machine, when known), held until the
     /// machines exist: when a tap launches the app, iOS often delivers it before the
     /// scene is active.
@@ -146,6 +152,8 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                                    hiddenPreviewsBodyPlaceholder: "Job finished", options: []),
             UNNotificationCategory(identifier: "BRIEF", actions: [], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Morning brief", options: []),
+            UNNotificationCategory(identifier: "ROUNDUP", actions: [], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "Round-up", options: []),
         ])
         return true
     }
@@ -328,6 +336,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         if content.categoryIdentifier == "BRIEF" {
             await MainActor.run {
                 self.machines?.requestedMorningBrief = true
+            }
+            return
+        }
+        if content.categoryIdentifier == "ROUNDUP" {
+            await MainActor.run {
+                if let machines = self.machines { machines.requestedInbox = true } else { self.pendingInbox = true }
             }
             return
         }

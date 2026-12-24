@@ -222,6 +222,7 @@ async fn run_daemon(
         let quiet = tokio::spawn(daemon::quiet::run(
             daemon.clone(), paths.data_dir.clone(), stop_rx.clone(),
         ));
+        let roundups = tokio::spawn(daemon::roundup::run(daemon.clone(), stop_rx.clone()));
         let slack = tokio::spawn(daemon::slack::run(
             daemon.clone(), paths.data_dir.clone(), stop_rx.clone(),
         ));
@@ -319,6 +320,7 @@ async fn run_daemon(
         }
         let _ = notifier.await;
         let _ = quiet.await;
+        let _ = roundups.await;
         let _ = slack.await;
         let _ = claim_coverage.await;
         let _ = task_deadlines.await;

@@ -2410,6 +2410,7 @@ impl Connection {
                 work_overview_supported: true,
                 request_shown_supported: true,
                 live_check_supported: true,
+                push_levels_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -4245,6 +4246,24 @@ impl Connection {
                 tracing::info!(device = %self.device, on, finished, "notification settings");
                 Ok(())
             }
+            ClientMsg::GetPushPlan => {
+                self.orchestration_reply(tx, self.daemon.push_plan_msg(&self.device))
+                    .await
+            }
+            ClientMsg::SetPushLevels { levels, times } => {
+                let result = self
+                    .daemon
+                    .set_push_levels(&self.device, levels, times)
+                    .and_then(|()| self.daemon.push_plan_msg(&self.device));
+                self.orchestration_reply(tx, result).await
+            }
+            ClientMsg::BundleFinishes { minutes } => {
+                let result = self
+                    .daemon
+                    .bundle_finishes(&self.device, minutes)
+                    .and_then(|()| self.daemon.push_plan_msg(&self.device));
+                self.orchestration_reply(tx, result).await
+            }
             ClientMsg::RegisterActivityToken { kind, token } => {
                 let valid = token.as_deref().is_none_or(|t| {
                     (32..=400).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit())
@@ -5380,6 +5399,9 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::ListTasks
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetNotifications { .. }
+        | ClientMsg::GetPushPlan
+        | ClientMsg::SetPushLevels { .. }
+        | ClientMsg::BundleFinishes { .. }
         | ClientMsg::RegisterActivityToken { .. }
         | ClientMsg::ListFolders { .. }
         | ClientMsg::GetCheckoutPeers { .. }

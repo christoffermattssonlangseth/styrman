@@ -72,7 +72,7 @@ Honors an existing `CARGO_TARGET_DIR`. Run a single test with plain `cargo test 
 | Deck | `deck.rs`, `deck_api.rs` (card decks) |
 | Results | `results.rs`, `results_store.rs`, `results_api.rs`, `shown.rs` (`styr show`) |
 | Team, workspace | `team.rs` (largest), `team_store.rs`, `workspace_store.rs`, `claim_store.rs`, `peers.rs` |
-| Push | `push.rs` (APNs, relay), `fcm.rs`, `digest.rs`, `morning.rs`, `briefs.rs` |
+| Push | `push.rs` (APNs, relay), `fcm.rs`, `roundup.rs` + `roundup_store.rs` (levels, round-ups, bundling), `digest.rs`, `morning.rs`, `briefs.rs` |
 | Checks, notes | `checks.rs` + `checks_store.rs` ("Done, checked"), `notes.rs` + `notes_store.rs`, `ideas.rs`, `diagnostics.rs`, `files.rs`, `uploads.rs`, `speech.rs`, `sail.rs` |
 | IPC, API | `ipc.rs` (unix socket for `styr`), `api.rs` (phone API: `/v1/health`, `/v1/pair`, `/v1/ws`, HTTP endpoints), `lan.rs` (LAN fallback) |
 
