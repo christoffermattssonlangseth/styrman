@@ -3758,7 +3758,7 @@ impl Daemon {
                 "the session that asked for the reply closed or stopped sharing"
             );
         }
-        Ok(())
+        lead_wait::admit(&inner.store, prompt)
     }
 
     fn peer_asker_active(inner: &Inner, session: &SessionId, since: u64) -> Result<bool> {

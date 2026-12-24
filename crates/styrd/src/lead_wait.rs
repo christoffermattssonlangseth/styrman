@@ -6,16 +6,28 @@
 //! the sessions' histories and the check runs, so nothing is lost when styrd
 //! restarts. The wait follows a Lead that starts fresh. It is called off, without
 //! waking anyone, when the owner stops the Lead or changes the goal it was set
-//! under. The prompt's id is the wait's, so a crash between sending it and
-//! recording that can't send it twice.
+//! under, or adopts its first one. The prompt's id is the wait's, so a crash
+//! between sending it and recording that can't send it twice.
+//!
+//! The wait stays open, and can be called off, until the Lead has taken the prompt.
+//! `admit` and `wake_allowed` check it again where the prompt is queued and handed
+//! over, under the lock a goal is saved under: a goal replaced in between never
+//! gets the old goal's continuation.
+//!
+//! What it may wait for: a Lead only its own crew and their check runs, and nobody
+//! a result from outside the workspaces the Lead is in, since everyone there can
+//! read its conversation. Both are checked again before a result is copied.
 
 use super::caller::LocalCaller;
 use super::work_items::Viewer;
 use super::{BusMsg, Daemon, Inner, now_ms};
+use crate::prompts::QueuedPrompt;
+use crate::store::Store;
+use crate::store::workspace_store::path_within;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use styr_core::SessionStatus;
@@ -30,7 +42,14 @@ use styr_core::workload::WorkloadKind;
 
 /// The device its prompts come from: never the owner's.
 pub(crate) const DEVICE: &str = "lead-wait";
+/// Its prompts' ids: this, the wait's id, and `:<n>` when it had to be sent again.
+pub(crate) const WAKE_PREFIX: &str = "lead-wait:";
 const PREFIX: &str = "lead_wait.";
+/// What a Lead was already told, by Lead: kept when the wait itself is not.
+const SEEN_PREFIX: &str = "lead_wait_seen.";
+const SEEN_CHECKS: usize = 200;
+/// How many helpers deep a Lead's crew goes.
+const CREW_DEPTH: usize = 8;
 const TICK: Duration = Duration::from_secs(2);
 const MAX_ITEMS: usize = 8;
 const DEFAULT_TIMEOUT_SECS: u64 = 4 * 60 * 60;
@@ -42,6 +61,7 @@ const UNREACHABLE_MS: i64 = 60 * 60 * 1000;
 /// How long a finished wait is kept for `styr lead wait`.
 const KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const REPLY_MAX: usize = 1500;
+const OUTSIDE: &str = "it is outside the Lead's workspaces";
 const LINE_MAX: usize = 300;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,6 +72,18 @@ struct Stored {
     goal: Option<u32>,
     #[serde(default)]
     finished_ms: Option<i64>,
+    /// The owner set it: it may name sessions that don't work for the Lead.
+    #[serde(default)]
+    by_owner: bool,
+    /// The session the results were sent to, while they are on their way.
+    #[serde(default)]
+    sent_to: Option<SessionId>,
+    /// They were typed or offered to it, and not confirmed yet.
+    #[serde(default)]
+    handed: bool,
+    /// How many times a sent prompt was dropped before the Lead took it.
+    #[serde(default)]
+    resent: u32,
     items: Vec<StoredItem>,
     /// `items` stays empty in here.
     wait: LeadWait,
@@ -69,9 +101,39 @@ struct StoredItem {
     /// helper had newer work when the wait was set.
     #[serde(default)]
     after: Option<(SessionId, u64)>,
+    /// A check run's repository, and the session it ran for.
+    #[serde(default)]
+    root: Option<PathBuf>,
+    #[serde(default)]
+    ran_for: Option<SessionId>,
+}
+
+/// What a Lead was told before: a helper's last reported turn end, and check runs.
+#[derive(Default, Serialize, Deserialize)]
+struct Seen {
+    #[serde(default)]
+    helpers: HashMap<String, u64>,
+    #[serde(default)]
+    checks: Vec<String>,
 }
 
 impl StoredItem {
+    fn new(kind: LeadWaitKind, id: String, label: String) -> Self {
+        Self {
+            item: LeadWaitItem {
+                kind,
+                id,
+                label,
+                outcome: LeadWaitOutcome::Pending,
+                detail: None,
+            },
+            turn: None,
+            after: None,
+            root: None,
+            ran_for: None,
+        }
+    }
+
     fn settle(&mut self, outcome: LeadWaitOutcome, detail: impl Into<String>) {
         self.item.outcome = outcome;
         self.item.detail = Some(detail.into()).filter(|d: &String| !d.is_empty());
@@ -94,8 +156,20 @@ impl Stored {
         format!("{PREFIX}{}", self.lead)
     }
 
-    fn waiting(&self) -> bool {
-        self.wait.state == LeadWaitState::Waiting
+    /// Not over: waiting for results, or for the Lead to take them.
+    fn open(&self) -> bool {
+        self.sending() || self.wait.state == LeadWaitState::Waiting
+    }
+
+    fn sending(&self) -> bool {
+        self.wait.state == LeadWaitState::Sending
+    }
+
+    fn prompt_id(&self) -> String {
+        match self.resent {
+            0 => format!("{WAKE_PREFIX}{}", self.wait.id),
+            n => format!("{WAKE_PREFIX}{}:{n}", self.wait.id),
+        }
     }
 
     fn shown(&self) -> LeadWait {
@@ -151,8 +225,8 @@ fn part_of(id: &str, wanted: &str) -> bool {
     id == wanted || (wanted.len() >= 4 && (id.starts_with(wanted) || id.ends_with(wanted)))
 }
 
-fn waits(g: &Inner) -> Result<Vec<Stored>> {
-    Ok(g.store
+fn waits(store: &Store) -> Result<Vec<Stored>> {
+    Ok(store
         .meta_with_prefix(PREFIX)?
         .into_iter()
         .filter_map(|(key, value)| {
@@ -166,10 +240,10 @@ fn waits(g: &Inner) -> Result<Vec<Stored>> {
 /// The wait of `lead`, also when an earlier session of it set the wait: the open
 /// one, else the latest.
 fn wait_of(g: &Inner, lead: &SessionId) -> Result<Option<Stored>> {
-    Ok(waits(g)?
+    Ok(waits(&g.store)?
         .into_iter()
         .filter(|w| w.lead == *lead || Daemon::fresh_successor_in(&g.store, &w.lead) == *lead)
-        .max_by_key(|w| (w.waiting(), w.wait.created_ms)))
+        .max_by_key(|w| (w.open(), w.wait.created_ms)))
 }
 
 fn save(g: &mut Inner, wait: &Stored) -> Result<()> {
@@ -182,17 +256,239 @@ fn status(g: &Inner, id: &SessionId) -> SessionStatus {
         .map_or(SessionStatus::Waiting, |t| t.status())
 }
 
+/// Why a wait is off, from what is saved: the same answer for the tick, and for a
+/// prompt about to be queued or handed over.
+fn called_off(store: &Store, wait: &Stored, lead: &SessionId) -> Result<Option<&'static str>> {
+    let Some(record) = store.session(lead)? else {
+        return Ok(Some("the Lead was removed"));
+    };
+    Ok(if !record.shared {
+        Some("the Lead is no longer shared")
+    } else if record.role != Some(SessionRole::Lead) {
+        Some("this session is no longer a Lead")
+    } else if store.brief_revision(lead)?.map(|(_, rev)| rev) != wait.goal {
+        Some("the goal changed")
+    } else if store.interrupted_since(lead, wait.wait.created_ms)? {
+        Some("the Lead was stopped")
+    } else {
+        None
+    })
+}
+
+/// Whether a prompt with this id may still go to its session: any but a Lead's
+/// results whose wait is over or called off.
+pub(crate) fn wake_allowed(store: &Store, prompt_id: &str) -> Result<bool> {
+    let Some(id) = prompt_id.strip_prefix(WAKE_PREFIX) else {
+        return Ok(true);
+    };
+    let id = id.split(':').next().unwrap_or(id);
+    let Some(wait) = waits(store)?.into_iter().find(|w| w.wait.id == id) else {
+        return Ok(false);
+    };
+    let lead = Daemon::fresh_successor_in(store, &wait.lead);
+    Ok(wait.open() && called_off(store, &wait, &lead)?.is_none())
+}
+
+/// Called under the daemon lock as a prompt is queued.
+pub(super) fn admit(store: &Store, prompt: &QueuedPrompt) -> Result<()> {
+    if let Some(id) = prompt
+        .id
+        .as_deref()
+        .filter(|id| id.starts_with(WAKE_PREFIX))
+    {
+        ensure!(prompt.device.as_str() == DEVICE, "reserved prompt id");
+        ensure!(wake_allowed(store, id)?, "the Lead's wait was called off");
+    }
+    Ok(())
+}
+
+/// Whether `helper` works for `lead`: the Lead, or a helper of it, started it, or
+/// the Lead gave it its latest work.
+fn works_for(store: &Store, helper: &SessionId, lead: &SessionId) -> Result<bool> {
+    let current = |id: &str| Daemon::fresh_successor_in(store, &SessionId::from(id));
+    let lead = current(lead.as_str());
+    let agent = |id: &SessionId| format!("{}{id}", crate::peers::AGENT_DEVICE_PREFIX);
+    if store.has_prompt_from(helper, &agent(&lead))?
+        || store
+            .last_prompt_device(helper)?
+            .and_then(|d| {
+                d.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX)
+                    .map(current)
+            })
+            .is_some_and(|asker| asker == lead)
+    {
+        return Ok(true);
+    }
+    let mut at = helper.clone();
+    for _ in 0..CREW_DEPTH {
+        let key = format!("{}{at}", crate::peers::HELPER_OF_KEY);
+        let Some(parent) = store.meta(&key)? else {
+            return Ok(false);
+        };
+        at = current(&parent);
+        if at == lead {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether everyone who can read the Lead's conversation may see `folder`: it is
+/// in every workspace the Lead is in. (Only owners see a Lead outside them all.)
+fn in_leads_workspaces(store: &Store, lead: &SessionId, folder: Option<&Path>) -> Result<bool> {
+    if store.team_mode()? == crate::policy::Mode::Personal {
+        return Ok(true);
+    }
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let Some(cwd) = store.session(lead)?.and_then(|s| s.cwd) else {
+        return Ok(true);
+    };
+    let (cwd, folder) = (real(&cwd), folder.map(real));
+    Ok(store
+        .workspaces()?
+        .iter()
+        .map(|w| real(&w.path))
+        .filter(|w| path_within(&cwd, w))
+        .all(|w| folder.as_ref().is_some_and(|f| path_within(f, &w))))
+}
+
+/// Whether the Lead may be told about this item now.
+fn may_tell(store: &Store, lead: &SessionId, item: &StoredItem) -> Result<bool> {
+    let folder = match item.item.kind {
+        LeadWaitKind::Check => item.root.clone(),
+        LeadWaitKind::Helper => {
+            let id = Daemon::fresh_successor_in(store, &SessionId::from(item.item.id.as_str()));
+            match store.session(&id)? {
+                Some(s) => s.cwd,
+                // Nothing of it is left to tell but that it is gone.
+                None => return Ok(true),
+            }
+        }
+    };
+    in_leads_workspaces(store, lead, folder.as_deref())
+}
+
+/// A Lead may wait for its crew, and for checks of its own or its crew's work.
+fn is_assignment(store: &Store, lead: &SessionId, item: &StoredItem) -> Result<bool> {
+    if item.item.kind == LeadWaitKind::Helper {
+        let id = Daemon::fresh_successor_in(store, &SessionId::from(item.item.id.as_str()));
+        return works_for(store, &id, lead);
+    }
+    let ours = |id: &SessionId| Ok::<_, anyhow::Error>(id == lead || works_for(store, id, lead)?);
+    if let Some(session) = &item.ran_for
+        && ours(session)?
+    {
+        return Ok(true);
+    }
+    // A run without a session (`styr check` in a terminal): where they work.
+    let Some(root) = &item.root else {
+        return Ok(false);
+    };
+    for s in store.sessions()?.iter().filter(|s| s.shared) {
+        if s.cwd.as_deref().is_some_and(|cwd| path_within(cwd, root)) && ours(&s.id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn seen_by(store: &Store, lead: &SessionId) -> Result<Seen> {
+    let mut all = Seen::default();
+    for (key, value) in store.meta_with_prefix(SEEN_PREFIX)? {
+        let of = SessionId::from(&key[SEEN_PREFIX.len()..]);
+        if of != *lead && Daemon::fresh_successor_in(store, &of) != *lead {
+            continue;
+        }
+        let seen: Seen = serde_json::from_str(&value).unwrap_or_default();
+        for (helper, seq) in seen.helpers {
+            let last = all.helpers.entry(helper).or_default();
+            *last = seq.max(*last);
+        }
+        all.checks.extend(seen.checks);
+    }
+    Ok(all)
+}
+
+/// The Lead took the results: the wait is over, and none of them counts again.
+fn confirm(g: &mut Inner, wait: &mut Stored, lead: &SessionId, now: i64) -> Result<()> {
+    let mut seen = seen_by(&g.store, lead)?;
+    for item in wait.items.iter().filter(|i| !i.pending()) {
+        match (&item.item.kind, &item.turn) {
+            (LeadWaitKind::Check, _) => seen.checks.push(item.item.id.clone()),
+            (LeadWaitKind::Helper, Some((session, seq))) => {
+                seen.helpers.insert(session.to_string(), *seq);
+            }
+            (LeadWaitKind::Helper, None) => {}
+        }
+    }
+    seen.checks.sort();
+    seen.checks.dedup();
+    // Ids sort by time: keep the latest.
+    let old = seen.checks.len().saturating_sub(SEEN_CHECKS);
+    seen.checks.drain(..old);
+    g.store.set_meta(
+        &format!("{SEEN_PREFIX}{lead}"),
+        &serde_json::to_string(&seen)?,
+    )?;
+    let state = if wait.ready() {
+        LeadWaitState::Woken
+    } else {
+        LeadWaitState::Expired
+    };
+    wait.finish(state, None, now);
+    save(g, wait)
+}
+
+/// Where the results are, once they were sent.
+enum Wake {
+    Queued,
+    /// `true`: moments ago, so it is probably being taken.
+    Handed(bool),
+    Taken,
+    Gone,
+}
+
+fn wake_of(store: &Store, wait: &Stored) -> Result<Wake> {
+    let session = wait.sent_to.as_ref().unwrap_or(&wait.lead);
+    let id = wait.prompt_id();
+    if store.prompt_delivered(session, &id)? {
+        return Ok(Wake::Taken);
+    }
+    Ok(match store.prompt_on_its_way(session, &id)? {
+        Some((false, _)) => Wake::Queued,
+        Some((true, fresh)) => Wake::Handed(fresh),
+        None => Wake::Gone,
+    })
+}
+
 /// Record how an open item ended, if it did. `queued` are the check runs waiting
 /// or running, read before the daemon lock: a run is in the store before it
 /// leaves that list.
-fn settle(g: &Inner, queued: &HashSet<String>, item: &mut StoredItem) -> Result<()> {
+fn settle(
+    g: &Inner,
+    queued: &HashSet<String>,
+    lead: &SessionId,
+    by_owner: bool,
+    item: &mut StoredItem,
+) -> Result<()> {
     if !item.pending() {
         return Ok(());
     }
+    let run = match item.item.kind {
+        LeadWaitKind::Helper => None,
+        LeadWaitKind::Check => g.store.checks_run(&item.item.id)?,
+    };
+    if let Some(run) = &run {
+        item.root = Some(run.run.root.clone());
+    }
+    if !may_tell(&g.store, lead, item)? {
+        item.settle(LeadWaitOutcome::Cancelled, OUTSIDE);
+        return Ok(());
+    }
     match item.item.kind {
-        LeadWaitKind::Helper => settle_helper(g, item),
+        LeadWaitKind::Helper => settle_helper(g, lead, by_owner, item),
         LeadWaitKind::Check => {
-            match g.store.checks_run(&item.item.id)? {
+            match run {
                 Some(run) => match run.run.brief.state {
                     ChecksState::Running => {}
                     ChecksState::Passed => {
@@ -213,7 +509,7 @@ fn settle(g: &Inner, queued: &HashSet<String>, item: &mut StoredItem) -> Result<
     }
 }
 
-fn settle_helper(g: &Inner, item: &mut StoredItem) -> Result<()> {
+fn settle_helper(g: &Inner, lead: &SessionId, by_owner: bool, item: &mut StoredItem) -> Result<()> {
     use LeadWaitOutcome::{Cancelled, Done, Failed};
     // A helper that started fresh goes on in its successor.
     let id = Daemon::fresh_successor_in(&g.store, &SessionId::from(item.item.id.as_str()));
@@ -241,13 +537,20 @@ fn settle_helper(g: &Inner, item: &mut StoredItem) -> Result<()> {
         .finished_turn(&id)?
         .filter(|(seq, _)| after.is_none_or(|after| *seq > after));
     let Some((seq, reason)) = turn else {
-        if ended {
+        if ended && after.is_some() {
+            item.settle(Cancelled, "the session ended with nothing new");
+        } else if ended {
             item.settle(Cancelled, "the session ended before it finished");
         } else if status == SessionStatus::Error && after.is_none() {
             item.settle(Failed, "stopped with an error");
         }
         return Ok(());
     };
+    // Someone else gave it other work meanwhile: that answer isn't the Lead's.
+    if !by_owner && !works_for(&g.store, &id, lead)? {
+        item.settle(Cancelled, "it went on with other work");
+        return Ok(());
+    }
     match reason {
         TurnEndReason::EndTurn => item.settle(Done, ""),
         TurnEndReason::Interrupted => item.settle(Cancelled, "it was stopped"),
@@ -279,7 +582,7 @@ impl Daemon {
             .launch()?
             .and_then(|launch| self.session_of_launch(launch))
             .map(|s| s.id);
-        let lead = match (session, own) {
+        let lead = match (session, own.clone()) {
             (Some(session), own) => {
                 ensure!(
                     caller.is_owner() || own.as_ref() == Some(&session),
@@ -293,33 +596,41 @@ impl Daemon {
             }
             (None, None) => bail!("run this inside a shared Lead session"),
         };
+        let by_owner = caller.is_owner();
+        let _gate = self
+            .lead_wait_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.catch_up(&lead, own.as_ref() == Some(&lead))?;
         let wait = match action {
-            LeadWaitAction::Show => wait_of(&self.lock(), &lead)?.map(|w| w.shown()),
+            LeadWaitAction::Show => {
+                let g = self.lock();
+                match wait_of(&g, &lead)? {
+                    Some(wait) => Some(tellable(&g.store, &lead, &wait)?),
+                    None => None,
+                }
+            }
             LeadWaitAction::Start {
                 helpers,
                 checks,
                 timeout_secs,
                 fail_fast,
-            } => Some(self.start_lead_wait(&lead, &helpers, &checks, timeout_secs, fail_fast)?),
+            } => Some(self.start_lead_wait(
+                &lead,
+                &helpers,
+                &checks,
+                timeout_secs,
+                fail_fast,
+                by_owner,
+            )?),
             LeadWaitAction::Cancel => {
-                let _gate = self
-                    .lead_wait_gate
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let mut g = self.lock();
-                let mut wait = wait_of(&g, &lead)?
-                    .filter(Stored::waiting)
+                let wait = wait_of(&self.lock(), &lead)?
+                    .filter(Stored::open)
                     .context("this Lead isn't waiting for anything")?;
-                let by = if caller.is_owner() { "owner" } else { "Lead" };
-                wait.finish(
-                    LeadWaitState::Cancelled,
-                    Some(format!("cancelled by the {by}")),
-                    now_ms(),
-                );
-                save(&mut g, &wait)?;
-                drop(g);
-                self.lead_wait_changed(&lead);
-                Some(wait.shown())
+                let by = if by_owner { "owner" } else { "Lead" };
+                let wait = self.withdraw(wait, format!("cancelled by the {by}"), true)?;
+                let g = self.lock();
+                Some(tellable(&g.store, &lead, &wait)?)
             }
         };
         Ok(Response::LeadWait { wait })
@@ -332,6 +643,7 @@ impl Daemon {
         checks: &[String],
         timeout_secs: Option<u64>,
         fail_fast: bool,
+        by_owner: bool,
     ) -> Result<LeadWait> {
         ensure!(
             !helpers.is_empty() || !checks.is_empty(),
@@ -357,43 +669,37 @@ impl Daemon {
             .chain(checks.iter().map(|c| self.check_to_await(c)))
         {
             let item = item?;
-            if !items.iter().any(|i| i.item.id == item.id) {
-                items.push(StoredItem {
-                    item,
-                    turn: None,
-                    after: None,
-                });
+            if !items.iter().any(|i| i.item.id == item.item.id) {
+                items.push(item);
             }
         }
         ensure!(
             items.len() <= MAX_ITEMS,
             "a wait can hold at most {MAX_ITEMS} results"
         );
-        let _gate = self
-            .lead_wait_gate
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         let queued = self.queued_checks();
         let now = now_ms();
         let mut g = self.lock();
-        let previous = wait_of(&g, lead)?;
-        if let Some(open) = previous.as_ref().filter(|w| w.waiting()) {
+        if let Some(open) = wait_of(&g, lead)?.filter(Stored::open) {
             bail!(
                 "this Lead already waits for {}; cancel that first with `styr lead wait --cancel`",
-                labels(open)
+                labels(&open)
             );
         }
-        let reported = previous
-            .iter()
-            .filter(|w| matches!(w.wait.state, LeadWaitState::Woken | LeadWaitState::Expired))
-            .flat_map(|w| &w.items)
-            .filter(|i| !i.pending())
-            .collect::<Vec<_>>();
+        let seen = seen_by(&g.store, lead)?;
         for item in &mut items {
             let id = item.item.id.clone();
+            ensure!(
+                may_tell(&g.store, lead, item)?,
+                "can't wait for {id}: {OUTSIDE}"
+            );
+            ensure!(
+                by_owner || is_assignment(&g.store, lead, item)?,
+                "{id} isn't this Lead's work: a Lead can wait for helpers it started or gave work to, and for their checks or its own"
+            );
             match item.item.kind {
                 LeadWaitKind::Check => ensure!(
-                    !reported.iter().any(|r| r.item.id == id),
+                    !seen.checks.contains(&id),
                     "you were already told how check run {id} ended"
                 ),
                 LeadWaitKind::Helper => {
@@ -404,11 +710,7 @@ impl Daemon {
                         status(&g, &helper),
                         SessionStatus::Working | SessionStatus::NeedsApproval
                     ) || g.store.has_untaken_prompt(&helper)?;
-                    let seen = reported
-                        .iter()
-                        .filter_map(|r| r.turn.as_ref())
-                        .find(|(session, _)| *session == helper)
-                        .map(|(_, seq)| *seq);
+                    let seen = seen.helpers.get(helper.as_str()).copied();
                     let last = if busy {
                         g.store.last_turn_end_seq(&helper)?
                     } else {
@@ -417,12 +719,16 @@ impl Daemon {
                     item.after = last.max(seen).map(|seq| (helper, seq));
                 }
             }
-            settle(&g, &queued, item)?;
+            settle(&g, &queued, lead, by_owner, item)?;
         }
         let wait = Stored {
             lead: lead.clone(),
             goal: g.store.brief_revision(lead)?.map(|(_, rev)| rev),
             finished_ms: None,
+            by_owner,
+            sent_to: None,
+            handed: false,
+            resent: 0,
             items,
             wait: LeadWait {
                 id: ulid::Ulid::generate().to_string().to_lowercase(),
@@ -440,7 +746,56 @@ impl Daemon {
         Ok(wait.shown())
     }
 
-    fn helper_to_await(&self, lead: &SessionId, wanted: &str) -> Result<LeadWaitItem> {
+    /// See whether results on their way were taken, before acting on the wait. The
+    /// Lead itself acting (`by_lead`) has them if they were typed or offered to it.
+    fn catch_up(&self, lead: &SessionId, by_lead: bool) -> Result<()> {
+        let mut g = self.lock();
+        let Some(mut wait) = wait_of(&g, lead)?.filter(Stored::sending) else {
+            return Ok(());
+        };
+        if match wake_of(&g.store, &wait)? {
+            Wake::Taken => true,
+            Wake::Handed(_) => by_lead,
+            Wake::Queued | Wake::Gone => false,
+        } {
+            confirm(&mut g, &mut wait, lead, now_ms())?;
+            drop(g);
+            self.lead_wait_changed(lead);
+        }
+        Ok(())
+    }
+
+    /// Call an open wait off, taking back results that are on their way. The caller
+    /// holds `lead_wait_gate`. Results already taken stay so, and the wait is over
+    /// as usual; with `keep_handed`, those just handed over are an error.
+    fn withdraw(&self, mut wait: Stored, why: String, keep_handed: bool) -> Result<Stored> {
+        let _prompts = self.prompt_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.lock();
+        let lead = Self::fresh_successor_in(&g.store, &wait.lead);
+        let (session, id) = (
+            wait.sent_to.clone().unwrap_or_else(|| wait.lead.clone()),
+            wait.prompt_id(),
+        );
+        match wake_of(&g.store, &wait)? {
+            Wake::Taken => confirm(&mut g, &mut wait, &lead, now_ms())?,
+            Wake::Handed(true) if keep_handed => {
+                bail!("the results were just handed to the Lead")
+            }
+            Wake::Queued | Wake::Handed(_) | Wake::Gone => {
+                g.store.cancel_prompt(&session, &id)?;
+                self.terminals.remove_prompt(&session, &id);
+                self.prompts.remove_prompt(&session, &id);
+                wait.finish(LeadWaitState::Cancelled, Some(why), now_ms());
+                save(&mut g, &wait)?;
+            }
+        }
+        drop(g);
+        self.remove_recalled_cache_prompt(&session, &id);
+        self.lead_wait_changed(&lead);
+        Ok(wait)
+    }
+
+    fn helper_to_await(&self, lead: &SessionId, wanted: &str) -> Result<StoredItem> {
         let key = wanted.trim().to_lowercase();
         // By id also when it has ended: its result may already be there.
         let mut by_id: Vec<_> = self
@@ -453,28 +808,33 @@ impl Daemon {
             _ => self.resolve_peer(wanted, Some(lead))?,
         };
         ensure!(helper.id != *lead, "a Lead can't wait for itself");
-        Ok(LeadWaitItem {
-            kind: LeadWaitKind::Helper,
-            label: session_label(&helper),
-            id: helper.id.to_string(),
-            outcome: LeadWaitOutcome::Pending,
-            detail: None,
-        })
+        Ok(StoredItem::new(
+            LeadWaitKind::Helper,
+            helper.id.to_string(),
+            session_label(&helper),
+        ))
     }
 
-    fn check_to_await(&self, wanted: &str) -> Result<LeadWaitItem> {
+    fn check_to_await(&self, wanted: &str) -> Result<StoredItem> {
         let wanted = wanted.trim();
         let label = |root: &Path| {
             let name = root.file_name().unwrap_or(root.as_os_str());
             format!("Checks ({})", cut(&name.to_string_lossy(), 60))
         };
-        let item = |id: String, label: String| LeadWaitItem {
-            kind: LeadWaitKind::Check,
-            id,
-            label,
-            outcome: LeadWaitOutcome::Pending,
-            detail: None,
+        let run = |id: String, root: Option<PathBuf>, ran_for: Option<SessionId>, label: String| {
+            StoredItem {
+                root,
+                ran_for,
+                ..StoredItem::new(LeadWaitKind::Check, id, label)
+            }
         };
+        let active: Vec<_> = self
+            .workload
+            .snapshot()
+            .items
+            .into_iter()
+            .filter(|i| i.kind == WorkloadKind::Checks)
+            .collect();
         if Path::new(wanted).is_absolute() {
             let root = super::checks::repo_root(Path::new(wanted))
                 .with_context(|| format!("{wanted} isn't in a git repository"))?;
@@ -484,27 +844,40 @@ impl Daemon {
                     root.display()
                 )
             })?;
-            return Ok(item(id, label(&root)));
+            let ran_for = active
+                .into_iter()
+                .find(|i| i.id == id)
+                .and_then(|i| i.session);
+            let label = label(&root);
+            return Ok(run(id, Some(root), ran_for, label));
         }
         let key = wanted.to_lowercase();
-        let mut active: Vec<_> = self
-            .workload
-            .snapshot()
-            .items
+        let mut matching: Vec<_> = active
             .into_iter()
-            .filter(|i| i.kind == WorkloadKind::Checks && part_of(&i.id, &key))
+            .filter(|i| part_of(&i.id, &key))
             .collect();
-        if active.len() == 1 {
-            let run = active.remove(0);
-            return Ok(item(run.id, format!("Checks ({})", cut(&run.label, 60))));
+        if matching.len() == 1 {
+            let found = matching.remove(0);
+            // A job's or branch's run isn't listed by repository until it starts:
+            // it runs where its session works.
+            let root = match self.active_checks_root(&found.id) {
+                Some(root) => Some(root),
+                None => match &found.session {
+                    Some(id) => self.lock().store.session(id)?.and_then(|s| s.cwd),
+                    None => None,
+                },
+            };
+            let label = format!("Checks ({})", cut(&found.label, 60));
+            return Ok(run(found.id, root, found.session, label));
         }
-        let run = self
+        let found = self
             .lock()
             .store
             .checks_run(&key)?
             .with_context(|| format!("no check run matches '{wanted}' (see `styr workload`)"))?
             .run;
-        Ok(item(run.brief.run, label(&run.root)))
+        let label = label(&found.root);
+        Ok(run(found.brief.run, Some(found.root), found.session, label))
     }
 
     fn queued_checks(&self) -> HashSet<String> {
@@ -527,7 +900,7 @@ impl Daemon {
         let g = self.lock();
         let viewer = Viewer::of_phone(&g, device)?;
         viewer.session(&g, session)?;
-        let mut wait = wait_of(&g, session).ok()?.filter(Stored::waiting)?.shown();
+        let mut wait = wait_of(&g, session).ok()?.filter(Stored::open)?.shown();
         for item in &mut wait.items {
             item.detail = None;
             let (visible, neutral) = match item.kind {
@@ -560,7 +933,7 @@ impl Daemon {
             .lead_wait_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let waits = waits(&self.lock())?;
+        let waits = waits(&self.lock().store)?;
         if waits.is_empty() {
             return Ok(());
         }
@@ -582,38 +955,66 @@ impl Daemon {
         let Some(record) = record.filter(|_| !expired_record) else {
             return g.store.delete_meta(&wait.key());
         };
-        if !wait.waiting() {
+        if !wait.open() {
             return Ok(());
         }
+        if wait.sending() {
+            match wake_of(&g.store, &wait)? {
+                Wake::Taken => {
+                    confirm(&mut g, &mut wait, &lead, now)?;
+                    drop(g);
+                    self.lead_wait_changed(&lead);
+                    tracing::info!(session = %lead, wait = %wait.wait.id, "the Lead took the results");
+                    return Ok(());
+                }
+                Wake::Gone if wait.handed && status(&g, &lead) != SessionStatus::Done => {
+                    // Handed over but never confirmed, and the owner said to leave it.
+                    wait.finish(
+                        LeadWaitState::Cancelled,
+                        Some("its message was dismissed".into()),
+                        now,
+                    );
+                    save(&mut g, &wait)?;
+                    drop(g);
+                    self.lead_wait_changed(&lead);
+                    return Ok(());
+                }
+                Wake::Gone => {
+                    // Dropped with the queue it was in: send it again, as another prompt.
+                    wait.wait.state = LeadWaitState::Waiting;
+                    wait.sent_to = None;
+                    wait.handed = false;
+                    wait.resent += 1;
+                    save(&mut g, &wait)?;
+                }
+                state @ (Wake::Queued | Wake::Handed(_)) => {
+                    let handed = matches!(state, Wake::Handed(_));
+                    if wait.handed != handed {
+                        wait.handed = handed;
+                        save(&mut g, &wait)?;
+                    }
+                }
+            }
+        }
         let status = status(&g, &lead);
-        let changed_goal = match wait.goal {
-            Some(set) => g.store.brief_revision(&lead)?.map(|(_, rev)| rev) != Some(set),
-            None => false,
-        };
         let gone = status == SessionStatus::Done
             && g.store
                 .session_ended_at(&lead)?
                 .is_none_or(|at| now - at > ENDED_GRACE_MS);
-        let stop = if !record.shared {
-            Some("the Lead is no longer shared")
-        } else if record.role != Some(SessionRole::Lead) {
-            Some("this session is no longer a Lead")
-        } else if changed_goal {
-            Some("the goal changed")
-        } else if g.store.interrupted_since(&lead, wait.wait.created_ms)? {
-            Some("the Lead was stopped")
-        } else if gone {
-            Some("the Lead ended")
-        } else if now - wait.wait.deadline_ms > UNREACHABLE_MS {
-            Some("the Lead could not be reached")
-        } else {
-            None
+        let stop = match called_off(&g.store, &wait, &lead)? {
+            Some(why) => Some(why),
+            None if gone => Some("the Lead ended"),
+            None if !wait.sending() && now - wait.wait.deadline_ms > UNREACHABLE_MS => {
+                Some("the Lead could not be reached")
+            }
+            None => None,
         };
         if let Some(why) = stop {
-            wait.finish(LeadWaitState::Cancelled, Some(why.into()), now);
-            save(&mut g, &wait)?;
             drop(g);
-            self.lead_wait_changed(&lead);
+            let wait = self.withdraw(wait, why.into(), false)?;
+            if wait.wait.state != LeadWaitState::Cancelled {
+                return Ok(());
+            }
             let _ = self.ingest(
                 &SessionUpdate::for_native(NativeSessionRef::new(
                     record.native.agent,
@@ -630,9 +1031,13 @@ impl Daemon {
             );
             return Ok(());
         }
+        if wait.sending() {
+            return Ok(());
+        }
         let open = wait.items.iter().filter(|i| i.pending()).count();
+        let by_owner = wait.by_owner;
         for item in &mut wait.items {
-            settle(&g, queued, item)?;
+            settle(&g, queued, &lead, by_owner, item)?;
         }
         if wait.items.iter().filter(|i| i.pending()).count() != open {
             save(&mut g, &wait)?;
@@ -652,33 +1057,25 @@ impl Daemon {
         if !resting || g.store.has_untaken_prompt(&lead)? {
             return Ok(());
         }
-        let results = self.lead_wait_results(&g, &wait)?;
+        let results = self.lead_wait_results(&g, &lead, &wait)?;
         drop(g);
         let text = format!(
             "{results}\n\n{}",
             self.lead_wait_closing(&lead, &wait, !wait.ready())?
         );
-        self.send_prompt(
-            &lead,
-            &text,
-            DEVICE.into(),
-            Some(format!("{DEVICE}:{}", wait.wait.id)),
-        )?;
-        let state = if wait.ready() {
-            LeadWaitState::Woken
-        } else {
-            LeadWaitState::Expired
-        };
-        wait.finish(state, None, now);
+        // Checked again as it is queued (`admit`): refused, the next tick says why.
+        self.send_prompt(&lead, &text, DEVICE.into(), Some(wait.prompt_id()))?;
+        wait.wait.state = LeadWaitState::Sending;
+        wait.sent_to = Some(lead.clone());
         save(&mut self.lock(), &wait)?;
         self.lead_wait_changed(&lead);
-        tracing::info!(session = %lead, wait = %wait.wait.id, ?state, "woke the Lead");
+        tracing::info!(session = %lead, wait = %wait.wait.id, "sent the Lead its results");
         Ok(())
     }
 
     /// The prompt's results: one numbered entry per item, helpers' replies marked
     /// as data.
-    fn lead_wait_results(&self, g: &Inner, wait: &Stored) -> Result<String> {
+    fn lead_wait_results(&self, g: &Inner, lead: &SessionId, wait: &Stored) -> Result<String> {
         let count = |outcome| {
             wait.items
                 .iter()
@@ -697,7 +1094,13 @@ impl Daemon {
         .collect::<Vec<_>>()
         .join(", ");
         let mut out = format!("Styrman: the results you waited for ({counts}).");
-        for (n, StoredItem { item, turn, .. }) in wait.items.iter().enumerate() {
+        for (n, stored) in wait.items.iter().enumerate() {
+            // Its folder or the workspaces may have changed since it settled.
+            if !may_tell(&g.store, lead, stored)? {
+                out += &format!("\n\n{}. A result was withheld: {OUTSIDE}.", n + 1);
+                continue;
+            }
+            let StoredItem { item, turn, .. } = stored;
             let outcome = match item.outcome {
                 LeadWaitOutcome::Done => "done",
                 LeadWaitOutcome::Failed => "failed",
@@ -770,6 +1173,17 @@ impl Daemon {
             limit as f64 / 100.0,
         )))
     }
+}
+
+/// The wait as `styr lead wait` shows it: no details of what the Lead may not see.
+fn tellable(store: &Store, lead: &SessionId, wait: &Stored) -> Result<LeadWait> {
+    let mut shown = wait.shown();
+    for (item, stored) in shown.items.iter_mut().zip(&wait.items) {
+        if !may_tell(store, lead, stored)? {
+            item.detail = Some(OUTSIDE.into());
+        }
+    }
+    Ok(shown)
 }
 
 fn labels(wait: &Stored) -> String {

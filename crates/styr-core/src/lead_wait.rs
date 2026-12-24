@@ -27,9 +27,12 @@ pub enum LeadWaitOutcome {
 #[serde(rename_all = "snake_case")]
 pub enum LeadWaitState {
     Waiting,
-    /// The Lead was sent the results.
+    /// The results are on their way (queued, or held for the owner's choice); the
+    /// Lead hasn't taken them up. Can still be called off.
+    Sending,
+    /// The Lead got the results.
     Woken,
-    /// The Lead was sent what there was at the deadline.
+    /// The Lead got what there was at the deadline.
     Expired,
     /// Called off (`note` says why); the Lead is not woken.
     Cancelled,

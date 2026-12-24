@@ -543,9 +543,11 @@ styr lead wait --cancel
 
 Name helpers by session ID (or a unique part of it) and checks by run ID from `styr workload`, or by the folder of a repository whose checks are running or queued. When every result is done, failed or cancelled, Styrman sends the Lead one message that lists them, with the end of each helper's work and each run's summary. `--fail-fast` wakes it at the first failure or cancellation instead. After `--timeout` (4 hours unless you say otherwise, at most 7 days) it is woken with what there is and told to report what is missing to you.
 
-The wait survives a daemon restart and follows a Lead that starts fresh. A helper counts as finished when its turn ends with nothing more queued for it. A Lead has one wait at a time, for up to eight results.
+The wait survives a daemon restart and follows a Lead that starts fresh. A helper counts as finished when its turn ends with nothing more queued for it. A Lead has one wait at a time, for up to eight results, and a result it was told once doesn't count again: waiting for the same helper again means its next answer.
 
-Styrman calls the wait off, with a line in the Lead's conversation and without waking it, when you stop the Lead's turn, change the goal the wait was set under, or end or unshare the Lead. From your own terminal, `styr lead wait --cancel --session <id>` does the same. The message approves nothing: pushing, merging, installing and settings still need your OK. If the goal has used up its limit by then, the message says so and tells the Lead to start nothing more.
+A Lead can only wait for its own crew: helpers it or its helpers started, sessions it gave their latest work, and check runs of those or its own. From your own terminal you can name any shared session. In team mode nothing from outside the Lead's workspaces is accepted, since everyone there can read its conversation; a result that has moved outside by the time it is sent is withheld.
+
+Styrman calls the wait off, with a line in the Lead's conversation and without waking it, when you stop the Lead's turn, change the goal the wait was set under, give it its first goal, or end or unshare the Lead. From your own terminal, `styr lead wait --cancel --session <id>` does the same, also while the message is queued or held for your choice about a cold context, until the Lead has it. The message approves nothing: pushing, merging, installing and settings still need your OK. If the goal has used up its limit by then, the message says so and tells the Lead to start nothing more.
 
 While a Lead waits, its Work strip says for how many results; open the strip to see which.
 

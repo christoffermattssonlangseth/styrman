@@ -93,6 +93,9 @@ fn crew() -> Crew {
     d.mark_lead(&lead, "Lead").unwrap();
     d.terminals.link_pending(&lead, "lead");
     let (a, b) = (session(&d, "a"), session(&d, "b"));
+    for helper in [&a, &b] {
+        d.remember_helper(&lead, AgentKind::Claude, helper);
+    }
     for name in ["lead", "a", "b"] {
         prompt(&d, name);
     }
@@ -149,6 +152,45 @@ impl Crew {
         self.d.prompts.snapshot(session)
     }
 
+    /// The Lead takes the one message it was sent, which starts its turn.
+    fn take(&self) -> String {
+        let sent = self.sent(&self.lead);
+        assert_eq!(sent.len(), 1);
+        self.got(&sent[0]);
+        self.d.prompts.clear_queued(&self.lead);
+        sent[0].text.clone()
+    }
+
+    fn got(&self, prompt: &QueuedPrompt) {
+        event(
+            &self.d,
+            "lead",
+            EventKind::UserMessage {
+                text: prompt.text.clone(),
+                origin: Origin::Remote(prompt.device.clone()),
+                prompt_id: prompt.id.clone(),
+            },
+        );
+    }
+
+    fn goal(&self, text: &str) -> u32 {
+        self.d
+            .lock()
+            .store
+            .set_brief(&self.lead, text, now_ms())
+            .unwrap()
+    }
+
+    async fn refused(&self, helpers: &[&SessionId], checks: &[&str]) -> String {
+        let action = LeadWaitAction::Start {
+            helpers: helpers.iter().map(|h| h.to_string()).collect(),
+            checks: checks.iter().map(|c| c.to_string()).collect(),
+            timeout_secs: None,
+            fail_fast: false,
+        };
+        error(self.ask(AGENT, None, action).await)
+    }
+
     fn reopen(&mut self) {
         // The old daemon is gone before the new one opens the store.
         self.d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
@@ -169,7 +211,7 @@ impl Crew {
                 inferred: false,
                 failure: None,
             },
-            session: None,
+            session: Some(self.lead.clone()),
             root: "/x/app".into(),
             commands: vec![],
             output: String::new(),
@@ -244,6 +286,9 @@ async fn the_lead_is_woken_once_with_every_result() {
 
     c.tick();
     assert_eq!(c.sent(&c.lead).len(), 1, "only once");
+    assert_eq!(c.shown().await.state, LeadWaitState::Sending);
+    c.take();
+    c.tick();
     assert_eq!(c.shown().await.state, LeadWaitState::Woken);
     assert_eq!(outcomes(&c.shown().await), [Done, Failed, Failed]);
 }
@@ -279,21 +324,13 @@ async fn a_restart_keeps_the_wait_and_never_wakes_twice() {
     // styrd stopped after sending the prompt, before recording that it had.
     let mut wait = wait_of(&c.d.lock(), &c.lead).unwrap().unwrap();
     wait.wait.state = LeadWaitState::Waiting;
-    wait.finished_ms = None;
+    wait.sent_to = None;
     save(&mut c.d.lock(), &wait).unwrap();
     c.reopen();
-    event(
-        &c.d,
-        "lead",
-        EventKind::UserMessage {
-            text: sent[0].text.clone(),
-            origin: Origin::Remote(DEVICE.into()),
-            prompt_id: sent[0].id.clone(),
-        },
-    );
+    c.tick();
+    assert_eq!(c.sent(&c.lead).len(), 1, "the restored one");
+    c.take();
     end(&c.d, "lead", TurnEndReason::EndTurn, "On it.");
-    c.d.lock().store.clear_queued_prompts(&c.lead).unwrap();
-    c.d.prompts.clear_queued(&c.lead);
     c.tick();
     assert!(c.sent(&c.lead).is_empty());
     assert_eq!(c.shown().await.state, LeadWaitState::Woken);
@@ -336,14 +373,13 @@ async fn cancelled_waits_wake_nobody() {
 async fn stopping_the_lead_or_changing_its_goal_calls_it_off() {
     for owner_stops in [true, false] {
         let c = crew();
-        let goal = |text: &str| c.d.lock().store.set_brief(&c.lead, text, now_ms()).unwrap();
-        goal("Ship it");
+        c.goal("Ship it");
         c.wait(&[&c.a], &[], false).await;
         if owner_stops {
             end(&c.d, "lead", TurnEndReason::Interrupted, "");
         } else {
             end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
-            goal("Ship something else");
+            c.goal("Ship something else");
         }
         end(&c.d, "a", TurnEndReason::EndTurn, "Done.");
         c.tick();
@@ -380,7 +416,7 @@ async fn fail_fast_wakes_at_the_first_failure_and_a_deadline_with_the_rest_open(
     c.d.tick_lead_waits(wait.deadline_ms - 1).unwrap();
     assert!(c.sent(&c.lead).is_empty());
     c.d.tick_lead_waits(wait.deadline_ms).unwrap();
-    let text = c.sent(&c.lead)[0].text.clone();
+    let text = c.take();
     assert!(text.contains("deadline passed"), "{text}");
     assert_eq!(c.shown().await.state, LeadWaitState::Expired);
     assert_eq!(outcomes(&c.shown().await), [Cancelled, Pending]);
@@ -403,19 +439,36 @@ async fn an_older_turn_end_is_not_the_result() {
     prompt(&c.d, "a");
     end(&c.d, "a", TurnEndReason::EndTurn, "New answer.");
     c.tick();
-    assert!(c.sent(&c.lead)[0].text.contains("New answer."));
+    assert!(c.take().contains("New answer."));
 
-    // Waiting for the same helper again means its next turn, not the reported one.
-    c.d.lock().store.clear_queued_prompts(&c.lead).unwrap();
-    c.d.prompts.clear_queued(&c.lead);
+    // Waiting for the same helper again means its next turn, not the reported one,
+    // also after a wait for another helper, and once the first wait is forgotten.
     let again = c.wait(&[&c.a], &[], false).await;
     assert_eq!(outcomes(&again), [Pending]);
+    c.ask(AGENT, None, LeadWaitAction::Cancel).await;
+    end(&c.d, "b", TurnEndReason::EndTurn, "B's answer.");
+    c.wait(&[&c.b], &[], false).await;
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    c.tick();
+    assert!(c.take().contains("B's answer."));
+    c.tick();
+    c.d.tick_lead_waits(now_ms() + KEEP_MS + 1).unwrap();
+    assert!(wait_of(&c.d.lock(), &c.lead).unwrap().is_none());
+    let third = c.wait(&[&c.a], &[], false).await;
+    assert_eq!(outcomes(&third), [Pending], "A has answered nothing new");
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    c.tick();
+    assert!(c.sent(&c.lead).is_empty());
+    prompt(&c.d, "a");
+    end(&c.d, "a", TurnEndReason::EndTurn, "Newest answer.");
+    c.tick();
+    assert!(c.take().contains("Newest answer."));
 }
 
 #[tokio::test]
 async fn a_check_that_never_ran_is_cancelled_and_a_queued_one_is_waited_for() {
     let c = crew();
-    let ticket = c.d.queue_checks(Path::new("/x/app"), None);
+    let ticket = c.d.queue_checks(Path::new("/x/app"), Some(c.lead.clone()));
     let id = ticket.id().to_owned();
     let wait = c.wait(&[], &[&id], false).await;
     assert_eq!(wait.items[0].label, "Checks (app)");
@@ -483,7 +536,7 @@ async fn only_leads_wait_and_a_spent_goal_is_named() {
     let closing = c.d.lead_wait_closing(&c.lead, &stored, false).unwrap();
     assert!(!closing.contains("limit"), "{closing}");
 
-    c.d.lock().store.set_brief(&c.lead, "Ship it", 1).unwrap();
+    c.goal("Ship it");
     c.d.set_goal_budget(&c.lead, Some(100), None).unwrap();
     let closing = c.d.lead_wait_closing(&c.lead, &stored, false).unwrap();
     assert!(!closing.contains("limit"), "nothing spent yet: {closing}");
@@ -526,5 +579,260 @@ async fn phones_see_the_open_wait_only() {
     assert!(c.d.phone_lead_wait("unknown", &c.lead).is_none());
     end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
     c.tick();
+    let sent = c.d.phone_lead_wait("fake-phone", &c.lead).unwrap();
+    assert_eq!(sent.state, LeadWaitState::Sending, "until the Lead has it");
+    c.take();
+    c.tick();
     assert!(c.d.phone_lead_wait("fake-phone", &c.lead).is_none(), "over");
+}
+
+/// A Lead waits for its own crew and their checks, not for any shared session.
+#[tokio::test]
+async fn a_lead_waits_for_its_crew_only() {
+    let c = crew();
+    let other = session(&c.d, "other");
+    prompt(&c.d, "other");
+    end(&c.d, "other", TurnEndReason::EndTurn, "Not for you.");
+    let refused = c.refused(&[&other], &[]).await;
+    assert!(refused.contains("isn't this Lead's work"), "{refused}");
+    // A stranger's check run, in a repository nobody of the crew works in.
+    c.check("mine", ChecksState::Running, "running");
+    {
+        let mut g = c.d.lock();
+        let mut run = g.store.checks_run("mine").unwrap().unwrap().run;
+        run.brief.run = "theirs".into();
+        run.session = Some(other.clone());
+        g.store.save_checks_run(&run, None, None).unwrap();
+    }
+    let refused = c.refused(&[], &["theirs"]).await;
+    assert!(refused.contains("isn't this Lead's work"), "{refused}");
+    assert_eq!(outcomes(&c.wait(&[], &["mine"], false).await), [Pending]);
+    c.ask(AGENT, None, LeadWaitAction::Cancel).await;
+
+    // A helper's helper is crew, and so is a session the Lead gave work to.
+    c.d.remember_helper(&c.a, AgentKind::Claude, &other);
+    c.wait(&[&other], &[], false).await;
+    c.ask(AGENT, None, LeadWaitAction::Cancel).await;
+    let peer = session(&c.d, "peer");
+    let from_lead = format!("{}{}", crate::peers::AGENT_DEVICE_PREFIX, c.lead);
+    c.d.send_prompt(&peer, "review this", from_lead.as_str().into(), None)
+        .unwrap();
+    c.wait(&[&peer], &[], false).await;
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    // The owner gives it something else before it answers: that isn't the result.
+    c.d.lock().store.clear_queued_prompts(&peer).unwrap();
+    c.d.prompts.clear_queued(&peer);
+    prompt(&c.d, "peer");
+    end(&c.d, "peer", TurnEndReason::EndTurn, "For the owner.");
+    c.tick();
+    let text = c.take();
+    assert!(text.contains("went on with other work"), "{text}");
+    assert!(!text.contains("For the owner."), "{text}");
+}
+
+/// Everyone in the Lead's workspace reads its conversation: nothing from outside
+/// it gets there, not even set by the owner, or moved out while it waits.
+#[tokio::test]
+async fn results_from_other_workspaces_stay_out() {
+    let c = crew();
+    {
+        let mut g = c.d.lock();
+        g.store.set_team_mode(crate::policy::Mode::Team).unwrap();
+        for (id, path) in [("w-lead", "/x/lead"), ("w-b", "/x/b")] {
+            g.store.add_workspace(id, id, Path::new(path), 0).unwrap();
+        }
+    }
+    end(&c.d, "a", TurnEndReason::EndTurn, "A's secret.");
+    let refused = c.refused(&[&c.a], &[]).await;
+    assert!(
+        refused.contains("outside the Lead's workspaces"),
+        "{refused}"
+    );
+    c.check("run-z", ChecksState::Passed, "passed in /x/app");
+    let refused = c.refused(&[], &["run-z"]).await;
+    assert!(
+        refused.contains("outside the Lead's workspaces"),
+        "{refused}"
+    );
+    let by_owner = LeadWaitAction::Start {
+        helpers: vec![c.a.to_string()],
+        checks: vec![],
+        timeout_secs: None,
+        fail_fast: false,
+    };
+    let refused = error(c.ask(OWNER, Some(&c.lead), by_owner).await);
+    assert!(
+        refused.contains("outside the Lead's workspaces"),
+        "{refused}"
+    );
+
+    // Both in one workspace: fine, until A leaves it after its result settled.
+    c.d.lock().store.remove_workspace("w-lead").unwrap();
+    c.d.lock()
+        .store
+        .add_workspace("w-x", "X", Path::new("/x"), 0)
+        .unwrap();
+    let wait = c.wait(&[&c.a, &c.b], &[], false).await;
+    assert_eq!(outcomes(&wait), [Done, Pending]);
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    c.d.lock().store.remove_workspace("w-x").unwrap();
+    c.d.lock()
+        .store
+        .add_workspace("w-lead", "L", Path::new("/x/lead"), 0)
+        .unwrap();
+    end(&c.d, "b", TurnEndReason::EndTurn, "B's secret.");
+    c.tick();
+    let text = c.take();
+    assert!(!text.contains("secret"), "{text}");
+    assert_eq!(text.matches("withheld").count(), 2, "{text}");
+}
+
+/// The gap between the tick's look at the goal and the prompt being queued, and
+/// between that and the Lead taking it.
+#[tokio::test]
+async fn a_goal_replaced_while_waking_never_gets_the_old_continuation() {
+    let c = crew();
+    c.goal("Ship it");
+    let wait = c.wait(&[&c.a], &[], false).await;
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    end(&c.d, "a", TurnEndReason::EndTurn, "Done.");
+    let id = Some(format!("{WAKE_PREFIX}{}", wait.id));
+    c.goal("Ship something else");
+    let late =
+        c.d.send_prompt(&c.lead, "old results", DEVICE.into(), id.clone());
+    assert!(late.unwrap_err().to_string().contains("called off"));
+    assert!(c.sent(&c.lead).is_empty());
+    let forged = c.d.send_prompt(&c.lead, "x", "phone".into(), id);
+    assert!(forged.unwrap_err().to_string().contains("reserved"));
+    c.tick();
+    assert_eq!(c.shown().await.note.as_deref(), Some("the goal changed"));
+
+    // Queued already: it isn't handed over, and the next tick takes it back.
+    prompt(&c.d, "a");
+    c.wait(&[&c.a], &[], false).await;
+    end(&c.d, "a", TurnEndReason::EndTurn, "Done again.");
+    c.tick();
+    let queued = c.sent(&c.lead);
+    assert_eq!(queued.len(), 1);
+    c.goal("A third goal");
+    assert!(
+        c.d.lock()
+            .store
+            .mark_prompt_dispatch(&c.lead, "hook", &queued[0])
+            .is_err()
+    );
+    let taken =
+        c.d.wait_for_prompt(&c.lead, Duration::from_millis(20))
+            .await;
+    assert!(taken.is_none(), "{taken:?}");
+    c.tick();
+    assert_eq!(c.shown().await.state, LeadWaitState::Cancelled);
+    assert!(!c.d.lock().store.has_untaken_prompt(&c.lead).unwrap());
+}
+
+#[tokio::test]
+async fn a_first_goal_calls_off_a_wait_set_without_one() {
+    let c = crew();
+    c.wait(&[&c.a], &[], false).await;
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    c.goal("The first goal");
+    end(&c.d, "a", TurnEndReason::EndTurn, "Done.");
+    c.tick();
+    assert!(c.sent(&c.lead).is_empty());
+    assert_eq!(c.shown().await.note.as_deref(), Some("the goal changed"));
+}
+
+/// A Lead whose context went cold: the results are held for the owner's choice.
+fn cold(c: &Crew) {
+    let sample = crate::daemon::tokens::Sample {
+        key: "turn-1".into(),
+        turn: 1,
+        model: Some("claude-opus".into()),
+        at: now_ms(),
+        tokens: styr_core::usage::Tokens {
+            cache_read: 60_000,
+            ..Default::default()
+        },
+    };
+    let ended = EventKind::TurnEnded {
+        turn: None,
+        reason: TurnEndReason::EndTurn,
+        last_message: Some("Waiting.".into()),
+    };
+    let mut g = c.d.lock();
+    g.store
+        .save_token_samples(&c.lead, &Default::default(), &[sample])
+        .unwrap();
+    g.store
+        .append(&c.lead, EventSource::Hook, ended, now_ms() - 360_001)
+        .unwrap();
+}
+
+fn cache_offer(c: &Crew) -> Option<String> {
+    let long = c.d.summary(&c.lead).unwrap().unwrap().long_session?;
+    long.cache.map(|offer| offer.id)
+}
+
+#[tokio::test]
+async fn held_results_can_still_be_cancelled() {
+    let c = crew();
+    c.wait(&[&c.a], &[], false).await;
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    cold(&c);
+    end(&c.d, "a", TurnEndReason::EndTurn, "Done.");
+    c.tick();
+    assert!(cache_offer(&c).is_some(), "held for the owner's choice");
+    c.tick();
+    assert_eq!(c.shown().await.state, LeadWaitState::Sending);
+    let again = c.refused(&[&c.b], &[]).await;
+    assert!(again.contains("already waits"), "{again}");
+    let Response::LeadWait { wait: Some(wait) } =
+        c.ask(OWNER, Some(&c.lead), LeadWaitAction::Cancel).await
+    else {
+        panic!("expected the cancelled wait");
+    };
+    assert_eq!(wait.state, LeadWaitState::Cancelled);
+    assert!(cache_offer(&c).is_none(), "nothing left to choose about");
+    assert!(!c.d.lock().store.has_untaken_prompt(&c.lead).unwrap());
+    c.tick();
+    assert!(c.sent(&c.lead).is_empty());
+}
+
+#[tokio::test]
+async fn a_dropped_message_is_sent_again_and_a_dismissed_one_is_not() {
+    let c = crew();
+    c.wait(&[&c.a], &[], false).await;
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    end(&c.d, "a", TurnEndReason::EndTurn, "Done.");
+    c.tick();
+    let first = c.sent(&c.lead)[0].id.clone();
+    // Its queue is dropped before the Lead takes it.
+    c.d.lock().store.clear_queued_prompts(&c.lead).unwrap();
+    c.d.prompts.clear_queued(&c.lead);
+    c.tick();
+    let sent = c.sent(&c.lead);
+    assert_eq!(sent.len(), 1);
+    assert_ne!(sent[0].id, first);
+    assert!(sent[0].text.contains("Done."));
+
+    // Handed over, not confirmed, and the owner says to leave it.
+    let batch =
+        c.d.lock()
+            .store
+            .mark_prompt_dispatch(&c.lead, "hook", &sent[0])
+            .unwrap()
+            .unwrap();
+    c.d.prompts.clear_queued(&c.lead);
+    let busy = error(c.ask(OWNER, Some(&c.lead), LeadWaitAction::Cancel).await);
+    assert!(busy.contains("just handed"), "{busy}");
+    c.tick();
+    c.d.lock()
+        .store
+        .dismiss_prompt_dispatch(&c.lead, &batch)
+        .unwrap();
+    c.tick();
+    c.tick();
+    assert!(c.sent(&c.lead).is_empty());
+    let wait = c.shown().await;
+    assert_eq!(wait.note.as_deref(), Some("its message was dismissed"));
 }

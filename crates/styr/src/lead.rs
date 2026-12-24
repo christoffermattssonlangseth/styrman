@@ -128,6 +128,9 @@ fn render_wait(wait: &LeadWait, now: i64) -> String {
                 "All results are in. End your turn: Styrman wakes you with them.\n".into()
             }
         }
+        LeadWaitState::Sending => {
+            "The results are on their way to the Lead. `styr lead wait --cancel` still stops them.\n".into()
+        }
         LeadWaitState::Woken => "The Lead was sent these results.\n".into(),
         LeadWaitState::Expired => "The deadline passed; the Lead was sent what there was.\n".into(),
         LeadWaitState::Cancelled => format!(

@@ -3037,6 +3037,12 @@ impl Store {
         let at = styr_core::event::now_ms();
         let deadline = (route != "replacement")
             .then_some(at + crate::prompts::PICKUP_GRACE.as_millis() as i64);
+        for key in members.iter().filter_map(|m| m.key.as_deref()) {
+            ensure!(
+                crate::daemon::lead_wait::wake_allowed(self, key)?,
+                "the Lead's wait was called off"
+            );
+        }
         let tx = self.conn.transaction()?;
         for (index, member) in members.iter().enumerate() {
             let count = tx.execute(
@@ -3053,7 +3059,8 @@ impl Store {
 
     pub(crate) fn goal_still_waiting(&self, session: &SessionId, prompt: &QueuedPrompt) -> bool {
         prompt.key.as_deref().is_none_or(|key| {
-            !key.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX)
+            !(key.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX)
+                || key.starts_with(crate::daemon::lead_wait::WAKE_PREFIX))
                 || self.waiting_key(session, key).unwrap_or(true)
         })
     }
@@ -3061,7 +3068,35 @@ impl Store {
     pub(crate) fn waiting_key(&self, session: &SessionId, key: &str) -> Result<bool> {
         Ok(self.conn.prepare_cached(
             "SELECT 1 FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
-        )?.exists(params![session.as_str(), key])?)
+        )?.exists(params![session.as_str(), key])?
+            && crate::daemon::lead_wait::wake_allowed(self, key)?)
+    }
+
+    /// Where a prompt still on its way is: `None` if it isn't queued (any more),
+    /// else whether it was handed over, and is still expected to be picked up.
+    pub(crate) fn prompt_on_its_way(
+        &self,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<Option<(bool, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT batch IS NOT NULL, COALESCE(review_after_ms > ?3, 0) FROM queued_prompts
+                 WHERE session = ?1 AND prompt_id = ?2 AND NOT anonymous
+                 ORDER BY batch IS NULL LIMIT 1",
+                params![session.as_str(), id, styr_core::event::now_ms()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Whether `device` has a prompt for `session` that it hasn't taken yet.
+    pub(crate) fn has_prompt_from(&self, session: &SessionId, device: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM queued_prompts WHERE session = ?1 AND device = ?2")?
+            .exists(params![session.as_str(), device])?)
     }
 
     pub(crate) fn replacement_prompt_claims(&self) -> Result<Vec<(SessionId, String)>> {
