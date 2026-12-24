@@ -81,6 +81,9 @@ struct PushPlan: Decodable, Equatable, Sendable {
         if level == .roundUp, times.isEmpty { times = Self.suggestedTimes }
     }
 
+    /// Whether this answer from the Mac has what `edit` asked for (the Mac sorts the times).
+    func keeps(_ edit: PushPlan) -> Bool { levels == edit.levels && Set(times) == Set(edit.times) }
+
     var usesRoundUp: Bool { levels.values.contains(.roundUp) }
 
     /// What "Add a time" adds: an hour after the last one, or the first hour not taken.

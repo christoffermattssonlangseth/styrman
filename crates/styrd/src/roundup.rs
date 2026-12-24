@@ -29,6 +29,9 @@ use styr_core::phone::{AlertKind, PushLevel, ServerMsg};
 pub(crate) const CATEGORY: &str = "ROUNDUP";
 const TICK: Duration = Duration::from_secs(20);
 const DAY_MS: i64 = 24 * 3600 * 1000;
+/// A request must stay open this long past its round-up: for the tick and the sending, and
+/// for the person to answer.
+const ANSWER_MS: i64 = 2 * 60_000;
 /// Held longer than this (a phone without a push token), it's no longer news.
 const KEEP_MS: i64 = 3 * DAY_MS;
 const MAX_TRIES: u32 = 5;
@@ -160,6 +163,18 @@ fn headline(counts: &BTreeMap<AlertKind, usize>) -> Option<String> {
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// What a held alert is about, to look it up again; its text wasn't kept.
+fn held_notification(row: &HeldPush, category: &'static str) -> Notification {
+    Notification {
+        title: String::new(),
+        body: String::new(),
+        session: row.session.clone(),
+        category: Some(category),
+        collapse_id: None,
+        request: row.request.clone(),
+    }
 }
 
 /// Hold and send a phone's round-ups when they're due.
@@ -311,7 +326,9 @@ impl Daemon {
                 blocks
                     || n.request.as_deref().is_some_and(|request| {
                         self.request_deadline(session, &request.into())
-                            .is_some_and(|deadline| next.is_none_or(|next| deadline <= next))
+                            .is_some_and(|deadline| {
+                                next.is_none_or(|next| deadline <= next + ANSWER_MS)
+                            })
                     })
             }
             _ => false,
@@ -344,6 +361,32 @@ impl Daemon {
                     true
                 }
             },
+        }
+    }
+
+    /// Keep a finished turn that's too short for a push of its own for the phones that are
+    /// bundling: their count is of every answer waiting by then.
+    pub(crate) async fn bundle_short_finish(self: &Arc<Self>, n: &Notification) {
+        let devices = match self.lock_store_devices() {
+            Ok(devices) => devices,
+            Err(error) => {
+                tracing::warn!(%error, "listing devices for a bundle");
+                return;
+            }
+        };
+        for d in devices {
+            if d.revoked
+                || d.push_token.is_none()
+                || !self.push_plan(&d.id).is_ok_and(|p| p.bundling(now_ms()))
+                || !wants(&d, n.category)
+                || !self.can_receive_push(&d.id, n).await
+                || !self.holds_finish(&d.id, n)
+            {
+                continue;
+            }
+            if let Err(error) = self.hold_push(&d.id, n) {
+                tracing::warn!(%error, device = %d.id, "could not add a finish to the bundle");
+            }
         }
     }
 
@@ -409,13 +452,19 @@ impl Daemon {
                 self.drop_all(std::slice::from_ref(row))?;
                 continue;
             };
-            if !plan.due(kind, row.at_ms, now) {
+            let n = held_notification(row, category);
+            // An approval that can't wait any longer (the times changed, or an agent now
+            // waits behind it) doesn't expire in here.
+            if !plan.due(kind, row.at_ms, now)
+                && !(kind == AlertKind::Approvals
+                    && self.cannot_wait(&n, kind, plan.next_time(now)))
+            {
                 continue;
             }
             if now - row.at_ms > KEEP_MS
                 || row.tries >= MAX_TRIES
                 || plan.level(kind) == PushLevel::Never
-                || !self.still_matters(device, row, category).await
+                || !self.still_matters(device, row, category, &n).await
             {
                 self.drop_all(std::slice::from_ref(row))?;
                 continue;
@@ -467,16 +516,9 @@ impl Daemon {
         device: &DeviceRecord,
         row: &HeldPush,
         category: &'static str,
+        n: &Notification,
     ) -> bool {
-        let n = Notification {
-            title: String::new(),
-            body: String::new(),
-            session: row.session.clone(),
-            category: Some(category),
-            collapse_id: None,
-            request: row.request.clone(),
-        };
-        if !wants(device, n.category) || !self.can_receive_push(&device.id, &n).await {
+        if !wants(device, n.category) || !self.can_receive_push(&device.id, n).await {
             return false;
         }
         let session = |id: &Option<SessionId>| {

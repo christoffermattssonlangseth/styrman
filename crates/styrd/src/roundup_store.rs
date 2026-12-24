@@ -27,7 +27,8 @@ pub(crate) struct HeldPush {
     pub category: String,
     pub session: Option<SessionId>,
     pub request: Option<String>,
-    /// When the first one under this key was held.
+    /// When it was held. With the key it says which alert this is: a replacement always has
+    /// a later one. A request that's still the same one (its reminder) keeps the first.
     pub at_ms: i64,
     /// Round-ups that couldn't be sent.
     pub tries: u32,
@@ -42,12 +43,16 @@ impl Store {
         self.set_meta(&format!("{PLAN_PREFIX}{device}"), plan)
     }
 
+    /// Hold an alert. One that replaces another starts over: its own time, no failed tries.
     pub(crate) fn hold_push(&mut self, held: &HeldPush) -> Result<()> {
         self.conn.execute(
             "INSERT INTO held_pushes (device, key, category, session, request, at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(device, key) DO UPDATE SET
-                category = excluded.category, session = excluded.session, request = excluded.request",
+                category = excluded.category, session = excluded.session, request = excluded.request,
+                at_ms = CASE WHEN key LIKE 'request-%' THEN at_ms
+                             ELSE MAX(excluded.at_ms, at_ms + 1) END,
+                tries = CASE WHEN key LIKE 'request-%' THEN tries ELSE 0 END",
             params![
                 held.device,
                 held.key,
@@ -83,16 +88,18 @@ impl Store {
     /// Forget `held`, unless something newer took its place meanwhile.
     pub(crate) fn drop_held(&mut self, held: &HeldPush) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM held_pushes WHERE device = ?1 AND key = ?2 AND request IS ?3",
-            params![held.device, held.key, held.request],
+            "DELETE FROM held_pushes WHERE device = ?1 AND key = ?2 AND at_ms = ?3",
+            params![held.device, held.key, held.at_ms],
         )?;
         Ok(())
     }
 
+    /// Count a failed try for `held`, not for what took its place meanwhile.
     pub(crate) fn retry_held(&mut self, held: &HeldPush) -> Result<()> {
         self.conn.execute(
-            "UPDATE held_pushes SET tries = tries + 1 WHERE device = ?1 AND key = ?2",
-            params![held.device, held.key],
+            "UPDATE held_pushes SET tries = tries + 1
+             WHERE device = ?1 AND key = ?2 AND at_ms = ?3",
+            params![held.device, held.key, held.at_ms],
         )?;
         Ok(())
     }

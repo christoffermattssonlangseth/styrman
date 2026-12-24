@@ -346,6 +346,9 @@ final class DaemonConnection {
     private(set) var autoFreshDefault = false
     /// This device's push levels, as the Mac last confirmed them; nil when it doesn't have them.
     private(set) var pushPlan: PushPlan?
+    /// Levels chosen here that the Mac hasn't confirmed: a connection can drop at any
+    /// moment, so they're sent again on the next one.
+    @ObservationIgnored private(set) var unconfirmedPushPlan: PushPlan?
     /// The Mac has answered with the value above on this connection.
     private(set) var autoFreshConfirmed = false
     /// This device may change the default (owner only); from the same answer.
@@ -1198,8 +1201,10 @@ final class DaemonConnection {
             self.workloadSupported = workloadSupported
             if Self.helloSays("push_levels_supported", in: frame) {
                 send(.getPushPlan)
+                sendUnconfirmedPushPlan()
             } else {
                 pushPlan = nil
+                unconfirmedPushPlan = nil
             }
             if Self.helloSays("work_overview_supported", in: frame) {
                 // The daemon answers at once; that list replaces this one.
@@ -1432,6 +1437,7 @@ final class DaemonConnection {
             }
         case .pushPlan(let plan):
             pushPlan = plan
+            if let edit = unconfirmedPushPlan, plan.keeps(edit) { unconfirmedPushPlan = nil }
         case .autoFreshDefault(let enabled, let percent, let canEdit):
             autoFreshDefault = enabled
             autoFreshContextPercent = percent
@@ -2579,9 +2585,15 @@ final class DaemonConnection {
         if state == .connected { send(.setNotifications(on: notify, finished: notifyFinished, reminderMinutes: reminderMinutes)) }
     }
 
-    /// Ask the Mac to keep these levels; what's shown is what it confirms.
+    /// Ask the Mac to keep these levels, now or once it's connected again.
     func setPushLevels(_ plan: PushPlan) {
-        guard state == .connected, pushPlan != nil else { return }
+        guard pushPlan != nil else { return }
+        unconfirmedPushPlan = plan
+        sendUnconfirmedPushPlan()
+    }
+
+    private func sendUnconfirmedPushPlan() {
+        guard state == .connected, let plan = unconfirmedPushPlan else { return }
         send(.setPushLevels(levels: plan.levels, times: plan.times))
     }
 

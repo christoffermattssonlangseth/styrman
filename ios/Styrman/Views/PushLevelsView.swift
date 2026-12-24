@@ -80,14 +80,14 @@ struct PushLevelsView: View {
     let connection: DaemonConnection
     @Environment(\.dismiss) private var dismiss
 
-    /// Edited here and sent once it settles, so a turning time wheel doesn't jump with
-    /// each answer (the Mac sorts the times).
+    /// Edited here and handed over once it settles, so a turning time wheel doesn't jump
+    /// with each answer (the Mac sorts the times). The connection sees that it arrives.
     @State private var plan: PushPlan
     @State private var sent: PushPlan
 
     init(connection: DaemonConnection) {
         self.connection = connection
-        let plan = connection.pushPlan ?? PushPlan()
+        let plan = connection.unconfirmedPushPlan ?? connection.pushPlan ?? PushPlan()
         _plan = State(initialValue: plan)
         _sent = State(initialValue: plan)
     }

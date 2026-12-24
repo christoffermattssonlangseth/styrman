@@ -1257,6 +1257,13 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             )
         };
         let Some(mut n) = notification(false) else {
+            // Too short for a push of its own, but a phone that's bundling counts it.
+            let short =
+                notification_for_event(&ev.kind, &ev.session, agent, &repo, false, took, true);
+            if let Some(mut n) = short.filter(|n| n.category == Some("TURN")) {
+                n.request = Some(format!("turn-{}", ev.seq));
+                daemon.bundle_short_finish(&n).await;
+            }
             continue;
         };
         if matches!(ev.kind, EventKind::TurnEnded { .. }) {

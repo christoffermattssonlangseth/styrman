@@ -814,6 +814,43 @@ struct DaemonReconnectTests {
         #expect(restored.isLive && restored.lastSeq == 5)
     }
 
+    /// An edit made as the connection drops, or whose answer never came, isn't lost.
+    @Test(arguments: [false, true])
+    func pushLevelsReachTheMacAfterADroppedConnection(sentBeforeTheDrop: Bool) async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        let hello = #"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac","push_levels_supported":true}"#
+        connection.connect()
+        try await wait { test.sockets.count == 1 }
+        test.sockets[0].push(hello)
+        test.sockets[0].push(#"{"type":"push_plan"}"#)
+        try await wait { connection.pushPlan != nil }
+
+        var edit = PushPlan(times: ["18:00", "09:00"])
+        edit.set(.jobs, to: .roundUp)
+        if sentBeforeTheDrop { connection.setPushLevels(edit) }
+        connection.disconnect()
+        if !sentBeforeTheDrop { connection.setPushLevels(edit) }
+        #expect(test.sockets[0].messages(of: "set_push_levels").count == (sentBeforeTheDrop ? 1 : 0))
+        #expect(connection.unconfirmedPushPlan == edit, "what the sheet shows until the Mac has it")
+
+        connection.connect()
+        try await wait { test.sockets.count == 2 }
+        test.sockets[1].push(hello)
+        try await wait { test.sockets[1].messages(of: "set_push_levels").count == 1 }
+        let sent = try #require(test.sockets[1].messages(of: "set_push_levels").first)
+        #expect(sent["levels"] as? [String: String] == ["jobs": "round_up"])
+        #expect(sent["times"] as? [String] == ["18:00", "09:00"])
+        // First the answer to what the Mac had, then to the edit.
+        test.sockets[1].push(#"{"type":"push_plan"}"#)
+        try await wait { connection.pushPlan?.usesRoundUp == false }
+        #expect(connection.unconfirmedPushPlan == edit)
+        test.sockets[1].push(#"{"type":"push_plan","levels":{"jobs":"round_up"},"times":["09:00","18:00"]}"#)
+        try await wait { connection.unconfirmedPushPlan == nil }
+        #expect(connection.pushPlan?.level(.jobs) == .roundUp)
+    }
+
     @Test func offlineApprovalReportsFailureAndAnInterruptedSendIsUnconfirmed() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
