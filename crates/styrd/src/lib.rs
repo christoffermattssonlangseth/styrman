@@ -176,6 +176,28 @@ pub async fn run_with_test_capture(
     .await
 }
 
+/// `run_with_test_owner`, with `program` as the styrd that carries out ships and
+/// `/bin/sh` as the shell of their steps.
+#[cfg(feature = "testkit")]
+pub async fn run_with_test_ship(
+    paths: Paths,
+    api_cfg: api::ApiConfig,
+    program: std::path::PathBuf,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    run_daemon(paths, api_cfg, default_adapters(), shutdown, |daemon| {
+        daemon.callers.allow_test_owner();
+        daemon.use_ship_runner(program);
+    })
+    .await
+}
+
+/// The detached process that carries out a ship (`styrd ship-run <dir>`,
+/// daemon/ship/runner.rs).
+pub fn run_ship(dir: Option<&str>) -> Result<()> {
+    daemon::ship::runner::main(dir)
+}
+
 async fn run_daemon(
     paths: Paths,
     api_cfg: api::ApiConfig,
@@ -216,6 +238,7 @@ async fn run_daemon(
             // Inherited runs may have live processes. Register them before accepting new work.
             d.resume_job_runs();
             d.resume_nights();
+            d.resume_ships();
         }).await;
         // Start the notifier alongside listeners, not after slow maintenance.
         let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));

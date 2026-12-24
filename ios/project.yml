@@ -267,6 +267,7 @@ targets:
       - path: Styrman/Views/GiveGoal.swift
       - path: Styrman/Views/WorkStrip.swift
       - path: Styrman/Views/WorkList.swift
+      - path: Styrman/Views/ShipCard.swift
       - path: Styrman/Views/FormsView.swift
       - path: Styrman/Views/SyntaxColor.swift
       - path: Styrman/Views/ChecksRow.swift

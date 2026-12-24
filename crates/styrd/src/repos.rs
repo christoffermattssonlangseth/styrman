@@ -469,6 +469,14 @@ fn checkout(cwd: &Path, common_roots: &mut HashMap<PathBuf, PathBuf>) -> Option<
     })
 }
 
+/// The main checkout of the repository `cwd` is in, from any of its worktrees.
+pub(super) fn main_checkout(
+    cwd: &Path,
+    common_roots: &mut HashMap<PathBuf, PathBuf>,
+) -> Option<PathBuf> {
+    checkout(cwd, common_roots).map(|c| c.root)
+}
+
 fn first_line(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)

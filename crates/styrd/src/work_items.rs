@@ -573,6 +573,40 @@ impl Daemon {
         Some((overview_of(entries), related))
     }
 
+    /// Items marked ready in sessions `device` may see, with their session's folder.
+    pub(crate) fn ready_work_items(&self, device: &str) -> Option<Vec<(WorkItem, PathBuf)>> {
+        let g = self.lock();
+        let viewer = Viewer::of_phone(&g, device)?;
+        let mut out = vec![];
+        for mut item in g.store.ready_work_items(LIST_MAX).ok()? {
+            let Some(cwd) = viewer.session(&g, &item.session).and_then(|r| r.cwd) else {
+                continue;
+            };
+            derive(&g, &viewer, &mut item);
+            out.push((item, cwd));
+        }
+        Some(out)
+    }
+
+    /// The owner shipped this item: Installed, unless it moved on meanwhile.
+    pub(crate) fn mark_work_installed(&self, id: &str, commit: &str) -> Result<()> {
+        let session = {
+            let g = self.lock();
+            let Some(mut item) = g.store.work_item(id)? else {
+                return Ok(());
+            };
+            if item.stage != WorkStage::Ready || item.commit.as_deref() != Some(commit) {
+                return Ok(());
+            }
+            item.stage = WorkStage::Installed;
+            item.updated_ms = now_ms();
+            g.store.save_work_item(&item)?;
+            item.session
+        };
+        self.work_changed(&session);
+        Ok(())
+    }
+
     fn work_changed(&self, session: &SessionId) {
         let _ = self.bus.send(BusMsg::WorkItemsChanged(session.clone()));
     }

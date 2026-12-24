@@ -377,7 +377,8 @@ fn parse_value(v: &str) -> std::result::Result<Value, String> {
     }
 }
 
-fn parse_duration(s: &str) -> Option<u64> {
+/// Seconds from "600", "90s", "10m" or "2h"; None for anything else, and for 0.
+pub fn parse_duration(s: &str) -> Option<u64> {
     let s = s.trim();
     let (num, mult) = if let Some(m) = s.strip_suffix('m') {
         (m, 60)

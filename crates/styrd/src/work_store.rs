@@ -128,6 +128,18 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Items marked ready, oldest first (the newest `limit`), for the ship card.
+    pub(crate) fn ready_work_items(&self, limit: usize) -> Result<Vec<WorkItem>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM (
+                 SELECT * FROM work_items WHERE stage = 'ready'
+                 ORDER BY created_ms DESC, id DESC LIMIT ?1
+             ) ORDER BY created_ms, id"
+        ))?;
+        let rows = stmt.query_map([limit as i64], row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Every session's items, oldest first, at most `limit` (the owner's
     /// `styr work list` outside a session).
     pub(crate) fn all_work_items(&self, limit: usize) -> Result<Vec<WorkItem>> {

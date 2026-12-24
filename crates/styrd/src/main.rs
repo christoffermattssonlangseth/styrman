@@ -15,6 +15,11 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Started by a running styrd: carries out one ship and ends.
+    if std::env::args().nth(1).as_deref() == Some("ship-run") {
+        return styrd::run_ship(std::env::args().nth(2).as_deref());
+    }
+
     let paths = Paths::resolve();
     styrd::run(paths, shutdown_signal()).await
 }

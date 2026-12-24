@@ -45,6 +45,8 @@ pub enum BusMsg {
     PromptReviewsChanged(SessionId),
     /// A session's work items changed (`ServerMsg::WorkItems`).
     WorkItemsChanged(SessionId),
+    /// Something about shipping changed (`ServerMsg::Ship`).
+    ShipChanged,
     PromptHandedOff(SessionId, styr_core::ids::DeviceId, String),
     /// A persisted event of a shared session.
     Event(Event),
@@ -174,6 +176,8 @@ mod repos;
 pub(crate) mod build_folders;
 #[path = "rehearse.rs"]
 pub(crate) mod rehearse;
+#[path = "ship.rs"]
+pub(crate) mod ship;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
 #[path = "session_updates.rs"]
@@ -249,6 +253,8 @@ pub struct Daemon {
     pub(crate) checks: checks::Checks,
     pub(crate) workload: Arc<crate::workload::Gate>,
     pub(crate) builds: build_folders::BuildFolders,
+    /// Landing ready work by the repository's own steps (`daemon/ship.rs`).
+    ship: ship::Ship,
     pub(crate) checkpoint_revert: Mutex<()>,
     review_refs: Mutex<()>,
     finished_turns: Mutex<VecDeque<FinishedTurnChanges>>,
@@ -661,6 +667,7 @@ impl Daemon {
             checks: Default::default(),
             workload: Default::default(),
             builds: Default::default(),
+            ship: Default::default(),
             checkpoint_revert: Default::default(),
             review_refs: Default::default(),
             finished_turns: Default::default(),

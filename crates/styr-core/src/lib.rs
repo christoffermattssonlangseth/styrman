@@ -30,6 +30,7 @@ pub mod quiet;
 pub mod results;
 pub mod resume;
 pub mod routing;
+pub mod ship;
 pub mod size;
 pub mod status;
 pub mod tailscale;

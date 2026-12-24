@@ -827,6 +827,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "TURN_FAILED"
             | "ADMIN"
             | "AGENT_UPDATE"
+            | "SHIP"
             | "DECK"
             | "TASK"
             | "TASK_DUE"
@@ -929,7 +930,8 @@ impl Daemon {
             self.can_receive_brief_push(device).unwrap_or(false)
         } else if n.category == Some("ADMIN") {
             self.can_receive_admin_request(device, n.request.as_deref())
-        } else if n.category == Some("AGENT_UPDATE") {
+        } else if matches!(n.category, Some("AGENT_UPDATE" | "SHIP")) {
+            // A ship is about this Mac too.
             self.can_receive_admin(device)
         } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
             self.can_receive_usage(device, n.request.as_deref())

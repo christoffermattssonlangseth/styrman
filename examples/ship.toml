@@ -1,0 +1,50 @@
+# Example recipe for "Ship it" in the Styrman repository itself.
+#
+# To use a recipe, put it in .styrman/ship.toml and accept it on the card in the
+# app's Inbox. This one is only an example: it builds and stages the programs in
+# the ship's own folder and installs nothing. Swap in your own install, health
+# and undo commands.
+#
+# Every step runs in a fresh worktree holding the merged work, with
+#   $SHIP_DIR       a private folder kept for the last few ships (put backups here)
+#   $SHIP_REPO      your checkout
+#   $SHIP_BRANCH    the branch it lands on
+#   $SHIP_COMMIT    the commit being shipped
+#   $SHIP_PREVIOUS  the commit before it
+
+[merge]
+into = "main"
+
+# Leave [checks] out to run the project's own checks (.styrman/checks.toml).
+[checks]
+run = [
+  "scripts/check",
+  "scripts/check defaults",
+]
+timeout = "1h"
+
+# "verify" must prove that the backup can be restored. A recipe that installs a new
+# styrd needs its database here too: see "Backups" in docs/guide.md.
+[backup]
+run = 'mkdir -p "$SHIP_DIR/before" && echo "$SHIP_PREVIOUS" > "$SHIP_DIR/before/commit"'
+verify = 'git cat-file -e "$(cat "$SHIP_DIR/before/commit")^{commit}"'
+
+# This stages the Rust programs and never touches a phone. In this repository an
+# iPhone build is only accepted through install-ios.sh, called on its own with
+# "$SHIP_COMMIT"; other ways to put the app on a device are refused.
+[install]
+run = [
+  'cargo build --release --locked -p styrd -p styr',
+  'mkdir -p "$SHIP_DIR/stage" && cp "${CARGO_TARGET_DIR:-target}/release/styrd" "${CARGO_TARGET_DIR:-target}/release/styr" "$SHIP_DIR/stage/"',
+]
+timeout = "45m"
+
+# Tried again every 2 seconds until it passes or the timeout is over.
+[health]
+run = '"$SHIP_DIR/stage/styrd" --version && "$SHIP_DIR/stage/styr" --version'
+timeout = "1m"
+
+# Runs only if the install or the health check fails. It should work whether the
+# install got halfway or finished.
+[undo]
+run = 'rm -rf "$SHIP_DIR/stage"'

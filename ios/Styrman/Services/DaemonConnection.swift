@@ -334,6 +334,9 @@ final class DaemonConnection {
     /// Requests already reported to the Mac: once each.
     @ObservationIgnored private var reportedShown: Set<String> = []
     let workload = WorkloadModel()
+    /// This phone may ship here (an owner's, on a Mac that knows how).
+    private(set) var shipSupported = false
+    let ship = ShipModel()
     private(set) var jobRunDiff: JobRunDiff?
     private(set) var jobReviews: [String: (run: JobRun, message: String)] = [:]
 
@@ -541,12 +544,12 @@ final class DaemonConnection {
     }
 
     /// Feed synthetic responses through the same reducers as daemon responses.
-    func receiveLocal(_ message: ServerMsg) {
+    func receiveLocal(_ message: ServerMsg, frame: Data = Data()) {
         guard isDemo else { return }
         if case .event(let event) = message {
             timeline(for: event.session).isLive = true
         }
-        handle(message, frame: Data())
+        handle(message, frame: frame)
     }
 
     // MARK: Outbox
@@ -1290,6 +1293,9 @@ final class DaemonConnection {
             } else {
                 setWorkOverview(nil)
             }
+            shipSupported = Self.helloSays("ship_supported", in: frame)
+            ship.reset()
+            if ship.isOpen && shipSupported { send(.shipSubscribe) }
             workload.reset()
             if workload.isOpen && workloadSupported { subscribeWorkload() }
             for key in Array(pendingRecalls.keys) { transmitRecall(key) }
@@ -1509,6 +1515,8 @@ final class DaemonConnection {
             formRequests.removeValue(forKey: id)?.resume(returning: reply)
         case .workload(let snapshot):
             workload.receive(snapshot)
+        case .ship(let repos):
+            ship.receive(repos)
         case .jobs(let snapshot):
             jobs = snapshot
             jobsSupported = true
@@ -1645,6 +1653,11 @@ final class DaemonConnection {
                 if TeamAPIError.isReauthMessage(message) { needsReauth = true }
                 saveOutbox()
                 releaseSubscriptionIfIdle(failed.key)
+                break
+            }
+            if id == "ship" {
+                if ship.isOpen { ship.failed(message) }
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
                 break
             }
             if id == "workload" {
@@ -1930,6 +1943,39 @@ final class DaemonConnection {
 
     func closeWorkload() {
         if workload.close() && workloadSupported && state == .connected { send(.workloadUnsubscribe) }
+    }
+
+    func openShip() {
+        if ship.open() && shipSupported && state == .connected { send(.shipSubscribe) }
+    }
+
+    func closeShip() {
+        if ship.close() && shipSupported && state == .connected { send(.shipUnsubscribe) }
+    }
+
+    func acceptShip(_ card: ShipRepo) {
+        sendShip(.acceptShip(repo: card.repo, sha256: card.sha256))
+    }
+
+    /// The owner put things right after a failed undo.
+    func clearShip(_ card: ShipRepo) {
+        guard let run = card.run, run.kept != nil else { return }
+        sendShip(.clearShip(repo: card.repo, run: run.id))
+    }
+
+    /// Ship what the card shows, at exactly those commits.
+    func startShip(_ card: ShipRepo) {
+        guard card.canShip else { return }
+        sendShip(.startShip(repo: card.repo, sha256: card.sha256, baseCommit: card.baseCommit,
+                            items: card.items.map { ShipPick(id: $0.id, commit: $0.commit) }))
+    }
+
+    private func sendShip(_ message: ClientMsg) {
+        guard shipSupported, state == .connected, !ship.pending else { return }
+        ship.began()
+        send(message) { [weak self] in
+            self?.ship.failed("The request didn't reach the Mac. Try again.")
+        }
     }
 
     private func subscribeWorkload() {

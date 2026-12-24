@@ -2218,3 +2218,66 @@ fn workload_item_command_is_additive() {
         if workload.items[0].command.as_deref() == Some("cargo test")));
     assert_eq!(serde_json::to_value(&msg).unwrap(), new);
 }
+
+#[test]
+fn ship_messages_wire_shape() {
+    use styr_core::phone::ClientMsg;
+    use styr_core::ship::*;
+    for (msg, shape) in [
+        (ClientMsg::ShipSubscribe, json!({"type":"ship_subscribe"})),
+        (
+            ClientMsg::ClearShip {
+                repo: "/r".into(),
+                run: "x".into(),
+            },
+            json!({"type":"clear_ship","repo":"/r","run":"x"}),
+        ),
+        (
+            ClientMsg::ShipUnsubscribe,
+            json!({"type":"ship_unsubscribe"}),
+        ),
+        (
+            ClientMsg::AcceptShip {
+                repo: "/r".into(),
+                sha256: "s".into(),
+            },
+            json!({"type":"accept_ship","repo":"/r","sha256":"s"}),
+        ),
+        (
+            ClientMsg::StartShip {
+                repo: "/r".into(),
+                sha256: "s".into(),
+                base_commit: "b".into(),
+                items: vec![ShipPick {
+                    id: "w".into(),
+                    commit: "c".into(),
+                }],
+            },
+            json!({"type":"start_ship","repo":"/r","sha256":"s","base_commit":"b","items":[{"id":"w","commit":"c"}]}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), shape);
+        assert_eq!(serde_json::from_value::<ClientMsg>(shape).unwrap(), msg);
+    }
+    let wire = json!({"type":"ship","repos":[{
+        "repo":"/r","repo_name":"r","base":"main","base_commit":"b","sha256":"s",
+        "recipe":[{"kind":"install","commands":["make install"]}],
+        "needs_accept":true,"blocked":"Dirty",
+        "items":[{"id":"w","title":"Menu","commit":"c","changes":"1 file changed"}],
+        "left_out":[{"title":"Font","reason":"No commit"}],
+        "run":{"id":"x","outcome":"undo_failed","started_ms":1,"finished_ms":2,"titles":["Menu"],
+            "steps":[{"kind":"health","state":"failed","summary":"exit 1","output":"no","started_ms":1,"finished_ms":2}],
+            "message":"Undone","kept":"/r/tree"}
+    }]});
+    let msg: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+    // Everything but the repository can be missing.
+    let bare = json!({"type":"ship","repos":[{"repo":"/r","repo_name":"r"}]});
+    assert!(
+        matches!(serde_json::from_value(bare).unwrap(), ServerMsg::Ship { repos } if repos.len() == 1)
+    );
+    assert_eq!(
+        serde_json::from_value::<ServerMsg>(json!({"type":"ship"})).unwrap(),
+        ServerMsg::Ship { repos: vec![] }
+    );
+}

@@ -793,6 +793,10 @@ pub struct Shell {
     pub prefix: Vec<String>,
     pub env: Vec<(String, String)>,
     pub preamble: String,
+    /// Kept open by everything a command starts, and holding the command's
+    /// process id and start time: whoever finds its lock taken after this process
+    /// died knows that something is still running, and what (ship/runner.rs).
+    pub hold: Option<std::sync::Arc<File>>,
 }
 
 impl Shell {
@@ -962,6 +966,19 @@ fn run_one(
             cmd.env_remove(&k);
         }
     }
+    if let Some(hold) = &shell.hold {
+        let fd = hold.as_raw_fd();
+        // SAFETY: fcntl is async-signal-safe; the descriptor is open until after
+        // the spawn, and only the child's copy is changed.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     let mut process = match cmd.spawn() {
         Ok(child) => CheckProcess {
             child,
@@ -969,6 +986,18 @@ fn run_one(
         },
         Err(e) => return Step::Error(format!("couldn't start: {e}")),
     };
+    if let Some(hold) = &shell.hold {
+        use std::os::unix::fs::FileExt;
+        let pid = process.child.id();
+        let (secs, micros) = crate::daemon::caller::started(pid).unwrap_or_default();
+        let who = format!("{pid} {secs} {micros}");
+        if let Err(e) = hold
+            .set_len(0)
+            .and_then(|()| hold.write_all_at(who.as_bytes(), 0))
+        {
+            return Step::Error(format!("couldn't note what is running: {e}"));
+        }
+    }
     let result = (|| -> io::Result<Step> {
         let mut pipes = [
             OutputPipe::new(process.child.stdout.take().unwrap().into())?,

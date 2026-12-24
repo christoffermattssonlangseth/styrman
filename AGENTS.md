@@ -67,6 +67,7 @@ Honors an existing `CARGO_TARGET_DIR`. Run a single test with plain `cargo test 
 | Permissions, policy, learning | `permissions.rs` (blocking broker), `gatekeeper.rs`, `policy.rs` (team modes/roles/actions), `learn.rs` + `learn_store.rs` (approvals that learn), `auth.rs`, `idp.rs` (OIDC) |
 | Jobs | `jobs.rs` (scheduler/runs), `jobs_config.rs` (`.styrman/jobs.toml`), `jobs_store.rs`, `jobs_watch.rs` |
 | Nights | `night.rs`, `night_plan.rs`, `night_guard.rs`, `night_sandbox.rs`, `night_explore*.rs`, `night_store.rs`, `night_stats.rs`, `night_chart.rs`, `night_api.rs` |
+| Ship it | `ship.rs` (cards, the daemon's side), `ship/config.rs` (`.styrman/ship.toml`), `ship/runner.rs` (the detached runner), `ship_store.rs` |
 | Worktrees, branches | `worktrees.rs` (git ops for jobs/isolated sessions), `session_branches.rs` + `branch_store.rs`, `checkpoints.rs`, `changes.rs` |
 | Budget, usage, sizes | `budget.rs`, `usage.rs`, `sizes.rs` + `size_store.rs` (model by task size) |
 | Deck | `deck.rs`, `deck_api.rs` (card decks) |

@@ -2028,6 +2028,8 @@ struct Connection {
     work_full_at: tokio::time::Instant,
     /// The Work list feed, while the phone wants it (`work_overview_subscribe`).
     work_feed: Option<WorkFeed>,
+    /// The ship cards, while the phone shows them (`ship_subscribe`).
+    ship_feed: Option<ShipFeed>,
     /// Strips and Work lists read off the loop come back here.
     work_tx: mpsc::UnboundedSender<WorkDone>,
     work_rx: Option<mpsc::UnboundedReceiver<WorkDone>>,
@@ -2083,11 +2085,33 @@ impl WorkFeed {
     }
 }
 
+/// The ship cards of one connection, read when something changed (at most every
+/// second) and every 10 s, for what styrd isn't told about (a recipe edited, a
+/// branch moved).
+struct ShipFeed {
+    last: Option<Vec<styr_core::ship::ShipRepo>>,
+    dirty: bool,
+    busy: bool,
+    read: Option<tokio::time::Instant>,
+}
+
+impl ShipFeed {
+    fn due(&self) -> Option<tokio::time::Instant> {
+        let wait = Duration::from_secs(if self.dirty { 1 } else { 10 });
+        (!self.busy).then(|| match self.read {
+            Some(at) => at + wait,
+            None => tokio::time::Instant::now(),
+        })
+    }
+}
+
 /// What a Work read off the loop found: strips by session (empty: nothing to
 /// show this phone), or the Work list.
 enum WorkDone {
     Strips(Vec<(SessionId, Strip)>),
     Overview(Option<(styr_core::work::WorkOverview, HashSet<SessionId>)>),
+    /// `None`: not an owner's phone (anymore).
+    Ship(Option<Vec<styr_core::ship::ShipRepo>>),
 }
 
 /// A session's Work strip as one phone may see it: its items, and what a Lead
@@ -2265,6 +2289,7 @@ impl Connection {
             work_next: tokio::time::Instant::now(),
             work_full_at: tokio::time::Instant::now() + Duration::from_secs(30),
             work_feed: None,
+            ship_feed: None,
             work_tx,
             work_rx: Some(work_rx),
             paged: HashMap::new(),
@@ -2438,6 +2463,7 @@ impl Connection {
                 request_shown_supported: true,
                 live_check_supported: true,
                 push_levels_supported: true,
+                ship_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -2486,6 +2512,7 @@ impl Connection {
                 .map(|(_, _, id)| id.clone());
             let feed_due = self.work_feed.as_ref().and_then(WorkFeed::due);
             let strips_due = self.strips_due();
+            let ship_due = self.ship_feed.as_ref().and_then(ShipFeed::due);
             tokio::select! {
                 Some(text) = inbox.recv() => {
                     match serde_json::from_str::<ClientMsg>(text.as_str()) {
@@ -2522,7 +2549,15 @@ impl Connection {
                             self.send_prompt_reviews(tx, &session, true).await?;
                         }
                     }
+                    Ok(BusMsg::ShipChanged) => {
+                        if let Some(feed) = &mut self.ship_feed {
+                            feed.dirty = true;
+                        }
+                    }
                     Ok(BusMsg::WorkItemsChanged(session)) => {
+                        if let Some(feed) = &mut self.ship_feed {
+                            feed.dirty = true;
+                        }
                         if let Some(feed) = &mut self.work_feed {
                             feed.dirty = true;
                         }
@@ -2695,6 +2730,8 @@ impl Connection {
                     if feed_due.is_some() => self.read_work_feed(),
                 _ = tokio::time::sleep_until(strips_due.unwrap_or_else(tokio::time::Instant::now)),
                     if strips_due.is_some() => self.read_work_strips(),
+                _ = tokio::time::sleep_until(ship_due.unwrap_or_else(tokio::time::Instant::now)),
+                    if ship_due.is_some() => self.read_ship_feed(),
                 _ = tokio::time::sleep_until(self.next_workload), if self.workload_subscribed => {
                     self.next_workload = tokio::time::Instant::now() + Duration::from_secs(1);
                     if self.daemon.check(&self.device, Need::Manage, None).is_err() {
@@ -3375,8 +3412,41 @@ impl Connection {
         });
     }
 
+    /// Read the ship cards off the loop (git calls).
+    fn read_ship_feed(&mut self) {
+        let Some(feed) = self.ship_feed.as_mut() else {
+            return;
+        };
+        feed.busy = true;
+        feed.dirty = false;
+        feed.read = Some(tokio::time::Instant::now());
+        let (d, device, out) = (
+            self.daemon.clone(),
+            self.device.clone(),
+            self.work_tx.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let _ = out.send(WorkDone::Ship(d.ship_cards(&device)));
+        });
+    }
+
     async fn on_work_done(&mut self, tx: &mut Tx, found: WorkDone) -> anyhow::Result<()> {
         match found {
+            WorkDone::Ship(found) => {
+                let Some(feed) = self.ship_feed.as_mut() else {
+                    return Ok(());
+                };
+                feed.busy = false;
+                let ended = found.is_none();
+                let repos = found.unwrap_or_default();
+                if feed.last.as_ref() != Some(&repos) {
+                    feed.last = Some(repos.clone());
+                    send(tx, &ServerMsg::Ship { repos }).await?;
+                }
+                if ended {
+                    self.ship_feed = None;
+                }
+            }
             WorkDone::Strips(strips) => {
                 self.work_busy = false;
                 for (session, strip) in strips {
@@ -3570,6 +3640,9 @@ impl Connection {
                 if matches!(msg, ClientMsg::WorkloadSubscribe) || workload_action(&msg).is_some() {
                     return send(tx, &workload_error(format!("Not allowed: {denied}."))).await;
                 }
+                if is_ship(&msg) {
+                    return send(tx, &ship_error(format!("Not allowed: {denied}."))).await;
+                }
                 if let ClientMsg::RequestScreenGlance { request_id } = msg {
                     let refused = screen_glance_reply(request_id, Err(format!("Not allowed: {denied}.")));
                     return send(tx, &refused).await;
@@ -3624,6 +3697,19 @@ impl Connection {
             audit_as(&self.daemon, &device, person.as_ref(), entry);
         }
         self.handle_client(tx, msg, person.as_ref(), mode).await
+    }
+
+    /// Accept or start a ship off the loop (git calls). The cards say what came of
+    /// it; only a refusal gets an answer.
+    fn ship(&self, act: impl FnOnce(&Arc<Daemon>, &str) -> anyhow::Result<()> + Send + 'static) {
+        let (d, device, jobs) = (self.daemon.clone(), self.device.clone(), self.jobs.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = act(&d, &device) {
+                let _ = jobs.send(vec![ship_error(format!("{error:#}"))]);
+                // Whatever it refused over, the phone's card is out of date.
+                d.ship_changed();
+            }
+        });
     }
 
     fn change_brief(&mut self, msg: ClientMsg, device: String) {
@@ -3743,6 +3829,39 @@ impl Connection {
             }
             ClientMsg::WorkOverviewUnsubscribe => {
                 self.work_feed = None;
+                Ok(())
+            }
+            ClientMsg::ShipSubscribe => {
+                self.ship_feed = Some(ShipFeed {
+                    last: None,
+                    dirty: true,
+                    busy: false,
+                    read: None,
+                });
+                Ok(())
+            }
+            ClientMsg::ShipUnsubscribe => {
+                self.ship_feed = None;
+                Ok(())
+            }
+            ClientMsg::AcceptShip { repo, sha256 } => {
+                self.ship(move |d, device| d.accept_ship(device, &repo, &sha256));
+                Ok(())
+            }
+            ClientMsg::ClearShip { repo, run } => {
+                self.ship(move |d, device| d.clear_ship(device, &repo, &run));
+                Ok(())
+            }
+            ClientMsg::StartShip {
+                repo,
+                sha256,
+                base_commit,
+                items,
+            } => {
+                self.ship(move |d, device| {
+                    d.start_ship(device, &repo, &sha256, &base_commit, &items)
+                        .map(|_| ())
+                });
                 Ok(())
             }
             ClientMsg::WorkloadSubscribe => {
@@ -5384,6 +5503,23 @@ fn workload_error(message: impl Into<String>) -> ServerMsg {
     }
 }
 
+fn is_ship(msg: &ClientMsg) -> bool {
+    matches!(
+        msg,
+        ClientMsg::ShipSubscribe
+            | ClientMsg::AcceptShip { .. }
+            | ClientMsg::StartShip { .. }
+            | ClientMsg::ClearShip { .. }
+    )
+}
+
+fn ship_error(message: String) -> ServerMsg {
+    ServerMsg::Error {
+        message,
+        id: Some("ship".into()),
+    }
+}
+
 fn screen_glance_reply(request_id: String, taken: Result<String, String>) -> ServerMsg {
     let ok = taken.is_ok();
     let (image, error) = match taken {
@@ -5461,7 +5597,12 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. }
         | ClientMsg::DismissQuietReport { .. } | ClientMsg::CreateMacWatch { .. }
         | ClientMsg::AddMacWatcher { .. } | ClientMsg::ForgetMacWatch { .. } => (Need::Manage, None, ""),
-        ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions
+        // Shipping installs on this Mac and the owner's devices: owner only.
+        ClientMsg::ShipSubscribe
+        | ClientMsg::AcceptShip { .. }
+        | ClientMsg::StartShip { .. }
+        | ClientMsg::ClearShip { .. } => (Need::Manage, None, ""),
+        ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions | ClientMsg::ShipUnsubscribe
         | ClientMsg::WorkOverviewSubscribe | ClientMsg::WorkOverviewUnsubscribe
         // Each asked-for session is checked again in `check_live`.
         | ClientMsg::CheckLive { .. }
@@ -5756,6 +5897,24 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::RequestScreenGlance { .. } => (
             AuditKind::ScreenGlance,
             "asked for a picture of the Mac's screen".into(),
+            None,
+        ),
+        ClientMsg::AcceptShip { repo, sha256 } => (
+            AuditKind::Ship,
+            format!(
+                "accept ship.toml of {repo} ({})",
+                sha256.get(..8).unwrap_or(sha256)
+            ),
+            None,
+        ),
+        ClientMsg::ClearShip { repo, .. } => (
+            AuditKind::Ship,
+            format!("put right after a failed undo in {repo}"),
+            None,
+        ),
+        ClientMsg::StartShip { repo, items, .. } => (
+            AuditKind::Ship,
+            format!("ship {} changes in {repo}", items.len()),
             None,
         ),
         ClientMsg::ReopenSession { session } => {

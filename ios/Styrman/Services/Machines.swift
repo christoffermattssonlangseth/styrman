@@ -117,6 +117,15 @@ final class Machines {
                 }
             }
     }
+    /// Work ready to ship, on every connected Mac (Inbox items).
+    var shipInbox: [(key: String, card: ShipRepo, connection: DaemonConnection)] {
+        all.filter { $0.state == .connected }
+            .flatMap { connection in
+                connection.ship.repos.map { card in
+                    ("\(ObjectIdentifier(connection))-ship-\(card.repo)", card, connection)
+                }
+            }
+    }
     /// The session currently open in the Mac window's detail column (used by menu bar commands).
     var activeSessionId: String?
     @ObservationIgnored var foregroundConversations: [UUID: (session: String, machine: String?)] = [:]
