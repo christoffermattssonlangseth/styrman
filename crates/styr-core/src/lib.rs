@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod forms;
 pub mod goal_report;
 pub mod jobs;
+pub mod looks_wrong;
 pub mod branches;
 pub mod lead_wait;
 pub mod mail;

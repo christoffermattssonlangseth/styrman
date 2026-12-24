@@ -61,7 +61,7 @@ impl Daemon {
             None,
             include_handoffs,
             |title: &str, cwd: &Path, command: &str, launch: &str, workspace: Option<&str>| {
-                let open = crate::launcher::open_terminal;
+                let open = self.worktree_opener();
                 match permit {
                     Some(permit) => {
                         self.open_permitted(permit, title, cwd, command, launch, workspace, open)
@@ -70,6 +70,14 @@ impl Daemon {
                 }
             },
         )
+    }
+
+    pub(super) fn worktree_opener(&self) -> crate::launcher::TerminalOpener {
+        #[cfg(feature = "testkit")]
+        if let Some(open) = self.lead_test_terminal.get() {
+            return *open;
+        }
+        crate::launcher::open_terminal
     }
 
     pub(crate) fn start_worktree_session_with<F>(

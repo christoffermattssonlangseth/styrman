@@ -747,6 +747,7 @@ struct SessionListView: View {
                         Button("Try a demo", systemImage: "play.circle", action: startDemo)
                         #endif
                     }
+                    LooksWrongButton()
                     Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
                 }
             } label: { Image(systemName: "ellipsis.circle") }

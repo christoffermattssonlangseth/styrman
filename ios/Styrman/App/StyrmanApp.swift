@@ -147,6 +147,10 @@ struct StyrmanApp: App {
                 }
                 .disabled(activeSummary == nil)
             }
+            CommandGroup(after: .help) {
+                Button("This Looks Wrong") { LooksWrong.shared.report(afterMenu: true) }
+                    .disabled(!machines.paired)
+            }
             CommandMenu("Go") {
                 AgentNavigationCommands()
                 Divider()
@@ -191,6 +195,7 @@ struct StyrmanApp: App {
     private func enterDemo() {
         machines.setActive(false)
         LiveActivities.shared.connection = nil
+        LooksWrong.shared.machines = nil
         Speaker.shared.connection = nil
         appDelegate.machines = nil
         IdeasStore.shared.machines = nil
@@ -238,6 +243,7 @@ struct StyrmanApp: App {
                 case .active:
                     appDelegate.machines = machines
                     IdeasStore.shared.machines = machines
+                    LooksWrong.shared.machines = machines
                     #if targetEnvironment(macCatalyst)
                     machines.setActive(true)
                     #else

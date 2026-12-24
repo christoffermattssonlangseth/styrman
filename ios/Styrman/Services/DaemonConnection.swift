@@ -74,7 +74,14 @@ final class DaemonConnection {
     }
 
     private(set) var state: State = .unpaired {
-        didSet { trackTrouble() }
+        didSet {
+            trackTrouble()
+            logForReports("\(state)")
+        }
+    }
+    /// For "This looks wrong": the recent connection changes go with a report.
+    private func logForReports(_ what: String) {
+        ConnectionLog.shared.add(credentials.map { "\($0.host): \(what)" } ?? what)
     }
     /// The connection has been down for a while (not just a quick reconnect, like
     /// coming back to the app). The UI only shows connection problems when this is set.
@@ -88,6 +95,7 @@ final class DaemonConnection {
 
     func appResumed() {
         foreground = true
+        logForReports("app came to the front")
         if state == .connected {
             // Coming back to the app: a dead socket is likely, so reconnect on the first slow ping.
             if let task, probeID == nil { probe(task, strict: true) }
@@ -106,11 +114,13 @@ final class DaemonConnection {
 
     func appEnteredBackground() {
         foreground = false
+        logForReports("app went to the background")
         stopHeartbeat()
     }
 
     func networkPathChanged() {
         guard loop != nil, state != .unauthorized else { return }
+        logForReports("network path changed")
         if state == .connected {
             // iOS reports path updates often (Tailscale alone sends many) while the socket
             // is fine. Check it with a ping instead of dropping it; a dead one fails the ping.
