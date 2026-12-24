@@ -1114,6 +1114,18 @@ impl Daemon {
         } else if typed_in_terminal {
             self.prompts.release(&view.id);
         }
+        if hook.event == "PreToolUse" {
+            // agy names the tool and its input differently.
+            let (tool, input) = match hook.payload.get("toolCall") {
+                Some(call) => (&call["name"], &call["args"]),
+                None => (&hook.payload["tool_name"], &hook.payload["tool_input"]),
+            };
+            if let Some(reason) =
+                self.night_shift_refusal(&view.id, tool.as_str().unwrap_or_default(), input)?
+            {
+                return Ok(HookDecision::DenyTool { reason });
+            }
+        }
         if let Some(reply) = plan.reply {
             return Ok(reply);
         }
@@ -7257,7 +7269,13 @@ impl Daemon {
                     include_mail && self.mail_peer_is_human(peer_pid),
                 )
                 .await
-                .map(|brief| Response::MorningBrief { brief }),
+                .map(|mut brief| {
+                    // Night shift goals are the owner's, not for agents.
+                    if !self.caller_is_owner(peer_pid) {
+                        brief.shift.clear();
+                    }
+                    Response::MorningBrief { brief }
+                }),
             Request::ForgetSessions { ids } => ids
                 .iter()
                 .try_for_each(|id| self.forget_session(id).map(|_| ()))

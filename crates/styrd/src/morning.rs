@@ -575,7 +575,24 @@ impl Daemon {
             warnings: self.warnings(),
             sessions,
         };
-        compute(&self.lock().store, since, now, &extras)
+        let mut brief = compute(&self.lock().store, since, now, &extras)?;
+        if let Some(device) = device
+            && !self.shift_visible(device)?
+        {
+            brief.shift.clear();
+        }
+        Ok(brief)
+    }
+
+    /// Night shift goals and reports are for the owner's devices only.
+    fn shift_visible(&self, device: &str) -> Result<bool> {
+        let g = self.lock();
+        if g.store.team_mode()? == crate::policy::Mode::Personal {
+            return Ok(true);
+        }
+        Ok(g.store
+            .person_for_device(device)?
+            .is_some_and(|p| p.role == crate::policy::Role::Owner))
     }
 
     pub(crate) async fn morning_brief_with_mail(
@@ -623,22 +640,22 @@ impl Daemon {
             }))
     }
 
-    /// `device` (or the CLI, `None`) has seen the brief up to now.
-    pub fn mark_brief_seen(&self, device: Option<&str>) -> Result<()> {
+    /// `device` (or the CLI, `None`) has seen the brief up to now. `shift` are the
+    /// night shift goals it showed: an app that can't show them lists none.
+    pub fn mark_brief_seen(&self, device: Option<&str>, shift: &[String]) -> Result<()> {
         let now = super::now_ms().to_string();
+        let owner = match device {
+            Some(device) => self.shift_visible(device)?,
+            None => false,
+        };
         let mut g = self.lock();
         g.store.set_meta(&seen_key(None), &now)?;
         if device.is_some() {
             g.store.set_meta(&seen_key(device), &now)?;
-            // Only the owner's look lets the night shift take more goals.
-            let device = device.unwrap_or_default();
-            if g.store.team_mode()? == crate::policy::Mode::Personal
-                || g.store
-                    .person_for_device(device)?
-                    .is_some_and(|p| p.role == crate::policy::Role::Owner)
-            {
-                super::night_shift::mark_reviewed(&mut g.store)?;
-            }
+        }
+        // Only the owner's look lets the night shift take more goals.
+        if owner && !shift.is_empty() {
+            super::night_shift::mark_reviewed(&mut g.store, Some(shift))?;
         }
         Ok(())
     }

@@ -224,6 +224,7 @@ impl Daemon {
                 let Some(lead) = self.goal_lead_for(parent)? else {
                     return Ok(None);
                 };
+                self.night_shift_admit(&lead)?;
                 let _gate = self
                     .goal_gate
                     .admit

@@ -8,8 +8,12 @@ struct MorningBriefTests {
         let ask = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.getMorningBrief())) as? [String: Any]
         #expect(ask?["type"] as? String == "get_morning_brief")
         #expect(ask?["since_ms"] == nil)
-        let seen = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.markBriefSeen)) as? [String: Any]
+        let seen = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.markBriefSeen())) as? [String: Any]
         #expect(seen?["type"] as? String == "mark_brief_seen")
+        #expect(seen?["shift"] == nil)
+        // The night shift goals shown are named, so only they count as looked at.
+        let shown = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.markBriefSeen(shift: ["g1"]))) as? [String: Any]
+        #expect(shown?["shift"] as? [String] == ["g1"])
 
         let json = """
         {"type": "morning_brief", "brief": {

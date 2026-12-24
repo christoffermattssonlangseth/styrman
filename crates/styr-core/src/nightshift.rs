@@ -114,6 +114,12 @@ pub enum ShiftRequest {
     Done {
         id: String,
         report: String,
+        /// The finished checkout, whose checks must have passed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<String>,
+        /// The session that reviewed it, of the other agent family.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<String>,
     },
     Failed {
         id: String,

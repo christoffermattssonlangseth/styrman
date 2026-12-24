@@ -2849,6 +2849,14 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a prompt with this id is saved and not yet picked up.
+    pub(crate) fn has_queued_prompt(&self, session: &SessionId, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2")?
+            .exists(params![session.as_str(), id])?)
+    }
+
     pub(crate) fn app_prompt_owner(
         &self,
         session: &SessionId,

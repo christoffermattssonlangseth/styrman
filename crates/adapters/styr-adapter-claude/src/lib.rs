@@ -550,6 +550,13 @@ impl AgentAdapter for ClaudeAdapter {
 
     fn render_reply(&self, hook: &RawHook, decision: &HookDecision) -> Option<Value> {
         match (hook.event.as_str(), decision) {
+            ("PreToolUse", HookDecision::DenyTool { reason }) => Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            })),
             ("SessionStart", HookDecision::SessionContext(text)) => Some(json!({
                 "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
             })),

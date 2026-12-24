@@ -97,7 +97,16 @@ pub(crate) enum ShiftCmd {
     /// You've looked at the finished goals.
     Seen,
     /// The Lead: this goal is finished.
-    Done { id: String, report: String },
+    Done {
+        id: String,
+        report: String,
+        /// The reviewer's session id (the other agent family).
+        #[arg(long)]
+        review: Option<String>,
+        /// The finished checkout, checked with `styr checks run` (default: here).
+        #[arg(long)]
+        checkout: Option<PathBuf>,
+    },
     /// The Lead: this goal couldn't be finished.
     Failed { id: String, report: String },
 }
@@ -115,7 +124,22 @@ fn shift(action: Option<ShiftCmd>) -> Result<()> {
         ShiftCmd::On { from, until } => ShiftRequest::On { from, until },
         ShiftCmd::Off => ShiftRequest::Off,
         ShiftCmd::Seen => ShiftRequest::Seen,
-        ShiftCmd::Done { id, report } => ShiftRequest::Done { id, report },
+        ShiftCmd::Done {
+            id,
+            report,
+            review,
+            checkout,
+        } => ShiftRequest::Done {
+            id,
+            report,
+            checkout: match checkout {
+                Some(path) => std::path::absolute(path)?,
+                None => std::env::current_dir()?,
+            }
+            .to_str()
+            .map(str::to_owned),
+            review,
+        },
         ShiftCmd::Failed { id, report } => ShiftRequest::Failed { id, report },
     };
     let request = Request::NightShift {

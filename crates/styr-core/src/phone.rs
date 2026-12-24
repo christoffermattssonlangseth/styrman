@@ -531,7 +531,11 @@ pub enum ClientMsg {
         since_ms: Option<i64>,
     },
     /// This phone has read the morning brief: the next one starts from now.
-    MarkBriefSeen,
+    MarkBriefSeen {
+        /// Night shift goals the app showed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shift: Vec<String>,
+    },
     /// The personal always-allow rules (answered with `AllowRules`).
     GetAllowRules,
     /// Make a suggestion an always-allow rule.
