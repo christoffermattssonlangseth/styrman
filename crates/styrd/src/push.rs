@@ -1767,6 +1767,7 @@ mod tests {
                 duration_ms: None,
                 inferred: false,
                 failure: None,
+                rehearsed: false,
             },
             session: Some(session.clone()),
             root: root.to_owned(),

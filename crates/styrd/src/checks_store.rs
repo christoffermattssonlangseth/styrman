@@ -60,8 +60,11 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
     let state: String = r.get(3)?;
     let commands: String = r.get(10)?;
     let failure: Option<String> = r.get("failure")?;
-    // The badge queries leave it out.
-    let rehearsal: Option<String> = r.get("rehearsal").unwrap_or(None);
+    // Read leniently: a query may leave it out.
+    let rehearsal: Option<styr_core::checks::Rehearsal> = r
+        .get::<_, Option<String>>("rehearsal")
+        .unwrap_or(None)
+        .and_then(|json| serde_json::from_str(&json).ok());
     Ok(ChecksRun {
         brief: ChecksBrief {
             run: r.get(0)?,
@@ -73,6 +76,7 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
             duration_ms: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
             inferred: r.get(9)?,
             failure: failure.and_then(|json| serde_json::from_str(&json).ok()),
+            rehearsed: rehearsal.is_some(),
         },
         session: session.map(|s| SessionId::from(s.as_str())),
         root: PathBuf::from(root),
@@ -80,7 +84,7 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
         output: r.get(11)?,
         truncated: r.get(12)?,
         freshness: None,
-        rehearsal: rehearsal.and_then(|json| serde_json::from_str(&json).ok()),
+        rehearsal,
     })
 }
 
@@ -212,7 +216,8 @@ impl Store {
     ) -> Result<std::collections::HashMap<SessionId, ChecksBrief>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.session_id, c.root, c.state, c.summary, c.passed,
-                    c.failed, c.started_ms, c.duration_ms, c.inferred, '[]', '', 0, c.failure
+                    c.failed, c.started_ms, c.duration_ms, c.inferred, '[]', '', 0, c.failure,
+                    c.rehearsal
              FROM sessions s JOIN checks_runs c ON c.rowid = (
                 SELECT rowid FROM checks_runs WHERE session_id = s.id
                 ORDER BY started_ms DESC, rowid DESC LIMIT 1)",
@@ -295,6 +300,7 @@ mod tests {
                 duration_ms: None,
                 inferred: true,
                 failure: None,
+                rehearsed: false,
             },
             session: Some(SessionId::from("s1")),
             root: root.into(),
@@ -353,9 +359,10 @@ mod tests {
             expired: None,
             log: None,
         });
+        r.brief.rehearsed = true;
         store.save_checks_run(&r, None, None).unwrap();
         assert_eq!(store.checks_run("rh").unwrap().unwrap().run, r);
-        // The badge queries don't read it.
+        // The session's badge says it's a rehearsal too.
         let brief = store
             .latest_checks_of_session(&SessionId::from("s1"))
             .unwrap()

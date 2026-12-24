@@ -548,6 +548,9 @@ pub enum Request {
     /// A past rehearsal, its verdict worked out again (`styr rehearse --status`).
     RehearsalStatus {
         run: String,
+        /// An agent's own launch: it may read only its own session's rehearsals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
     },
     /// Results (files agents showed, with what made them), newest first, in a
     /// folder (or below it) and/or from a session (`styr results`).

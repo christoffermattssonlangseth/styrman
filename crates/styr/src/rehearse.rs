@@ -12,7 +12,10 @@ pub fn run(
     status: Option<String>,
 ) -> Result<()> {
     let request = if let Some(run) = status {
-        Request::RehearsalStatus { run }
+        Request::RehearsalStatus {
+            run,
+            launch_id: std::env::var("STYR_LAUNCH_ID").ok(),
+        }
     } else {
         let folder = match dir {
             Some(d) => {

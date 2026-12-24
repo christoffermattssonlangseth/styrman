@@ -986,6 +986,7 @@ fn checks_shape() {
                 duration_ms: Some(38_000),
                 inferred: true,
                 failure: None,
+                rehearsed: false,
             },
         },
         json!({
@@ -1006,6 +1007,7 @@ fn checks_shape() {
                 duration_ms: None,
                 inferred: false,
                 failure: None,
+                rehearsed: false,
             },
         },
         json!({
@@ -1092,7 +1094,15 @@ fn check_run_rehearsal_is_additive() {
         "log": "/data/rehearsals/r.log"
     });
     assert_eq!(serde_json::to_value(&run).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<ChecksRun>(wire.clone()).unwrap(), run);
+    // The row's brief says so too, under its own key (the run's is the object).
+    run.brief.rehearsed = true;
+    wire["rehearsed"] = json!(true);
+    assert_eq!(serde_json::to_value(&run).unwrap(), wire);
     assert_eq!(serde_json::from_value::<ChecksRun>(wire).unwrap(), run);
+    let brief = serde_json::to_value(&run.brief).unwrap();
+    assert_eq!(brief["rehearsed"], json!(true));
+    assert!(brief.get("rehearsal").is_none());
 }
 
 #[test]
@@ -1121,8 +1131,18 @@ fn rehearse_ipc_shape() {
         json!({"op": "rehearse", "folder": "/r", "base": "main", "items": ["one"], "launch_id": "L"}),
     );
     roundtrip(
-        &Request::RehearsalStatus { run: "r".into() },
+        &Request::RehearsalStatus {
+            run: "r".into(),
+            launch_id: None,
+        },
         json!({"op": "rehearsal_status", "run": "r"}),
+    );
+    roundtrip(
+        &Request::RehearsalStatus {
+            run: "r".into(),
+            launch_id: Some("L".into()),
+        },
+        json!({"op": "rehearsal_status", "run": "r", "launch_id": "L"}),
     );
 }
 

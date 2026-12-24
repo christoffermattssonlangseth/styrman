@@ -86,6 +86,10 @@ pub struct ChecksBrief {
     pub inferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<ChecksFailure>,
+    /// A batch rehearsal's run (`styr rehearse`), not the session's checkout:
+    /// running the checks again there wouldn't repeat it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rehearsed: bool,
 }
 
 /// Grouping metadata for a failed command with an identifiable diagnostic.

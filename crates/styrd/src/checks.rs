@@ -1778,6 +1778,7 @@ impl Daemon {
                 duration_ms: None,
                 inferred: plan.source == Some(PlanSource::Inferred),
                 failure: None,
+                rehearsed: false,
             },
             session: job.session.clone(),
             root: root.to_owned(),

@@ -282,16 +282,21 @@ The commands run in order and stop at the first that fails. Without the file, St
 Two branches can each pass their checks and still break the app together. Before you (or the Lead) merge a batch, rehearse it:
 
 ```sh
-styr rehearse styrman/p2-inbox styrman/p2-mail styrman/p2-jobcap   # onto the checkout's branch
+styr rehearse styrman/p2-inbox styrman/p2-mail styrman/p2-jobcap   # onto the branch of the checkout you're in
 styr rehearse --base main one two
 styr rehearse --status <run>     # an earlier rehearsal, and whether it still holds
 ```
 
 Styrman makes a temporary checkout of the base (a detached worktree under the repository's git folder, in `styrman-rehearsals`), merges the named branches or commits into it in the order given, and runs the checks there once. It stops at the first item that doesn't merge and names it and its conflicted files; no checks run then. Otherwise the checks wait for their turn in the [Mac workload](#mac-workload) queue like any other checks run. Nothing in the repository changes: no branch is made or moved, your checkout stays as it is, and the temporary checkout is removed afterwards. Merging for real is still up to you.
 
-- **What runs.** The base's own `.styrman/checks.toml` (or the guess from the base's files), read before anything is merged: the batch can't change what gets checked. The commands run confined, as in [night runs](#night-runs): writes only in the temporary checkout, its temp folder and a build folder kept per repository in the data folder (`rehearsals/targets/`, so the next rehearsal builds incrementally), and no network. Commands after the first failure, or ones the sandbox stopped, are listed as **Not run**.
+- **Who can start one.** From your own terminal it just runs. When an agent runs `styr rehearse` (the Lead, say), its session must be shared, and the phone first asks you, in that session, **Rehearse 3 items on main in styrman?** with the exact combination (each branch and its commit). It runs only after you tap **Rehearse**, and only those commits; **Don't**, or no answer within two minutes, refuses it. An agent can read with `--status` only the rehearsals of its own session.
+- **Git settings.** While making the checkout and merging, git runs none of the programs configured on your Mac for this: filters (Git LFS too: its files stay pointers), custom merge drivers (a file that needs one shows as a conflict), fsmonitor, hooks or signature checks. The output says which filters and drivers were off.
+- **Cleanup.** Each temporary checkout has an owner file beside it. Styrman removes only checkouts it made, and a leftover from a crash only once nothing is still running in it. It never prunes other worktrees, and it refuses to work if `styrman-rehearsals` is a link.
+
+- **What runs.** The base's own `.styrman/checks.toml` (or the guess from the base's files), read before anything is merged: the batch can't change what gets checked. The commands run confined, as in [night runs](#night-runs): writes only in the temporary checkout, its temp folder and a build folder kept per repository in the data folder (`rehearsals/targets/`, so the next rehearsal builds incrementally), and no network. They never run without a sandbox: on a machine with no `sandbox-exec` or `bwrap`, nothing runs and the rehearsal says so. Commands after the first failure, or ones the sandbox stopped, are listed as **Not run**.
 - **The result.** One checks row under the reply of the session that asked (from inside a `styr` terminal), with the exact combination (base and each item with its commit), the first conflict or failing check, and the output a tap away. The CLI prints the same and the path of a log file (`rehearsals/<run>.log` in the data folder; the last 50 are kept). It exits with status 1 unless the checks passed and nothing has moved.
 - **Expiry.** The verdict holds for the commits it saw. When the base or any named branch points elsewhere, opening the row's output says **Checkout has changed since this check** and `styr rehearse --status` says which one moved: rehearse again before merging.
+- The row's output sheet has no **Run again** for a rehearsal: that would check the session's checkout, not the combination. Rehearse again from the CLI instead.
 - Up to 32 items at a time. Like checks, rehearsals don't run in team mode yet.
 
 ## Agents in their own worktrees

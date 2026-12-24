@@ -364,11 +364,16 @@ struct ChecksBrief: Codable, Hashable, Sendable {
     /// The commands were guessed from the project's files, not configured.
     var inferred: Bool?
     var failure: ChecksFailure?
+    /// A batch rehearsal's run (`styr rehearse`): running the session's checks
+    /// again wouldn't repeat it.
+    var rehearsed: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case run, state, summary, passed, failed, inferred, failure
+        case run, state, summary, passed, failed, inferred, failure, rehearsed
         case startedMs = "started_ms", durationMs = "duration_ms"
     }
+
+    var isRehearsal: Bool { rehearsed == true }
 
     var isRunning: Bool { state == "running" }
     var isPassed: Bool { state == "passed" }
