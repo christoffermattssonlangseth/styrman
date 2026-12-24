@@ -1860,6 +1860,7 @@ fn quiet_report_wire_shape() {
     assert_eq!(
         serde_json::to_value(ClientMsg::DismissQuietReport { id: "Q".into() }).unwrap(),
         json!({"type": "dismiss_quiet_report", "id": "Q"})
+    );
 }
 
 #[test]
@@ -1979,6 +1980,7 @@ fn live_check_is_additive() {
             live_check_supported: false,
             ..
         }
+    ));
 }
 
 #[test]
