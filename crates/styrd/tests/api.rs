@@ -2516,7 +2516,20 @@ async fn post_step(base: &str, token: &str, sid: &str, turn: Option<u64>) -> (u1
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn next_step_button_is_sent_once() {
     let d = Daemon::start().await;
-    let (base, token, sid, turn) = finished_turn(&d, "steps-once").await;
+    let (base, token, sid, last_seq) = finished_turn(&d, "steps-once").await;
+    // The brief names the turn its buttons belong to.
+    let brief: Value = reqwest::Client::new()
+        .get(format!("{base}/v1/brief/{sid}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // The TurnEnded event (a status event may follow it): that is the turn's number.
+    let turn = brief["next_steps_turn"].as_u64().expect("turn of the buttons");
+    assert!(turn <= last_seq, "{brief}");
     let (status, body) = post_step(&base, &token, &sid, Some(turn)).await;
     assert_eq!(status, 200, "{body}");
     let (status, body) = post_step(&base, &token, &sid, Some(turn)).await;
@@ -2532,6 +2545,19 @@ async fn next_step_button_is_refused_after_the_session_moved_on() {
     let d = Daemon::start().await;
     let (base, token, sid, turn) = finished_turn(&d, "steps-stale").await;
     d.ingest("steps-stale", vec![user("something else")]).await;
+    let (status, body) = post_step(&base, &token, &sid, Some(turn)).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("out of date"), "{body}");
+}
+
+/// A regular prompt accepted after the turn (still queued, no message event yet) also
+/// supersedes the button: the check is made where prompts are accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_step_button_is_refused_after_a_queued_prompt() {
+    let d = Daemon::start().await;
+    let (base, token, sid, turn) = finished_turn(&d, "steps-queued").await;
+    let (status, _) = post_step(&base, &token, &sid, None).await;
+    assert_eq!(status, 200);
     let (status, body) = post_step(&base, &token, &sid, Some(turn)).await;
     assert_eq!(status, 409, "{body}");
     assert!(body["error"].as_str().unwrap().contains("out of date"), "{body}");

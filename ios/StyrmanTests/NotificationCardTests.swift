@@ -19,7 +19,7 @@ import UserNotifications
         #expect(card.incomplete)
         let brief = try JSONDecoder().decode(QuickAnswer.Brief.self, from: Data("""
         {"repo":"repo", "agent":"Codex", "status":"waiting", "accepts_prompts":true,
-         "answer":"Full **answer**", "next_steps":["Run tests", "Show changes"]}
+         "answer":"Full **answer**", "next_steps":["Run tests", "Show changes"], "next_steps_turn":42}
         """.utf8))
         card.apply(brief)
         #expect(card.text == "Full **answer**")
@@ -81,5 +81,22 @@ import UserNotifications
         #expect(String(decoding: button, as: UTF8.self).contains("\"turn\":42"))
         let typed = try JSONEncoder().encode(QuickAnswer.ReplyBody(text: "hi", turn: nil))
         #expect(!String(decoding: typed, as: UTF8.self).contains("turn"))
+    }
+
+    @Test func stepsAttachOnlyToTheirOwnTurn() throws {
+        func brief(_ turn: String) throws -> QuickAnswer.Brief {
+            try JSONDecoder().decode(QuickAnswer.Brief.self, from: Data("""
+            {"agent":"Claude","repo":"r","status":"waiting","next_steps":["Ship it"]\(turn)}
+            """.utf8))
+        }
+        #expect(NotificationCard.stepsBelong(to: 1, brief: try brief(",\"next_steps_turn\":1")))
+        // Turn 2 finished after turn 1's notification: its choices are not turn 1's.
+        #expect(!NotificationCard.stepsBelong(to: 1, brief: try brief(",\"next_steps_turn\":2")))
+        // An older Mac can't refuse a stale choice: no buttons.
+        #expect(!NotificationCard.stepsBelong(to: 1, brief: try brief("")))
+        #expect(!NotificationCard.stepsBelong(to: nil, brief: try brief(",\"next_steps_turn\":1")))
+        var card = card("TURN", info: ["session": "sid", "request": "turn-1"])
+        card.apply(try brief(",\"next_steps_turn\":2"))
+        #expect(card.steps.isEmpty)
     }
 }

@@ -401,6 +401,14 @@ impl Store {
                 ))?;
             }
         }
+        // Next-step buttons already sent (one send per finished turn, kept through a restart).
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS next_step_claims (
+                session TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                PRIMARY KEY (session, turn)
+             );",
+        )?;
         // Keep app recall outcomes even when the session is forgotten, so a
         // sender reconnecting after a lost reply can still recover its text.
         conn.execute_batch(
@@ -2723,6 +2731,30 @@ impl Store {
     }
 
     /// Append before the prompt can be handed to any consumer or acknowledged.
+    /// Claim the next-step buttons of `turn`: false when already claimed.
+    pub(crate) fn claim_next_step(&self, session: &SessionId, turn: u64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT OR IGNORE INTO next_step_claims (session, turn) VALUES (?1, ?2)",
+            params![session.as_str(), turn as i64],
+        )? == 1)
+    }
+
+    pub(crate) fn release_next_step(&self, session: &SessionId, turn: u64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM next_step_claims WHERE session = ?1 AND turn = ?2",
+            params![session.as_str(), turn as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Whether any prompt for `session` was accepted and not yet picked up.
+    pub(crate) fn has_queued_prompts(&self, session: &SessionId) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare("SELECT 1 FROM queued_prompts WHERE session = ?1 LIMIT 1")?
+            .exists([session.as_str()])?)
+    }
+
     pub(crate) fn enqueue_prompt(
         &self,
         session: &SessionId,
@@ -3592,6 +3624,20 @@ pub(crate) mod jobs_store;
 mod tests {
     use super::*;
     use styr_core::event::TurnEndReason;
+
+    #[test]
+    fn next_step_claims_are_stored_and_survive_a_reopen() {
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::from("s");
+        assert!(store.claim_next_step(&session, 7).unwrap());
+        assert!(!store.claim_next_step(&session, 7).unwrap());
+        // "Restart": the same database opened again keeps the claim.
+        let store = Store::init(store.conn).unwrap();
+        assert!(!store.claim_next_step(&session, 7).unwrap());
+        store.release_next_step(&session, 7).unwrap();
+        assert!(store.claim_next_step(&session, 7).unwrap());
+        assert!(!store.has_queued_prompts(&session).unwrap());
+    }
 
     #[test]
     fn push_platform_migrates_existing_registrations_and_guards_against_stale_rejection() {

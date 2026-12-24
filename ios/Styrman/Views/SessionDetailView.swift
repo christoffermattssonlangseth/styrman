@@ -1521,7 +1521,7 @@ struct ReplyView: View {
                         label: copied ? "Copied" : "Copy",
                         tint: copied ? tint : .secondary
                     ) {
-                        UIPasteboard.general.string = displayText
+                        UIPasteboard.general.string = raw
                         copied = true
                         Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
                     }
@@ -1531,7 +1531,7 @@ struct ReplyView: View {
                         tint: playing ? tint : .secondary,
                         animating: playing
                     ) {
-                        speaker.toggle(displayText, id: id, agent: agent)
+                        speaker.toggle(raw, id: id, agent: agent)
                     }
                     #if os(iOS) && !targetEnvironment(macCatalyst)
                     if let quoteDrafts {

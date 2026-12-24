@@ -1578,12 +1578,15 @@ struct UsagePaceTests {
     #expect(WaitingRequest.urgentLabel(expiresAt: now.addingTimeInterval(41.2), now: now) == "Review first · 42s left")
 }
 
-@Test func commandDraftKeepsRecipientsWhoLeft() {
+@MainActor @Test func commandDraftKeepsRecipientsWhoLeft() {
     #expect(CommandView.hasDraft("  hi \n"))
     #expect(!CommandView.hasDraft(" \n"))
     #expect(CommandView.recipients(picked: "a", also: ["c", "b"]) == ["a", "b", "c"])
     #expect(CommandView.departed(picked: "a", also: ["b", "c"], running: ["b"]) == ["a", "c"])
     #expect(CommandView.departed(picked: "a", also: [], running: ["a", "b"]).isEmpty)
+    // A group send that reached only A keeps the draft for B (who left or was refused).
+    #expect(CommandView.unsent(["a", "b"], delivered: ["a"]) == ["b"])
+    #expect(CommandView.unsent(["a", "b"], delivered: ["a", "b"]).isEmpty)
 }
 
 @Test func waitingTimeFormatting() {

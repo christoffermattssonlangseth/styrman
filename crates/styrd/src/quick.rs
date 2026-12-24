@@ -42,6 +42,11 @@ pub struct SessionBrief {
     /// notification.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_steps: Vec<String>,
+    /// The finished turn (its `TurnEnded` seq) those options belong to. A phone attaches
+    /// buttons to a notification only when this is the turn the notification names, and
+    /// sends it back so the Mac can refuse a stale choice. Older Macs omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_steps_turn: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -135,45 +140,6 @@ pub struct PermissionAnswer {
 }
 
 impl Daemon {
-    /// Claim the next-step buttons of the turn ending at `turn` of `session`, for one send.
-    /// Refused (with the reason shown on the phone) when anything came after that turn: your
-    /// own message, another turn, or the agent working again; or when a button of that turn
-    /// was already sent (two devices tapping together: the claim is atomic). Release it with
-    /// `release_next_step` if the send then fails.
-    pub fn claim_next_step(&self, session: &SessionId, turn: u64) -> Result<(), String> {
-        let summary = self
-            .summary(session)
-            .map_err(|e| format!("{e:#}"))?
-            .filter(|s| s.shared)
-            .ok_or_else(|| format!("unknown session {session}"))?;
-        let moved_on = summary.status == styr_core::SessionStatus::Working
-            || self
-                .events(session, turn, 5000)
-                .map_err(|e| format!("{e:#}"))?
-                .iter()
-                .any(|e| {
-                    matches!(
-                        e.kind,
-                        EventKind::UserMessage { .. } | EventKind::TurnEnded { .. }
-                    )
-                });
-        if moved_on {
-            return Err(STALE_NEXT_STEP.into());
-        }
-        let mut used = self.used_next_steps.lock().unwrap();
-        if !used.insert((session.clone(), turn)) {
-            return Err("that suggestion was already sent".into());
-        }
-        Ok(())
-    }
-
-    pub fn release_next_step(&self, session: &SessionId, turn: u64) {
-        self.used_next_steps
-            .lock()
-            .unwrap()
-            .remove(&(session.clone(), turn));
-    }
-
     /// The open (or closed) request `request` of shared session `session`.
     pub fn permission_details(
         &self,
@@ -243,10 +209,14 @@ impl Daemon {
         });
         // Its latest answer, for the options it ends with: only once it's waiting.
         let mut answer: Option<String> = None;
+        let mut answer_turn: Option<u64> = None;
         if expanded || s.status == styr_core::SessionStatus::Waiting {
             for e in &events {
                 match &e.kind {
-                    EventKind::UserMessage { .. } => answer = None,
+                    EventKind::UserMessage { .. } => {
+                        answer = None;
+                        answer_turn = None;
+                    }
                     EventKind::AssistantMessage { text, mode, .. } => {
                         answer = Some(match (mode, answer.take()) {
                             (styr_core::event::TextMode::Delta, Some(prev)) => prev + text,
@@ -256,7 +226,11 @@ impl Daemon {
                     EventKind::TurnEnded {
                         last_message: Some(m),
                         ..
-                    } => answer = Some(m.clone()),
+                    } => {
+                        answer = Some(m.clone());
+                        answer_turn = Some(e.seq);
+                    }
+                    EventKind::TurnEnded { .. } => answer_turn = Some(e.seq),
                     _ => {}
                 }
             }
@@ -270,6 +244,7 @@ impl Daemon {
             one_line(&a, 160)
         });
         let next_steps = answer.as_deref().map(next_steps).unwrap_or_default();
+        let next_steps_turn = answer_turn.filter(|_| !next_steps.is_empty());
         let mut answer = answer.filter(|_| expanded);
         let mut answer_truncated = false;
         if let Some(text) = &mut answer
@@ -291,6 +266,7 @@ impl Daemon {
             status: s.status,
             accepts_prompts: s.accepts_prompts,
             next_steps,
+            next_steps_turn,
             answer,
             answer_truncated,
         }))

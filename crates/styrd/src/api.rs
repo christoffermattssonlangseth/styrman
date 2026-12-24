@@ -1768,21 +1768,21 @@ async fn prompt_from_notification(
         Ok(auth) => auth,
         Err(r) => return r,
     };
-    // A next-step button carries its turn: refuse it once the session moved on.
-    if let Some(turn) = body.turn
-        && let Err(message) = st.daemon.claim_next_step(&session, turn)
-    {
-        return error(StatusCode::CONFLICT, &message);
-    }
     match send_phone_reply(
         &st.daemon,
         &device,
         person.as_ref(),
         &session,
         &body.text,
-        || {
-            st.daemon
-                .send_prompt(&session, &body.text, device.as_str().into(), None)
+        || match body.turn {
+            // A next-step button: freshness is decided where the prompt is accepted.
+            Some(turn) => {
+                st.daemon
+                    .send_next_step(&session, &body.text, device.as_str().into(), turn)
+            }
+            None => st
+                .daemon
+                .send_prompt(&session, &body.text, device.as_str().into(), None),
         },
     ) {
         Ok(delivery) => {
@@ -1790,12 +1790,7 @@ async fn prompt_from_notification(
             let queued = matches!(delivery, crate::prompts::Delivery::Queued(_));
             Json(serde_json::json!({"ok": true, "queued": queued})).into_response()
         }
-        Err(e) => {
-            if let Some(turn) = body.turn {
-                st.daemon.release_next_step(&session, turn);
-            }
-            error(StatusCode::CONFLICT, &e.to_string())
-        }
+        Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
     }
 }
 

@@ -183,6 +183,8 @@ private struct UrgentReviewRow: View {
         if let expiresAt = request.expiresAt {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 let label = WaitingRequest.urgentLabel(expiresAt: expiresAt, now: context.date)
+                // Past its deadline the row is gone, not a tappable "0s left".
+                if context.date < expiresAt {
                 Button { review(request) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "timer")
@@ -200,6 +202,7 @@ private struct UrgentReviewRow: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(label), \(request.session.agent.displayName) \(request.session.name ?? request.session.repoName)")
+                }
             }
         }
     }

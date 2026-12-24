@@ -211,6 +211,9 @@ enum QuickAnswer {
         let acceptsPrompts: Bool?
         /// The options its latest answer ends with (a `Next:` list); older Macs don't say.
         let nextSteps: [String]?
+        /// The turn (its `turn-<seq>` number) those options belong to; Macs that can
+        /// refuse a stale choice say so here, older ones don't.
+        let nextStepsTurn: UInt64?
         let answer: String?
         let answerTruncated: Bool?
 
@@ -218,6 +221,7 @@ enum QuickAnswer {
             case agent, repo, asked, line, status
             case acceptsPrompts = "accepts_prompts"
             case nextSteps = "next_steps"
+            case nextStepsTurn = "next_steps_turn"
             case answer
             case answerTruncated = "answer_truncated"
         }

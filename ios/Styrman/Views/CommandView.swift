@@ -282,10 +282,24 @@ struct CommandView: View {
             text = ""
             return
         }
-        for s in targets {
-            _ = machines.connection(for: s.id).sendPrompt(session: s.id, text: text)
+        var delivered: [String] = []
+        for s in targets where machines.connection(for: s.id).sendPrompt(session: s.id, text: text) {
+            delivered.append(s.id)
         }
-        text = ""
+        // Anyone the draft was for and it did not reach (they left, or the send was
+        // refused) keeps it: the text stays, addressed to just them.
+        let unsent = Self.unsent(Self.recipients(picked: picked, also: also), delivered: delivered)
+        if unsent.isEmpty {
+            text = ""
+        } else {
+            picked = unsent.first
+            also = Set(unsent.dropFirst())
+        }
+    }
+
+    /// The intended recipients a send did not reach, in order.
+    static func unsent(_ intended: [String], delivered: [String]) -> [String] {
+        intended.filter { !delivered.contains($0) }
     }
 
     // MARK: The tiles
