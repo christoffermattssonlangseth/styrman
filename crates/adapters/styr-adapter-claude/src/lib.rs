@@ -420,6 +420,23 @@ impl AgentAdapter for ClaudeAdapter {
                 {
                     ev.push(EventKind::Plan { entries });
                 }
+                if name == "Bash"
+                    && let Some((bare, queued)) = input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .and_then(styr_core::workload::heavy_build_hint)
+                {
+                    let how = match queued {
+                        Some(queued) => format!("Run `{bare}` as `{queued}`"),
+                        None => format!(
+                            "Put `styr turn --` in front of the `{bare}` part of the command (keep the rest as it is)"
+                        ),
+                    };
+                    plan.reply = Some(HookDecision::ToolHint(format!(
+                        "Styrman: this Mac runs heavy builds one at a time. {how} so it \
+                         waits for its place instead of freezing the Mac. This is a suggestion; the command was not blocked."
+                    )));
+                }
                 ev.push(EventKind::ToolCall {
                     call: ToolCallId(s(p, "tool_use_id").unwrap_or_default()),
                     tool: tool_info(&name, input),
@@ -554,6 +571,9 @@ impl AgentAdapter for ClaudeAdapter {
                 "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
             })),
             (_, HookDecision::PassThrough) => None,
+            ("PreToolUse", HookDecision::ToolHint(text)) => Some(json!({
+                "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}
+            })),
             ("UserPromptSubmit", HookDecision::Consume { message }) => {
                 Some(json!({"continue": false, "stopReason": message}))
             }

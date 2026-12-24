@@ -25,9 +25,11 @@ struct WorkloadItem: Decodable, Equatable, Identifiable {
     let queuedAt: Int64
     let startedAt: Int64?
     let state: State
+    /// What a `styr turn` runs (nil for everything else).
+    let command: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, label, session, state
+        case id, kind, label, session, state, command
         case queuedAt = "queued_at", startedAt = "started_at"
     }
 

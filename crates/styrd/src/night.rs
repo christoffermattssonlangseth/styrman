@@ -253,6 +253,7 @@ async fn run_task(job: Job<'_>, stop: &(dyn Fn() -> bool + Sync)) -> Result<Opti
         .arg("-c")
         .arg(&cmd)
         .current_dir(job.checkout)
+        .env(styr_core::workload::TURN_SLOT_ENV, "1")
         .env("STYR_NIGHT_ID", job.night)
         .env("STYR_NIGHT_VARIANT", job.variant)
         .env("STYR_NIGHT_TASK", job.task)

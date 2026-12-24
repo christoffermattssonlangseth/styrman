@@ -154,6 +154,8 @@ pub enum HookDecision {
     Permission(PermissionOutcome),
     Prompt(String),
     SessionContext(String),
+    /// A suggestion shown to the agent before a tool runs. It never blocks the tool.
+    ToolHint(String),
     /// Swallow the user's input with a message (e.g. after handling `/styr`).
     Consume {
         message: String,

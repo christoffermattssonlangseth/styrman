@@ -50,7 +50,7 @@ pub(crate) fn run(action: Option<WorkloadCmd>) -> Result<()> {
             item.id,
             item.state.as_str(),
             item.kind.as_str(),
-            item.label
+            item.command.as_deref().unwrap_or(&item.label)
         );
         if let Some(session) = item.session {
             print!("  session {session}");

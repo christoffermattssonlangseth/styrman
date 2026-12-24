@@ -428,6 +428,35 @@ min_free_gb = 10.0           # hold below this much free space on the data volum
 critical_memory_pressure = 4 # hold at or above this macOS pressure level, when available
 ```
 
+### One line for every heavy build
+
+Run a build or test through the same queue so agents stop freezing the Mac by
+building at once:
+
+```sh
+styr turn -- cargo test -p styrd
+styr turn --label "app tests" -- xcodebuild -scheme Styrman test
+```
+
+`styr turn` waits for its place, runs the command with your terminal, and frees
+the place when it ends. It prints `queued, N ahead` as soon as it has to wait
+(and again when that changes), so an agent's own command time limit never sees a
+silent wait. Its exit status is the command's. `styr check` goes through the
+queue the same way. In Workload, a waiting or running turn shows its command.
+
+- A place is freed when the command ends, when `styr turn` is killed (the daemon
+  notices within about 15 seconds), or when `styr workload cancel <id>` cancels
+  it while it waits (the call then stops with "place is gone"; run it again).
+- Builds started inside a job, a night run or a daemon check pass straight
+  through, so they never wait on the slot their own run holds.
+- If the daemon is not running or is older than this feature, the command runs
+  at once and says so.
+- Claude sessions get a hint when a Bash command is a bare `cargo build|test|
+  check|clippy|bench|nextest|install|doc`, `swift build|test` or `xcodebuild`:
+  "run it as `styr turn -- ...`". It is a suggestion only; the command is never
+  blocked. Codex and agy get no hint: tell them in your instructions to use
+  `styr turn -- <command>` for heavy builds.
+
 The workload pause and queue order last for the daemon's lifetime. A restart
 picks up active jobs and nights, including nights still waiting to start. Jobs
 waiting for the workload queue at restart are recorded as skipped.
