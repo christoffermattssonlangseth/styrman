@@ -4836,6 +4836,28 @@ impl Connection {
                     .await
                 }
             },
+            ClientMsg::AnswerGoalReport {
+                session,
+                report_id,
+                choice,
+            } => match self.daemon.answer_goal_report(
+                &session,
+                &report_id,
+                &choice,
+                self.device.as_str().into(),
+            ) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    send(
+                        tx,
+                        &ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: Some(format!("goal-report-{report_id}")),
+                        },
+                    )
+                    .await
+                }
+            },
             ClientMsg::RecallPrompt { session, id } => {
                 use crate::store::RecallResult;
                 let (recalled, reason, retryable) =
@@ -5406,7 +5428,7 @@ pub(crate) enum Need<'a> {
 
 /// The policy need of a message, the session whose owner it concerns, and the
 /// folder work would start in.
-fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
+pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
     use styr_core::Command as C;
     match msg {
         ClientMsg::Forms { request: styr_core::forms::PhoneFormRequest::Run { form, .. }, .. } => (Need::Start, None, &form.repo),
@@ -5530,6 +5552,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         }
         ClientMsg::SetGoalBudget { session, .. }
         | ClientMsg::SetGoalPermit { session, .. } => (Need::Manage, Some(session), ""),
+        // The report asks the owner: replying to a session isn't enough.
+        ClientMsg::AnswerGoalReport { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::SetBrief { session, .. }
         | ClientMsg::SetWorker { session, .. }
         | ClientMsg::SetNotifyReplies { session, .. }
@@ -5656,6 +5680,12 @@ pub(crate) fn permission_audit_entry(
 /// (the caller adds them); None for reads and housekeeping.
 fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
     use styr_core::Command as C;
+    if let ClientMsg::AnswerGoalReport {
+        session, choice, ..
+    } = msg
+    {
+        return Some(AuditEntry::new(AuditKind::Prompt, choice).session(session.to_string()));
+    }
     if let Some(detail) = workload_action(msg).and_then(|action| action.audit_detail()) {
         return Some(AuditEntry::new(AuditKind::Workload, detail));
     }

@@ -159,6 +159,25 @@ pub enum EventKind {
         #[serde(flatten)]
         brief: crate::checks::ChecksBrief,
     },
+    /// The Lead's one-screen report of a finished goal (`styr goal report`).
+    GoalReport {
+        #[serde(flatten)]
+        report: Box<crate::goal_report::GoalReport>,
+    },
+    /// What changed about a filed goal report: later checks, or its decision
+    /// was answered or closed. `checks` and `removals` are the current values.
+    GoalReportUpdate {
+        report_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checks: Option<crate::checks::ChecksBrief>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removals: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
+        /// The decision can no longer be taken (the goal changed).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +250,8 @@ impl EventKind {
             Self::TaskStarted { .. } => "task_started",
             Self::Error { .. } => "error",
             Self::Checks { .. } => "checks",
+            Self::GoalReport { .. } => "goal_report",
+            Self::GoalReportUpdate { .. } => "goal_report_update",
         }
     }
 }

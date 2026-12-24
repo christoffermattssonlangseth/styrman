@@ -678,6 +678,13 @@ pub enum ClientMsg {
         id: String,
     },
     GetBriefs,
+    /// Take the decision of a goal report: `choice` is sent to the Lead once,
+    /// only while that report is the newest one of the unchanged goal.
+    AnswerGoalReport {
+        session: SessionId,
+        report_id: String,
+        choice: String,
+    },
     /// A new revision of the goal of the work `session` leads, sent to `send_to`.
     SetBrief {
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -271,6 +271,8 @@ final class DaemonConnection {
     /// Last error the daemon reported for something this phone asked (shown briefly).
     var lastError: String?
     var startLeadError: String?
+    /// Why the Mac refused a goal report's answer, by report id.
+    var goalReportErrors: [String: String] = [:]
     /// Set when a session should open (one just started here): the list, over
     /// every machine, opens it.
     var requestedSession: String? {
@@ -1059,6 +1061,15 @@ final class DaemonConnection {
         credentials = creds
     }
 
+    /// Take a goal report's decision; `failed` runs if it didn't leave the phone.
+    /// A refusal lands in `goalReportErrors`.
+    func answerGoalReport(session: String, reportId: String, choice: String,
+                          failed: @escaping @MainActor () -> Void) {
+        goalReportErrors[reportId] = nil
+        guard state == .connected else { return failed() }
+        send(.answerGoalReport(session: session, reportId: reportId, choice: choice), failed: failed)
+    }
+
     /// Send a message; `failed` runs (on the main actor) if it didn't leave the phone.
     private func send(_ msg: ClientMsg, failed: (@MainActor () -> Void)? = nil) {
         if let local {
@@ -1647,6 +1658,11 @@ final class DaemonConnection {
                     permissionAnswers.removeValue(forKey: key)?.failed()
                 }
                 lastError = message
+                break
+            }
+            if let id, id.hasPrefix("goal-report-") {
+                goalReportErrors[String(id.dropFirst("goal-report-".count))] = message
+                if TeamAPIError.isReauthMessage(message) { needsReauth = true }
                 break
             }
             if id == "projects" {

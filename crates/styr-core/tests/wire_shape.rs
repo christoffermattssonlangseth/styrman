@@ -612,6 +612,9 @@ fn every_variant_roundtrips_and_names_match_tag() {
             message: "boom".into(),
             fatal: true,
         },
+        EventKind::GoalReport {
+            report: Box::default(),
+        },
     ];
     for k in samples {
         let v = serde_json::to_value(&k).unwrap();
@@ -1749,6 +1752,49 @@ fn quiet_report_wire_shape() {
     assert_eq!(
         serde_json::to_value(ClientMsg::DismissQuietReport { id: "Q".into() }).unwrap(),
         json!({"type": "dismiss_quiet_report", "id": "Q"})
+}
+
+#[test]
+fn goal_report_shape() {
+    use styr_core::goal_report::{GoalReport, ReportImage};
+    let report = GoalReport {
+        report_id: "r1".into(),
+        removals: Some(0),
+        outcome: "Sign-in works again".into(),
+        bullets: vec!["Token refresh no longer races".into()],
+        goal_rev: 2,
+        checks: None,
+        spent_cents: Some(310),
+        spend_partial: false,
+        limit_cents: Some(1000),
+        decision: Some("Install it?".into()),
+        choices: vec!["Install it".into(), "Not yet".into()],
+        before: None,
+        after: Some(ReportImage {
+            file: "a1-after.png".into(),
+            name: "after.png".into(),
+            mime: "image/png".into(),
+            bytes: 7,
+        }),
+    };
+    assert_eq!(report.cost_line().as_deref(), Some("$3.10 of $10.00"));
+    roundtrip(
+        &EventKind::GoalReport {
+            report: Box::new(report),
+        },
+        json!({
+            "type": "goal_report",
+            "report_id": "r1",
+            "removals": 0,
+            "outcome": "Sign-in works again",
+            "bullets": ["Token refresh no longer races"],
+            "goal_rev": 2,
+            "spent_cents": 310,
+            "limit_cents": 1000,
+            "decision": "Install it?",
+            "choices": ["Install it", "Not yet"],
+            "after": {"file": "a1-after.png", "name": "after.png", "mime": "image/png", "bytes": 7}
+        }),
     );
 }
 
@@ -1912,4 +1958,31 @@ fn done_marks_wire_shape() {
     )
     .unwrap();
     assert!(matches!(old, ServerMsg::DoneMarks { marks } if marks[0].marked_ms == 0));
+}
+
+#[test]
+fn goal_report_update_and_answer_shape() {
+    let answer = ClientMsg::AnswerGoalReport {
+        session: "S".into(),
+        report_id: "r1".into(),
+        choice: "Not yet".into(),
+    };
+    let wire = serde_json::to_value(&answer).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({"type": "answer_goal_report", "session": "S",
+            "report_id": "r1", "choice": "Not yet"})
+    );
+    assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), answer);
+    roundtrip(
+        &EventKind::GoalReportUpdate {
+            report_id: "r1".into(),
+            checks: None,
+            removals: Some(2),
+            answer: None,
+            closed: true,
+        },
+        serde_json::json!({"type": "goal_report_update", "report_id": "r1",
+            "removals": 2, "closed": true}),
+    );
 }

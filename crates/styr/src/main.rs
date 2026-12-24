@@ -383,10 +383,11 @@ enum Cmd {
         new: bool,
     },
     /// Adopt the latest owner goal in this Lead session (`adopt`), or ask the owner once
-    /// for its Claude helpers' routine steps (`permit --check "cargo test"`).
+    /// for its Claude helpers' routine steps (`permit --check "cargo test"`), or file its
+    /// report when it ends: `styr goal report "<outcome>" --bullet … --decision … --choice …`.
     #[command(name = "goal")]
     Goal {
-        #[arg(value_parser = ["adopt", "permit"])]
+        #[arg(value_parser = ["adopt", "permit", "report"])]
         action: String,
         /// With `permit`: a command Claude helpers may run without asking, exactly as
         /// written (repeat for more).
@@ -396,6 +397,24 @@ enum Cmd {
         /// With `permit`: the goal is done, so its permit ends.
         #[arg(long, conflicts_with = "checks")]
         end: bool,
+        /// report: the outcome in one line.
+        #[arg(required_if_eq("action", "report"))]
+        outcome: Option<String>,
+        /// report: a supporting point (at most 3).
+        #[arg(long = "bullet")]
+        bullets: Vec<String>,
+        /// report: the one question for the owner.
+        #[arg(long)]
+        decision: Option<String>,
+        /// report: an answer to it, shown as a button (2 or 3).
+        #[arg(long = "choice")]
+        choices: Vec<String>,
+        /// report: a picture from before the change.
+        #[arg(long)]
+        before: Option<std::path::PathBuf>,
+        /// report: a picture from after it.
+        #[arg(long)]
+        after: Option<std::path::PathBuf>,
         #[arg(long, default_value = "medium")]
         size: styr_core::size::TaskSize,
         /// The owner's explicit goal limit in USD.
@@ -2119,6 +2138,12 @@ fn main() -> Result<()> {
             end,
             size,
             limit,
+            outcome,
+            bullets,
+            decision,
+            choices,
+            before,
+            after,
         } => {
             let launch_id = launch_id().context("run this inside a shared Lead session")?;
             if action == "permit" {
@@ -2133,9 +2158,38 @@ fn main() -> Result<()> {
                 println!("{}", goal_permit_text(permit.as_ref()));
                 return Ok(());
             }
+            if action == "report" {
+                let absolute = |path: Option<std::path::PathBuf>| {
+                    path.map(std::path::absolute)
+                        .transpose()
+                        .context("can't resolve the picture's path")
+                };
+                let report = styr_core::goal_report::GoalReportDraft {
+                    outcome: outcome.context("give the outcome in one line")?,
+                    bullets,
+                    decision,
+                    choices,
+                    before: absolute(before)?,
+                    after: absolute(after)?,
+                };
+                let Response::Ok = call(Request::GoalReport { launch_id, report })? else {
+                    bail!("unexpected response");
+                };
+                println!("Goal report filed. It's in this session and on the phone.");
+                return Ok(());
+            }
             anyhow::ensure!(
                 checks.is_empty() && !end,
                 "--check and --end go with `styr goal permit`"
+            );
+            anyhow::ensure!(
+                outcome.is_none()
+                    && bullets.is_empty()
+                    && decision.is_none()
+                    && choices.is_empty()
+                    && before.is_none()
+                    && after.is_none(),
+                "those belong to `styr goal report`"
             );
             let Response::GoalAdopted { revision, budget } = call(Request::AdoptGoal {
                 launch_id,

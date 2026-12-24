@@ -27,7 +27,7 @@ const RESERVE_WAIT: Duration = Duration::from_secs(90);
 pub(super) struct BriefGates(Mutex<HashMap<SessionId, Weak<Mutex<()>>>>);
 
 impl BriefGates {
-    fn for_lead(&self, lead: &SessionId) -> Arc<Mutex<()>> {
+    pub(super) fn for_lead(&self, lead: &SessionId) -> Arc<Mutex<()>> {
         let mut gates = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(gate) = gates.get(lead).and_then(Weak::upgrade) {
             return gate;
@@ -221,6 +221,7 @@ impl Daemon {
             reserve_percent: GoalBudget::DEFAULT_RESERVE_PERCENT,
         });
         drop(g);
+        self.close_goal_report(lead, revision);
         let _ = self.bus.send(BusMsg::BriefsChanged);
         Ok((revision, budget))
     }
@@ -279,6 +280,28 @@ impl Daemon {
         path
     }
 
+    /// The goal's sessions: its lead, earlier leads, added members and all
+    /// their helpers.
+    pub(super) fn goal_sessions<'a>(
+        store: &super::Store,
+        lead: &SessionId,
+        parents: &HashMap<SessionId, SessionId>,
+        sessions: &'a [styr_core::ipc::SessionSummary],
+    ) -> Result<Vec<&'a SessionId>> {
+        let mut members = store.goal_added_members(lead)?;
+        members.extend(store.goal_prior_leads(lead)?);
+        members.insert(lead.clone());
+        Ok(sessions
+            .iter()
+            .filter(|session| {
+                Self::goal_ancestry(&session.id, parents)
+                    .iter()
+                    .any(|id| members.contains(*id))
+            })
+            .map(|session| &session.id)
+            .collect())
+    }
+
     pub(super) fn goal_usage(
         store: &mut super::Store,
         prices: &super::tokens::Prices,
@@ -286,17 +309,9 @@ impl Daemon {
         parents: &HashMap<SessionId, SessionId>,
         sessions: &[styr_core::ipc::SessionSummary],
     ) -> Result<TokenUsage> {
-        let mut members = store.goal_added_members(lead)?;
-        members.extend(store.goal_prior_leads(lead)?);
-        members.insert(lead.clone());
         let mut rows = Vec::new();
-        for session in sessions {
-            if Self::goal_ancestry(&session.id, parents)
-                .iter()
-                .any(|id| members.contains(*id))
-            {
-                rows.extend(store.summary_token_totals(&session.id, i64::MAX)?);
-            }
+        for session in Self::goal_sessions(store, lead, parents, sessions)? {
+            rows.extend(store.summary_token_totals(session, i64::MAX)?);
         }
         Ok(super::tokens::breakdown(prices, rows).0.unwrap_or_default())
     }
@@ -469,6 +484,7 @@ impl Daemon {
             }
             g.store.set_brief(session, text, now_ms())?
         };
+        self.close_goal_report(session, rev);
         let mut failed = Vec::new();
         for member in send_to {
             if !self.lock().store.brief_needs_send(session, member, rev)? {

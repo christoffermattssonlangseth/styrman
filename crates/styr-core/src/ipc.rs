@@ -400,6 +400,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_id: Option<String>,
     },
+    /// The Lead's end-of-goal report (`styr goal report`), answered with `Ok`.
+    GoalReport {
+        launch_id: String,
+        report: crate::goal_report::GoalReportDraft,
+    },
     /// Continue a session's work with another agent in its folder (`styr handoff`);
     /// `to: None` picks the agent with the most room.
     Handoff {

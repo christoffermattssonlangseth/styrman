@@ -1481,6 +1481,10 @@ impl Daemon {
                     vec![EventKind::Checks { brief: run.brief }],
                 );
             }
+            drop(_gate);
+            if let Some(session) = &run.session {
+                self.goal_report_checks(session);
+            }
         }
     }
 
@@ -1835,6 +1839,9 @@ impl Daemon {
             )
         {
             tracing::warn!("couldn't show a checks run: {e:#}");
+        }
+        if let Some(session) = &run.session {
+            self.goal_report_checks(session);
         }
     }
 
