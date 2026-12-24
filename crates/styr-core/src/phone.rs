@@ -101,6 +101,9 @@ pub struct DoneMark {
     pub turn_ms: i64,
     #[serde(default)]
     pub marked_ms: i64,
+    /// The failed checks run that was showing when it was cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_run: Option<String>,
 }
 
 /// A shared note (what rules became): background every agent working in its
@@ -418,10 +421,17 @@ pub enum ClientMsg {
     MarkDone {
         session: SessionId,
         turn_ms: i64,
+        /// The failed checks run showing when it was cleared: a different failed run
+        /// shows the answer again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed_run: Option<String>,
     },
-    /// Take a Done mark back (Undo).
+    /// Take a Done mark back (Undo). With `turn_ms`, only that turn's mark is removed:
+    /// another device's newer mark stays.
     UndoDone {
         session: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_ms: Option<i64>,
     },
     /// A note in `scope` (empty: everywhere; a folder stands for its repo).
     AddNote {

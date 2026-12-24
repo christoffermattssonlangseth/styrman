@@ -9,10 +9,15 @@ import SwiftUI
 struct InboxCleared: Equatable {
     static let defaultsKey = "inbox.cleared"
 
-    private(set) var timestamps: [String: Int64]
+    static let failedRunsKey = "inbox.clearedFailedRuns"
 
-    init(timestamps: [String: Int64] = [:]) {
+    private(set) var timestamps: [String: Int64]
+    /// The failed checks run each cleared answer showed: a different failure shows it again.
+    private(set) var failedRuns: [String: String]
+
+    init(timestamps: [String: Int64] = [:], failedRuns: [String: String] = [:]) {
         self.timestamps = timestamps
+        self.failedRuns = failedRuns
     }
 
     static func load(from defaults: UserDefaults = .standard) -> InboxCleared {
@@ -25,12 +30,14 @@ struct InboxCleared: Equatable {
                 map[k] = n.int64Value
             }
         }
-        return InboxCleared(timestamps: map)
+        return InboxCleared(timestamps: map,
+                            failedRuns: defaults.dictionary(forKey: failedRunsKey) as? [String: String] ?? [:])
     }
 
     func save(to defaults: UserDefaults = .standard) {
         let boxed = timestamps.mapValues { NSNumber(value: $0) }
         defaults.set(boxed, forKey: Self.defaultsKey)
+        defaults.set(failedRuns, forKey: Self.failedRunsKey)
     }
 
     func isCleared(sessionId: String, updatedMs: Int64) -> Bool {
@@ -46,14 +53,33 @@ struct InboxCleared: Equatable {
         return out
     }
 
+    func merging(_ marks: [DoneMark]) -> InboxCleared {
+        var out = self
+        for m in marks where m.turnMs >= (out.timestamps[m.session] ?? 0) {
+            out.timestamps[m.session] = m.turnMs
+            out.failedRuns[m.session] = m.failedRun
+        }
+        return out
+    }
+
     /// Take a Done back on this device: back to what it was before (or nothing).
-    mutating func undo(sessionId: String, previous: Int64?, saveTo defaults: UserDefaults? = .standard) {
+    mutating func undo(sessionId: String, previous: Int64?, previousFailedRun: String? = nil,
+                       saveTo defaults: UserDefaults? = .standard) {
         timestamps[sessionId] = previous
+        failedRuns[sessionId] = previous == nil ? nil : previousFailedRun
         if let defaults { save(to: defaults) }
     }
 
-    mutating func markDone(sessionId: String, updatedMs: Int64, saveTo defaults: UserDefaults? = .standard) {
+    /// Whether Done hides this session: its own turn only, and not a failed check it hadn't seen.
+    func isCleared(_ session: SessionSummary) -> Bool {
+        guard let seen = timestamps[session.id] else { return false }
+        return DoneRule.hides(turnMs: seen, failedRun: failedRuns[session.id], session: session)
+    }
+
+    mutating func markDone(sessionId: String, updatedMs: Int64, failedRun: String? = nil,
+                           saveTo defaults: UserDefaults? = .standard) {
         timestamps[sessionId] = updatedMs
+        failedRuns[sessionId] = failedRun
         if let defaults { save(to: defaults) }
     }
 }
@@ -64,35 +90,10 @@ struct DoneUndo: Equatable {
     let title: String
     /// What this device had cleared before, to put back.
     let previous: Int64?
-    let at: Date
-}
-
-/// A finished answer cleared on a Mac (`ServerMsg.doneMarks`).
-struct DoneMark: Decodable, Equatable, Sendable {
-    let session: String
+    let previousFailedRun: String?
+    /// The turn this tap cleared: Undo removes only that turn's mark on the Mac.
     let turnMs: Int64
-    var markedMs: Int64 = 0
-
-    enum CodingKeys: String, CodingKey { case session, turnMs = "turn_ms", markedMs = "marked_ms" }
-
-    init(session: String, turnMs: Int64, markedMs: Int64 = 0) {
-        self.session = session
-        self.turnMs = turnMs
-        self.markedMs = markedMs
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        session = try c.decode(String.self, forKey: .session)
-        turnMs = try c.decode(Int64.self, forKey: .turnMs)
-        markedMs = (try? c.decodeIfPresent(Int64.self, forKey: .markedMs)) ?? 0
-    }
-}
-
-extension SessionSummary {
-    /// When the latest answer or question arrived: what Done is saved against. A title
-    /// change moves `updatedMs` but not this.
-    var doneTurnMs: Int64 { spokeMs ?? updatedMs }
+    let at: Date
 }
 
 enum InboxDone {
@@ -101,16 +102,25 @@ enum InboxDone {
     static func mark(_ session: SessionSummary, cleared: inout InboxCleared, undo: inout DoneUndo?,
                      machines: Machines) {
         let previous = cleared.timestamps[session.id]
+        let previousRun = cleared.failedRuns[session.id]
         let turn = session.doneTurnMs
-        cleared.markDone(sessionId: session.id, updatedMs: turn, saveTo: machines.isDemo ? nil : .standard)
-        undo = DoneUndo(session: session.id, title: InboxLabel.primary(session), previous: previous, at: Date())
-        if !machines.isDemo { machines.connection(for: session.id).markDone(session: session.id, turnMs: turn) }
+        let failedRun = DoneRule.failedRun(of: session)
+        cleared.markDone(sessionId: session.id, updatedMs: turn, failedRun: failedRun,
+                         saveTo: machines.isDemo ? nil : .standard)
+        undo = DoneUndo(session: session.id, title: InboxLabel.primary(session), previous: previous,
+                        previousFailedRun: previousRun, turnMs: turn, at: Date())
+        if !machines.isDemo {
+            machines.connection(for: session.id).markDone(session: session.id, turnMs: turn, failedRun: failedRun)
+        }
     }
 
     @MainActor
     static func undo(_ undo: DoneUndo, cleared: inout InboxCleared, machines: Machines) {
-        cleared.undo(sessionId: undo.session, previous: undo.previous, saveTo: machines.isDemo ? nil : .standard)
-        if !machines.isDemo { machines.connection(for: undo.session).undoDone(session: undo.session) }
+        cleared.undo(sessionId: undo.session, previous: undo.previous, previousFailedRun: undo.previousFailedRun,
+                     saveTo: machines.isDemo ? nil : .standard)
+        if !machines.isDemo {
+            machines.connection(for: undo.session).undoDone(session: undo.session, turnMs: undo.turnMs)
+        }
     }
 }
 
@@ -202,7 +212,7 @@ enum InboxFilter {
                 guard s.shared, s.status != .done, s.status.needsUser else { return nil }
                 let urgent = hasOpenPermission(s) || s.status == .needsApproval
                 // Done clears one finished answer, never a pending decision.
-                guard urgent || !cleared.isCleared(sessionId: s.id, updatedMs: s.doneTurnMs) else { return nil }
+                guard urgent || !cleared.isCleared(s) else { return nil }
                 // Helpers and workers answer other agents: here only when they ask you.
                 guard (s.helperOf == nil && !s.worker) || urgent else { return nil }
                 return (s, urgent)
@@ -273,8 +283,7 @@ struct InboxProjection {
     ) -> (items: [SessionSummary], permissions: [String: PermissionItem]) {
         var permissions: [String: PermissionItem] = [:]
         // What the owner cleared on the Macs, from any device, counts too.
-        let marks = connected.reduce(into: [String: Int64]()) { $0.merge($1.doneMarks) { max($0, $1) } }
-        let cleared = cleared.merging(marks)
+        let cleared = cleared.merging(connected.flatMap { Array($0.doneMarks.values) })
         let sessions = InboxFilter.visible(connected.flatMap(\.sessions), cleared: cleared) { session in
             let connection = machines.connection(for: session.id)
             // A live request can arrive before the summary changes to Needs Approval.

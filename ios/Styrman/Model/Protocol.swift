@@ -1565,8 +1565,9 @@ enum ClientMsg: Encodable, Sendable {
     /// Done marks on this Mac (answered with `ServerMsg.doneMarks`).
     case getDone
     /// Clear the answer that finished at `turnMs` (the session's `spokeMs`).
-    case markDone(session: String, turnMs: Int64)
-    case undoDone(session: String)
+    case markDone(session: String, turnMs: Int64, failedRun: String? = nil)
+    /// With `turnMs`, only that turn's mark is removed (another device's newer one stays).
+    case undoDone(session: String, turnMs: Int64? = nil)
     /// `scope` empty: everywhere; a folder stands for its repo.
     case addNote(scope: String, text: String, pinned: Bool)
     case editNote(id: Int64, text: String?, pinned: Bool?, revision: Int64? = nil)
@@ -1673,7 +1674,7 @@ enum ClientMsg: Encodable, Sendable {
         case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
         case review, markReviewed = "mark_reviewed"
-        case turnMs = "turn_ms"
+        case turnMs = "turn_ms", failedRun = "failed_run"
         case requestId = "request_id"
     }
 
@@ -1916,13 +1917,15 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("get_notes", forKey: .type)
         case .getDone:
             try c.encode("get_done", forKey: .type)
-        case .markDone(let session, let turnMs):
+        case .markDone(let session, let turnMs, let failedRun):
             try c.encode("mark_done", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(turnMs, forKey: .turnMs)
-        case .undoDone(let session):
+            try c.encodeIfPresent(failedRun, forKey: .failedRun)
+        case .undoDone(let session, let turnMs):
             try c.encode("undo_done", forKey: .type)
             try c.encode(session, forKey: .session)
+            try c.encodeIfPresent(turnMs, forKey: .turnMs)
         case .addNote(let scope, let text, let pinned):
             try c.encode("add_note", forKey: .type)
             try c.encode(scope, forKey: .scope); try c.encode(text, forKey: .text); try c.encode(pinned, forKey: .pinned)

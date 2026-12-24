@@ -8,9 +8,13 @@ import Testing
         status: String = "waiting",
         shared: Bool = true,
         updatedMs: Int64 = 1_000,
-        spokeMs: Int64? = nil
+        spokeMs: Int64? = nil,
+        failedRun: String? = nil
     ) throws -> SessionSummary {
-        let spoke = spokeMs.map { #","spoke_ms":\#($0)"# } ?? ""
+        var spoke = spokeMs.map { #","spoke_ms":\#($0)"# } ?? ""
+        if let failedRun {
+            spoke += #","checks":{"run":"\#(failedRun)","state":"failed","summary":"3 failing","started_ms":1}"#
+        }
         let json = #"{"id":"\#(id)","agent":"claude","native_id":"n-\#(id)","cwd":"/tmp/repo","title":"\#(id)","shared":\#(shared),"status":"\#(status)","created_ms":500,"updated_ms":\#(updatedMs),"last_seq":1\#(spoke)}"#
         return try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
     }
@@ -144,7 +148,7 @@ import Testing
         let group = try #require(connection.checkFailureGroup(session: second.id, brief: brief))
 
         var cleared = InboxCleared()
-        cleared.markDone(sessionId: first.id, updatedMs: first.updatedMs, saveTo: nil)
+        cleared.markDone(sessionId: first.id, updatedMs: first.doneTurnMs, failedRun: DoneRule.failedRun(of: first), saveTo: nil)
         let projection = InboxProjection(
             machines: machines, cleared: cleared, hiddenDeckIds: "", claimFilter: .all
         )
@@ -290,6 +294,29 @@ import Testing
         cleared.markDone(sessionId: "s1", updatedMs: 3_000, saveTo: nil)
         cleared.undo(sessionId: "s1", previous: nil, saveTo: nil)
         #expect(InboxFilter.visible([s1], cleared: cleared).map(\.id) == ["s1"])
+    }
+
+    @Test func aNewFailedCheckShowsAClearedAnswerAgain() throws {
+        var cleared = InboxCleared()
+        // Cleared while checks were still running: no failed run remembered.
+        let running = try session("s1", updatedMs: 3_000, spokeMs: 3_000)
+        cleared.markDone(sessionId: "s1", updatedMs: running.doneTurnMs, failedRun: DoneRule.failedRun(of: running), saveTo: nil)
+        let failed = try session("s1", updatedMs: 3_500, spokeMs: 3_000, failedRun: "r1")
+        #expect(InboxFilter.visible([failed], cleared: cleared).map(\.id) == ["s1"])
+        // Cleared while that failure showed: stays cleared, until a different run fails.
+        cleared.markDone(sessionId: "s1", updatedMs: failed.doneTurnMs, failedRun: DoneRule.failedRun(of: failed), saveTo: nil)
+        #expect(InboxFilter.visible([failed], cleared: cleared).isEmpty)
+        let again = try session("s1", updatedMs: 3_900, spokeMs: 3_000, failedRun: "r2")
+        #expect(InboxFilter.visible([again], cleared: cleared).map(\.id) == ["s1"])
+    }
+
+    @Test func macMarkCarriesItsFailedRun() throws {
+        let failed = try session("s1", updatedMs: 3_000, spokeMs: 3_000, failedRun: "r1")
+        let seen = InboxCleared().merging([DoneMark(session: "s1", turnMs: 3_000, failedRun: "r1")])
+        #expect(InboxFilter.visible([failed], cleared: seen).isEmpty)
+        let unseen = InboxCleared().merging([DoneMark(session: "s1", turnMs: 3_000)])
+        #expect(InboxFilter.visible([failed], cleared: unseen).map(\.id) == ["s1"])
+        #expect(DoneRule.hides(turnMs: 3_000, failedRun: nil, session: try session("s1", spokeMs: 3_000)))
     }
 
     private func labeledSession(

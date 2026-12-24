@@ -685,6 +685,7 @@ impl Store {
         conn.execute_batch(notes_store::CONTEXT_SCHEMA)?;
         // Done marks (done_store.rs): a new table, created if missing.
         conn.execute_batch(done_store::SCHEMA)?;
+        done_store::upgrade(&conn)?;
         // The sailing game's board (sail_store.rs): a new table, created if missing.
         conn.execute_batch(sail_store::SCHEMA)?;
         // Work items, a session's Work strip (work_store.rs): created if missing.

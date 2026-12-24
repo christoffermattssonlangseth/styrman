@@ -1719,8 +1719,15 @@ private final class FreshDecisionPeer: LocalDaemon {
         #expect(marks[0].turnMs == 5000 && marks[0].markedMs == 6000 && marks[1].markedMs == 0)
         let mark = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.markDone(session: "S1", turnMs: 5000))) as? [String: Any]
         #expect(mark?["type"] as? String == "mark_done" && mark?["session"] as? String == "S1" && mark?["turn_ms"] as? Int == 5000)
-        let undo = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.undoDone(session: "S1"))) as? [String: Any]
-        #expect(undo?["type"] as? String == "undo_done")
+        let undo = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.undoDone(session: "S1", turnMs: 5000))) as? [String: Any]
+        #expect(undo?["type"] as? String == "undo_done" && undo?["turn_ms"] as? Int == 5000)
+        let plain = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.undoDone(session: "S1"))) as? [String: Any]
+        #expect(plain?["turn_ms"] == nil)
+        let ran = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.markDone(session: "S1", turnMs: 5000, failedRun: "R9"))) as? [String: Any]
+        #expect(ran?["failed_run"] as? String == "R9")
+        let withRun = try decode(ServerMsg.self, #"{"type":"done_marks","marks":[{"session":"S1","turn_ms":1,"failed_run":"R9"}]}"#)
+        guard case .doneMarks(let runs) = withRun else { Issue.record("wrong case"); return }
+        #expect(runs[0].failedRun == "R9")
         let get = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.getDone)) as? [String: Any]
         #expect(get?["type"] as? String == "get_done")
     }
