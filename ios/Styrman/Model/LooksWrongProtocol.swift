@@ -53,6 +53,12 @@ struct LooksWrongList: Codable, Equatable {
     var reports: [Entry]?
 }
 
+/// Without `shareScreenshot` the helper gets text only.
+struct LooksWrongFixRequest: Codable, Equatable {
+    var shareScreenshot = false
+    enum CodingKeys: String, CodingKey { case shareScreenshot = "share_screenshot" }
+}
+
 struct LooksWrongFix: Codable, Equatable {
     var session: String?
     var queued: Bool?

@@ -1588,6 +1588,20 @@ fn screen_glance_replies() {
 }
 
 #[test]
+fn looks_wrong_fix_shares_no_screenshot_unless_said() {
+    use styr_core::looks_wrong::LooksWrongFixRequest;
+    let old: LooksWrongFixRequest = serde_json::from_value(json!({})).unwrap();
+    assert!(!old.share_screenshot);
+    let share = LooksWrongFixRequest {
+        share_screenshot: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&share).unwrap(),
+        json!({"share_screenshot": true})
+    );
+}
+
+#[test]
 fn looks_wrong_report() {
     use styr_core::looks_wrong::*;
 

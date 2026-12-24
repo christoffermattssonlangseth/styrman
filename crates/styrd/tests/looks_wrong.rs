@@ -148,7 +148,7 @@ async fn screen_report_is_kept_and_fixed_once() {
     std::fs::write(repo.join("crates/styrd/Cargo.toml"), "[package]\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "start"]);
-    let mut script = ClaudeScript::new("earlier", repo.to_str().unwrap());
+    let script = ClaudeScript::new("earlier", repo.to_str().unwrap());
     let (event, mut payload) = script.start();
     payload.as_object_mut().unwrap().remove("transcript_path");
     daemon
@@ -181,6 +181,13 @@ async fn screen_report_is_kept_and_fixed_once() {
         fix().await["session"],
         session,
         "a second tap starts nothing"
+    );
+    // The daemon stopped (or the disk filled) before noting which helper it was.
+    std::fs::write(dir.join("fix-session"), "starting").unwrap();
+    assert_eq!(fix().await["session"], session, "found by its branch");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("fix-session")).unwrap(),
+        session
     );
     let opened = OPENED.lock().unwrap().clone();
     assert_eq!(opened.len(), 1, "{opened:?}");

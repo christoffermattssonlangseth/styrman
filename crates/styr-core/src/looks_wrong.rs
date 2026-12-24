@@ -101,6 +101,14 @@ pub struct LooksWrongEntry {
     pub fix_session: Option<String>,
 }
 
+/// The body of "Fix it". Without it the screenshot stays on the Mac.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LooksWrongFixRequest {
+    /// Let the helper see the screenshot, which sends it to the agent's provider.
+    #[serde(default)]
+    pub share_screenshot: bool,
+}
+
 /// What "Fix it" did: started a helper, or queued one (usage limit).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LooksWrongFix {

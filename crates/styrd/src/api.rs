@@ -1448,16 +1448,21 @@ async fn looks_wrong_fix(
     State(st): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     let (device, person) = match authed_owner(&st, &headers, LOOKS_WRONG_OWNER) {
         Ok(auth) => auth,
         Err(r) => return r,
     };
+    // No body (or one this doesn't understand): the screenshot is not shared.
+    let share = serde_json::from_slice::<styr_core::looks_wrong::LooksWrongFixRequest>(&body)
+        .is_ok_and(|r| r.share_screenshot);
     let daemon = st.daemon.clone();
     let (from, owner) = (device.clone(), person.as_ref().map(|p| p.id.clone()));
-    let result =
-        tokio::task::spawn_blocking(move || daemon.fix_looks_wrong(&id, &from, owner.as_deref()))
-            .await;
+    let result = tokio::task::spawn_blocking(move || {
+        daemon.fix_looks_wrong(&id, share, &from, owner.as_deref())
+    })
+    .await;
     match result {
         Ok(Ok(fix)) => {
             audit_as(

@@ -63,7 +63,7 @@ impl Daemon {
         )
     }
 
-    fn worktree_opener(&self) -> crate::launcher::TerminalOpener {
+    pub(super) fn worktree_opener(&self) -> crate::launcher::TerminalOpener {
         #[cfg(feature = "testkit")]
         if let Some(open) = self.lead_test_terminal.get() {
             return *open;

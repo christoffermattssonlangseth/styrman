@@ -662,9 +662,9 @@ Report a screen bug without describing it. **Shake the iPhone**, or choose **Thi
 - the app's version, when it was built, and the system version,
 - the last 40 connection changes.
 
-The report goes to the Mac of the session on screen (else your current Mac) and stays there, in `looks-wrong/` in Styrman's data folder, for 30 days. Screenshots can show private code or mail; nothing is sent anywhere else or committed.
+The picture and the sessions are those of the window you're in, and the report goes to that window's Mac (else your current Mac); the send button names it. It is kept there, in `looks-wrong/` in Styrman's data folder, for 30 days. Sending the report goes no further than your Mac.
 
-**Fix it** starts a small helper in its own worktree of Styrman's source, with the report as its brief. It uses Claude if set up, else the next agent, and it doesn't merge or push. The Mac finds the source from your sessions, so start a session in that folder once if it says it doesn't know where it is. The helper's usual approvals reach your phone, including reading the screenshot, which is outside its folder. Earlier reports are listed under the sheet, with **Fix it** or **Open the helper**. Only the Mac's owner can report or fix.
+**Fix it** starts a small helper in its own worktree of Styrman's source. Its brief is the report's text (your words, item numbers, app build, connection changes), which goes to the agent's provider like any prompt. The screenshot can show private code or mail, so the helper is not told about it unless you turn on **Let the helper see the screenshot** first; that sends the picture to the provider. A helper doesn't start on usage kept in reserve for you. It uses Claude if set up, else the next agent, and it doesn't merge or push. The Mac finds the source from your sessions, so start a session in that folder once if it says it doesn't know where it is. The helper's usual approvals reach your phone, including reading a shared screenshot, which is outside its folder. Earlier reports are listed under the sheet, with **Fix it** or **Open the helper**. Only the Mac's owner can report or fix.
 
 While you're typing, a shake stays iOS's undo, and in a card deck it undoes the last card.
 

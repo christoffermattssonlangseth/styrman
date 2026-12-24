@@ -12,6 +12,20 @@ import UIKit
 final class ScreenItems {
     static let shared = ScreenItems()
     private var rows: [UUID: (session: String, ids: [String])] = [:]
+    /// The window each shown conversation is in, by its foreground id.
+    private var windows: [UUID: WeakWindow] = [:]
+    private struct WeakWindow { weak var window: UIWindow? }
+
+    func place(_ conversation: UUID, in window: UIWindow?) {
+        windows[conversation] = window.map { WeakWindow(window: $0) }
+    }
+
+    /// The conversations shown in `window`, in a steady order.
+    func conversations(_ shown: [UUID: (session: String, machine: String?)],
+                       in window: UIWindow) -> [(session: String, machine: String?)] {
+        shown.filter { windows[$0.key]?.window === window }.map(\.value)
+            .sorted { $0.session < $1.session }
+    }
 
     func show(_ row: UUID, session: String, ids: [String]) { rows[row] = (session, ids) }
     func hide(_ row: UUID) { rows.removeValue(forKey: row) }
@@ -70,7 +84,9 @@ final class LooksWrong {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .filter { $0.activationState == .foregroundActive }
         let windows = scenes.flatMap(\.windows)
-        return windows.first(where: \.isKeyWindow) ?? windows.first
+        // Each scene has a key window; the one in use also looks active.
+        return windows.first { $0.isKeyWindow && $0.traitCollection.activeAppearance == .active }
+            ?? windows.first(where: \.isKeyWindow) ?? windows.first
     }
 
     private static func picture(of window: UIWindow) -> UIImage {
@@ -82,7 +98,8 @@ final class LooksWrong {
     }
 
     private static func capture(machines: Machines, window: UIWindow) -> LooksWrongCapture {
-        let shown = machines.foregroundConversations.values.sorted { $0.session < $1.session }
+        // Only what the pictured window shows, so picture and Mac belong together.
+        let shown = ScreenItems.shared.conversations(machines.foregroundConversations, in: window)
         var connection = machines.current
         var sessions: [LooksWrongReport.Session] = []
         for (index, place) in shown.enumerated() {
@@ -103,9 +120,15 @@ final class LooksWrong {
         let recent = Set(items.suffix(recentItems).map(\.id))
         var found = Set<String>()
         var rows: [LooksWrongReport.Row] = []
-        for item in items where onScreen.contains(item.id) || recent.contains(item.id) {
+        for item in items {
+            // Tool rows report their calls, which also go by the event's number.
+            var call: String?
+            if case .tool(_, let tool) = item { call = tool.call }
+            let visible = onScreen.contains(item.id) || call.map(onScreen.contains) == true
+            guard visible || recent.contains(item.id) else { continue }
             found.insert(item.id)
-            rows.append(.init(id: item.id, kind: item.kindName, onScreen: onScreen.contains(item.id)))
+            if let call { found.insert(call) }
+            rows.append(.init(id: item.id, kind: item.kindName, onScreen: visible))
         }
         // Drawn under an id the items don't have (a reply still arriving).
         for id in onScreen.subtracting(found).sorted() {
@@ -176,9 +199,10 @@ extension DaemonConnection {
         return try JSONDecoder().decode(LooksWrongList.self, from: data).reports ?? []
     }
 
-    func fixLooksWrong(_ id: String) async throws -> LooksWrongFix {
+    func fixLooksWrong(_ id: String, shareScreenshot: Bool) async throws -> LooksWrongFix {
         // A new worktree and agent can take a while.
-        let (data, status) = try await httpCall("v1/looks-wrong/\(id)/fix", method: "POST", timeout: 110)
+        let body = try JSONEncoder().encode(LooksWrongFixRequest(shareScreenshot: shareScreenshot))
+        let (data, status) = try await httpCall("v1/looks-wrong/\(id)/fix", method: "POST", body: body, timeout: 110)
         guard status == 200 else { throw Self.looksWrongFailure(status, data) }
         return try JSONDecoder().decode(LooksWrongFix.self, from: data)
     }

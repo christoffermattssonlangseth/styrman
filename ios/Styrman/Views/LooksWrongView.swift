@@ -45,6 +45,28 @@ struct OnScreenItem: ViewModifier {
     }
 }
 
+/// Says which window a conversation is in, so a report pictures and sends one window.
+struct LooksWrongPlace: UIViewRepresentable {
+    let conversation: UUID
+
+    final class Probe: UIView {
+        var conversation = UUID()
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            ScreenItems.shared.place(conversation, in: window)
+        }
+    }
+
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.conversation = conversation
+        probe.isUserInteractionEnabled = false
+        return probe
+    }
+
+    func updateUIView(_ probe: Probe, context: Context) {}
+}
+
 struct LooksWrongView: View {
     let capture: LooksWrongCapture
     let machines: Machines
@@ -63,8 +85,11 @@ struct LooksWrongView: View {
     @State private var fixing: String?
     @State private var fixes: [String: LooksWrongFix] = [:]
     @State private var error: String?
+    /// Off each time: a screenshot goes to the agent's provider only when asked.
+    @State private var shareScreenshot = false
 
     private var connection: DaemonConnection { capture.connection }
+    private var destination: String { connection.credentials?.host ?? "your Mac" }
 
     var body: some View {
         NavigationStack {
@@ -94,12 +119,17 @@ struct LooksWrongView: View {
                             .buttonStyle(.borderless)
                             .accessibilityLabel(dictation.isListening ? "Stop dictation" : "Dictate")
                         }
-                        Button(step == .sending ? "Sending…" : "Send to Mac") { send() }
+                        Button(step == .sending ? "Sending…" : "Send to \(destination)") { send() }
                             .disabled(step == .sending)
                     }
                     if let error { Text(error).foregroundStyle(Theme.error).font(.footnote) }
                 } footer: {
-                    Text("The screenshot, the items on screen, the app's build and recent connection events are kept on your Mac.")
+                    Text("The screenshot, the items on screen, the app's build and recent connection events are kept on \(destination). Fix it gives the helper the text; the screenshot only if you turn that on.")
+                }
+                Section {
+                    Toggle("Let the helper see the screenshot", isOn: $shareScreenshot)
+                } footer: {
+                    Text("This sends the picture to the agent's provider.")
                 }
                 if !earlier.isEmpty {
                     Section("Earlier reports") {
@@ -171,7 +201,7 @@ struct LooksWrongView: View {
         error = nil
         Task {
             do {
-                fixes[id] = try await connection.fixLooksWrong(id)
+                fixes[id] = try await connection.fixLooksWrong(id, shareScreenshot: shareScreenshot)
             } catch {
                 self.error = error.localizedDescription
             }

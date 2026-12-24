@@ -298,6 +298,9 @@ struct SessionDetailView: View {
             drafts.saveFollowUp(resolved, for: sessionId)
         }
 
+        #if os(iOS)
+        .background(LooksWrongPlace(conversation: foregroundConversationId))
+        #endif
         .onAppear {
             syncForegroundConversation()
             syncWatch()
@@ -1255,13 +1258,15 @@ struct ConversationRows: View, Equatable {
                 case .tools(let id, let tools) where terminalLook:
                     // A terminal shows every call, not a summary of the run.
                     LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: cwd, agent: agent) }
+                        ForEach(tools, id: \.call) {
+                            TerminalToolRow(item: $0, cwd: cwd, agent: agent)
+                                .modifier(OnScreenItem(session: sessionId, ids: [$0.call]))
+                        }
                     }
-                    .modifier(OnScreenItem(session: sessionId, ids: [id]))
                     .id(id)
                 case .tools(let id, let tools):
                     StepsRow(tools: tools, cwd: cwd).equatable()
-                        .modifier(OnScreenItem(session: sessionId, ids: [id])).id(id)
+                        .modifier(OnScreenItem(session: sessionId, ids: tools.map(\.call))).id(id)
                 }
             }
         }

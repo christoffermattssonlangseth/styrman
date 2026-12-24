@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import Styrman
 
@@ -36,6 +37,42 @@ final class LooksWrongTests: XCTestCase {
         XCTAssertEqual(rows.first, .init(id: "2", kind: "notice", onScreen: true))
         XCTAssertEqual(rows.last, .init(id: "live-x", kind: "", onScreen: true))
         XCTAssertEqual(rows.filter(\.onScreen).map(\.id), ["2", "50", "live-x"])
+    }
+
+    func testFixSharesNoScreenshotUnlessSaid() throws {
+        func wire(_ request: LooksWrongFixRequest) throws -> Bool? {
+            let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any]
+            return json?["share_screenshot"] as? Bool
+        }
+        XCTAssertEqual(try wire(LooksWrongFixRequest()), false)
+        XCTAssertEqual(try wire(LooksWrongFixRequest(shareScreenshot: true)), true)
+    }
+
+    @MainActor
+    func testOnlyThePicturedWindowsConversationsAreReported() {
+        let items = ScreenItems()
+        let work = UIWindow(), personal = UIWindow()
+        let a = UUID(), b = UUID(), unplaced = UUID()
+        items.place(a, in: work)
+        items.place(b, in: personal)
+        let shown: [UUID: (session: String, machine: String?)] = [
+            a: ("z-work", "work-mac"), b: ("a-personal", "home-mac"), unplaced: ("b", nil),
+        ]
+        XCTAssertEqual(items.conversations(shown, in: work).map(\.session), ["z-work"])
+        XCTAssertEqual(items.conversations(shown, in: work).first?.machine, "work-mac")
+        XCTAssertEqual(items.conversations(shown, in: personal).map(\.session), ["a-personal"])
+        items.place(a, in: nil)
+        XCTAssertTrue(items.conversations(shown, in: work).isEmpty)
+    }
+
+    @MainActor
+    func testToolCallsInViewMarkTheirEvents() {
+        let tool = ToolItem(call: "toolu_1", tool: ToolInfo(name: "Bash", kind: .other, title: "ls", input: .null, locations: nil), status: .completed, output: nil)
+        let items = [TimelineItem.tool(id: "3", tool)]
+            + (10..<40).map { TimelineItem.notice(id: "\($0)", text: "", warning: false) }
+        let rows = LooksWrong.rows(items, onScreen: ["toolu_1"])
+        XCTAssertEqual(rows.first, .init(id: "3", kind: "tool", onScreen: true))
+        XCTAssertFalse(rows.contains { $0.id == "toolu_1" })
     }
 
     @MainActor
