@@ -522,6 +522,10 @@ impl Daemon {
             .filter(|(_, answer)| answer.confirmed)
             .map(|(_, answer)| (answer.session.clone(), answer.request.clone()))
             .collect();
+        // Review-reserve cards still waiting for the owner survive the restart.
+        let parked_cards: HashSet<_> = usage_queue::parked_goal_cards(&inner.store)?
+            .into_iter()
+            .collect();
         let mut relink = Vec::new();
         inner.deferred_ended = inner.store.completed_sessions()?;
         // Ended sessions skip the replay below, so close their unanswered
@@ -576,9 +580,10 @@ impl Daemon {
             dangling.extend(unanswered);
             for request in dangling {
                 let resolved = inner.store.permission_resolved(&rec.id, &request)?;
+                let key = (rec.id.clone(), request.clone());
                 if !resolved
                     && tracker.open_requests().any(|open| open == &request)
-                    && recovering_requests.contains(&(rec.id.clone(), request.clone()))
+                    && (recovering_requests.contains(&key) || parked_cards.contains(&key))
                 {
                     continue;
                 }
