@@ -894,6 +894,8 @@ Five minutes before the end time, still-unanswered covered cards become unclaime
 
 Open **Usage** from the mobile session list to see the available quota windows, reset times, and activity estimates. Run a KarvMac build with local quota export on the same Mac as `styrd`, then sync Karv once. Styrman reads the export and sends the quota figures over its paired connection. Provider credentials stay with Karv.
 
+**Spend by repo, across Macs.** With more than one Mac paired, the Usage screen has a *This Mac / All Macs* switch. *All Macs* shows today's or the last 7 days' estimated spend (at API rates, days start at the phone's midnight) with one row per repo: Claude and Codex totals apart, linked worktrees grouped under their repo. Tap a row to see its costliest sessions, and a session to open it. Two Macs' repos become one row only when both have the same `origin` remote; a repo without a remote, or equal folder names with different remotes, stay separate rows. Totals show a `+` and a "numbers missing" list when a Mac is offline (its last numbers are used), hasn't answered, runs an older Styrman, or some usage has no price. Quota readings are shown once per provider: the freshest one, with the Mac it came from.
+
 ## Route work by budget
 
 Claude Code, Codex and agy each have their own limits. Styrman keeps one view of all three and hands work to whoever has room.

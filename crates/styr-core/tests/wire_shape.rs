@@ -1194,6 +1194,24 @@ fn usage_report_and_routing_phone_shapes() {
     assert_eq!(wire["report"]["days"][0]["date"], "2026-12-11");
     assert_eq!(wire["report"]["days"][0]["usage"]["estimated_usd"], serde_json::Value::Null);
     assert!(wire["report"]["today"].as_array().unwrap().is_empty());
+    // Per-repo rows are additive: an empty report omits them, an old report parses without them.
+    assert!(wire["report"].get("repos_today").is_none());
+    let old: styr_core::usage::UsageReport =
+        serde_json::from_value(json!({"days": [], "models": [], "today": [], "week": []})).unwrap();
+    assert!(old.repos_today.is_empty() && old.repos_week.is_empty());
+    let repo = styr_core::usage::RepoSpend {
+        name: "tool".into(),
+        path: "/r/tool".into(),
+        identity: Some("github.com/a/tool".into()),
+        checkouts: 2,
+        ..Default::default()
+    };
+    let report = styr_core::usage::UsageReport { repos_today: vec![repo], ..Default::default() };
+    let wire = serde_json::to_value(&report).unwrap();
+    assert_eq!(wire["repos_today"][0]["identity"], "github.com/a/tool");
+    assert_eq!(wire["repos_today"][0]["claude"]["tokens"]["input"], 0);
+    assert!(wire.get("repos_week").is_none());
+    assert_eq!(serde_json::from_value::<styr_core::usage::UsageReport>(wire).unwrap(), report);
 }
 
 #[test]

@@ -130,13 +130,50 @@ struct SessionCost: Decodable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// One repo's spend on one Mac (worktrees already grouped under it by the Mac).
+struct RepoSpend: Decodable, Hashable, Sendable, Identifiable {
+    let name: String
+    let path: String
+    /// A normalised `origin` URL; the only thing that lets two Macs' repos be combined.
+    var identity: String?
+    var checkouts: Int = 1
+    var claude = TokenUsage()
+    var codex = TokenUsage()
+    var other = TokenUsage()
+    var sessions: [SessionCost] = []
+    var id: String { path }
+
+    private enum K: String, CodingKey { case name, path, identity, checkouts, claude, codex, other, sessions }
+
+    init(name: String, path: String, identity: String? = nil, checkouts: Int = 1, claude: TokenUsage = .init(),
+         codex: TokenUsage = .init(), other: TokenUsage = .init(), sessions: [SessionCost] = []) {
+        self.name = name; self.path = path; self.identity = identity; self.checkouts = checkouts
+        self.claude = claude; self.codex = codex; self.other = other; self.sessions = sessions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: K.self)
+        name = try c.decode(String.self, forKey: .name)
+        path = (try? c.decodeIfPresent(String.self, forKey: .path)) ?? ""
+        identity = try? c.decodeIfPresent(String.self, forKey: .identity)
+        checkouts = (try? c.decodeIfPresent(Int.self, forKey: .checkouts)) ?? 1
+        claude = (try? c.decodeIfPresent(TokenUsage.self, forKey: .claude)) ?? TokenUsage()
+        codex = (try? c.decodeIfPresent(TokenUsage.self, forKey: .codex)) ?? TokenUsage()
+        other = (try? c.decodeIfPresent(TokenUsage.self, forKey: .other)) ?? TokenUsage()
+        sessions = try c.decodeIfPresent(Lossy<SessionCost>.self, forKey: .sessions)?.values ?? []
+    }
+}
+
 struct UsageReport: Decodable, Equatable, Sendable {
     var days: [DayUsage] = []
     var models: [ModelUsage] = []
     var today: [SessionCost] = []
     var week: [SessionCost] = []
+    /// Per repo since the phone's midnight / over 7 days (newer Macs only).
+    var reposToday: [RepoSpend] = []
+    var reposWeek: [RepoSpend] = []
 
-    private enum K: String, CodingKey { case days, models, today, week }
+    private enum K: String, CodingKey { case days, models, today, week, reposToday = "repos_today", reposWeek = "repos_week" }
 
     init() {}
 
@@ -146,10 +183,13 @@ struct UsageReport: Decodable, Equatable, Sendable {
         models = try c.decodeIfPresent(Lossy<ModelUsage>.self, forKey: .models)?.values ?? []
         today = try c.decodeIfPresent(Lossy<SessionCost>.self, forKey: .today)?.values ?? []
         week = try c.decodeIfPresent(Lossy<SessionCost>.self, forKey: .week)?.values ?? []
+        reposToday = try c.decodeIfPresent(Lossy<RepoSpend>.self, forKey: .reposToday)?.values ?? []
+        reposWeek = try c.decodeIfPresent(Lossy<RepoSpend>.self, forKey: .reposWeek)?.values ?? []
     }
 
     static func == (a: UsageReport, b: UsageReport) -> Bool {
         a.days == b.days && a.models == b.models && a.today == b.today && a.week == b.week
+            && a.reposToday == b.reposToday && a.reposWeek == b.reposWeek
     }
 }
 
