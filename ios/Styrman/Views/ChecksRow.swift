@@ -186,7 +186,7 @@ struct ChecksSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
-                if let sessionId, connection != nil {
+                if let sessionId, connection != nil, !brief.isRehearsal, run?.rehearsal == nil {
                     ToolbarItem(placement: .primaryAction) {
                         Button("Run again") { runAgain(sessionId: sessionId) }
                             .disabled(rerun == "started")

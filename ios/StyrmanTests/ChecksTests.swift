@@ -49,4 +49,22 @@ private func event(_ seq: UInt64, ms: Int64, source: String = "daemon", _ kind: 
             #expect(detail.freshness == state && detail.freshness?.label == label)
         }
     }
+
+    /// A rehearsal's run carries what was combined; older daemons send none.
+    @Test func aRehearsalDecodes() throws {
+        let plain = #"{"run":"r","state":"passed","summary":"checks pass","started_ms":5,"inferred":false,"root":"/r","commands":[],"output":"","truncated":false}"#
+        let plainRun = try JSONDecoder().decode(ChecksRun.self, from: Data(plain.utf8))
+        #expect(plainRun.rehearsal == nil && !plainRun.brief.isRehearsal)
+        let json = #"{"run":"r","state":"failed","summary":"Rehearsal on main: two conflicts (a.rs)","started_ms":5,"inferred":false,"rehearsed":true,"root":"/r/.git/styrman-rehearsals","commands":[{"name":"tests","run":"cargo test"}],"output":"Rehearsal: 2 items onto main","truncated":false,"freshness":"changed","rehearsal":{"repo":"/r","base":{"name":"main","commit":"aaa"},"items":[{"name":"one","commit":"bbb"},{"name":"two","commit":"ccc"}],"merged":1,"conflict":{"item":"two","files":["a.rs"]},"not_run":["tests"],"confined":"sandbox-exec","expired":"one moved (bbb → ddd)","log":"/d/r.log","later":1}}"#
+        let run = try JSONDecoder().decode(ChecksRun.self, from: Data(json.utf8))
+        let r = try #require(run.rehearsal)
+        #expect(r.base.name == "main" && r.items.map(\.name) == ["one", "two"] && r.merged == 1)
+        #expect(r.conflict?.item == "two" && r.conflict?.files == ["a.rs"] && r.conflict?.message == nil)
+        #expect(r.notRun == ["tests"] && r.confined == "sandbox-exec")
+        #expect(r.expired == "one moved (bbb → ddd)" && run.freshness == .changed)
+        // The row knows before the run loads: no "Run again" for a rehearsal.
+        #expect(run.brief.isRehearsal)
+        let row = #"{"run":"r","state":"failed","summary":"s","started_ms":5,"rehearsed":true}"#
+        #expect(try JSONDecoder().decode(ChecksBrief.self, from: Data(row.utf8)).isRehearsal)
+    }
 }

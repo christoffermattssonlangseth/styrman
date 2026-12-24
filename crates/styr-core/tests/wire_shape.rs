@@ -989,6 +989,7 @@ fn checks_shape() {
                 duration_ms: Some(38_000),
                 inferred: true,
                 failure: None,
+                rehearsed: false,
             },
         },
         json!({
@@ -1009,6 +1010,7 @@ fn checks_shape() {
                 duration_ms: None,
                 inferred: false,
                 failure: None,
+                rehearsed: false,
             },
         },
         json!({
@@ -1041,6 +1043,110 @@ fn check_run_freshness_is_additive() {
         assert_eq!(serde_json::to_value(&run).unwrap(), expected);
         assert_eq!(serde_json::from_value::<ChecksRun>(expected).unwrap(), run);
     }
+}
+
+#[test]
+fn check_run_rehearsal_is_additive() {
+    use styr_core::checks::{ChecksRun, Rehearsal, RehearsalConflict, RehearsedRef};
+
+    let old = json!({
+        "run": "r", "state": "failed", "summary": "Rehearsal on main: two conflicts (a.rs)",
+        "started_ms": 5, "inferred": false, "root": "/r/.git/styrman-rehearsals",
+        "commands": [{"name": "tests", "run": "cargo test"}], "output": "", "truncated": false
+    });
+    let mut run: ChecksRun = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(run.rehearsal, None);
+    assert_eq!(serde_json::to_value(&run).unwrap(), old);
+    run.rehearsal = Some(Rehearsal {
+        repo: "/r".into(),
+        base: RehearsedRef {
+            name: "main".into(),
+            commit: "aaa".into(),
+        },
+        items: vec![
+            RehearsedRef {
+                name: "one".into(),
+                commit: "bbb".into(),
+            },
+            RehearsedRef {
+                name: "two".into(),
+                commit: "ccc".into(),
+            },
+        ],
+        merged: 1,
+        conflict: Some(RehearsalConflict {
+            item: "two".into(),
+            files: vec!["a.rs".into()],
+            message: None,
+        }),
+        not_run: vec!["tests".into()],
+        confined: Some("sandbox-exec".into()),
+        expired: Some("one moved (bbb → ddd)".into()),
+        log: Some("/data/rehearsals/r.log".into()),
+    });
+    let mut wire = old.clone();
+    wire["rehearsal"] = json!({
+        "repo": "/r",
+        "base": {"name": "main", "commit": "aaa"},
+        "items": [{"name": "one", "commit": "bbb"}, {"name": "two", "commit": "ccc"}],
+        "merged": 1,
+        "conflict": {"item": "two", "files": ["a.rs"]},
+        "not_run": ["tests"],
+        "confined": "sandbox-exec",
+        "expired": "one moved (bbb → ddd)",
+        "log": "/data/rehearsals/r.log"
+    });
+    assert_eq!(serde_json::to_value(&run).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<ChecksRun>(wire.clone()).unwrap(), run);
+    // The row's brief says so too, under its own key (the run's is the object).
+    run.brief.rehearsed = true;
+    wire["rehearsed"] = json!(true);
+    assert_eq!(serde_json::to_value(&run).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<ChecksRun>(wire).unwrap(), run);
+    let brief = serde_json::to_value(&run.brief).unwrap();
+    assert_eq!(brief["rehearsed"], json!(true));
+    assert!(brief.get("rehearsal").is_none());
+}
+
+#[test]
+fn rehearse_ipc_shape() {
+    use styr_core::ipc::Request;
+    let roundtrip = |request: &Request, wire: serde_json::Value| {
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        assert_eq!(&serde_json::from_value::<Request>(wire).unwrap(), request);
+    };
+    roundtrip(
+        &Request::Rehearse {
+            folder: "/r".into(),
+            base: None,
+            items: vec!["one".into(), "two".into()],
+            launch_id: None,
+        },
+        json!({"op": "rehearse", "folder": "/r", "items": ["one", "two"]}),
+    );
+    roundtrip(
+        &Request::Rehearse {
+            folder: "/r".into(),
+            base: Some("main".into()),
+            items: vec!["one".into()],
+            launch_id: Some("L".into()),
+        },
+        json!({"op": "rehearse", "folder": "/r", "base": "main", "items": ["one"], "launch_id": "L"}),
+    );
+    roundtrip(
+        &Request::RehearsalStatus {
+            run: "r".into(),
+            launch_id: None,
+        },
+        json!({"op": "rehearsal_status", "run": "r"}),
+    );
+    roundtrip(
+        &Request::RehearsalStatus {
+            run: "r".into(),
+            launch_id: Some("L".into()),
+        },
+        json!({"op": "rehearsal_status", "run": "r", "launch_id": "L"}),
+    );
 }
 
 #[test]

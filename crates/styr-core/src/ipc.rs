@@ -562,6 +562,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_id: Option<String>,
     },
+    /// Rehearse a batch (`styr rehearse`): merge `items` in order onto a
+    /// temporary checkout of `base` (default: the checkout's branch) in the
+    /// repository holding `folder`, run the base's checks there once, and reply
+    /// with the result. A run from a `styr` terminal shows in its conversation.
+    Rehearse {
+        folder: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        items: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
+    /// A past rehearsal, its verdict worked out again (`styr rehearse --status`).
+    RehearsalStatus {
+        run: String,
+        /// An agent's own launch: it may read only its own session's rehearsals.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     /// Results (files agents showed, with what made them), newest first, in a
     /// folder (or below it) and/or from a session (`styr results`).
     ListResults {
@@ -918,6 +937,9 @@ pub enum Response {
     },
     Checks {
         report: crate::checks::ChecksReport,
+    },
+    Rehearsal {
+        run: crate::checks::ChecksRun,
     },
     HumanTaskRouting {
         enabled: bool,

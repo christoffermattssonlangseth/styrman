@@ -869,6 +869,7 @@ mod tests {
                     duration_ms: None,
                     inferred: false,
                     failure: None,
+                    rehearsed: false,
                 },
             },
         );

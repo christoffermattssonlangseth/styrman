@@ -1963,6 +1963,7 @@ mod tests {
                 duration_ms: None,
                 inferred: false,
                 failure: None,
+                rehearsed: false,
             },
             session: Some(session.clone()),
             root: root.to_owned(),
@@ -1970,6 +1971,7 @@ mod tests {
             output: String::new(),
             truncated: false,
             freshness: None,
+            rehearsal: None,
         };
         let mut store = crate::store::Store::open(&database).unwrap();
         store.save_checks_run(&run, Some(ev.seq), None).unwrap();

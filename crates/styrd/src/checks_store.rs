@@ -39,6 +39,12 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
     if !has_failure {
         conn.execute_batch("ALTER TABLE checks_runs ADD COLUMN failure TEXT")?;
     }
+    let has_rehearsal = conn
+        .prepare("SELECT 1 FROM pragma_table_info('checks_runs') WHERE name = 'rehearsal'")?
+        .exists([])?;
+    if !has_rehearsal {
+        conn.execute_batch("ALTER TABLE checks_runs ADD COLUMN rehearsal TEXT")?;
+    }
     Ok(())
 }
 
@@ -46,7 +52,7 @@ pub(super) fn init(conn: &Connection) -> Result<()> {
 const KEEP_PER_ROOT: i64 = 50;
 
 const COLS: &str = "id, session_id, root, state, summary, passed, failed, started_ms, \
-     duration_ms, inferred, commands, output, truncated, failure";
+     duration_ms, inferred, commands, output, truncated, failure, rehearsal";
 
 fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
     let session: Option<String> = r.get(1)?;
@@ -54,6 +60,11 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
     let state: String = r.get(3)?;
     let commands: String = r.get(10)?;
     let failure: Option<String> = r.get("failure")?;
+    // Read leniently: a query may leave it out.
+    let rehearsal: Option<styr_core::checks::Rehearsal> = r
+        .get::<_, Option<String>>("rehearsal")
+        .unwrap_or(None)
+        .and_then(|json| serde_json::from_str(&json).ok());
     Ok(ChecksRun {
         brief: ChecksBrief {
             run: r.get(0)?,
@@ -65,6 +76,7 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
             duration_ms: r.get::<_, Option<i64>>(8)?.map(|n| n as u64),
             inferred: r.get(9)?,
             failure: failure.and_then(|json| serde_json::from_str(&json).ok()),
+            rehearsed: rehearsal.is_some(),
         },
         session: session.map(|s| SessionId::from(s.as_str())),
         root: PathBuf::from(root),
@@ -72,6 +84,7 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChecksRun> {
         output: r.get(11)?,
         truncated: r.get(12)?,
         freshness: None,
+        rehearsal,
     })
 }
 
@@ -99,10 +112,11 @@ impl Store {
         self.conn.execute(
             "INSERT INTO checks_runs (id, session_id, root, turn_seq, state, summary, passed,
                  failed, started_ms, duration_ms, inferred, commands, output, truncated, baseline,
-                 failure)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 failure, rehearsal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(id) DO UPDATE SET state = ?5, summary = ?6, passed = ?7, failed = ?8,
-                 duration_ms = ?10, output = ?13, truncated = ?14, baseline = ?15, failure = ?16",
+                 duration_ms = ?10, output = ?13, truncated = ?14, baseline = ?15, failure = ?16,
+                 rehearsal = ?17",
             params![
                 b.run,
                 run.session.as_ref().map(|s| s.as_str()),
@@ -120,6 +134,10 @@ impl Store {
                 run.truncated,
                 baseline,
                 b.failure.as_ref().map(serde_json::to_string).transpose()?,
+                run.rehearsal
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
         self.conn.execute(
@@ -198,7 +216,8 @@ impl Store {
     ) -> Result<std::collections::HashMap<SessionId, ChecksBrief>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.session_id, c.root, c.state, c.summary, c.passed,
-                    c.failed, c.started_ms, c.duration_ms, c.inferred, '[]', '', 0, c.failure
+                    c.failed, c.started_ms, c.duration_ms, c.inferred, '[]', '', 0, c.failure,
+                    c.rehearsal
              FROM sessions s JOIN checks_runs c ON c.rowid = (
                 SELECT rowid FROM checks_runs WHERE session_id = s.id
                 ORDER BY started_ms DESC, rowid DESC LIMIT 1)",
@@ -281,6 +300,7 @@ mod tests {
                 duration_ms: None,
                 inferred: true,
                 failure: None,
+                rehearsed: false,
             },
             session: Some(SessionId::from("s1")),
             root: root.into(),
@@ -291,6 +311,7 @@ mod tests {
             output: "ok".into(),
             truncated: false,
             freshness: None,
+            rehearsal: None,
         }
     }
 
@@ -310,6 +331,56 @@ mod tests {
         assert_eq!(legacy.run.brief.state, ChecksState::Passed);
         assert_eq!(legacy.baseline, None);
         assert_eq!(legacy.run.brief.failure, None);
+    }
+
+    #[test]
+    fn a_rehearsal_is_kept_with_its_run_and_badges_still_read() {
+        use styr_core::checks::{Rehearsal, RehearsalConflict, RehearsedRef};
+        let mut store = Store::open_in_memory().unwrap();
+        let mut r = run("rh", "/repo/.git/styrman-rehearsals", 7, ChecksState::Failed);
+        r.rehearsal = Some(Rehearsal {
+            repo: "/repo".into(),
+            base: RehearsedRef {
+                name: "main".into(),
+                commit: "abc".into(),
+            },
+            items: vec![RehearsedRef {
+                name: "one".into(),
+                commit: "def".into(),
+            }],
+            merged: 0,
+            conflict: Some(RehearsalConflict {
+                item: "one".into(),
+                files: vec!["a.rs".into()],
+                message: None,
+            }),
+            not_run: vec!["tests".into()],
+            confined: None,
+            expired: None,
+            log: None,
+        });
+        r.brief.rehearsed = true;
+        store.save_checks_run(&r, None, None).unwrap();
+        assert_eq!(store.checks_run("rh").unwrap().unwrap().run, r);
+        // The session's badge says it's a rehearsal too.
+        let brief = store
+            .latest_checks_of_session(&SessionId::from("s1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(brief, r.brief);
+        assert_eq!(
+            store.latest_checks_of_sessions().unwrap().len(),
+            0,
+            "no such session row"
+        );
+        // Closing it after a restart keeps it.
+        let mut closed = r.clone();
+        closed.brief.state = ChecksState::Error;
+        store.save_checks_run(&closed, None, None).unwrap();
+        assert_eq!(
+            store.checks_run("rh").unwrap().unwrap().run.rehearsal,
+            r.rehearsal
+        );
     }
 
     #[test]

@@ -86,6 +86,10 @@ pub struct ChecksBrief {
     pub inferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<ChecksFailure>,
+    /// A batch rehearsal's run (`styr rehearse`), not the session's checkout:
+    /// running the checks again there wouldn't repeat it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rehearsed: bool,
 }
 
 /// Grouping metadata for a failed command with an identifiable diagnostic.
@@ -136,6 +140,58 @@ pub struct ChecksRun {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness: Option<ChecksFreshness>,
+    /// Set for a batch rehearsal (`styr rehearse`): what was combined, and how far it got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehearsal: Option<Rehearsal>,
+}
+
+/// A commit named for a rehearsal: as given (a branch, tag or hash) and what it was then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RehearsedRef {
+    pub name: String,
+    pub commit: String,
+}
+
+/// The first item that wouldn't merge onto the base and the items before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RehearsalConflict {
+    /// The item's name, as given.
+    pub item: String,
+    /// The files git left conflicted (empty when the merge failed some other way).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// What git said, when there were no conflicted files to name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// `styr rehearse`: named commits merged in order onto a temporary checkout of a
+/// base, then the base's own checks run once there, confined. Nothing in the
+/// repository (its branches, its checkout) changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rehearsal {
+    /// The repository's top folder.
+    pub repo: PathBuf,
+    pub base: RehearsedRef,
+    /// In the order they were merged.
+    pub items: Vec<RehearsedRef>,
+    /// Items merged cleanly before it stopped (all of them unless `conflict`).
+    pub merged: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<RehearsalConflict>,
+    /// Checks of the base's plan that didn't run (or that the sandbox stopped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_run: Vec<String>,
+    /// How the checks were confined: "sandbox-exec", "bwrap" or "none".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confined: Option<String>,
+    /// The verdict no longer holds: the base or an item now points elsewhere.
+    /// Worked out each time the run is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired: Option<String>,
+    /// The output, kept as a file on the Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<PathBuf>,
 }
 
 /// What `styr checks` shows for a folder.

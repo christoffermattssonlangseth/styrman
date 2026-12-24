@@ -172,6 +172,8 @@ pub(crate) mod results;
 mod repos;
 #[path = "build_folders.rs"]
 pub(crate) mod build_folders;
+#[path = "rehearse.rs"]
+pub(crate) mod rehearse;
 #[path = "session_branches.rs"]
 pub(crate) mod session_branches;
 #[path = "session_updates.rs"]
@@ -6928,6 +6930,46 @@ impl Daemon {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
                 .map(|report| Response::Checks { report })
+            }
+            Request::Rehearse {
+                folder,
+                base,
+                items,
+                launch_id,
+            } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                let (launch, owner) = (caller.launch()?.map(str::to_owned), caller.is_owner());
+                self.rehearse_request(folder, base, items, launch, owner)
+                    .await
+                    .map(|run| Response::Rehearsal { run })
+            }
+            Request::RehearsalStatus { run, launch_id } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                // The owner reads any; an agent only its own session's.
+                let own = (!caller.is_owner())
+                    .then(|| {
+                        caller.launch().map(|launch| {
+                            launch
+                                .and_then(|l| self.session_of_launch(l))
+                                .map(|s| s.id)
+                        })
+                    })
+                    .transpose()?;
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let found = daemon.rehearsal(&run)?;
+                    if let Some(own) = own {
+                        anyhow::ensure!(
+                            own.is_some() && found.session == own,
+                            "no such rehearsal in this session"
+                        );
+                    }
+                    Ok(found)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+                .map(|run| Response::Rehearsal { run })
             }
             Request::ShowFile {
                 launch_id,

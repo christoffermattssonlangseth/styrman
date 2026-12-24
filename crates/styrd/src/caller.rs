@@ -984,6 +984,16 @@ mod tests {
                 action: ChecksAction::Show,
                 launch_id: other_hint(),
             },
+            Request::Rehearse {
+                folder: root.path().into(),
+                base: None,
+                items: vec!["main".into()],
+                launch_id: other_hint(),
+            },
+            Request::RehearsalStatus {
+                run: "01nosuchrun".into(),
+                launch_id: other_hint(),
+            },
             task(root.path(), other_hint()),
         ];
         for request in forged.into_iter().chain(claims(other_hint())) {

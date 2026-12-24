@@ -229,6 +229,7 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
             duration_ms: (state != ChecksState::Running).then_some(20),
             inferred: false,
             failure: None,
+            rehearsed: false,
         },
         session: Some(helper.clone()),
         root: external.clone(),
@@ -236,6 +237,7 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
         output: String::new(),
         truncated: false,
         freshness: None,
+        rehearsal: None,
     };
     store
         .save_checks_run(&check("result", ChecksState::Failed, now - 570), None, None)
