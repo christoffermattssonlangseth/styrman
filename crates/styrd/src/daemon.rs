@@ -1750,6 +1750,7 @@ impl Daemon {
                         | EventKind::TaskEnded { .. }
                         | EventKind::FileShared { .. }
                         | EventKind::GoalReport { .. }
+                        | EventKind::GoalReportUpdate { .. }
                         | EventKind::Error { fatal: false, .. }
                 )
             })

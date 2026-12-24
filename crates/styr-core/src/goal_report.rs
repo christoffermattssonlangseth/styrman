@@ -38,6 +38,9 @@ pub struct ReportImage {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalReport {
+    /// Names this report, for its answer and later updates.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub report_id: String,
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bullets: Vec<String>,
@@ -48,6 +51,10 @@ pub struct GoalReport {
     /// was set; `None` when none ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<ChecksBrief>,
+    /// How many removals or hides `scripts/check removals` lists since the goal
+    /// was set; `None` where it couldn't be run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removals: Option<u32>,
     /// Estimated spend of the goal's sessions; `None` when nothing was measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spent_cents: Option<i64>,

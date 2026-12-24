@@ -84,6 +84,33 @@ fn tidy_caption(caption: Option<String>) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
+/// The type and size of a file the phone can be shown, or why it can't.
+pub(crate) fn shown_kind(path: &Path) -> Result<(&'static str, u64)> {
+    let mime = mime_of(path).with_context(|| {
+        format!(
+            "{} isn't a kind the phone can show (images, pdf, text, markdown, csv, json, html, Office and iWork documents, epub, audio, video)",
+            path.display()
+        )
+    })?;
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("can't read {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} isn't a file", path.display());
+    }
+    if meta.len() == 0 {
+        bail!("{} is empty", path.display());
+    }
+    if meta.len() > MAX_BYTES {
+        bail!(
+            "{} is {} MB; the phone takes at most {} MB",
+            path.display(),
+            meta.len() / 1_000_000,
+            MAX_BYTES / 1_000_000
+        );
+    }
+    Ok((mime, meta.len()))
+}
+
 impl Daemon {
     /// Show `path` on the phone in `session` (shared). Returns the copy's name.
     pub fn show_file(
@@ -103,7 +130,7 @@ impl Daemon {
         caption: Option<String>,
         hints: &crate::daemon::results::Hints,
     ) -> Result<String> {
-        let (s, kept) = self.keep_shown(session, path, caption.clone(), hints)?;
+        let (s, kept) = self.keep_shown(session, path, caption.clone(), Some(hints))?;
         let native = styr_core::ids::NativeSessionRef::new(s.agent, s.native_id.clone());
         let file = kept.file.clone();
         self.ingest(
@@ -121,39 +148,19 @@ impl Daemon {
     }
 
     /// Copy `path` where the phone can fetch it and keep it as a result, without
-    /// adding a timeline row.
+    /// adding a timeline row. Without `hints` it isn't kept as a result yet (see
+    /// [`Daemon::record_shown`]).
     pub(crate) fn keep_shown(
         &self,
         session: &SessionId,
         path: &Path,
         caption: Option<String>,
-        hints: &crate::daemon::results::Hints,
+        hints: Option<&crate::daemon::results::Hints>,
     ) -> Result<(styr_core::ipc::SessionSummary, ReportImage)> {
         let Some(s) = self.summary(session)?.filter(|s| s.shared) else {
             bail!("this session isn't shared with the phone; type /styr in it first");
         };
-        let mime = mime_of(path).with_context(|| {
-            format!(
-                "{} isn't a kind the phone can show (images, pdf, text, markdown, csv, json, html, Office and iWork documents, epub, audio, video)",
-                path.display()
-            )
-        })?;
-        let meta =
-            std::fs::metadata(path).with_context(|| format!("can't read {}", path.display()))?;
-        if !meta.is_file() {
-            bail!("{} isn't a file", path.display());
-        }
-        if meta.len() == 0 {
-            bail!("{} is empty", path.display());
-        }
-        if meta.len() > MAX_BYTES {
-            bail!(
-                "{} is {} MB; the phone takes at most {} MB",
-                path.display(),
-                meta.len() / 1_000_000,
-                MAX_BYTES / 1_000_000
-            );
-        }
+        let (mime, bytes) = shown_kind(path)?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -167,16 +174,36 @@ impl Daemon {
             .with_context(|| format!("couldn't copy {}", path.display()))?;
         let caption = tidy_caption(caption);
         // Kept as a result with its provenance (the lab notebook). Never stops the show.
-        if let Err(e) = self.record_result(&s, path, mime, caption, hints) {
+        if let Some(hints) = hints
+            && let Err(e) = self.record_result(&s, path, mime, caption, hints)
+        {
             tracing::warn!(path = %path.display(), "couldn't save the result: {e:#}");
         }
         let kept = ReportImage {
             file,
             name,
             mime: mime.into(),
-            bytes: meta.len(),
+            bytes,
         };
         Ok((s, kept))
+    }
+
+    /// Keep an already copied file as a result.
+    pub(crate) fn record_shown(&self, session: &SessionId, path: &Path, caption: &str) {
+        let Ok(Some(s)) = self.summary(session) else {
+            return;
+        };
+        let Some(mime) = mime_of(path) else { return };
+        let hints = crate::daemon::results::Hints::default();
+        if let Err(e) = self.record_result(&s, path, mime, Some(caption.into()), &hints) {
+            tracing::warn!(path = %path.display(), "couldn't save the result: {e:#}");
+        }
+    }
+
+    pub(crate) fn remove_shown(&self, session: &SessionId, file: &str) {
+        if let Some(data) = self.data_dir_path() {
+            let _ = std::fs::remove_file(folder(&data, session).join(file));
+        }
     }
 
     /// A shown file's bytes and type, for the phone.

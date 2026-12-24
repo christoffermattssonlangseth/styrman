@@ -1714,7 +1714,7 @@ private final class FreshDecisionPeer: LocalDaemon {
 }
 
 @Suite struct GoalReportTests {
-    private static let report = #"{"type":"goal_report","outcome":"Sign-in works again","bullets":["Fixed"],"goal_rev":1,"spent_cents":310,"limit_cents":1000,"decision":"Install it?","choices":["Install it","Not yet"],"after":{"file":"a-after.png","name":"after.png","mime":"image/png","bytes":7}}"#
+    private static let report = #"{"type":"goal_report","report_id":"r1","outcome":"Sign-in works again","bullets":["Fixed"],"goal_rev":1,"spent_cents":310,"limit_cents":1000,"decision":"Install it?","choices":["Install it","Not yet"],"after":{"file":"a-after.png","name":"after.png","mime":"image/png","bytes":7}}"#
 
     private func said(_ seq: UInt64, _ text: String) throws -> Event {
         try decode(Event.self, event(seq, #"{"type":"user_message","text":"\#(text)","origin":{"from":"terminal"}}"#))
@@ -1741,15 +1741,28 @@ private final class FreshDecisionPeer: LocalDaemon {
     }
 
     @MainActor
-    @Test func onlyAChosenAnswerOrANewerReportClosesTheDecision() throws {
+    @Test func onlyTheMacsAnswerOrANewerReportClosesTheDecision() throws {
         let timeline = SessionTimeline(sessionId: "S")
         timeline.apply([try decode(Event.self, event(1, Self.report))])
-        timeline.apply([try said(2, "what changed?")])
+        timeline.apply([try said(2, "Not yet")])
         #expect(cards(timeline).map(\.offersChoices) == [true])
-        timeline.apply([try said(3, "Not yet")])
+        let other = #"{"type":"goal_report_update","report_id":"old","closed":true}"#
+        timeline.apply([try decode(Event.self, event(3, other))])
+        #expect(cards(timeline).map(\.offersChoices) == [true])
+        let answered = #"{"type":"goal_report_update","report_id":"r1","removals":2,"answer":"Not yet"}"#
+        timeline.apply([try decode(Event.self, event(4, answered))])
         #expect(cards(timeline).map(\.answer) == ["Not yet"])
-        timeline.apply([try decode(Event.self, event(4, Self.report))])
+        #expect(cards(timeline).map(\.report.removals) == [2])
         timeline.apply([try decode(Event.self, event(5, Self.report))])
-        #expect(cards(timeline).map(\.offersChoices) == [false, false, true])
+        let closed = #"{"type":"goal_report_update","report_id":"r1","closed":true}"#
+        timeline.apply([try decode(Event.self, event(6, closed))])
+        #expect(cards(timeline).map(\.offersChoices) == [false, false])
+        #expect(cards(timeline).map(\.closed) == [false, true])
+    }
+
+    @Test func theAnswerNamesItsReport() throws {
+        let sent = try JSONEncoder().encode(ClientMsg.answerGoalReport(session: "S", reportId: "r1", choice: "Not yet"))
+        let json = try #require(try JSONSerialization.jsonObject(with: sent) as? [String: String])
+        #expect(json == ["type": "answer_goal_report", "session": "S", "report_id": "r1", "choice": "Not yet"])
     }
 }

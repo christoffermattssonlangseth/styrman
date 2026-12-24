@@ -16,9 +16,11 @@ struct GoalReport: Decodable, Sendable, Hashable {
         }
     }
 
+    var reportId = ""
     let outcome: String
     var bullets: [String] = []
     var checks: ChecksBrief?
+    var removals: Int?
     var spentCents: Int64?
     var spendPartial = false
     var limitCents: Int64?
@@ -28,12 +30,15 @@ struct GoalReport: Decodable, Sendable, Hashable {
     var after: Picture?
 
     private enum CodingKeys: String, CodingKey {
-        case outcome, bullets, checks, decision, choices, before, after
+        case outcome, bullets, checks, removals, decision, choices, before, after
+        case reportId = "report_id"
         case spentCents = "spent_cents", spendPartial = "spend_partial", limitCents = "limit_cents"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        reportId = (try? c.decodeIfPresent(String.self, forKey: .reportId)) ?? ""
+        removals = try? c.decodeIfPresent(Int.self, forKey: .removals)
         outcome = try c.decode(String.self, forKey: .outcome)
         bullets = (try? c.decodeIfPresent([String].self, forKey: .bullets)) ?? []
         checks = try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)
@@ -60,13 +65,44 @@ struct GoalReport: Decodable, Sendable, Hashable {
     }
 }
 
+/// What changed about a filed report (`goal_report_update`).
+struct GoalReportUpdate: Decodable, Sendable, Hashable {
+    let reportId: String
+    var checks: ChecksBrief?
+    var removals: Int?
+    var answer: String?
+    var closed = false
+
+    private enum CodingKeys: String, CodingKey {
+        case reportId = "report_id", checks, removals, answer, closed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        reportId = try c.decode(String.self, forKey: .reportId)
+        checks = try? c.decodeIfPresent(ChecksBrief.self, forKey: .checks)
+        removals = try? c.decodeIfPresent(Int.self, forKey: .removals)
+        answer = try? c.decodeIfPresent(String.self, forKey: .answer)
+        closed = (try? c.decodeIfPresent(Bool.self, forKey: .closed)) ?? false
+    }
+}
+
 /// A report in a conversation, with what happened to its decision since.
 struct GoalReportItem: Sendable, Hashable {
-    let report: GoalReport
-    /// The choice you sent after it.
+    var report: GoalReport
+    /// The choice the Mac took for it.
     var answer: String?
+    /// The goal changed: the decision is off the table.
+    var closed = false
     /// A newer report replaced it: no more buttons.
     var superseded = false
 
-    var offersChoices: Bool { !report.choices.isEmpty && answer == nil && !superseded }
+    var offersChoices: Bool { !report.choices.isEmpty && answer == nil && !closed && !superseded }
+
+    mutating func apply(_ update: GoalReportUpdate) {
+        report.checks = update.checks
+        report.removals = update.removals
+        answer = update.answer
+        closed = update.closed
+    }
 }

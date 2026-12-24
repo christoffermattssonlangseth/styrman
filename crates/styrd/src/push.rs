@@ -641,6 +641,27 @@ fn notification_for_event(
                 request: None,
             })
         }
+        // Checks finish after the report was pushed: only bad news is worth another.
+        EventKind::GoalReportUpdate {
+            checks: Some(checks),
+            answer: None,
+            closed: false,
+            ..
+        } if checks.state.is_bad() => Some(Notification {
+            title,
+            body: if details {
+                format!(
+                    "Goal report: checks now failing ({})",
+                    utf16_prefix(&checks.summary, 100)
+                )
+            } else {
+                "Goal report: checks now failing".into()
+            },
+            session: Some(session.clone()),
+            category: Some("GOAL_REPORT"),
+            collapse_id: Some(format!("goal-report-{session}")),
+            request: None,
+        }),
         EventKind::TurnEnded {
             reason,
             last_message,
@@ -1203,6 +1224,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                 | EventKind::TurnEnded { .. }
                 | EventKind::SharingChanged { shared: true }
                 | EventKind::GoalReport { .. }
+                | EventKind::GoalReportUpdate { .. }
         ) {
             continue;
         }
@@ -1549,6 +1571,39 @@ mod tests {
             reason,
             last_message: Some("Fixed the flaky test.\nDetails…".into()),
         }
+    }
+
+    #[test]
+    fn only_newly_bad_checks_push_again_for_a_report() {
+        use styr_core::checks::{ChecksBrief, ChecksState};
+        let update = |state, answer: Option<&str>| EventKind::GoalReportUpdate {
+            report_id: "r".into(),
+            checks: Some(ChecksBrief {
+                run: "1".into(),
+                state,
+                summary: "2 failing".into(),
+                passed: None,
+                failed: Some(2),
+                started_ms: 1,
+                duration_ms: None,
+                inferred: false,
+                failure: None,
+            }),
+            removals: None,
+            answer: answer.map(Into::into),
+            closed: false,
+        };
+        let push = |kind| {
+            notification_for_event(&kind, &"s".into(), "Claude", "repo", true, None, false)
+        };
+        assert!(
+            push(update(ChecksState::Failed, None))
+                .unwrap()
+                .body
+                .contains("2 failing")
+        );
+        assert!(push(update(ChecksState::Passed, None)).is_none());
+        assert!(push(update(ChecksState::Failed, Some("Install it"))).is_none());
     }
 
     #[test]

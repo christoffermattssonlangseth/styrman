@@ -609,6 +609,8 @@ enum EventKind: Sendable, Hashable {
     case checks(ChecksBrief)
     /// The Lead's report of a finished goal (`styr goal report`).
     case goalReport(GoalReport)
+    /// Later checks of a filed report, or its decision was answered or closed.
+    case goalReportUpdate(GoalReportUpdate)
     case error(message: String, fatal: Bool)
     case unknown(type: String)
 }
@@ -700,6 +702,8 @@ extension EventKind: Decodable {
             self = .checks(try ChecksBrief(from: decoder))
         case "goal_report":
             self = .goalReport(try GoalReport(from: decoder))
+        case "goal_report_update":
+            self = .goalReportUpdate(try GoalReportUpdate(from: decoder))
         case "error":
             self = .error(message: try c.decode(String.self, forKey: .message), fatal: (try? c.decode(Bool.self, forKey: .fatal)) ?? false)
         default:
@@ -1606,6 +1610,8 @@ enum ClientMsg: Encodable, Sendable {
     case saveIdea(RemoteIdea)
     case deleteIdea(id: String)
     case getBriefs
+    /// Take the decision of a goal report; the Mac sends it to the Lead once.
+    case answerGoalReport(session: String, reportId: String, choice: String)
     /// Sets the goal of the work `session` leads (a new revision) and sends it to `sendTo`.
     case setBrief(session: String, text: String, sendTo: [String], revision: Int? = nil)
     case resendBrief(session: String)
@@ -1664,7 +1670,7 @@ enum ClientMsg: Encodable, Sendable {
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, worktrees, action
-        case miles, coins, size, choice, bias, replacement, offer, fresh, enabled
+        case miles, coins, size, choice, bias, replacement, offer, fresh, enabled, reportId = "report_id"
         case tzOffsetMinutes = "tz_offset_minutes"
         case stateFolder = "state_folder"
         case reminderMinutes = "reminder_minutes"
@@ -2021,6 +2027,11 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(session, forKey: .session)
             try c.encode(text, forKey: .text)
             try c.encode(sendTo, forKey: .sendTo)
+        case .answerGoalReport(let session, let reportId, let choice):
+            try c.encode("answer_goal_report", forKey: .type)
+            try c.encode(session, forKey: .session)
+            try c.encode(reportId, forKey: .reportId)
+            try c.encode(choice, forKey: .choice)
         case .resendBrief(let session):
             try c.encode("resend_brief", forKey: .type)
             try c.encode(session, forKey: .session)

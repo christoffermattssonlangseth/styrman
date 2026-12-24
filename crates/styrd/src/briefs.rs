@@ -27,7 +27,7 @@ const RESERVE_WAIT: Duration = Duration::from_secs(90);
 pub(super) struct BriefGates(Mutex<HashMap<SessionId, Weak<Mutex<()>>>>);
 
 impl BriefGates {
-    fn for_lead(&self, lead: &SessionId) -> Arc<Mutex<()>> {
+    pub(super) fn for_lead(&self, lead: &SessionId) -> Arc<Mutex<()>> {
         let mut gates = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(gate) = gates.get(lead).and_then(Weak::upgrade) {
             return gate;
@@ -214,6 +214,7 @@ impl Daemon {
             reserve_percent: GoalBudget::DEFAULT_RESERVE_PERCENT,
         });
         drop(g);
+        self.close_goal_report(lead, revision);
         let _ = self.bus.send(BusMsg::BriefsChanged);
         Ok((revision, budget))
     }
@@ -476,6 +477,7 @@ impl Daemon {
             }
             g.store.set_brief(session, text, now_ms())?
         };
+        self.close_goal_report(session, rev);
         let mut failed = Vec::new();
         for member in send_to {
             if !self.lock().store.brief_needs_send(session, member, rev)? {

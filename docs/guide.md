@@ -533,9 +533,9 @@ Goal Briefs adopted in Lead goal mode default to $2 for small, $8 for medium, an
 
 ### Goal report
 
-When a goal ends, the Lead files one report instead of a long reply. It shows in the Lead's session as one card: the outcome in one line, up to three bullets, checks, cost against the goal's limit, optional before and after pictures, and at most one decision with a button for each answer. Tapping a button sends that answer to the Lead as your message. The push shows the outcome line (with push details off, only that a report is ready), and replaces the "finished" push for that turn unless the session notifies on every reply.
+When a goal ends, the Lead files one report instead of a long reply. It shows in the Lead's session as one card: the outcome in one line, up to three bullets, checks, cost against the goal's limit, optional before and after pictures, and at most one decision with a button for each answer. Tapping a button sends that answer to the Lead as your message. The Mac takes one answer, only from an owner, and only for the newest report while the goal is unchanged; otherwise the card says why. The push shows the outcome line (with push details off, only that a report is ready), and replaces the "finished" push for that turn unless the session notifies on every reply.
 
-The agent writes the outcome, bullets, decision and pictures. Styrman fills in the rest from what it recorded: checks are the latest run of each of the goal's sessions since the goal was set, and a failed one is shown even if another passed; cost is the goal's estimated spend. "No checks ran" means just that.
+The agent writes the outcome, bullets, decision and pictures. Styrman fills in the rest from what it recorded: checks are the latest run of each of the goal's sessions since the goal was set, and a failed one is shown even if another passed; cost is the goal's estimated spend. "No checks ran" means just that. Checks that finish after the report was filed update the card (and push again if they fail). In a repository with `scripts/check`, the card also counts the removals and hides since the goal was set.
 
 ```sh
 styr goal report "Sign-in works again" --bullet "Token refresh no longer races" \

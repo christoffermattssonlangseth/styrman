@@ -44,9 +44,12 @@ struct GoalReportCard: View {
                     .font(.subheadline.weight(.medium)).foregroundStyle(Theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                 if item.offersChoices {
-                    GoalReportChoices(choices: report.choices, sessionId: sessionId, agent: agent)
+                    GoalReportChoices(report: report, sessionId: sessionId, agent: agent)
                 } else if let answer = item.answer {
                     Label("Answered: \(answer)", systemImage: "checkmark")
+                        .font(.footnote).foregroundStyle(Theme.textSecondary)
+                } else if item.closed {
+                    Label("The goal changed since this report", systemImage: "slash.circle")
                         .font(.footnote).foregroundStyle(Theme.textSecondary)
                 }
             }
@@ -68,6 +71,11 @@ struct GoalReportCard: View {
                 Label("No checks ran", systemImage: "minus.circle")
                     .foregroundStyle(Theme.textSecondary)
             }
+            if let removals = report.removals {
+                Label(removals == 0 ? "No removals" : "Removals or hides to check: \(removals)",
+                      systemImage: "minus.square")
+                    .foregroundStyle(removals == 0 ? AnyShapeStyle(Theme.textSecondary) : AnyShapeStyle(.orange))
+            }
             if let cost = report.costLine {
                 Label("Cost: \(cost)", systemImage: "dollarsign.circle")
                     .foregroundStyle(Theme.textSecondary)
@@ -78,20 +86,31 @@ struct GoalReportCard: View {
 }
 
 /// The decision's buttons. A view of its own, so only an open decision follows
-/// the session's state. A tap sends the choice as your message.
+/// the session's state. The Mac takes the choice once and sends it as your message.
 private struct GoalReportChoices: View {
     @Environment(DaemonConnection.self) private var connection: DaemonConnection?
-    let choices: [String]
+    let report: GoalReport
     let sessionId: String
     let agent: AgentKind
     @State private var sent = false
 
     var body: some View {
-        if sent {
-            Label("Sent", systemImage: "checkmark").font(.footnote).foregroundStyle(Theme.textSecondary)
-        } else if connection?.session(sessionId)?.acceptsPrompts == true {
-            NextStepsBar(steps: choices, agent: agent) { choice in
-                if let connection, connection.sendPrompt(session: sessionId, text: choice) { sent = true }
+        let refusal = connection?.goalReportErrors[report.reportId]
+        VStack(alignment: .leading, spacing: 4) {
+            if let refusal {
+                Text(refusal).font(.footnote).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if sent && refusal == nil {
+                Label("Sent", systemImage: "checkmark").font(.footnote).foregroundStyle(Theme.textSecondary)
+            } else if connection?.session(sessionId)?.acceptsPrompts == true {
+                NextStepsBar(steps: report.choices, agent: agent) { choice in
+                    guard let connection else { return }
+                    sent = true
+                    connection.answerGoalReport(session: sessionId, reportId: report.reportId, choice: choice) {
+                        sent = false
+                    }
+                }
             }
         }
     }

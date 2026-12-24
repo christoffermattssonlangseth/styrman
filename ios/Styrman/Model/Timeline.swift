@@ -1543,11 +1543,6 @@ final class SessionTimeline {
                                                                     promptId: promptId) {
                 pending.remove(at: index)
             }
-            if let i = goalReportIndex, case .goalReport(let iid, var card) = items[i], card.offersChoices,
-               card.report.choices.contains(text) {
-                card.answer = text
-                items[i] = .goalReport(id: iid, card)
-            }
             let appPrompt = e.appPromptRead && fromPhone && promptId != nil
             append(.user(id: key, text: text, fromPhone: fromPhone, at: e.at,
                          readAt: appPrompt && e.atMs > 0 ? e.at : nil), to: &items)
@@ -1660,6 +1655,13 @@ final class SessionTimeline {
             }
             goalReportIndex = items.count
             append(.goalReport(id: key, GoalReportItem(report: report)), to: &items)
+            return true
+        case .goalReportUpdate(let update):
+            if let i = goalReportIndex, case .goalReport(let iid, var card) = items[i],
+               card.report.reportId == update.reportId {
+                card.apply(update)
+                items[i] = .goalReport(id: iid, card)
+            }
             return true
         case .error(let message, _):
             append(.notice(id: key, text: message, warning: true), to: &items)

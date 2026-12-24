@@ -196,7 +196,8 @@ impl StatusTracker {
             | TaskStarted { .. }
             | FileShared { .. }
             | Checks { .. }
-            | GoalReport { .. } => {}
+            | GoalReport { .. }
+            | GoalReportUpdate { .. } => {}
         }
     }
 

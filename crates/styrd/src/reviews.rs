@@ -169,7 +169,7 @@ fn default_base(root: &Path, tip: &str) -> Result<String> {
     git(root, &["merge-base", &base, tip])
 }
 
-fn removals(root: &Path, base: &str, tip: Option<&str>) -> Result<String> {
+pub(super) fn removals(root: &Path, base: &str, tip: Option<&str>) -> Result<String> {
     // Use Styrman's own script, not a script supplied by the branch under
     // review. The explicit comparison works without checking out the branch.
     let result = std::process::Command::new("bash")
