@@ -16,12 +16,36 @@ struct AllMacsSpendSections: View {
     private var inputs: [MacSpendInput] {
         machines.all.map { c in
             MacSpendInput(machineID: c.spendKey, machine: c.host.isEmpty ? "A Mac" : c.host,
-                          online: c.state == .connected, report: c.usageReport, unsupported: c.costReportUnsupported)
+                          online: c.state == .connected, report: c.usageReport, unsupported: c.costReportUnsupported,
+                          fresh: c.usageReportFresh, today: Self.todayText())
         }
     }
 
+    /// The phone's date as the Macs print it, so a report from another day is recognised.
+    static func todayText(_ now: Date = Date(), timeZone: TimeZone = .current) -> String {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let c = cal.dateComponents([.year, .month, .day], from: now)
+        return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
+    private func refreshAll() { for c in machines.all { c.getUsageReport() } }
+
     var body: some View {
         let spend = AllMacsSpend(inputs, period: period)
+        Group { content(spend) }
+            // Ask again whenever a Mac connects or drops, and once a minute while this is open
+            // (which also moves it over midnight), so a reconnect never shows old numbers as current.
+            .task(id: machines.all.map { $0.state == .connected }) {
+                while !Task.isCancelled {
+                    refreshAll()
+                    try? await Task.sleep(for: .seconds(60))
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func content(_ spend: AllMacsSpend) -> some View {
         Section {
             Picker("Period", selection: $period) {
                 ForEach(SpendPeriod.allCases) { Text($0.rawValue).tag($0) }

@@ -21,6 +21,10 @@ struct MacSpendInput: Equatable {
     /// The Mac has not answered the usage request (yet), or does not know it.
     var report: UsageReport?
     var unsupported = false
+    /// The report arrived on the current connection (not kept from before a reconnect).
+    var fresh = true
+    /// The phone's date, `YYYY-MM-DD`: a report whose last day differs is from another day.
+    var today: String? = nil
 }
 
 struct MergedSession: Identifiable, Hashable {
@@ -71,12 +75,18 @@ struct AllMacsSpend: Equatable {
                 gaps.append("\(mac.machine): \(mac.online ? "no answer yet" : "offline")")
                 continue
             }
-            // An older Mac answers the report without repos: usage but no rows means "not included".
-            if report.reposWeek.isEmpty, report.days.contains(where: { $0.usage.totalTokens > 0 }) {
+            // An older Mac does not say it fills in the repo rows.
+            if !report.reposReported {
                 gaps.append("\(mac.machine): update it to include its repos")
                 continue
             }
+            // Numbers from another day are not today's (or this week's): leave them out.
+            if let today = mac.today, let last = report.days.last?.date, last != today {
+                gaps.append("\(mac.machine): refreshing, numbers are from \(last)")
+                continue
+            }
             if !mac.online { gaps.append("\(mac.machine): offline, last known numbers") }
+            else if !mac.fresh { gaps.append("\(mac.machine): refreshing") }
             for repo in period == .today ? report.reposToday : report.reposWeek {
                 let key = repo.identity.map { "remote:" + $0 } ?? "mac:\(mac.machineID):\(repo.path)"
                 let sessions = repo.sessions.map { MergedSession(machineID: mac.machineID, machine: mac.machine, cost: $0) }
@@ -117,15 +127,17 @@ struct AllMacsSpend: Equatable {
         return out
     }
 
-    /// One quota reading per provider across Macs: the freshest, with the Mac that read it.
-    /// A plan shared by several Macs is the same plan, so its meter is shown once.
+    /// Quota readings across Macs. Two Macs' readings are one only when they describe the same
+    /// provider, plan and windows (same reset times), which separate accounts do not share;
+    /// of those the freshest is shown. Anything else is its own reading, named by its Mac.
     static func freshestQuota(_ readings: [(machine: String, providers: [UsageProvider])]) -> [(machine: String, provider: UsageProvider)] {
         var best: [String: (machine: String, provider: UsageProvider)] = [:]
         for r in readings {
-            for p in r.providers where best[p.id].map({ p.observedAtMs > $0.provider.observedAtMs }) ?? true {
-                best[p.id] = (r.machine, p)
+            for p in r.providers {
+                let key = ([p.id, p.planName ?? ""] + p.windows.map { "\($0.title)@\($0.resetsAtMs)" }).joined(separator: "|")
+                if best[key].map({ p.observedAtMs > $0.provider.observedAtMs }) ?? true { best[key] = (r.machine, p) }
             }
         }
-        return best.values.sorted { $0.provider.id < $1.provider.id }
+        return best.values.sorted { ($0.provider.id, $0.machine) < ($1.provider.id, $1.machine) }
     }
 }

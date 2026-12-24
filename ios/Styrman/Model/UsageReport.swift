@@ -172,8 +172,12 @@ struct UsageReport: Decodable, Equatable, Sendable {
     /// Per repo since the phone's midnight / over 7 days (newer Macs only).
     var reposToday: [RepoSpend] = []
     var reposWeek: [RepoSpend] = []
+    /// The Mac fills in the repo rows, so empty rows mean no usage rather than an older Mac.
+    var reposReported = false
 
-    private enum K: String, CodingKey { case days, models, today, week, reposToday = "repos_today", reposWeek = "repos_week" }
+    private enum K: String, CodingKey {
+        case days, models, today, week, reposToday = "repos_today", reposWeek = "repos_week", reposReported = "repos_reported"
+    }
 
     init() {}
 
@@ -185,11 +189,12 @@ struct UsageReport: Decodable, Equatable, Sendable {
         week = try c.decodeIfPresent(Lossy<SessionCost>.self, forKey: .week)?.values ?? []
         reposToday = try c.decodeIfPresent(Lossy<RepoSpend>.self, forKey: .reposToday)?.values ?? []
         reposWeek = try c.decodeIfPresent(Lossy<RepoSpend>.self, forKey: .reposWeek)?.values ?? []
+        reposReported = (try? c.decodeIfPresent(Bool.self, forKey: .reposReported)) ?? false
     }
 
     static func == (a: UsageReport, b: UsageReport) -> Bool {
         a.days == b.days && a.models == b.models && a.today == b.today && a.week == b.week
-            && a.reposToday == b.reposToday && a.reposWeek == b.reposWeek
+            && a.reposToday == b.reposToday && a.reposWeek == b.reposWeek && a.reposReported == b.reposReported
     }
 }
 

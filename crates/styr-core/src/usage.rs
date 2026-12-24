@@ -150,6 +150,9 @@ pub struct UsageReport {
     pub today: Vec<SessionCost>,
     /// Dearest sessions in the last 7 local days (today included).
     pub week: Vec<SessionCost>,
+    /// This Mac fills in the per-repo rows (an empty list then means no usage, not an old Mac).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repos_reported: bool,
     /// Spend per repo since local midnight (worktrees grouped under their repo), dearest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos_today: Vec<RepoSpend>,

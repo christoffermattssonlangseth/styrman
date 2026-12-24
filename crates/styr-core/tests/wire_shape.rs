@@ -1198,7 +1198,9 @@ fn usage_report_and_routing_phone_shapes() {
     assert!(wire["report"].get("repos_today").is_none());
     let old: styr_core::usage::UsageReport =
         serde_json::from_value(json!({"days": [], "models": [], "today": [], "week": []})).unwrap();
-    assert!(old.repos_today.is_empty() && old.repos_week.is_empty());
+    assert!(old.repos_today.is_empty() && old.repos_week.is_empty() && !old.repos_reported);
+    let flagged = styr_core::usage::UsageReport { repos_reported: true, ..Default::default() };
+    assert_eq!(serde_json::to_value(&flagged).unwrap()["repos_reported"], true);
     let repo = styr_core::usage::RepoSpend {
         name: "tool".into(),
         path: "/r/tool".into(),

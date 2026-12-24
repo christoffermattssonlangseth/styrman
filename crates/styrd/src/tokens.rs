@@ -597,6 +597,17 @@ impl Daemon {
     /// Per-day, per-model and top-session estimates for the app's Usage screen.
     /// Days follow the phone's clock (`tz_offset_minutes` east of UTC).
     pub(crate) fn usage_report_at(&self, now: i64, tz_offset_minutes: i32) -> Result<UsageReport> {
+        self.usage_report_scoped(now, tz_offset_minutes, &None)
+    }
+
+    /// As `usage_report_at`, with the per-repo rows (paths, remotes, session titles) limited to
+    /// the repos `scope` allows (`None`: all, for personal mode and owners).
+    pub(crate) fn usage_report_scoped(
+        &self,
+        now: i64,
+        tz_offset_minutes: i32,
+        scope: &Option<Vec<std::path::PathBuf>>,
+    ) -> Result<UsageReport> {
         const DAY: i64 = 86_400_000;
         const TOP: usize = 10;
         let offset = i64::from(tz_offset_minutes.clamp(-14 * 60, 14 * 60)) * 60_000;
@@ -639,7 +650,11 @@ impl Daemon {
                 .unwrap_or(-1.)
                 .total_cmp(&a.usage.estimated_usd.unwrap_or(-1.))
         });
-        let (repos_week, repos_today) = (repo_spend(&week, &prices), repo_spend(&day, &prices));
+        let folders = self.resolve_repos(week.iter().chain(day.iter()));
+        let (repos_week, repos_today) = (
+            repo_spend(&week, &prices, &folders, scope),
+            repo_spend(&day, &prices, &folders, scope),
+        );
         let top = |records: Vec<(
             SessionRecord,
             Option<styr_core::size::TaskSize>,
@@ -688,13 +703,20 @@ impl Daemon {
             models,
             today: today_rows,
             week,
+            repos_reported: true,
             repos_today,
             repos_week,
         })
     }
 
-    pub(crate) fn usage_report(&self, tz_offset_minutes: i32) -> Result<UsageReport> {
-        self.usage_report_at(styr_core::event::now_ms(), tz_offset_minutes)
+    /// The report for a viewer: per-repo detail only for the repos they may see.
+    pub(crate) fn usage_report_for(
+        &self,
+        tz_offset_minutes: i32,
+        person: Option<&crate::policy::Person>,
+    ) -> Result<UsageReport> {
+        let scope = self.jobs_scope(person)?;
+        self.usage_report_scoped(styr_core::event::now_ms(), tz_offset_minutes, &scope)
     }
 }
 
@@ -727,8 +749,12 @@ fn normalize_remote(url: &str) -> Option<String> {
     let url = url.split_once("://").map_or(url, |(_, rest)| rest);
     let url = url.split_once('@').map_or(url, |(_, rest)| rest);
     let url = url.replacen(':', "/", 1).to_lowercase();
-    // A local path is not an identity: another Mac's folder of that name is unrelated.
-    (url.contains('/') && !url.starts_with('/') && !url.starts_with('.')).then_some(url)
+    // Only `host/owner/repo` with a real host name is an identity. A local path or a
+    // host-less `repos/tool.git` may name unrelated repos on two machines.
+    let (host, path) = url.split_once('/')?;
+    let host = host.split(':').next().unwrap_or(host);
+    (host.contains('.') && !host.starts_with('.') && path.contains(|c: char| c.is_alphanumeric()))
+        .then_some(url)
 }
 
 /// The main checkout a session's folder belongs to: a linked worktree maps to the repo it
@@ -738,15 +764,66 @@ fn main_checkout(cwd: &std::path::Path) -> std::path::PathBuf {
     super::learn::linked_worktree_of(&root).map_or(root, |(main, _)| main)
 }
 
+type Folders = BTreeMap<std::path::PathBuf, (std::path::PathBuf, Option<String>)>;
+
+impl Daemon {
+    /// Each session folder's main checkout and remote. A folder that still exists is resolved
+    /// from Git and remembered; one that is gone (a removed worktree) keeps its remembered
+    /// repo, so its spend stays with the repo it was made for.
+    fn resolve_repos<'a>(&self, records: impl Iterator<Item = &'a MeasuredRow>) -> Folders {
+        const PREFIX: &str = "usage_repo:";
+        let mut cwds: std::collections::BTreeSet<std::path::PathBuf> = Default::default();
+        for (rec, _, _) in records {
+            cwds.extend(rec.cwd.clone().or_else(|| rec.current_cwd.clone()));
+        }
+        let known: BTreeMap<String, String> = self
+            .lock()
+            .store
+            .meta_with_prefix(PREFIX)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let (mut out, mut learned) = (Folders::new(), vec![]);
+        for cwd in cwds {
+            let key = format!("{PREFIX}{}", cwd.to_string_lossy());
+            let remembered = known
+                .get(&key)
+                .and_then(|v| serde_json::from_str::<(String, Option<String>)>(v).ok());
+            if cwd.exists() {
+                let main = main_checkout(&cwd);
+                let identity = repo_identity(&main).or(remembered.as_ref().and_then(|r| r.1.clone()));
+                let value = (main.to_string_lossy().into_owned(), identity.clone());
+                if remembered.as_ref() != Some(&value) {
+                    learned.push((key, serde_json::to_string(&value).unwrap_or_default()));
+                }
+                out.insert(cwd, (main, identity));
+            } else if let Some((main, identity)) = remembered {
+                out.insert(cwd, (main.into(), identity));
+            }
+        }
+        if !learned.is_empty() {
+            let mut g = self.lock();
+            for (k, v) in learned {
+                let _ = g.store.set_meta(&k, &v);
+            }
+        }
+        out
+    }
+}
+
 /// Group measured sessions by repo: separate Claude/Codex totals and the costliest sessions.
-fn repo_spend(records: &[MeasuredRow], prices: &Prices) -> Vec<RepoSpend> {
+fn repo_spend(
+    records: &[MeasuredRow],
+    prices: &Prices,
+    folders: &Folders,
+    scope: &Option<Vec<std::path::PathBuf>>,
+) -> Vec<RepoSpend> {
     const TOP: usize = 5;
     struct Acc {
         spend: RepoSpend,
         counts: [Vec<(Option<String>, Tokens)>; 3],
         folders: std::collections::BTreeSet<std::path::PathBuf>,
     }
-    let mut folders: BTreeMap<std::path::PathBuf, std::path::PathBuf> = BTreeMap::new();
     let mut repos: BTreeMap<String, Acc> = BTreeMap::new();
     for (rec, _, counts) in records {
         let (usage, models) = breakdown(prices, counts.clone());
@@ -754,24 +831,31 @@ fn repo_spend(records: &[MeasuredRow], prices: &Prices) -> Vec<RepoSpend> {
         let (key, name, folder) = match rec.cwd.as_ref().or(rec.current_cwd.as_ref()) {
             Some(cwd) => {
                 let main = folders
-                    .entry(cwd.clone())
-                    .or_insert_with(|| main_checkout(cwd))
-                    .clone();
+                    .get(cwd)
+                    .map_or_else(|| cwd.clone(), |f| f.0.clone());
+                if !super::jobs::in_scope(scope, &main.to_string_lossy()) {
+                    continue;
+                }
                 (
                     main.to_string_lossy().into_owned(),
                     super::learn::repo_name(&main.to_string_lossy()),
                     Some(cwd.canonicalize().unwrap_or_else(|_| cwd.clone())),
                 )
             }
+            // Folderless sessions belong to no repo a person could be scoped to.
+            None if scope.is_some() => continue,
             None => (String::new(), "No folder".to_owned(), None),
         };
         let acc = repos.entry(key.clone()).or_insert_with(|| Acc {
             spend: RepoSpend {
                 name,
                 path: key.clone(),
-                identity: (!key.is_empty())
-                    .then(|| repo_identity(std::path::Path::new(&key)))
-                    .flatten(),
+                identity: rec
+                    .cwd
+                    .as_ref()
+                    .or(rec.current_cwd.as_ref())
+                    .and_then(|c| folders.get(c))
+                    .and_then(|f| f.1.clone()),
                 ..Default::default()
             },
             counts: Default::default(),
@@ -1406,6 +1490,9 @@ mod report_tests {
             Some("github.com/acme/tool")
         );
         assert_eq!(normalize_remote("/Users/me/tool"), None);
+        // No host name: two machines can use that relative path for unrelated repos.
+        assert_eq!(normalize_remote("repos/tool.git"), None);
+        assert_eq!(normalize_remote("server:repos/tool.git"), None);
         assert_eq!(normalize_remote("../tool.git"), None);
     }
 
@@ -1481,6 +1568,29 @@ mod report_tests {
         assert_eq!(r.repos_today[1].identity, None);
         assert_eq!(r.repos_today[2].name, "No folder");
         assert_eq!(r.repos_week.len(), 3);
+        assert!(r.repos_reported);
+
+        // A viewer scoped to one repo sees neither the other repos' paths nor session titles.
+        let scoped = d
+            .usage_report_scoped(now, 0, &Some(vec![main.clone()]))
+            .unwrap();
+        assert_eq!(scoped.repos_today.len(), 1);
+        assert_eq!(scoped.repos_week.len(), 1);
+        assert_eq!(scoped.repos_today[0].name, "tool");
+        let json = serde_json::to_string(&scoped.repos_today).unwrap();
+        assert!(!json.contains("plain") && !json.contains("nowhere"));
+        let nothing = d.usage_report_scoped(now, 0, &Some(vec![])).unwrap();
+        assert!(nothing.repos_today.is_empty() && nothing.repos_week.is_empty());
+
+        // Removing the worktree later must not split its spend off into a row of its own.
+        git(&main, &["worktree", "remove", "--force", linked.to_str().unwrap()]);
+        assert!(!linked.exists());
+        let after = d.usage_report_at(now, 0).unwrap();
+        assert_eq!(after.repos_today.len(), 3);
+        assert_eq!(after.repos_today[0].name, "tool");
+        assert_eq!(after.repos_today[0].claude.tokens.input, 4_000_000);
+        assert_eq!(after.repos_today[0].identity.as_deref(), Some("github.com/acme/tool"));
+        assert!(after.repos_today.iter().all(|r| r.path != linked.to_string_lossy()));
     }
 
 }

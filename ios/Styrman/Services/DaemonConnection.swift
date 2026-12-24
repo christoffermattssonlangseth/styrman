@@ -72,8 +72,13 @@ final class DaemonConnection {
     }
 
     private(set) var state: State = .unpaired {
-        didSet { trackTrouble() }
+        didSet {
+            trackTrouble()
+            if state != .connected { usageReportFresh = false }
+        }
     }
+    /// The usage report arrived on this connection (false again after a drop, until a new one comes).
+    private(set) var usageReportFresh = false
     /// The connection has been down for a while (not just a quick reconnect, like
     /// coming back to the app). The UI only shows connection problems when this is set.
     private(set) var troubled = false
@@ -1377,6 +1382,7 @@ final class DaemonConnection {
             sizeTable = table
         case .usageReport(let report):
             usageReport = report
+            usageReportFresh = true
         case .routing(let view):
             routing = view
             routingError = nil
