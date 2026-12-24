@@ -133,19 +133,73 @@ struct Entry {
     goal_gate: Option<GoalGate>,
 }
 
-/// The goal is over: its lead is no longer shared, has no brief, or has no limit.
-fn goal_ended(store: &super::Store, lead: &SessionId) -> Result<bool> {
+/// Why a review-reserve card, or the start waiting on it, no longer applies: the
+/// goal ended, or its brief, limit or reserve changed since the card was asked.
+fn goal_moved(store: &super::Store, gate: &GoalGate) -> Result<Option<&'static str>> {
+    let lead = &gate.lead;
     let shared = store.session(lead)?.is_some_and(|s| s.shared);
-    let limited = store.goal_budget(lead)?.is_some_and(|b| b.limit_cents.is_some());
-    Ok(!shared || !limited || store.brief_revision(lead)?.is_none())
+    let budget = store
+        .goal_budget(lead)?
+        .filter(|budget| budget.limit_cents.is_some());
+    let revision = store.brief_revision(lead)?.map(|(_, rev)| rev);
+    let (Some(budget), Some(_), true) = (budget, revision, shared) else {
+        return Ok(Some("the goal ended"));
+    };
+    if gate.revision.is_some_and(|asked| Some(asked) != revision) {
+        return Ok(Some("the goal changed"));
+    }
+    if gate.limit_cents.is_some_and(|limit| Some(limit) != budget.limit_cents)
+        || gate
+            .reserve_percent
+            .is_some_and(|reserve| reserve != budget.reserve_percent)
+    {
+        return Ok(Some("the goal's limit or reserve changed"));
+    }
+    Ok(None)
 }
 
-/// The goal's brief has a newer revision than the one the card was asked about.
-fn goal_changed(store: &super::Store, lead: &SessionId, asked: Option<u32>) -> Result<bool> {
-    let Some(asked) = asked else {
-        return Ok(false);
-    };
-    Ok(store.brief_revision(lead)?.map(|(_, rev)| rev) != Some(asked))
+/// Why an approved reserve no longer covers its start: the goal moved, or its spend
+/// is back under the reserve line.
+fn reserve_moved(
+    store: &mut super::Store,
+    snap: &super::briefs::GoalSnapshot,
+    gate: &GoalGate,
+) -> Result<Option<&'static str>> {
+    if let Some(why) = goal_moved(store, gate)? {
+        return Ok(Some(why));
+    }
+    let budget = store
+        .goal_budget(&gate.lead)?
+        .context("goal budget vanished")?;
+    let limit = budget.limit_cents.context("goal limit vanished")?;
+    let spend = Daemon::goal_usage(
+        store,
+        &snap.prices,
+        &gate.lead,
+        &snap.parents,
+        &snap.sessions,
+    )?;
+    let used = spend.estimated_usd.unwrap_or_default();
+    if super::briefs::reserve_needed(used, spend.has_unpriced_models, limit, budget.reserve_percent) {
+        Ok(None)
+    } else {
+        Ok(Some("the spend is back under the reserve"))
+    }
+}
+
+/// Keys of review-reserve cards still waiting for the owner. Startup keeps them open.
+pub(crate) fn parked_goal_cards(store: &super::Store) -> Result<Vec<(SessionId, RequestId)>> {
+    let queue: BTreeMap<String, Entry> = store
+        .meta(KEY)?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(queue
+        .values()
+        .filter(|e| e.start.awaiting_goal_approval)
+        .filter_map(|e| e.goal_gate.as_ref())
+        .map(|gate| (gate.lead.clone(), gate.request.clone()))
+        .collect())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +212,11 @@ struct GoalGate {
     /// changed no longer covers the start.
     #[serde(default)]
     revision: Option<u32>,
+    /// The goal's limit and reserve when the card was asked.
+    #[serde(default)]
+    limit_cents: Option<i64>,
+    #[serde(default)]
+    reserve_percent: Option<u8>,
 }
 
 impl Entry {
@@ -911,6 +970,12 @@ impl Daemon {
                 request: request.clone(),
                 resume_request,
                 revision: store.brief_revision(lead)?.map(|(_, rev)| rev),
+                limit_cents: store
+                    .goal_budget(lead)?
+                    .and_then(|budget| budget.limit_cents),
+                reserve_percent: store
+                    .goal_budget(lead)?
+                    .map(|budget| budget.reserve_percent),
             });
             row.start.state = StartState::Waiting;
             row.start.awaiting_goal_approval = true;
@@ -943,7 +1008,7 @@ impl Daemon {
         Ok(Some(start))
     }
 
-    fn refresh_goal_reserves(&self, now: i64, recovering: bool) -> Result<()> {
+    fn refresh_goal_reserves(&self, now: i64) -> Result<()> {
         let mut g = self.lock();
         let mut queue = Self::read_starts(&g.store)?;
         let mut changed = false;
@@ -957,22 +1022,11 @@ impl Daemon {
                 .as_ref()
                 .context("missing goal reserve request")?;
             let outcome = g.store.goal_permission_outcome(&gate.lead, &gate.request)?;
-            // The card has no timer. It waits for the owner unless the goal ends first.
-            let ended = !recovering && goal_ended(&g.store, &gate.lead)?;
-            if outcome.is_none() && !recovering && !ended {
+            let moved = goal_moved(&g.store, gate)?;
+            // No timer: the card waits for the owner until the goal moves on.
+            if outcome.is_none() && moved.is_none() {
                 continue;
             }
-            let approved = matches!(
-                outcome,
-                Some(PermissionOutcome::Selected {
-                    kind: OptionKind::AllowOnce,
-                    ..
-                })
-            );
-            // A late yes only counts for the goal it was asked about.
-            let stale = approved
-                && !recovering
-                && (ended || goal_changed(&g.store, &gate.lead, gate.revision)?);
             row.start.awaiting_goal_approval = false;
             row.start.deadline_ms = None;
             row.updated_ms = now;
@@ -980,15 +1034,8 @@ impl Daemon {
             if outcome.is_none() {
                 close.push((gate.lead.clone(), gate.request.clone()));
             }
-            if stale {
-                row.start.state = StartState::Canceled;
-                row.start.note = Some(
-                    "Helper start canceled. The goal changed or ended before the owner's answer, so the reserve approval no longer applies."
-                        .into(),
-                );
-                continue;
-            }
             match outcome {
+                // Revalidated against the goal and spend when it dispatches.
                 Some(PermissionOutcome::Selected {
                     kind: OptionKind::AllowOnce,
                     ..
@@ -997,13 +1044,14 @@ impl Daemon {
                 }
                 other => {
                     row.start.state = StartState::Canceled;
-                    row.start.note = Some(match other {
-                        Some(PermissionOutcome::Selected { kind: OptionKind::RejectOnce, .. }) =>
-                            "Helper start refused. The owner denied spending the goal's review reserve.",
-                        _ if recovering => "Helper start canceled. The daemon restarted before goal reserve approval.",
-                        _ if ended => "Helper start canceled. The goal ended before the owner answered the reserve card.",
-                        _ => "Helper start canceled. Approval to spend the goal's review reserve expired or closed.",
-                    }.into());
+                    row.start.note = Some(match (other, moved) {
+                        (Some(PermissionOutcome::Selected { kind: OptionKind::RejectOnce, .. }), _) =>
+                            "Helper start refused. The owner denied spending the goal's review reserve.".into(),
+                        (_, Some(why)) => format!(
+                            "Helper start canceled. Since the reserve card was asked, {why}."
+                        ),
+                        _ => "Helper start canceled. Approval to spend the goal's review reserve expired or closed.".into(),
+                    });
                 }
             }
         }
@@ -1016,6 +1064,34 @@ impl Daemon {
             self.usage_queue_changed();
         }
         Ok(())
+    }
+
+    /// Cancels approved starts whose goal or spend moved since the owner's answer.
+    /// Runs under the store lock with the dispatch edit, so a brief change can't slip in between.
+    fn revalidate_reserves(
+        store: &mut super::Store,
+        queue: &mut BTreeMap<String, Entry>,
+        snap: &super::briefs::GoalSnapshot,
+        now: i64,
+    ) -> Result<bool> {
+        let mut changed = false;
+        for e in queue
+            .values_mut()
+            .filter(|e| e.start.state == StartState::Ready)
+        {
+            let Some(gate) = e.goal_gate.clone() else {
+                continue;
+            };
+            if let Some(why) = reserve_moved(store, snap, &gate)? {
+                e.start.state = StartState::Canceled;
+                e.start.note = Some(format!(
+                    "Helper start canceled. Since the owner answered the reserve card, {why}."
+                ));
+                e.updated_ms = now;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     fn launch_queued_session(self: &Arc<Self>, entry: &Entry, now: i64) -> Result<()> {
@@ -1103,9 +1179,17 @@ impl Daemon {
     ) -> Result<()> {
         let mut starts = self.starts()?;
         if starts.values().any(|e| e.start.awaiting_goal_approval) {
-            self.refresh_goal_reserves(now, false)?;
+            self.refresh_goal_reserves(now)?;
             starts = self.starts()?;
         }
+        let snapshot = if starts
+            .values()
+            .any(|e| e.start.state == StartState::Ready && e.goal_gate.is_some())
+        {
+            Some(self.goal_snapshot()?)
+        } else {
+            None
+        };
         let pending = starts.into_values().any(|e| match e.start.state {
             StartState::Asking => e.start.deadline_ms.is_some_and(|at| at <= now),
             StartState::Waiting => e.start.reset_ms.is_some_and(|at| at <= now),
@@ -1116,7 +1200,7 @@ impl Daemon {
         if !pending {
             return Ok(());
         }
-        let (ready, changed, timed_out) = self.edit_starts(|queue| {
+        let edit = |queue: &mut BTreeMap<String, Entry>| -> Result<(Vec<Entry>, bool, Vec<QueuedStart>)> {
             let mut ready = Vec::new();
             let mut changed = false;
             let mut timed_out = Vec::new();
@@ -1157,7 +1241,19 @@ impl Daemon {
                 }
             }
             Ok((ready, changed, timed_out))
-        })?;
+        };
+        let (ready, changed, timed_out, reserve_changed) = {
+            let mut g = self.lock();
+            let mut queue = Self::read_starts(&g.store)?;
+            let reserve_changed = match &snapshot {
+                Some(snap) => Self::revalidate_reserves(&mut g.store, &mut queue, snap, now)?,
+                None => false,
+            };
+            let (ready, changed, timed_out) = edit(&mut queue)?;
+            g.store.set_meta(KEY, &serde_json::to_string(&queue)?)?;
+            (ready, changed, timed_out, reserve_changed)
+        };
+        let changed = changed || reserve_changed;
         if changed {
             self.usage_queue_changed();
         }
@@ -1465,8 +1561,30 @@ impl Daemon {
         Ok(claimed)
     }
 
-    pub(crate) fn recover_usage_queue(&self) -> Result<()> {
-        self.refresh_goal_reserves(now_ms(), true)?;
+    /// Re-arms the answer waiters of parked review-reserve cards, so a late answer
+    /// still reaches a start that survived a restart.
+    fn rearm_goal_reserves(self: &Arc<Self>) -> Result<()> {
+        let gates: Vec<GoalGate> = Self::read_starts(&self.lock().store)?
+            .into_values()
+            .filter(|e| e.start.awaiting_goal_approval)
+            .filter_map(|e| e.goal_gate)
+            .collect();
+        for gate in gates {
+            let wait = self.register_permission_wait(
+                gate.lead,
+                gate.request,
+                super::briefs::reserve_options(),
+                None,
+                PermissionOutcome::Cancelled,
+            );
+            tokio::spawn(wait);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recover_usage_queue(self: &Arc<Self>) -> Result<()> {
+        self.rearm_goal_reserves()?;
+        self.refresh_goal_reserves(now_ms())?;
         let starts = self.edit_starts(|queue| {
             for e in queue
                 .values_mut()
@@ -1734,32 +1852,34 @@ mod tests {
         .unwrap();
         assert_eq!(launches.borrow().last(), Some(&parked.id));
 
-        // A yes given after the goal's brief changed no longer covers the start.
+        // A brief change closes an unanswered card and cancels its start, without launching it.
         let changed = d
             .submit_usage_session(launch.clone(), false, false)
             .unwrap()
             .unwrap_err();
         assert!(changed.awaiting_goal_approval);
-        d.set_brief(&lead, "Ship it, differently", &[], "fake-phone".into(), None)
-            .unwrap();
-        let card = d.starts().unwrap()[&changed.id]
+        // An approved start whose goal changes before dispatch is revalidated, not launched.
+        let stale = d
+            .submit_usage_session(launch.clone(), false, false)
+            .unwrap()
+            .unwrap_err();
+        let stale_card = d.starts().unwrap()[&stale.id]
             .goal_gate
             .as_ref()
             .unwrap()
             .request
             .clone();
-        d.answer_permission(&lead, &card, "allow", "fake-phone".into())
+        d.answer_permission(&lead, &stale_card, "allow", "fake-phone".into())
             .await
             .unwrap();
-        d.tick_usage_queue_with(later + 2, |_| panic!("stale yes launched"))
+        d.set_brief(&lead, "Ship it, differently", &[], "fake-phone".into(), None)
             .unwrap();
-        assert!(
-            d.usage_start(&changed.id, None)
-                .unwrap()
-                .note
-                .unwrap()
-                .contains("changed or ended")
-        );
+        d.tick_usage_queue_with(later + 2, |_| panic!("changed goal launched"))
+            .unwrap();
+        for id in [&changed.id, &stale.id] {
+            let note = d.usage_start(id, None).unwrap().note.unwrap();
+            assert!(note.contains("the goal changed"), "{note}");
+        }
 
         // Clearing the goal's limit ends the goal: the open card closes and its start is canceled.
         let ended = d
@@ -1771,9 +1891,116 @@ mod tests {
         d.tick_usage_queue_with(later + 3, |_| panic!("ended goal launched"))
             .unwrap();
         let note = d.usage_start(&ended.id, None).unwrap().note.unwrap();
-        assert!(note.contains("goal ended"), "{note}");
-        let after = d.starts().unwrap();
-        assert!(after.get(&ended.id).is_none_or(|e| !e.start.awaiting_goal_approval));
+        assert!(note.contains("the goal ended"), "{note}");
+    }
+
+    /// A goal over its reserve line (limit $5.00), with one lead and one helper.
+    fn reserve_goal(d: &Arc<Daemon>) -> (SessionId, SessionLaunch) {
+        use crate::daemon::tokens::{Cursor, Sample};
+        use styr_core::ids::NativeSessionRef;
+        use styr_core::usage::Tokens;
+
+        let lead = d
+            .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "goal-lead"), true)
+            .unwrap();
+        let helper = d
+            .set_sharing(&NativeSessionRef::new(AgentKind::Codex, "goal-helper"), true)
+            .unwrap();
+        d.remember_helper(&lead, AgentKind::Codex, &helper);
+        d.brief_from_start(&lead, "Ship it", std::slice::from_ref(&lead))
+            .unwrap();
+        d.lock()
+            .store
+            .save_token_samples(
+                &lead,
+                &Cursor::default(),
+                &[Sample {
+                    key: "usage".into(),
+                    turn: 1,
+                    model: Some("claude-haiku".into()),
+                    at: 1,
+                    tokens: Tokens {
+                        input: 4_200_000,
+                        ..Default::default()
+                    },
+                }],
+            )
+            .unwrap();
+        d.set_goal_budget(&lead, Some(500), None).unwrap();
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+        let mut launch =
+            super::super::context_packs::pack_launch(AgentKind::Claude, &cwd, "helper task");
+        launch.parent = Some(helper);
+        launch.detached = false;
+        launch.size = Default::default();
+        (lead, launch)
+    }
+
+    fn card_of(d: &Arc<Daemon>, start: &str) -> RequestId {
+        d.starts().unwrap()[start]
+            .goal_gate
+            .as_ref()
+            .unwrap()
+            .request
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn parked_reserve_card_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let open = || Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let d = open();
+        let (lead, launch) = reserve_goal(&d);
+        let parked = d
+            .submit_usage_session(launch, false, false)
+            .unwrap()
+            .unwrap_err();
+        assert!(parked.awaiting_goal_approval);
+        drop(d);
+
+        // Opening the daemon replays history; the parked card must stay open.
+        let d = open();
+        assert!(d.usage_start(&parked.id, None).unwrap().awaiting_goal_approval);
+        d.recover_usage_queue().unwrap();
+        let card = card_of(&d, &parked.id);
+        d.answer_permission(&lead, &card, "allow", "fake-phone".into())
+            .await
+            .unwrap();
+        let launches = std::cell::RefCell::new(Vec::new());
+        d.tick_usage_queue_with(now_ms() + 1, |e| {
+            launches.borrow_mut().push(e.start.id.clone());
+            Ok(SessionId::new("late-helper"))
+        })
+        .unwrap();
+        assert_eq!(&*launches.borrow(), &[parked.id.clone()]);
+    }
+
+    #[tokio::test]
+    async fn approved_reserve_is_rechecked_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let open = || Daemon::open(Store::open(&db).unwrap(), vec![]).unwrap();
+        let d = open();
+        let (lead, launch) = reserve_goal(&d);
+        let approved = d
+            .submit_usage_session(launch, false, false)
+            .unwrap()
+            .unwrap_err();
+        let card = card_of(&d, &approved.id);
+        d.answer_permission(&lead, &card, "allow", "fake-phone".into())
+            .await
+            .unwrap();
+        d.set_brief(&lead, "Ship it, differently", &[], "fake-phone".into(), None)
+            .unwrap();
+        drop(d);
+
+        let d = open();
+        d.recover_usage_queue().unwrap();
+        d.tick_usage_queue_with(now_ms() + 1, |_| panic!("stale approval launched"))
+            .unwrap();
+        let note = d.usage_start(&approved.id, None).unwrap().note.unwrap();
+        assert!(note.contains("the goal changed"), "{note}");
     }
 
     #[tokio::test]

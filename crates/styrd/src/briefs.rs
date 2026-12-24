@@ -37,6 +37,34 @@ impl BriefGates {
     }
 }
 
+/// Answers offered on a review-reserve card.
+pub(super) fn reserve_options() -> Vec<PermissionOption> {
+    vec![
+        PermissionOption {
+            id: "allow".into(),
+            kind: OptionKind::AllowOnce,
+            label: "Start anyway".into(),
+        },
+        PermissionOption {
+            id: "deny".into(),
+            kind: OptionKind::RejectOnce,
+            label: "Deny".into(),
+        },
+    ]
+}
+
+/// Whether a goal's spend is past its reserve line. Unpriced spend counts as past it.
+pub(super) fn reserve_needed(used: f64, unpriced: bool, limit_cents: i64, reserve: u8) -> bool {
+    let threshold = limit_cents as f64 * f64::from(100 - reserve) / 10_000.0;
+    unpriced || used > threshold
+}
+
+pub(super) struct GoalSnapshot {
+    pub(super) sessions: Vec<styr_core::ipc::SessionSummary>,
+    pub(super) parents: HashMap<SessionId, SessionId>,
+    pub(super) prices: Arc<super::tokens::Prices>,
+}
+
 pub(crate) const DELIVERY_PREFIX: &str = "goal-brief:";
 pub(crate) const RESEND_PREFIX: &str = "goal-brief:resend:";
 
@@ -270,7 +298,7 @@ impl Daemon {
         path
     }
 
-    fn goal_usage(
+    pub(super) fn goal_usage(
         store: &mut super::Store,
         prices: &super::tokens::Prices,
         lead: &SessionId,
@@ -327,6 +355,19 @@ impl Daemon {
         Ok(None)
     }
 
+    /// The sessions, parents and prices a goal's spend is worked out from. Take it
+    /// before locking the store.
+    pub(super) fn goal_snapshot(&self) -> Result<GoalSnapshot> {
+        let sessions = self.summary_list(false, false, false)?.0;
+        let parents = Self::goal_parents(&sessions);
+        let prices = self.token_prices();
+        Ok(GoalSnapshot {
+            sessions,
+            parents,
+            prices,
+        })
+    }
+
     pub(super) fn stage_goal_reserve<T>(
         self: &Arc<Self>,
         parent: &SessionId,
@@ -377,18 +418,7 @@ impl Daemon {
             title
         };
         let request = RequestId::generate();
-        let options = vec![
-            PermissionOption {
-                id: "allow".into(),
-                kind: OptionKind::AllowOnce,
-                label: "Start anyway".into(),
-            },
-            PermissionOption {
-                id: "deny".into(),
-                kind: OptionKind::RejectOnce,
-                label: "Deny".into(),
-            },
-        ];
+        let options = reserve_options();
         let amount = if spend.has_unpriced_models {
             format!("${used:.2} of ${limit:.2} (spend partly unknown)")
         } else {
@@ -747,6 +777,14 @@ mod tests {
             .unwrap();
         assert!(message.contains("spend partly unknown"));
         drop(wait);
+    }
+
+    #[test]
+    fn reserve_line_counts_unpriced_spend_past_the_reserve_share() {
+        // A $5.00 limit with a 20% reserve puts the line at $4.00.
+        assert!(!reserve_needed(3.9, false, 500, 20));
+        assert!(reserve_needed(4.2, false, 500, 20));
+        assert!(reserve_needed(0.0, true, 500, 20));
     }
 
     #[test]
