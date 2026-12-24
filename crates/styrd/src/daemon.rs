@@ -85,6 +85,8 @@ pub(crate) mod goal_limits;
 mod goal_permit;
 #[path = "goal_report.rs"]
 mod goal_report;
+#[path = "night_shift.rs"]
+pub(crate) mod night_shift;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -1165,6 +1167,18 @@ impl Daemon {
             self.terminals.forget(&view.id);
         } else if typed_in_terminal {
             self.prompts.release(&view.id);
+        }
+        if hook.event == "PreToolUse" {
+            // agy names the tool and its input differently.
+            let (tool, input) = match hook.payload.get("toolCall") {
+                Some(call) => (&call["name"], &call["args"]),
+                None => (&hook.payload["tool_name"], &hook.payload["tool_input"]),
+            };
+            if let Some(reason) =
+                self.night_shift_refusal(&view.id, tool.as_str().unwrap_or_default(), input)?
+            {
+                return Ok(HookDecision::DenyTool { reason });
+            }
         }
         if let Some(reply) = plan.reply {
             // A job's builds already run in its slot: no point suggesting `styr turn`.
@@ -7528,6 +7542,10 @@ impl Daemon {
                 self.file_goal_report(&lead.id, report)
                     .map(|()| Response::Ok)
             }
+            Request::NightShift { shift, launch_id } => {
+                self.night_shift_request(shift, peer_pid, launch_id.as_deref())
+                    .map(|shift| Response::NightShift { shift })
+            }
             Request::Budget => Ok(Response::Budget {
                 budget: self.budget(),
             }),
@@ -7611,7 +7629,13 @@ impl Daemon {
                     include_mail && self.mail_peer_is_human(peer_pid),
                 )
                 .await
-                .map(|brief| Response::MorningBrief { brief }),
+                .map(|mut brief| {
+                    // Night shift goals are the owner's, not for agents.
+                    if !self.caller_is_owner(peer_pid) {
+                        brief.shift.clear();
+                    }
+                    Response::MorningBrief { brief }
+                }),
             Request::ForgetSessions { ids } => ids
                 .iter()
                 .try_for_each(|id| self.forget_session(id).map(|_| ()))

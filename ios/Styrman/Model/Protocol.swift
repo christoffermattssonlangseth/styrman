@@ -1862,7 +1862,7 @@ enum ClientMsg: Encodable, Sendable {
     /// The morning brief; without `sinceMs`, since this phone last marked it seen.
     case getMorningBrief(sinceMs: Int64? = nil)
     /// The morning brief was read: the next one starts from now.
-    case markBriefSeen
+    case markBriefSeen(shift: [String] = [])
     case listTasks
     case addTask(folder: String, text: String)
     case updateTask(id: String, text: String? = nil, position: Int? = nil)
@@ -1926,6 +1926,7 @@ enum ClientMsg: Encodable, Sendable {
         case turnMs = "turn_ms", failedRun = "failed_run"
         case requestId = "request_id"
         case permit, allow
+        case shift
     }
 
     func encode(to encoder: Encoder) throws {
@@ -2361,8 +2362,9 @@ enum ClientMsg: Encodable, Sendable {
         case .getMorningBrief(let sinceMs):
             try c.encode("get_morning_brief", forKey: .type)
             try c.encodeIfPresent(sinceMs, forKey: .sinceMs)
-        case .markBriefSeen:
+        case .markBriefSeen(let shift):
             try c.encode("mark_brief_seen", forKey: .type)
+            if !shift.isEmpty { try c.encode(shift, forKey: .shift) }
         case .setRule(let scope, let text, let revision):
             try c.encodeIfPresent(revision, forKey: .revision)
             try c.encode("set_rule", forKey: .type)

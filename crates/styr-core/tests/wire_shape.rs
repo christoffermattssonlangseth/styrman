@@ -2283,3 +2283,14 @@ fn ship_messages_wire_shape() {
         ServerMsg::Ship { repos: vec![] }
     );
 }
+
+#[test]
+fn mark_brief_seen_stays_readable_from_older_apps() {
+    use styr_core::phone::ClientMsg;
+    let old: ClientMsg = serde_json::from_str(r#"{"type":"mark_brief_seen"}"#).unwrap();
+    assert_eq!(old, ClientMsg::MarkBriefSeen { shift: vec![] });
+    assert_eq!(
+        serde_json::to_string(&old).unwrap(),
+        r#"{"type":"mark_brief_seen"}"#
+    );
+}

@@ -94,6 +94,11 @@ struct MorningBriefView: View {
             }
             .padding(.vertical, 2)
         }
+        if !brief.shift.isEmpty {
+            Section("Night shift") {
+                ForEach(brief.shift) { ShiftGoalRow(goal: $0) }
+            }
+        }
         if !brief.nights.isEmpty {
             Section("Nights") {
                 ForEach(brief.nights) { n in
@@ -272,4 +277,18 @@ struct MorningBriefView: View {
 
 private extension String {
     var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
+}
+
+private struct ShiftGoalRow: View {
+    let goal: MorningBrief.ShiftGoal
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Label(goal.goal, systemImage: goal.symbol)
+                .foregroundStyle(Theme.textPrimary)
+            Text(goal.report ?? goal.state.capitalizedFirst)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+        }
+    }
 }

@@ -35,9 +35,24 @@ pub struct MorningBrief {
     /// Direct, unread inbox mail. Only the owner receives these headers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mail: Vec<MailNeed>,
+    /// Night shift goals that ran or are running, in list order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shift: Vec<BriefShift>,
 }
 
 pub use crate::mail::MailNeed;
+
+/// A night shift goal: its first line, how it went and the Lead's report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefShift {
+    pub id: String,
+    pub goal: String,
+    pub state: crate::nightshift::ShiftState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+}
 
 /// A night run that finished: its notebook or report in one line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +144,20 @@ impl MorningBrief {
             && self.nights.is_empty()
             && self.tasks.is_empty()
             && self.mail.is_empty()
+            && self.shift.is_empty()
+    }
+
+    /// "Night shift: 1 done, 1 failed", or None without goals.
+    pub fn shift_line(&self) -> Option<String> {
+        use crate::nightshift::ShiftState as S;
+        let parts: Vec<String> = [S::Done, S::Failed, S::Stopped, S::Running]
+            .into_iter()
+            .filter_map(|state| {
+                let n = self.shift.iter().filter(|g| g.state == state).count();
+                (n > 0).then(|| format!("{n} {}", state.word()))
+            })
+            .collect();
+        (!parts.is_empty()).then(|| format!("Night shift: {}", parts.join(", ")))
     }
 
     /// "3 jobs ran: 2 changes to review, 1 failed", or None without runs.
@@ -197,6 +226,7 @@ impl MorningBrief {
         for n in &self.nights {
             parts.push(n.headline.clone());
         }
+        parts.extend(self.shift_line());
         match self.mail.len() {
             0 => {}
             1 => parts.push("1 email needs you".to_owned()),

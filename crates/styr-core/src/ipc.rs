@@ -600,6 +600,12 @@ pub enum Request {
         version: Option<u32>,
         by: String,
     },
+    /// The night shift goal list. `launch_id` identifies a Lead reporting back.
+    NightShift {
+        shift: crate::nightshift::ShiftRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     /// Night runs (`styr night …`), see docs/night-runs.md.
     Night {
         night: crate::night::NightRequest,
@@ -1003,6 +1009,9 @@ pub enum Response {
     },
     ResultDetail {
         detail: crate::results::ResultDetail,
+    },
+    NightShift {
+        shift: crate::nightshift::ShiftStatus,
     },
     Night {
         night: crate::night::NightResponse,

@@ -598,6 +598,41 @@ unattended: { allow: [inside_worktree, "cargo test"], also: workspace_rules, oth
 - **Apply** (`styr night apply <id> <lead>`) applies the branch as an own-branch session is applied: fast-forward onto a clean checked-out base, and failing checks stop the first try. Applying an idea's branch marks the idea done; until then the idea says "tried 9 Dec, branch ready".
 - **Discard** (`styr night discard <id> <lead>`) removes its branch and worktree.
 
+## Night shift
+
+Night runs try things out. The night shift finishes goals you chose: you keep a short list in order, and at night your live Lead (`styr lead`) takes them one at a time through [goal mode](#give-the-lead-a-goal): build, review by the other agent family, one fix round, the repo's checks. It is off until you turn it on. It is told never to push, merge or install, and the commands that do so are refused.
+
+```sh
+styr night shift add "Fix the flaky upload test; done when cargo test passes 20 times" --size small --limit 8
+styr night shift list               # the list, and why nothing is starting
+styr night shift move <id> 1        # next in line
+styr night shift remove <id>
+styr night shift on --from 23:00 --until 07:00
+styr night shift off                # start no more goals (a running one finishes)
+```
+
+Changes to the list only work from your own terminal, since a queued goal is run as your instruction. Write each goal so it can be done without questions.
+
+A goal starts only when all of this holds:
+
+- It is inside your time window (23:00 to 07:00 unless you say otherwise).
+- A Lead is live, has been quiet for 10 minutes and has no helper at work.
+- There is room to spare for both Claude and Codex: weekly usage is at least 5 points behind an even pace and never above 80%, the 5-hour window is at most half used, and the reading is under 12 hours old with a known reset.
+- The previous goal's Lead and helpers have gone quiet.
+- Fewer than two finished goals are waiting for you to look.
+
+Each goal has a dollar cap (`--limit`, else the size's goal limit). It stops at the cap, at the end of the window, or when Claude's or Codex's week reaches 80% (also if usage can't be read, or some of the goal's usage has no price). Stopping takes back a goal prompt that hasn't arrived, starts no more helpers, and refuses every further tool call by the Lead and its helpers except handing back (`styr night shift`, `styr end`, `styr work`). Limits are checked once a minute and before each helper start, so spend can pass the cap by what one minute of running work costs.
+
+While a goal runs, the Lead and its helpers are refused `git push`, `merge`, `pull` and `rebase`, `gh pr merge`, releases, package and app installs, and service changes, whatever their own permission rules allow. This reads the command, so it isn't a sandbox: a script that does the same under another name gets through, and so does anything if the daemon is down.
+
+The Lead's Goal Brief shows the running goal, with the cap on top of what that Lead had already spent. Its earlier brief and budget come back once the Lead and helpers are quiet.
+
+A goal is only marked done with proof: `styr night shift done <id> "<report>" --review <session>` from the finished checkout, where the session is a finished review by the other agent family started for this goal, and `styr checks run` has passed there since, with nothing changed afterwards. You can mark one done yourself without that.
+
+In the morning, the brief has a **Night shift** section with each goal's state and the Lead's report. Looking at it in the app on your phone or Mac counts as having looked at the goals it shows (`styr night shift seen` marks all). An older app, which can't show them, marks none. Goals and reports are only shown to you and to the Lead that was given them.
+
+What it does not do: nobody answers approvals at night, so a goal that needs one ends as failed. Set up the permissions your repo's checks need first. The limit of 8 agent-started helpers per Lead goal applies here too.
+
 ## Using it
 
 In any Claude Code, agy or Codex session:

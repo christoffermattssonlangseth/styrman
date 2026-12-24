@@ -4303,8 +4303,13 @@ impl Connection {
                     .map(|brief| ServerMsg::MorningBrief { brief });
                 self.orchestration_reply(tx, brief).await
             }
-            ClientMsg::MarkBriefSeen => {
-                action_reply(tx, self.daemon.mark_brief_seen(Some(self.device.as_str()))).await
+            ClientMsg::MarkBriefSeen { shift } => {
+                action_reply(
+                    tx,
+                    self.daemon
+                        .mark_brief_seen(Some(self.device.as_str()), &shift),
+                )
+                .await
             }
             ClientMsg::SetBrief { .. } | ClientMsg::ResendBrief { .. } => {
                 unreachable!("goal changes run on a worker")
@@ -5619,7 +5624,7 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetAutoFreshDefault
         | ClientMsg::GetDigest { .. }
         | ClientMsg::GetMorningBrief { .. }
-        | ClientMsg::MarkBriefSeen
+        | ClientMsg::MarkBriefSeen { .. }
         | ClientMsg::ListTasks
         | ClientMsg::RegisterPush { .. }
         | ClientMsg::SetNotifications { .. }

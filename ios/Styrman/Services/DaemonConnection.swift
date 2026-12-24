@@ -1871,7 +1871,8 @@ final class DaemonConnection {
     /// The brief was read: the next one starts from now.
     func markBriefSeen() {
         guard state == .connected, morningBriefSupported else { return }
-        send(.markBriefSeen)
+        // Only the night shift goals this brief listed count as looked at.
+        send(.markBriefSeen(shift: morningBrief?.shift.map(\.id) ?? []))
     }
 
     func requestDigest(sinceMs: Int64) {

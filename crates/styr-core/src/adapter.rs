@@ -152,6 +152,10 @@ pub enum HookDecision {
     /// Do nothing: the agent behaves exactly as without Styrman. The fail-open answer.
     PassThrough,
     Permission(PermissionOutcome),
+    /// Refuse the tool a `PreToolUse` hook is about to run.
+    DenyTool {
+        reason: String,
+    },
     Prompt(String),
     SessionContext(String),
     /// A suggestion shown to the agent before a tool runs. It never blocks the tool.

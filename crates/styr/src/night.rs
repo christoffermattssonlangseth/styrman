@@ -12,6 +12,8 @@ use styr_core::ipc::{Request, Response};
 use styr_core::night::{
     LeadAction, NightDetail, NightKind, NightRequest, NightResponse, NightSummary, plan_template,
 };
+use styr_core::nightshift::ShiftRequest;
+use styr_core::size::TaskSize;
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub(crate) enum NightCmd {
@@ -58,6 +60,118 @@ pub(crate) enum NightCmd {
         #[arg(long)]
         dead_end: bool,
     },
+    /// Night shift: goals the Lead finishes at night when the week has room.
+    Shift {
+        #[command(subcommand)]
+        action: Option<ShiftCmd>,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub(crate) enum ShiftCmd {
+    /// Add a goal to the end of the list.
+    Add {
+        text: String,
+        #[arg(long, default_value = "medium")]
+        size: TaskSize,
+        /// Dollar cap for this goal (default: the goal size's).
+        #[arg(long, value_parser = super::dollar_cents)]
+        limit: Option<i64>,
+    },
+    /// Show the list, and why nothing is starting.
+    List,
+    /// Put a queued goal at this place (1 is next).
+    Move { id: String, position: usize },
+    Remove { id: String },
+    /// Turn the night shift on (off until you do).
+    On {
+        /// Goals start from this local time (23:00 at first).
+        #[arg(long)]
+        from: Option<String>,
+        /// Everything stops at this time (07:00 at first).
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// Start no more goals.
+    Off,
+    /// You've looked at the finished goals.
+    Seen,
+    /// The Lead: this goal is finished.
+    Done {
+        id: String,
+        report: String,
+        /// The reviewer's session id (the other agent family).
+        #[arg(long)]
+        review: Option<String>,
+        /// The finished checkout, checked with `styr checks run` (default: here).
+        #[arg(long)]
+        checkout: Option<PathBuf>,
+    },
+    /// The Lead: this goal couldn't be finished.
+    Failed { id: String, report: String },
+}
+
+fn shift(action: Option<ShiftCmd>) -> Result<()> {
+    let shift = match action.unwrap_or(ShiftCmd::List) {
+        ShiftCmd::Add { text, size, limit } => ShiftRequest::Add {
+            text,
+            size,
+            limit_cents: limit,
+        },
+        ShiftCmd::List => ShiftRequest::List,
+        ShiftCmd::Move { id, position } => ShiftRequest::Move { id, position },
+        ShiftCmd::Remove { id } => ShiftRequest::Remove { id },
+        ShiftCmd::On { from, until } => ShiftRequest::On { from, until },
+        ShiftCmd::Off => ShiftRequest::Off,
+        ShiftCmd::Seen => ShiftRequest::Seen,
+        ShiftCmd::Done {
+            id,
+            report,
+            review,
+            checkout,
+        } => ShiftRequest::Done {
+            id,
+            report,
+            checkout: match checkout {
+                Some(path) => std::path::absolute(path)?,
+                None => std::env::current_dir()?,
+            }
+            .to_str()
+            .map(str::to_owned),
+            review,
+        },
+        ShiftCmd::Failed { id, report } => ShiftRequest::Failed { id, report },
+    };
+    let request = Request::NightShift {
+        shift,
+        launch_id: super::launch_id(),
+    };
+    let status = match client()
+        .with_timeout(Some(std::time::Duration::from_secs(30)))
+        .call(&request)?
+    {
+        Response::NightShift { shift } => shift,
+        Response::Error { message, .. } => bail!("{message}"),
+        other => bail!("unexpected response: {other:?}"),
+    };
+    let s = &status.settings;
+    println!(
+        "Night shift {} · {} to {}",
+        if s.enabled { "on" } else { "off" },
+        s.from,
+        s.until
+    );
+    for g in &status.goals {
+        let first = g.text.lines().next().unwrap_or_default();
+        println!("  {}  {:<8} {first}", g.id, g.state.word());
+        if let Some(report) = &g.report {
+            println!("      {report}");
+        }
+    }
+    if let Some(why) = &status.waiting {
+        println!("Nothing starts now: {why}.");
+    }
+    Ok(())
 }
 
 fn call(req: NightRequest, wait: bool) -> Result<NightResponse> {
@@ -307,6 +421,7 @@ pub(crate) fn write_plan(folder: &Path, name: &str, kind: NightKind) -> Result<P
 pub(crate) fn run(cmd: NightCmd) -> Result<()> {
     let here = || folder().map(|f| f.to_string_lossy().into_owned());
     match cmd {
+        NightCmd::Shift { action } => shift(action)?,
         NightCmd::New { name, explore, .. } => {
             let kind = if explore {
                 NightKind::Explore
