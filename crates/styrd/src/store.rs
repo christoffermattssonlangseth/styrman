@@ -691,6 +691,8 @@ impl Store {
         conn.execute_batch(forms_store::SCHEMA)?;
         conn.execute_batch(jobs_store::SCHEMA)?;
         jobs_store::upgrade(&conn)?;
+        // Ship it (ship_store.rs): new tables, created if missing.
+        conn.execute_batch(ship_store::SCHEMA)?;
         // Explore nights' attempts and unattended answers: new tables, created if missing.
         conn.execute_batch(night_explore_store::SCHEMA)?;
         brief_adoption::init(&conn)?;
@@ -3587,6 +3589,9 @@ pub(crate) mod forms_store;
 
 #[path = "jobs_store.rs"]
 pub(crate) mod jobs_store;
+
+#[path = "ship_store.rs"]
+mod ship_store;
 
 #[cfg(test)]
 mod tests {

@@ -311,6 +311,7 @@ struct InboxView: View {
         let branchInbox = machines.branchInbox
         let jobInbox = machines.jobInbox
         let jobFileInbox = machines.jobFileInbox
+        let shipInbox = machines.shipInbox
         let allowSuggestionEntries = self.allowSuggestionEntries
         let noteProposalEntries = self.noteProposalEntries
         let digestEntries = machines.digestItems
@@ -324,7 +325,7 @@ struct InboxView: View {
         let noTaskEntries = openTaskEntries.isEmpty && closedTaskEntries.isEmpty
 
         return Group {
-            if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && shipInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
                 // The walk-mode switch stays here: walking with nothing left is still on.
                 VStack(spacing: Theme.Spacing.md) {
@@ -363,7 +364,7 @@ struct InboxView: View {
                             NoteProposalCard(connection: entry.connection, note: entry.note,
                                              machine: machines.several ? entry.connection.host : nil, inboxCard: true)
                         }
-                        if items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        if items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && shipInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty && openTaskEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"
@@ -373,6 +374,10 @@ struct InboxView: View {
                                 description: Text("Switch filter to see other team items.")
                             )
                             .padding(.top, 48)
+                        }
+                        ForEach(shipInbox, id: \.key) { entry in
+                            ShipCard(card: entry.card, connection: entry.connection,
+                                     machine: machines.several ? entry.connection.host : nil)
                         }
                         ForEach(jobFileInbox, id: \.key) { entry in
                             JobsFileBanner(connection: entry.connection, pending: entry.pending,
@@ -629,6 +634,7 @@ struct InboxView: View {
             }
         }
         .background(Theme.canvas)
+        .modifier(ShipFeed())
         .navigationTitle(activeView?.name ?? "Inbox")
         .toolbar {
             ToolbarItem(placement: .primaryAction) { viewsMenu(active: activeView) }

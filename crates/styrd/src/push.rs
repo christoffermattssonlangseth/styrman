@@ -767,6 +767,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "TURN_FAILED"
             | "ADMIN"
             | "AGENT_UPDATE"
+            | "SHIP"
             | "DECK"
             | "TASK"
             | "TASK_DUE"
@@ -833,12 +834,13 @@ impl Daemon {
             if !include_connected && self.is_device_live(&d.id) {
                 continue;
             }
-            // An agent update is about this Mac: for its owner's phones, like admin news.
+            // An agent update or a ship is about this Mac: for its owner's phones, like
+            // admin news.
             let can_receive = if n.category == Some("BRIEF") {
                 self.can_receive_brief_push(&d.id).unwrap_or(false)
             } else if n.category == Some("ADMIN") {
                 self.can_receive_admin_request(&d.id, n.request.as_deref())
-            } else if n.category == Some("AGENT_UPDATE") {
+            } else if matches!(n.category, Some("AGENT_UPDATE" | "SHIP")) {
                 self.can_receive_admin(&d.id)
             } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
                 self.can_receive_usage(&d.id, n.request.as_deref())

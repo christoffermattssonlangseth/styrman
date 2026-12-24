@@ -196,6 +196,13 @@ pub(super) fn fast_forward(
 
 pub(super) fn commit_left_over(tree: &Path, msg: &str) -> Result<()> {
     git(tree, &["add", "-A"])?;
+    git_as_committer(tree, &["commit", "-q", "--no-verify", "-m", msg])?;
+    Ok(())
+}
+
+/// Run a git command that may commit: unsigned, and as Styrman where the user
+/// has no name or email set.
+pub(super) fn git_as_committer(tree: &Path, command: &[&str]) -> Result<String> {
     let mut args = vec!["-c", "commit.gpgsign=false"];
     let name = git(tree, &["config", "user.name"]).unwrap_or_default();
     let email = git(tree, &["config", "user.email"]).unwrap_or_default();
@@ -209,9 +216,8 @@ pub(super) fn commit_left_over(tree: &Path, msg: &str) -> Result<()> {
     if email.is_empty() {
         args.extend(["-c", &fallback_email]);
     }
-    args.extend(["commit", "-q", "--no-verify", "-m", msg]);
-    git(tree, &args)?;
-    Ok(())
+    args.extend(command);
+    git(tree, &args)
 }
 
 impl Daemon {

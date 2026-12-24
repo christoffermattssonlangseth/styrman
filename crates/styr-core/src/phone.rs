@@ -752,6 +752,23 @@ pub enum ClientMsg {
     RequestScreenGlance {
         request_id: String,
     },
+    /// Get `ship` now and whenever it changes, until unsubscribed (only if `hello`
+    /// says `ship_supported`).
+    ShipSubscribe,
+    ShipUnsubscribe,
+    /// Accept `repo`'s ship.toml, as shown (`sha256`).
+    AcceptShip {
+        repo: String,
+        sha256: String,
+    },
+    /// Ship these items at these commits, by the recipe `sha256`, onto
+    /// `base_commit`. Refused if any of it changed since the card was sent.
+    StartShip {
+        repo: String,
+        sha256: String,
+        base_commit: String,
+        items: Vec<crate::ship::ShipPick>,
+    },
     /// Hide the long-session warning until the context grows 20 points further.
     DismissLongSession {
         session: SessionId,
@@ -1182,6 +1199,9 @@ pub enum ServerMsg {
         /// `work_overview_subscribe` is understood.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         work_overview_supported: bool,
+        /// `ship_subscribe` is understood, and this device may ship.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ship_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,
@@ -1272,6 +1292,12 @@ pub enum ServerMsg {
     WorkOverview {
         #[serde(flatten)]
         overview: crate::work::WorkOverview,
+    },
+    /// What is ready to ship, by repository (`ship_subscribe`): sent at once and
+    /// whenever it changes; each one replaces the last.
+    Ship {
+        #[serde(default)]
+        repos: Vec<crate::ship::ShipRepo>,
     },
     /// Possibly dispatched prompts for a subscribed session. Replaces its previous list.
     PromptReviews {

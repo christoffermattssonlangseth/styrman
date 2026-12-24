@@ -359,6 +359,53 @@ The file is read strictly: a typo is an error naming its line (`styr jobs check`
 
 Automatic jobs are limited to 150 starts across all repositories in a rolling 24 hours, with a configurable `max_runs_per_day` per job (24 for watch jobs and 48 for scheduled jobs by default). Watch changes wait for room, and manual runs bypass both limits.
 
+## Ship it
+
+When features are marked **Ready** ([Work strip](#work-strip)), a repository that describes its landing steps shows them on one card in the Inbox: "Ship 3 changes in harbor: checks pass". One tap merges them, runs the checks, backs up, installs, and checks that it works. If the install or the health check fails, it undoes the install by itself.
+
+The steps are in `.styrman/ship.toml`. [examples/ship.toml](../examples/ship.toml) is one to start from.
+
+```toml
+[merge]
+into = "main"                  # the default
+
+[checks]                       # leave out to run the project's own checks
+run = "make test"
+timeout = "30m"                # or seconds; at most 6 hours
+
+[backup]                       # optional
+run = 'cp ~/app/data.sqlite "$SHIP_DIR/"'
+
+[install]
+run = ["make build", "make install"]
+
+[health]                       # tried again until it passes or its time is up
+run = "curl -fsS localhost:8080/health"
+timeout = "1m"
+
+[undo]
+run = 'make rollback && cp "$SHIP_DIR/data.sqlite" ~/app/'
+```
+
+`[install]`, `[health]` and `[undo]` are required. Commands run in your login shell, in a fresh worktree with the merged work, and can use `$SHIP_DIR` (a private folder for this ship, the place for backups), `$SHIP_REPO` (your checkout), `$SHIP_BRANCH`, `$SHIP_COMMIT` (what is being shipped) and `$SHIP_PREVIOUS` (what was there before). Something a step leaves running in the background is stopped when the step ends, so start services through launchd or systemd.
+
+**Accepting the steps.** Styrman reads the file from your own checkout, never from the work being shipped. Nothing ships until you have read its commands on the card and tapped **Accept steps**, and again each time the file changes.
+
+**What ships.** Each item ships at the commit recorded with it (`styr work set 2 --stage ready --commit 16fc9c29`), which the card shows with its checks, size and note. Ready items without a commit are listed as left out, with the reason. If an item, the branch or the file changed after the card was drawn, the tap is refused and the card updates. Your checkout must be on the landing branch without uncommitted changes.
+
+**How it runs.** A ship waits its turn in the [workload queue](#mac-workload), where it can be canceled until it starts. The steps run in a process of their own, so an install may restart Styrman itself: the card picks the ship up again afterwards. If the Mac restarts during an install, the install is undone.
+
+**How it ends.** You get a push, and the card stays for a while.
+
+- **Installed**: the health check passed. Only now does the landing branch move forward in your checkout, and the items go to Installed. Nothing is pushed to a remote.
+- **Failed**: a conflict, the checks or the backup stopped it. Nothing was installed.
+- **Undone**: the install or the health check failed, and the undo step ran. The landing branch is where it was and the items are still Ready.
+- **Undo failed**: the undo step failed too, so look at the Mac. The ship's folder, with its backup, is kept.
+
+Undo does exactly what your `[undo]` commands do. If an install changes a database, back it up in `[backup]` and put it back in `[undo]`.
+
+Only an owner's phone or Mac sees the card or can ship, also in [team mode](#team-mode). Agents can't start a ship.
+
 ## Mac workload
 
 Open **Workload** from the Jobs header on iPhone or Mac, or from the Mac app's

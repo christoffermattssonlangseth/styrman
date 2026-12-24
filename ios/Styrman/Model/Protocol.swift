@@ -1182,6 +1182,8 @@ enum ServerMsg: Decodable, Sendable {
     /// A session's work items (its Work strip); replaces the previous list.
     case workItems(session: String, items: [WorkItem])
     case workOverview(WorkOverview)
+    /// What is ready to ship, by repository; replaces the previous list.
+    case ship([ShipRepo])
     /// `id`: the prompt it's about, if any.
     case error(String, id: String? = nil)
     case folders(FolderListing)
@@ -1380,6 +1382,8 @@ enum ServerMsg: Decodable, Sendable {
                                   reviews: try c.decode([PromptReview].self, forKey: .reviews))
         case "work_overview":
             self = .workOverview((try? WorkOverview(from: decoder)) ?? WorkOverview())
+        case "ship":
+            self = .ship(try ShipList(from: decoder).repos ?? [])
         case "work_items":
             self = .workItems(session: try c.decode(String.self, forKey: .session),
                               items: (try? c.decodeIfPresent(Lossy<WorkItem>.self, forKey: .items))?.values ?? [])
@@ -1575,6 +1579,11 @@ enum ClientMsg: Encodable, Sendable {
     case workloadSubscribe
     case workloadUnsubscribe
     case workOverviewSubscribe
+    case shipSubscribe
+    case shipUnsubscribe
+    case acceptShip(repo: String, sha256: String)
+    /// Refused if anything changed since the card with these values.
+    case startShip(repo: String, sha256: String, baseCommit: String, items: [ShipPick])
     case workloadMoveFirst(id: String)
     case workloadCancel(id: String)
     case workloadPause(paused: Bool)
@@ -1659,7 +1668,8 @@ enum ClientMsg: Encodable, Sendable {
         case confirmedMenu = "confirmed_menu"
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
-        case repo, key, pinned, job, run, sha256, worktree, worktrees, action
+        case repo, key, pinned, job, run, sha256, worktree, worktrees, action, items
+        case baseCommit = "base_commit"
         case miles, coins, size, choice, bias, replacement, offer, fresh, enabled
         case tzOffsetMinutes = "tz_offset_minutes"
         case stateFolder = "state_folder"
@@ -1938,6 +1948,20 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("workload_unsubscribe", forKey: .type)
         case .workOverviewSubscribe:
             try c.encode("work_overview_subscribe", forKey: .type)
+        case .shipSubscribe:
+            try c.encode("ship_subscribe", forKey: .type)
+        case .shipUnsubscribe:
+            try c.encode("ship_unsubscribe", forKey: .type)
+        case .acceptShip(let repo, let sha256):
+            try c.encode("accept_ship", forKey: .type)
+            try c.encode(repo, forKey: .repo)
+            try c.encode(sha256, forKey: .sha256)
+        case .startShip(let repo, let sha256, let baseCommit, let items):
+            try c.encode("start_ship", forKey: .type)
+            try c.encode(repo, forKey: .repo)
+            try c.encode(sha256, forKey: .sha256)
+            try c.encode(baseCommit, forKey: .baseCommit)
+            try c.encode(items, forKey: .items)
         case .workloadMoveFirst(let id):
             try c.encode("workload_move_first", forKey: .type)
             try c.encode(id, forKey: .id)

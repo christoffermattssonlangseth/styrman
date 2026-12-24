@@ -29,6 +29,8 @@ pub enum AuditKind {
     Workload,
     /// The owner asked for a picture of the Mac's screen (never the picture).
     ScreenGlance,
+    /// A ship recipe was accepted, or ready work was shipped.
+    Ship,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
