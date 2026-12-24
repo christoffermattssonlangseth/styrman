@@ -282,6 +282,12 @@ fn process(pid: u32) -> Option<Process> {
     })
 }
 
+/// When `pid` started: with it, a process is told from a later one that got its
+/// number. `None` if there is none, zeros if it is another user's.
+pub(crate) fn started(pid: u32) -> Option<(u64, u64)> {
+    process(pid).map(|p| p.id.started)
+}
+
 #[cfg(target_os = "macos")]
 fn process(pid: u32) -> Option<Process> {
     // SAFETY: proc_pidinfo fills a correctly sized writable proc_bsdinfo.

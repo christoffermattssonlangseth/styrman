@@ -26,6 +26,8 @@ use styr_core::workload::WorkloadKind;
 
 #[path = "ship/config.rs"]
 mod config;
+#[path = "ship/iphone.rs"]
+mod iphone;
 #[path = "ship/runner.rs"]
 pub(crate) mod runner;
 
@@ -68,6 +70,9 @@ pub(crate) struct ShipRecord {
     base: String,
     base_commit: String,
     items: Vec<Shipped>,
+    /// Whose tap it was: it must still be an owner's when the ship begins.
+    #[serde(default)]
+    device: String,
     #[serde(default)]
     tree: Option<PathBuf>,
     #[serde(default)]
@@ -146,6 +151,23 @@ fn resolve(repo: &Path, name: &str) -> Option<String> {
     .filter(|c| !c.is_empty())
 }
 
+/// The checks of a recipe without its own: the project's, as the owner's checkout
+/// has them and not as the shipped work does. A ship is never unchecked.
+fn project_checks(repo: &Path) -> Result<runner::PlanStep> {
+    let plan = super::checks::plan_for(repo);
+    if let Some(problem) = plan.config_verdict() {
+        bail!("{}", problem.summary);
+    }
+    ensure!(
+        !plan.config_off && !plan.commands.is_empty(),
+        "This project has no checks to run. Add [checks] to {CONFIG_PATH}."
+    );
+    Ok(runner::PlanStep {
+        commands: plan.commands,
+        timeout_secs: plan.timeout_secs,
+    })
+}
+
 /// Commands as the check runner takes them, named after what they run.
 fn plan_step(commands: &config::Commands) -> runner::PlanStep {
     runner::PlanStep {
@@ -199,6 +221,7 @@ impl Daemon {
             let shown = match row.run.outcome {
                 ShipOutcome::Queued | ShipOutcome::Running => i64::MAX,
                 ShipOutcome::Installed => SHOW_INSTALLED_MS,
+                _ if row.run.kept.is_some() => i64::MAX,
                 _ => SHOW_OTHER_MS,
             };
             if now - row.run.finished_ms.unwrap_or(now) < shown {
@@ -255,6 +278,12 @@ impl Daemon {
             }
         };
         card.recipe = recipe.shown();
+        card.blocked = iphone::problem(root, root, &recipe);
+        if recipe.checks.is_none()
+            && let Err(why) = project_checks(root)
+        {
+            card.blocked = Some(format!("{why:#}"));
+        }
         card.base = recipe.into;
         let accepted = self
             .lock()
@@ -272,6 +301,10 @@ impl Daemon {
         }
         if let Err(why) = runner::ready_to_land(root, &card.base, None) {
             card.blocked = Some(format!("{why:#}"));
+        }
+        if card.run.as_ref().is_some_and(|run| run.kept.is_some()) {
+            card.blocked =
+                Some("The last undo failed. Put things right on the Mac, then say so here.".into());
         }
         for item in items {
             let found = match item.commit.as_deref() {
@@ -395,7 +428,9 @@ impl Daemon {
                 titles: items.iter().map(|i| i.title.clone()).collect(),
                 steps: card.recipe.iter().map(|s| ShipStep::new(s.kind)).collect(),
                 message: None,
+                kept: None,
             },
+            device: device.to_owned(),
             repo: repo.to_owned(),
             sha256: sha256.to_owned(),
             base: card.base,
@@ -463,6 +498,29 @@ impl Daemon {
         self.watch_ship(row, &dir, permit, runtime);
     }
 
+    /// The tap still holds after waiting its turn: it was an owner's, and every
+    /// item is still ready at the commit the card showed.
+    fn still_ready(&self, row: &ShipRecord) -> Result<()> {
+        self.check(&row.device, Need::Manage, None)
+            .map_err(|_| anyhow::anyhow!("the phone that shipped it may no longer do so"))?;
+        let ready = self.ready_work_items(&row.device).unwrap_or_default();
+        for item in &row.items {
+            let commit = ready
+                .iter()
+                .find(|(now, _)| now.id == item.id)
+                .and_then(|(now, _)| now.commit.as_deref())
+                .filter(|commit| *commit == item.recorded)
+                .and_then(|commit| resolve(Path::new(&row.repo), commit));
+            ensure!(
+                commit.as_ref() == Some(&item.commit),
+                "“{}” is no longer ready at {}",
+                item.title,
+                short(&item.commit)
+            );
+        }
+        Ok(())
+    }
+
     /// Merge the work in a worktree of its own and write the runner's plan.
     fn prepare_ship(&self, row: &mut ShipRecord, dir: &Path) -> Result<()> {
         let repo = PathBuf::from(&row.repo);
@@ -475,19 +533,10 @@ impl Daemon {
         );
         let recipe = config::parse(&text).map_err(anyhow::Error::msg)?;
         runner::ready_to_land(&repo, &row.base, Some(&row.base_commit))?;
+        self.still_ready(row)?;
         let checks = match &recipe.checks {
-            Some(commands) => Some(plan_step(commands)),
-            None => {
-                // As the owner's checkout has them, not as the shipped work does.
-                let plan = super::checks::plan_for(&repo);
-                if let Some(problem) = plan.config_verdict() {
-                    bail!("{}", problem.summary);
-                }
-                (!plan.config_off && !plan.commands.is_empty()).then_some(runner::PlanStep {
-                    commands: plan.commands,
-                    timeout_secs: plan.timeout_secs,
-                })
-            }
+            Some(commands) => plan_step(commands),
+            None => project_checks(&repo)?,
         };
         let stem = format!(
             "styrman/ship-{}",
@@ -530,16 +579,11 @@ impl Daemon {
         let commit = git(&tree, &["rev-parse", "HEAD"])?;
         let summary = format!("{} at {}", row.base, short(&commit));
         row.step(ShipStepKind::Merge, ShipStepState::Passed, Some(summary));
-        if checks.is_none()
-            && let Some(step) = row
-                .run
-                .steps
-                .iter_mut()
-                .find(|s| s.kind == ShipStepKind::Checks)
-        {
-            step.state = ShipStepState::Skipped;
-            step.summary = Some("this project has no checks".into());
+        // Read again with the scripts the shipped work brings.
+        if let Some(why) = iphone::problem(&repo, &tree, &recipe) {
+            bail!("{why}");
         }
+        self.still_ready(row)?;
         let shell = self.checks.shell();
         let plan = runner::Plan {
             id: row.run.id.clone(),
@@ -551,7 +595,7 @@ impl Daemon {
             base_commit: row.base_commit.clone(),
             commit,
             changes: row.items.len(),
-            checks,
+            checks: Some(checks),
             backup: recipe.backup.as_ref().map(plan_step),
             install: plan_step(&recipe.install),
             health: plan_step(&recipe.health),
@@ -692,17 +736,11 @@ impl Daemon {
         }
         // Installed work that couldn't land lives only on its branch.
         let keep_branch = outcome == ShipOutcome::Installed && !row.landed;
-        let repo = PathBuf::from(&row.repo);
-        if let Some(tree) = row.tree.take().filter(|t| t.exists())
-            && let Err(error) = remove(&repo, &tree)
-        {
-            tracing::warn!(tree = %tree.display(), "couldn't remove a ship's worktree: {error:#}");
-        }
-        if let Some(branch) = &row.branch
-            && !keep_branch
-            && let Err(error) = delete_branch(&repo, branch)
-        {
-            tracing::debug!(%branch, "couldn't delete a ship's branch: {error:#}");
+        if outcome == ShipOutcome::UndoFailed && row.tree.is_some() {
+            // What the undo left there may be all there is to recover from.
+            row.run.kept = row.tree.as_ref().map(|t| t.to_string_lossy().into_owned());
+        } else if let Err(error) = clean_up(&mut row, keep_branch) {
+            tracing::warn!(ship = %row.run.id, "couldn't remove a ship's worktree: {error:#}");
         }
         for step in &mut row.run.steps {
             if matches!(step.state, ShipStepState::Waiting | ShipStepState::Running) {
@@ -740,6 +778,26 @@ impl Daemon {
         }
     }
 
+    /// The owner put things right after a failed undo: what was kept for it goes,
+    /// and the repository can ship again. The backup in the run's folder stays.
+    pub(crate) fn clear_ship(&self, device: &str, repo: &str, run: &str) -> Result<()> {
+        ensure!(
+            self.check(device, Need::Manage, None).is_ok(),
+            "Not allowed: only an owner can do this."
+        );
+        let _one = self.ship.starting.lock().unwrap_or_else(|p| p.into_inner());
+        let rows = self.lock().store.ship_runs(RUNS_KEPT)?;
+        let mut row = rows
+            .into_iter()
+            .find(|row| row.repo == repo && row.run.id == run && row.run.kept.is_some())
+            .context("Nothing is waiting to be put right there.")?;
+        clean_up(&mut row, false)?;
+        row.run.kept = None;
+        self.lock().store.save_ship_run(&row)?;
+        self.ship_changed();
+        Ok(())
+    }
+
     /// Old run folders go, except where an undo failed: its backup may be needed.
     fn prune_ships(&self) {
         let Some(dirs) = self.ship_dir() else { return };
@@ -774,6 +832,22 @@ impl Daemon {
         *self.ship.launch.lock().unwrap_or_else(|p| p.into_inner()) =
             runner::Launch::Program(program);
     }
+}
+
+/// Remove a ship's worktree, and its branch unless the work lives only there.
+fn clean_up(row: &mut ShipRecord, keep_branch: bool) -> Result<()> {
+    let repo = PathBuf::from(&row.repo);
+    if let Some(tree) = row.tree.as_ref().filter(|t| t.exists()) {
+        remove(&repo, tree)?;
+    }
+    row.tree = None;
+    if let Some(branch) = &row.branch
+        && !keep_branch
+        && let Err(error) = delete_branch(&repo, branch)
+    {
+        tracing::debug!(%branch, "couldn't delete a ship's branch: {error:#}");
+    }
+    Ok(())
 }
 
 /// A reason as a sentence of its own.

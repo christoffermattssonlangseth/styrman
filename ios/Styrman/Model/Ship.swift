@@ -103,8 +103,10 @@ struct ShipRepo: Decodable, Equatable, Identifiable, Sendable {
         let titles: [String]
         let steps: [Step]
         let message: String?
+        /// After a failed undo: the worktree kept until the owner put things right.
+        let kept: String?
 
-        private enum CodingKeys: String, CodingKey { case id, outcome, titles, steps, message }
+        private enum CodingKeys: String, CodingKey { case id, outcome, titles, steps, message, kept }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -113,6 +115,7 @@ struct ShipRepo: Decodable, Equatable, Identifiable, Sendable {
             titles = try c.decodeIfPresent([String].self, forKey: .titles) ?? []
             steps = try c.decodeIfPresent([Step].self, forKey: .steps) ?? []
             message = try c.decodeIfPresent(String.self, forKey: .message)
+            kept = try c.decodeIfPresent(String.self, forKey: .kept)
         }
     }
 

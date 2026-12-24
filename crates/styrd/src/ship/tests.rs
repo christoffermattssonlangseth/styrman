@@ -52,8 +52,15 @@ fn recipe(log: &Path, extra: &[(&str, &str)]) -> String {
                 .iter()
                 .find(|(name, _)| name == step)
                 .map_or("", |(_, script)| *script);
+            let (save, verify) = match *step {
+                "backup" => (
+                    "echo saved > \"$SHIP_DIR/saved\"",
+                    "verify = 'test -s \"$SHIP_DIR/saved\"'\n",
+                ),
+                _ => ("", ""),
+            };
             format!(
-                "[{step}]\nrun = '''\n{before}\necho {step} >> \"{}\"\n'''\ntimeout = 3\n",
+                "[{step}]\nrun = '''\n{save}\n{before}\necho {step} >> \"{}\"\n'''\ntimeout = 3\n{verify}",
                 log.display()
             )
         })
@@ -278,6 +285,133 @@ fn an_interrupted_run_ends_safely() {
             "{running:?}"
         );
     }
+}
+
+/// What the checks and the backup change in the worktree never gets installed:
+/// edits, new and ignored files, even a commit.
+#[test]
+fn what_is_installed_is_the_commit_that_was_checked() {
+    let meddle = r#"echo changed >> app.txt; echo new > new.txt; echo built > out.o
+        echo '*.o' >> .gitignore
+        git -c user.name=T -c user.email=t@example.test -c commit.gpgsign=false commit -qam Sneaked"#;
+    let clean = r#"test "$(git rev-parse HEAD)" = "$SHIP_COMMIT" || exit 9
+        test -z "$(git status --porcelain --ignored)" || exit 8
+        test "$(cat app.txt)" = one && ! test -e new.txt && ! test -e out.o || exit 7"#;
+    for step in ["checks", "backup"] {
+        let f = Fixture::new(&[(step, meddle), ("install", clean)]);
+        let (state, log) = f.run();
+        assert_eq!(state.outcome, ShipOutcome::Installed, "{step}: {state:?}");
+        assert_eq!(log, ["checks", "backup", "install", "health"]);
+        assert_eq!(f.main(), f.plan.commit);
+    }
+}
+
+#[test]
+fn nothing_is_installed_without_checks_that_ran() {
+    let none = |f: &mut Fixture| f.plan.checks = None;
+    let empty = |f: &mut Fixture| f.plan.checks.as_mut().unwrap().commands.clear();
+    let skipped = |f: &mut Fixture| f.set(ShipStepKind::Checks, ShipStepState::Skipped);
+    for unchecked in [&none as &dyn Fn(&mut Fixture), &empty, &skipped] {
+        let mut f = Fixture::new(&[]);
+        unchecked(&mut f);
+        let (state, log) = f.run();
+        assert_eq!(state.outcome, ShipOutcome::Failed, "{state:?}");
+        assert!(log.is_empty(), "{log:?}");
+    }
+}
+
+#[test]
+fn nothing_is_installed_over_a_backup_that_cannot_be_restored() {
+    for broken in [
+        // Its own check says no, and it isn't where backups are kept.
+        r#": > "$SHIP_DIR/saved""#,
+        r#"rm "$SHIP_DIR/saved"; exit 0"#,
+    ] {
+        let f = Fixture::new(&[("backup", broken)]);
+        let (state, log) = f.run();
+        assert_eq!(state.outcome, ShipOutcome::Failed, "{state:?}");
+        assert!(!log.contains(&"install".to_owned()), "{log:?}");
+    }
+    let mut f = Fixture::new(&[("backup", r#"rm "$SHIP_DIR/saved""#)]);
+    f.plan.backup.as_mut().unwrap().commands.truncate(1);
+    let (state, _) = f.run();
+    let backup = step(&state, ShipStepKind::Backup);
+    assert_eq!(
+        backup.summary.as_deref(),
+        Some("it left nothing in $SHIP_DIR")
+    );
+    assert_eq!(state.outcome, ShipOutcome::Failed);
+}
+
+/// The runner died but its installer didn't: it is stopped before the undo.
+#[test]
+fn a_leftover_installer_is_stopped_before_the_undo() {
+    use std::os::unix::process::CommandExt;
+    let mut f = Fixture::new(&[]);
+    f.set(ShipStepKind::Checks, ShipStepState::Passed);
+    f.set(ShipStepKind::Backup, ShipStepState::Passed);
+    f.set(ShipStepKind::Install, ShipStepState::Running);
+    let late = f.root.path().join("late");
+    let mut old = std::process::Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; sleep 5; echo late > \"$0\""])
+        .arg(&late)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = old.id();
+    let (secs, micros) = crate::daemon::caller::started(pid).unwrap();
+    let dir = f.root.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("running-install"),
+        format!("{pid} {secs} {micros}"),
+    )
+    .unwrap();
+    let old = std::thread::spawn(move || old.wait().unwrap());
+    let (state, log) = f.run();
+    assert_eq!(state.outcome, ShipOutcome::Undone, "{state:?}");
+    assert_eq!(log, ["undo"]);
+    assert!(!old.join().unwrap().success(), "it was killed");
+    assert!(!late.exists());
+}
+
+#[test]
+fn no_undo_runs_over_an_installer_that_cannot_be_stopped() {
+    let mut f = Fixture::new(&[]);
+    f.set(ShipStepKind::Checks, ShipStepState::Passed);
+    f.set(ShipStepKind::Backup, ShipStepState::Passed);
+    f.set(ShipStepKind::Install, ShipStepState::Running);
+    let dir = f.root.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Something of the install left its group (or is root's) and lives on.
+    let held = std::fs::File::create(dir.join("running-install")).unwrap();
+    held.lock().unwrap();
+    let (state, log) = f.run();
+    assert_eq!(state.outcome, ShipOutcome::UndoFailed);
+    assert!(state.message.unwrap().contains("still running"));
+    assert!(log.is_empty(), "{log:?}");
+}
+
+/// A number that now belongs to another process is left alone.
+#[test]
+fn a_later_process_with_the_same_number_is_not_stopped() {
+    use std::os::unix::process::CommandExt;
+    let mut f = Fixture::new(&[]);
+    f.set(ShipStepKind::Install, ShipStepState::Running);
+    let mut other = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let dir = f.root.path().join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("running-install"), format!("{} 12 34", other.id())).unwrap();
+    let (state, _) = f.run();
+    let alive = other.try_wait().unwrap().is_none();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(state.outcome, ShipOutcome::Undone, "{state:?}");
+    assert!(alive);
 }
 
 #[test]
@@ -569,6 +703,110 @@ fn a_ship_that_was_only_queued_ends_when_styrd_restarts() {
     assert_eq!(run.outcome, ShipOutcome::Canceled);
     assert!(run.message.unwrap().contains("restarted"));
     assert!(mac.log().is_empty());
+}
+
+/// Work can be withdrawn, or the phone lose its say, while a build holds the queue.
+#[test]
+fn a_queued_ship_ends_when_its_work_is_no_longer_ready() {
+    use crate::policy::{Mode, Role};
+    let withdrawn = |mac: &Mac, _: &str| {
+        let mut item = mac.d.lock().store.work_item("a").unwrap().unwrap();
+        item.stage = WorkStage::Fixing;
+        mac.d.lock().store.save_work_item(&item).unwrap();
+    };
+    let moved = |mac: &Mac, other: &str| mac.item("a", Some(other));
+    let demoted = |mac: &Mac, _: &str| {
+        let mut g = mac.d.lock();
+        g.store.add_person("ada", "Ada", Role::Approver, 1).unwrap();
+        g.store.link_device_to_person(PHONE, Some("ada")).unwrap();
+        g.store.set_team_mode(Mode::Team).unwrap();
+    };
+    for (change, says) in [
+        (&withdrawn as &dyn Fn(&Mac, &str), "no longer ready"),
+        (&moved, "no longer ready"),
+        (&demoted, "no longer do so"),
+    ] {
+        let mac = Mac::new(&[]);
+        let a = branch(&mac.repo, "a", "a.txt", "a\n");
+        let b = branch(&mac.repo, "b", "b.txt", "b\n");
+        mac.item("a", Some(&a));
+        let card = mac.accept();
+        let pause = |paused| {
+            mac.d
+                .workload
+                .apply(WorkloadAction::Pause { paused })
+                .unwrap()
+        };
+        pause(true);
+        mac.start(&card).unwrap();
+        change(&mac, &b);
+        pause(false);
+        let run = mac.done();
+        assert_eq!(run.outcome, ShipOutcome::Failed, "{run:?}");
+        assert!(run.message.as_ref().unwrap().contains(says), "{run:?}");
+        assert!(mac.log().is_empty());
+        mac.assert_tidy();
+    }
+}
+
+#[test]
+fn a_project_without_checks_cannot_ship() {
+    let mac = Mac::new(&[]);
+    let a = branch(&mac.repo, "a", "a.txt", "a\n");
+    mac.item("a", Some(&a));
+    let text = std::fs::read_to_string(mac.repo.join(CONFIG_PATH)).unwrap();
+    let from_backup = &text[text.find("[backup]").unwrap()..];
+    std::fs::write(mac.repo.join(CONFIG_PATH), from_backup).unwrap();
+    sh(&mac.repo, &["commit", "-qam", "No checks step"]);
+    let checks = mac.repo.join(styr_core::checks::CONFIG_PATH);
+    for off in [
+        None,
+        Some("enabled = false\n[[check]]\nrun = 'true'\n"),
+        Some(""),
+    ] {
+        if let Some(off) = off {
+            std::fs::write(&checks, off).unwrap();
+        }
+        let card = mac.accept();
+        let blocked = card.blocked.clone().unwrap_or_default();
+        assert!(blocked.contains("no checks to run"), "{off:?}: {blocked}");
+        assert!(mac.start(&card).is_err());
+    }
+    std::fs::write(&checks, "[[check]]\nrun = 'true'\n").unwrap();
+    mac.start(&mac.card()).unwrap();
+    assert_eq!(mac.done().outcome, ShipOutcome::Installed);
+}
+
+/// After a failed undo everything it left stays, and nothing ships over it, until
+/// the owner says that it's put right.
+#[test]
+fn a_failed_undo_keeps_what_it_left_until_the_owner_says_so() {
+    let undo = "echo precious > recovery.txt; exit 1";
+    let mac = Mac::new(&[("install", "exit 1"), ("undo", undo)]);
+    let a = branch(&mac.repo, "a", "a.txt", "a\n");
+    mac.item("a", Some(&a));
+    mac.start(&mac.accept()).unwrap();
+    let run = mac.done();
+    assert_eq!(run.outcome, ShipOutcome::UndoFailed);
+    let tree = PathBuf::from(run.kept.clone().unwrap());
+    let left = || std::fs::read_to_string(tree.join("recovery.txt"));
+    assert_eq!(left().unwrap(), "precious\n");
+    assert_ne!(sh(&mac.repo, &["branch", "--list", "styrman/ship-*"]), "");
+
+    let card = mac.card();
+    assert!(card.blocked.as_ref().unwrap().contains("last undo failed"));
+    assert!(mac.start(&card).is_err());
+    assert!(mac.d.clear_ship(PHONE, &card.repo, "another").is_err());
+    assert!(mac.d.clear_ship("stranger", &card.repo, &run.id).is_err());
+    assert_eq!(left().unwrap(), "precious\n");
+
+    mac.d.clear_ship(PHONE, &card.repo, &run.id).unwrap();
+    mac.assert_tidy();
+    let card = mac.card();
+    assert_eq!((card.blocked, card.run.unwrap().kept), (None, None));
+    // Its backup is kept all the same.
+    let files = mac.d.ship_dir().unwrap().join(&run.id).join("files/saved");
+    assert!(files.exists());
 }
 
 /// Only owners' phones get cards, or may act on one.

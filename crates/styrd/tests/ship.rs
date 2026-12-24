@@ -4,6 +4,7 @@
 mod common;
 
 use common::{Ws, connect, http_base, recv, send};
+use futures_util::StreamExt;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +15,7 @@ use styr_core::phone::{PairResponse, ServerMsg};
 use styr_core::ship::{ShipOutcome, ShipRepo};
 use styr_core::work::{WorkAction, WorkStage};
 use tokio::sync::oneshot;
+use tokio_tungstenite::tungstenite;
 
 struct Styrd {
     paths: Paths,
@@ -91,7 +93,12 @@ fn git(repo: &Path, args: &[&str]) -> String {
 async fn cards(ws: &mut Ws, ready: impl Fn(&ShipRepo) -> bool) -> ShipRepo {
     let wait = async {
         loop {
-            match recv(ws).await {
+            // Not `recv`, which gives up after a few quiet seconds.
+            let message = ws.next().await.expect("closed").unwrap();
+            let tungstenite::Message::Text(text) = message else {
+                continue;
+            };
+            match serde_json::from_str(text.as_str()).unwrap() {
                 ServerMsg::Ship { repos } => {
                     if let Some(card) = repos.into_iter().find(&ready) {
                         return card;
@@ -119,10 +126,21 @@ async fn wait_for(path: &Path) {
     panic!("{} never appeared", path.display());
 }
 
-#[tokio::test]
-async fn an_install_that_stops_styrd_still_gets_its_health_check() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path().canonicalize().unwrap();
+/// A ship in the middle of its install step.
+struct UnderWay {
+    root: PathBuf,
+    repo: PathBuf,
+    paths: Paths,
+    styrd: Styrd,
+    ws: Ws,
+    token: String,
+    commit: String,
+}
+
+/// Ship one item; the install, after `before`, makes `installing`, waits for `go`
+/// and makes `late`.
+async fn install_under_way(tmp: &Path, before: &str) -> UnderWay {
+    let root = tmp.canonicalize().unwrap();
     let paths = Paths::in_dir(&root.join("data"));
     let repo: PathBuf = root.join("harbor");
     std::fs::create_dir_all(repo.join(".styrman")).unwrap();
@@ -130,10 +148,11 @@ async fn an_install_that_stops_styrd_still_gets_its_health_check() {
     std::fs::write(
         repo.join(".styrman/ship.toml"),
         format!(
-            "[checks]\nrun = 'true'\n[install]\nrun = '''touch \"{}\"\nwhile ! test -e \"{}\"; do sleep 0.05; done'''\n\
+            "[checks]\nrun = 'true'\n[backup]\nneeded = false\n[install]\nrun = '''{before}\ntouch \"{}\"\nwhile ! test -e \"{}\"; do sleep 0.05; done\ntouch \"{}\"'''\n\
              [health]\nrun = 'test -e work.txt && touch \"{}\"'\n[undo]\nrun = 'touch \"{}\"'\n",
             at("installing").display(),
             at("go").display(),
+            at("late").display(),
             at("healthy").display(),
             at("undone").display(),
         ),
@@ -218,6 +237,57 @@ async fn an_install_that_stops_styrd_still_gets_its_health_check() {
     )
     .await;
     wait_for(&at("installing")).await;
+    UnderWay {
+        root,
+        repo,
+        paths,
+        styrd,
+        ws,
+        token: paired.token,
+        commit,
+    }
+}
+
+/// The installer goes on when its runner is killed, and ignores a polite signal.
+/// It must be stopped before the undo, or it would install over what that restored.
+#[tokio::test]
+async fn an_installer_whose_runner_died_is_stopped_before_the_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ship = install_under_way(tmp.path(), "trap '' TERM").await;
+    let runner = format!("ship-run {}", ship.root.display());
+    let killed = std::process::Command::new("pkill")
+        .args(["-KILL", "-f", &runner])
+        .status()
+        .unwrap();
+    assert!(killed.success(), "no runner to kill");
+    let card = cards(&mut ship.ws, |c| {
+        c.run.as_ref().is_some_and(|r| r.outcome.is_done())
+    })
+    .await;
+    let run = card.run.unwrap();
+    assert_eq!(run.outcome, ShipOutcome::Undone, "{run:?}");
+    assert!(ship.root.join("undone").exists());
+    std::fs::write(ship.root.join("go"), "").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!ship.root.join("late").exists(), "the installer went on");
+    assert_ne!(git(&ship.repo, &["rev-parse", "main"]), ship.commit);
+    drop(ship.ws);
+    ship.styrd.stop().await;
+}
+
+#[tokio::test]
+async fn an_install_that_stops_styrd_still_gets_its_health_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let UnderWay {
+        root,
+        repo,
+        paths,
+        styrd,
+        ws,
+        token,
+        commit,
+    } = install_under_way(tmp.path(), "").await;
+    let at = |name: &str| root.join(name);
     drop(ws);
     styrd.stop().await;
 
@@ -227,7 +297,7 @@ async fn an_install_that_stops_styrd_still_gets_its_health_check() {
 
     let styrd = Styrd::start(&paths).await;
     let (url, _) = styrd.url().await;
-    let mut ws = connect(&url, &paired.token).await.unwrap();
+    let mut ws = connect(&url, &token).await.unwrap();
     send(&mut ws, json!({"type": "ship_subscribe"})).await;
     let card = cards(&mut ws, |c| {
         c.run.as_ref().is_some_and(|r| r.outcome.is_done())

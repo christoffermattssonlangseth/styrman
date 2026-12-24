@@ -1582,6 +1582,8 @@ enum ClientMsg: Encodable, Sendable {
     case shipSubscribe
     case shipUnsubscribe
     case acceptShip(repo: String, sha256: String)
+    /// Things are right again after a failed undo: what was kept for it can go.
+    case clearShip(repo: String, run: String)
     /// Refused if anything changed since the card with these values.
     case startShip(repo: String, sha256: String, baseCommit: String, items: [ShipPick])
     case workloadMoveFirst(id: String)
@@ -1956,6 +1958,10 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("accept_ship", forKey: .type)
             try c.encode(repo, forKey: .repo)
             try c.encode(sha256, forKey: .sha256)
+        case .clearShip(let repo, let run):
+            try c.encode("clear_ship", forKey: .type)
+            try c.encode(repo, forKey: .repo)
+            try c.encode(run, forKey: .run)
         case .startShip(let repo, let sha256, let baseCommit, let items):
             try c.encode("start_ship", forKey: .type)
             try c.encode(repo, forKey: .repo)

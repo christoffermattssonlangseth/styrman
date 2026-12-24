@@ -1594,6 +1594,13 @@ fn ship_messages_wire_shape() {
     for (msg, shape) in [
         (ClientMsg::ShipSubscribe, json!({"type":"ship_subscribe"})),
         (
+            ClientMsg::ClearShip {
+                repo: "/r".into(),
+                run: "x".into(),
+            },
+            json!({"type":"clear_ship","repo":"/r","run":"x"}),
+        ),
+        (
             ClientMsg::ShipUnsubscribe,
             json!({"type":"ship_unsubscribe"}),
         ),
@@ -1628,7 +1635,7 @@ fn ship_messages_wire_shape() {
         "left_out":[{"title":"Font","reason":"No commit"}],
         "run":{"id":"x","outcome":"undo_failed","started_ms":1,"finished_ms":2,"titles":["Menu"],
             "steps":[{"kind":"health","state":"failed","summary":"exit 1","output":"no","started_ms":1,"finished_ms":2}],
-            "message":"Undone"}
+            "message":"Undone","kept":"/r/tree"}
     }]});
     let msg: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(&msg).unwrap(), wire);

@@ -1791,6 +1791,12 @@ final class DaemonConnection {
         sendShip(.acceptShip(repo: card.repo, sha256: card.sha256))
     }
 
+    /// The owner put things right after a failed undo.
+    func clearShip(_ card: ShipRepo) {
+        guard let run = card.run, run.kept != nil else { return }
+        sendShip(.clearShip(repo: card.repo, run: run.id))
+    }
+
     /// Ship what the card shows, at exactly those commits.
     func startShip(_ card: ShipRepo) {
         guard card.canShip else { return }

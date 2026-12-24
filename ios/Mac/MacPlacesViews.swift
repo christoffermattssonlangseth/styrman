@@ -27,6 +27,7 @@ struct MacInboxView: View {
 
     var body: some View {
         let catchUpInbox = machines.catchUpInbox
+        let shipInbox = machines.shipInbox
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 ForEach(catchUpInbox, id: \.key) { entry in
@@ -35,6 +36,10 @@ struct MacInboxView: View {
                         machines.request(id, on: entry.connection)
                     }
                     .id(entry.summary.untilMs)
+                }
+                ForEach(shipInbox, id: \.key) { entry in
+                    ShipCard(card: entry.card, connection: entry.connection,
+                             machine: machines.several ? entry.connection.host : nil)
                 }
                 ForEach(machines.branchInbox, id: \.key) { entry in
                     let title = "\(entry.branch.agent.displayName) in \(entry.branch.repoName): its branch is ready"
@@ -57,7 +62,7 @@ struct MacInboxView: View {
                     .buttonStyle(.plain)
                 }
                 MacTaskSection()
-                if catchUpInbox.isEmpty && waiting.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty
+                if catchUpInbox.isEmpty && shipInbox.isEmpty && waiting.isEmpty && machines.branchInbox.isEmpty && machines.jobInbox.isEmpty
                     && machines.openTasks.isEmpty && machines.closedTasks.isEmpty {
                     ContentUnavailableView(
                         "All Caught Up",
@@ -118,6 +123,7 @@ struct MacInboxView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .textBackgroundColor))
+        .modifier(ShipFeed())
         .waitingSheet(item: $selectedJob) { run in
             if let connection = selectedJobConnection {
                 JobRunSheet(connection: connection, runId: run.id, initialRun: run) { id, connection in

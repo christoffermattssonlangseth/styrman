@@ -373,8 +373,9 @@ into = "main"                  # the default
 run = "make test"
 timeout = "30m"                # or seconds; at most 6 hours
 
-[backup]                       # optional
-run = 'cp ~/app/data.sqlite "$SHIP_DIR/"'
+[backup]                       # or: needed = false
+run = '''sqlite3 ~/app/data.sqlite ".backup '$SHIP_DIR/data.sqlite'"'''
+verify = 'test "$(sqlite3 "$SHIP_DIR/data.sqlite" "pragma integrity_check")" = ok'
 
 [install]
 run = ["make build", "make install"]
@@ -384,25 +385,32 @@ run = "curl -fsS localhost:8080/health"
 timeout = "1m"
 
 [undo]
-run = 'make rollback && cp "$SHIP_DIR/data.sqlite" ~/app/'
+run = [
+  "make stop",                 # nothing may have the database open
+  "rm -f ~/app/data.sqlite-wal ~/app/data.sqlite-shm",
+  'cp "$SHIP_DIR/data.sqlite" ~/app/data.sqlite',
+  "make rollback start",
+]
 ```
 
-`[install]`, `[health]` and `[undo]` are required. Commands run in your login shell, in a fresh worktree with the merged work, and can use `$SHIP_DIR` (a private folder for this ship, the place for backups), `$SHIP_REPO` (your checkout), `$SHIP_BRANCH`, `$SHIP_COMMIT` (what is being shipped) and `$SHIP_PREVIOUS` (what was there before). Something a step leaves running in the background is stopped when the step ends, so start services through launchd or systemd.
+`[backup]`, `[install]`, `[health]` and `[undo]` are required, and there must be checks to run: a project without any needs `[checks]` here. Commands run in your login shell, in a fresh worktree with the merged work, and can use `$SHIP_DIR` (a private folder for this ship, the place for backups), `$SHIP_REPO` (your checkout), `$SHIP_BRANCH`, `$SHIP_COMMIT` (what is being shipped) and `$SHIP_PREVIOUS` (what was there before). The worktree is made afresh before the backup and before the install, so what the checks build or change there never gets installed. Keep build caches outside it, for example with `CARGO_TARGET_DIR`. Something a step leaves running in the background is stopped when the step ends, so start services through launchd or systemd.
 
 **Accepting the steps.** Styrman reads the file from your own checkout, never from the work being shipped. Nothing ships until you have read its commands on the card and tapped **Accept steps**, and again each time the file changes.
 
-**What ships.** Each item ships at the commit recorded with it (`styr work set 2 --stage ready --commit 16fc9c29`), which the card shows with its checks, size and note. Ready items without a commit are listed as left out, with the reason. If an item, the branch or the file changed after the card was drawn, the tap is refused and the card updates. Your checkout must be on the landing branch without uncommitted changes.
+**What ships.** Each item ships at the commit recorded with it (`styr work set 2 --stage ready --commit 16fc9c29`), which the card shows with its checks, size and note. Ready items without a commit are listed as left out, with the reason. If an item, the branch or the file changed after the card was drawn, the tap is refused and the card updates. The same is checked again when the ship's turn comes, so work you take out of Ready while it waits isn't shipped. Your checkout must be on the landing branch without uncommitted changes.
 
-**How it runs.** A ship waits its turn in the [workload queue](#mac-workload), where it can be canceled until it starts. The steps run in a process of their own, so an install may restart Styrman itself: the card picks the ship up again afterwards. If the Mac restarts during an install, the install is undone.
+**How it runs.** A ship waits its turn in the [workload queue](#mac-workload), where it can be canceled until it starts. The steps run in a process of their own, so an install may restart Styrman itself: the card picks the ship up again afterwards. If the steps are interrupted during an install, whatever is left of it is stopped and the install is undone.
 
 **How it ends.** You get a push, and the card stays for a while.
 
 - **Installed**: the health check passed. Only now does the landing branch move forward in your checkout, and the items go to Installed. Nothing is pushed to a remote.
 - **Failed**: a conflict, the checks or the backup stopped it. Nothing was installed.
 - **Undone**: the install or the health check failed, and the undo step ran. The landing branch is where it was and the items are still Ready.
-- **Undo failed**: the undo step failed too, so look at the Mac. The ship's folder, with its backup, is kept.
+- **Undo failed**: the undo step failed too, or couldn't run because the installer couldn't be stopped, so look at the Mac. The ship's folder with its backup, its worktree and its branch are kept, and nothing more ships from that repository until you tap **I've put it right** on the card. That removes the worktree and the branch; the backup stays.
 
-Undo does exactly what your `[undo]` commands do. If an install changes a database, back it up in `[backup]` and put it back in `[undo]`.
+**Backups.** Undo does exactly what your `[undo]` commands do, so whatever an install changes must be in the backup. `verify` has to pass and something has to be in `$SHIP_DIR` before anything is installed. If your install changes no data, say `needed = false`; the card shows that before you accept.
+
+Don't back up a SQLite database with `cp` while something has it open: recent changes are in its `-wal` file and would be missing. `sqlite3 … ".backup '…'"`, as above, takes a complete copy of a live database. To restore, stop the service first and remove the `-wal` and `-shm` files. Anything written after the backup is lost when it's put back.
 
 Only an owner's phone or Mac sees the card or can ship, also in [team mode](#team-mode). Agents can't start a ship.
 

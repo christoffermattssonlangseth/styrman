@@ -23,9 +23,15 @@ run = [
 ]
 timeout = "1h"
 
+# "verify" must prove that the backup can be restored. A recipe that installs a new
+# styrd needs its database here too: see "Backups" in docs/guide.md.
 [backup]
 run = 'mkdir -p "$SHIP_DIR/before" && echo "$SHIP_PREVIOUS" > "$SHIP_DIR/before/commit"'
+verify = 'git cat-file -e "$(cat "$SHIP_DIR/before/commit")^{commit}"'
 
+# This stages the Rust programs and never touches a phone. In this repository an
+# iPhone build is only accepted through install-ios.sh, called on its own with
+# "$SHIP_COMMIT"; other ways to put the app on a device are refused.
 [install]
 run = [
   'cargo build --release --locked -p styrd -p styr',

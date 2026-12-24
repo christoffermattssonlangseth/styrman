@@ -769,6 +769,12 @@ pub enum ClientMsg {
         base_commit: String,
         items: Vec<crate::ship::ShipPick>,
     },
+    /// The owner put things right after a failed undo: the worktree and branch
+    /// kept for it can go, and `repo` can ship again.
+    ClearShip {
+        repo: String,
+        run: String,
+    },
     /// Hide the long-session warning until the context grows 20 points further.
     DismissLongSession {
         session: SessionId,

@@ -66,6 +66,7 @@ struct ShipTests {
         #expect(try fields(.shipSubscribe) == ["type": "ship_subscribe"])
         #expect(try fields(.shipUnsubscribe) == ["type": "ship_unsubscribe"])
         #expect(try fields(.acceptShip(repo: "/r", sha256: "s")) == ["type": "accept_ship", "repo": "/r", "sha256": "s"])
+        #expect(try fields(.clearShip(repo: "/r", run: "x")) == ["type": "clear_ship", "repo": "/r", "run": "x"])
         #expect(try fields(.startShip(repo: "/r", sha256: "s", baseCommit: "b", items: [ShipPick(id: "w", commit: "c")]))
             == ["type": "start_ship", "repo": "/r", "sha256": "s", "base_commit": "b", "items": [["id": "w", "commit": "c"]]])
     }
@@ -97,6 +98,17 @@ struct ShipTests {
         connection.receiveLocal(try decode(#"{"type":"error","id":"ship","message":"This changed since the card was shown."}"#))
         #expect(connection.ship.error == "This changed since the card was shown.")
         #expect(!connection.ship.pending)
+
+        // Only a ship whose undo failed has something to clear.
+        connection.clearShip(card)
+        #expect(types().last == "start_ship")
+        let kept = #"{"type":"ship","repos":[{"repo":"/r","repo_name":"r","blocked":"The last undo failed.","run":{"id":"x","outcome":"undo_failed","kept":"/r/tree"}}]}"#
+        connection.receiveLocal(try decode(kept))
+        let failed = try #require(connection.ship.repos.first)
+        #expect(failed.run?.kept == "/r/tree" && !failed.canShip)
+        connection.clearShip(failed)
+        #expect(peer.sent.last?["type"] as? String == "clear_ship" && peer.sent.last?["run"] as? String == "x")
+        #expect(connection.ship.pending)
 
         connection.closeShip()
         #expect(types().last == "ship_unsubscribe")

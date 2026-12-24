@@ -25,6 +25,7 @@ struct ShipCard: View {
     let connection: DaemonConnection
     var machine: String?
     @State private var showsRecipe = false
+    @State private var confirmsClear = false
 
     private var accent: Color {
         switch card.run?.outcome {
@@ -47,6 +48,7 @@ struct ShipCard: View {
                 Text(machine).font(.footnote).foregroundStyle(Theme.textSecondary)
             }
             if let run = card.run { ShipRunView(run: run) }
+            if let kept = card.run?.kept { recovery(kept) }
             if !card.isUnderWay {
                 ForEach(card.items) { ShipItemRow(item: $0) }
                 ForEach(Array(card.leftOut.enumerated()), id: \.offset) { _, out in
@@ -67,6 +69,26 @@ struct ShipCard: View {
         .padding(Theme.Spacing.lg)
         .styrmanCard(accentBar: accent, codeTitle: card.headline)
         .accessibilityIdentifier("ship-card")
+    }
+
+    /// What a failed undo left, until the owner says that it's put right.
+    private func recovery(_ kept: String) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm) {
+            Text("Kept for you on the Mac: \(kept)")
+                .font(.footnote)
+                .foregroundStyle(Theme.textSecondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("I've put it right", systemImage: "checkmark") { confirmsClear = true }
+                .buttonStyle(.bordered)
+                .disabled(!ready)
+                .confirmationDialog("Remove what the ship left?", isPresented: $confirmsClear, titleVisibility: .visible) {
+                    Button("Remove", role: .destructive) { connection.clearShip(card) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Its worktree and branch are deleted, with any files the undo left there. The backup stays.")
+                }
+        }
     }
 
     @ViewBuilder private var actions: some View {

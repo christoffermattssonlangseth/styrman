@@ -3671,6 +3671,10 @@ impl Connection {
                 self.ship(move |d, device| d.accept_ship(device, &repo, &sha256));
                 Ok(())
             }
+            ClientMsg::ClearShip { repo, run } => {
+                self.ship(move |d, device| d.clear_ship(device, &repo, &run));
+                Ok(())
+            }
             ClientMsg::StartShip {
                 repo,
                 sha256,
@@ -5232,7 +5236,10 @@ fn workload_error(message: impl Into<String>) -> ServerMsg {
 fn is_ship(msg: &ClientMsg) -> bool {
     matches!(
         msg,
-        ClientMsg::ShipSubscribe | ClientMsg::AcceptShip { .. } | ClientMsg::StartShip { .. }
+        ClientMsg::ShipSubscribe
+            | ClientMsg::AcceptShip { .. }
+            | ClientMsg::StartShip { .. }
+            | ClientMsg::ClearShip { .. }
     )
 }
 
@@ -5320,7 +5327,8 @@ fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // Shipping installs on this Mac and the owner's devices: owner only.
         ClientMsg::ShipSubscribe
         | ClientMsg::AcceptShip { .. }
-        | ClientMsg::StartShip { .. } => (Need::Manage, None, ""),
+        | ClientMsg::StartShip { .. }
+        | ClientMsg::ClearShip { .. } => (Need::Manage, None, ""),
         ClientMsg::WorkloadUnsubscribe | ClientMsg::ListSessions | ClientMsg::ShipUnsubscribe
         | ClientMsg::WorkOverviewSubscribe | ClientMsg::WorkOverviewUnsubscribe
         | ClientMsg::Projects
@@ -5591,6 +5599,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
                 "accept ship.toml of {repo} ({})",
                 sha256.get(..8).unwrap_or(sha256)
             ),
+            None,
+        ),
+        ClientMsg::ClearShip { repo, .. } => (
+            AuditKind::Ship,
+            format!("put right after a failed undo in {repo}"),
             None,
         ),
         ClientMsg::StartShip { repo, items, .. } => (

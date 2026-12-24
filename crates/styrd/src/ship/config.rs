@@ -20,6 +20,8 @@ pub(crate) struct Recipe {
     pub into: String,
     /// `None`: the project's own checks (`.styrman/checks.toml`).
     pub checks: Option<Commands>,
+    /// The backup and then what proves it can be restored. `None`: the recipe
+    /// says its install changes no data.
     pub backup: Option<Commands>,
     pub install: Commands,
     /// Repeated until it passes or its time is up.
@@ -33,7 +35,7 @@ struct File {
     #[serde(default)]
     merge: Merge,
     checks: Option<Step>,
-    backup: Option<Step>,
+    backup: Option<Backup>,
     install: Option<Step>,
     health: Option<Step>,
     undo: Option<Step>,
@@ -50,6 +52,40 @@ struct Merge {
 struct Step {
     run: Run,
     timeout: Option<Timeout>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    /// `false`: the install changes no data, so there is nothing to put back.
+    needed: Option<bool>,
+    run: Option<Run>,
+    /// Fails unless what `run` made can be restored.
+    verify: Option<Run>,
+    timeout: Option<Timeout>,
+}
+
+impl Backup {
+    fn commands(self, default_secs: u64) -> Result<Option<Commands>, String> {
+        match (self.needed, self.run, self.verify, self.timeout) {
+            (Some(false), None, None, None) => Ok(None),
+            (Some(false), ..) => Err("[backup] has needed = false and something to run".into()),
+            (_, Some(run), Some(verify), timeout) => {
+                let mut backup = Step { run, timeout }.commands("backup", default_secs)?;
+                let verify = Step {
+                    run: verify,
+                    timeout: None,
+                };
+                backup.run.extend(verify.commands("backup", 1)?.run);
+                Ok(Some(backup))
+            }
+            _ => Err(
+                "[backup] needs run and verify, or needed = false if the install changes \
+                 no data"
+                    .into(),
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -94,8 +130,8 @@ impl Step {
     }
 }
 
-/// The recipe in `text`, or what's wrong with it. Install, health and undo are
-/// required: something that can't be checked or undone isn't shipped by a tap.
+/// The recipe in `text`, or what's wrong with it. Backup, install, health and undo
+/// are required: something that can't be checked or undone isn't shipped by a tap.
 pub(crate) fn parse(text: &str) -> Result<Recipe, String> {
     let at = |e: String| format!("{CONFIG_PATH}: {e}");
     let file: File = toml::from_str(text).map_err(|e| at(e.to_string().trim().to_owned()))?;
@@ -114,7 +150,16 @@ pub(crate) fn parse(text: &str) -> Result<Recipe, String> {
     Ok(Recipe {
         into,
         checks: optional(file.checks, "checks", 1800)?,
-        backup: optional(file.backup, "backup", 600)?,
+        backup: file
+            .backup
+            .ok_or_else(|| {
+                at(
+                    "no [backup] step. Say needed = false in it if the install changes no data"
+                        .into(),
+                )
+            })?
+            .commands(600)
+            .map_err(at)?,
         install: required(file.install, "install", 1800)?,
         health: required(file.health, "health", 60)?,
         undo: required(file.undo, "undo", 600)?,
@@ -122,6 +167,20 @@ pub(crate) fn parse(text: &str) -> Result<Recipe, String> {
 }
 
 impl Recipe {
+    /// Every command, with the step it is in.
+    pub(crate) fn commands(&self) -> impl Iterator<Item = (ShipStepKind, &str)> {
+        [
+            (ShipStepKind::Checks, self.checks.as_ref()),
+            (ShipStepKind::Backup, self.backup.as_ref()),
+            (ShipStepKind::Install, Some(&self.install)),
+            (ShipStepKind::Health, Some(&self.health)),
+            (ShipStepKind::Undo, Some(&self.undo)),
+        ]
+        .into_iter()
+        .flat_map(|(kind, step)| step.into_iter().map(move |s| (kind, s)))
+        .flat_map(|(kind, step)| step.run.iter().map(move |run| (kind, run.as_str())))
+    }
+
     /// Every step in order, to read before accepting.
     pub(crate) fn shown(&self) -> Vec<ShipRecipeStep> {
         let step = |kind, commands: &Commands| ShipRecipeStep {
@@ -139,7 +198,13 @@ impl Recipe {
                 commands: vec!["The project's own checks".into()],
             },
         });
-        out.extend(self.backup.as_ref().map(|b| step(ShipStepKind::Backup, b)));
+        out.push(match &self.backup {
+            Some(backup) => step(ShipStepKind::Backup, backup),
+            None => ShipRecipeStep {
+                kind: ShipStepKind::Backup,
+                commands: vec!["None: the recipe says the install changes no data".into()],
+            },
+        });
         out.push(step(ShipStepKind::Install, &self.install));
         out.push(step(ShipStepKind::Health, &self.health));
         out.push(step(ShipStepKind::Undo, &self.undo));
@@ -151,7 +216,9 @@ impl Recipe {
 mod tests {
     use super::*;
 
-    const SMALL: &str = "[install]\nrun = 'a'\n[health]\nrun = 'b'\n[undo]\nrun = 'c'\n";
+    const STEPS: &str = "[install]\nrun = 'a'\n[health]\nrun = 'b'\n[undo]\nrun = 'c'\n";
+    const SMALL: &str =
+        "[backup]\nneeded = false\n[install]\nrun = 'a'\n[health]\nrun = 'b'\n[undo]\nrun = 'c'\n";
 
     #[test]
     fn reads_a_recipe_with_defaults() {
@@ -162,28 +229,35 @@ mod tests {
         );
         assert_eq!((r.install.timeout_secs, r.health.timeout_secs), (1800, 60));
         let kinds: Vec<_> = r.shown().iter().map(|s| s.kind.as_str()).collect();
-        assert_eq!(kinds, ["merge", "checks", "install", "health", "undo"]);
+        assert_eq!(
+            kinds,
+            ["merge", "checks", "backup", "install", "health", "undo"]
+        );
 
         let full = format!(
-            "[merge]\ninto = 'release'\n[checks]\nrun = ['x', 'y']\ntimeout = '20m'\n[backup]\nrun = 'z'\ntimeout = 5\n{SMALL}"
+            "[merge]\ninto = 'release'\n[checks]\nrun = ['x', 'y']\ntimeout = '20m'\n[backup]\nrun = 'z'\nverify = 'v'\ntimeout = 5\n{STEPS}"
         );
         let r = parse(&full).unwrap();
         assert_eq!(r.into, "release");
         let checks = r.checks.unwrap();
         assert_eq!((checks.run.len(), checks.timeout_secs), (2, 1200));
-        assert_eq!(r.backup.unwrap().timeout_secs, 5);
+        let backup = r.backup.unwrap();
+        assert_eq!(
+            (backup.run, backup.timeout_secs),
+            (vec!["z".to_owned(), "v".to_owned()], 5)
+        );
     }
 
     #[test]
     fn says_what_is_wrong() {
         for (text, says) in [
-            ("", "no [install] step"),
+            ("[backup]\nneeded = false\n", "no [install] step"),
             (
-                "[install]\nrun = 'a'\n[health]\nrun = 'b'\n",
+                "[backup]\nneeded = false\n[install]\nrun = 'a'\n[health]\nrun = 'b'\n",
                 "no [undo] step",
             ),
             (
-                "[install]\nrun = 'a'\n[undo]\nrun = 'b'\n",
+                "[backup]\nneeded = false\n[install]\nrun = 'a'\n[undo]\nrun = 'b'\n",
                 "no [health] step",
             ),
             (
@@ -192,11 +266,11 @@ mod tests {
             ),
             (&format!("{SMALL}retry = 3\n"), "unknown field `retry`"),
             (
-                &format!("{SMALL}[backup]\nrun = ' '\n"),
+                &format!("{STEPS}[backup]\nrun = ' '\nverify = 'v'\n"),
                 "[backup] has an empty run",
             ),
             (
-                &format!("{SMALL}[backup]\nrun = 'x'\ntimeout = 'soon'\n"),
+                &format!("{STEPS}[backup]\nrun = 'x'\nverify = 'v'\ntimeout = 'soon'\n"),
                 "[backup] timeout",
             ),
             (
@@ -212,6 +286,36 @@ mod tests {
         }
     }
 
+    /// A tap never installs over data nobody can put back, unless the recipe the
+    /// owner accepts says there is none.
+    #[test]
+    fn a_backup_must_be_verified_or_declared_unneeded() {
+        for (backup, says) in [
+            ("", "no [backup] step"),
+            ("[backup]\n", "needs run and verify"),
+            ("[backup]\nrun = 'x'\n", "needs run and verify"),
+            ("[backup]\nneeded = true\n", "needs run and verify"),
+            ("[backup]\nneeded = false\nrun = 'x'\n", "something to run"),
+        ] {
+            let error = parse(&format!("{backup}{STEPS}")).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+        let shown = parse(SMALL).unwrap().shown();
+        assert!(shown[2].commands[0].contains("changes no data"));
+    }
+
+    #[test]
+    fn the_guides_example_parses() {
+        let guide = include_str!("../../../../docs/guide.md");
+        let ship = &guide[guide.find("## Ship it").unwrap()..];
+        let example = ship.split("```toml").nth(1).unwrap();
+        let recipe = parse(example.split("```").next().unwrap()).unwrap();
+        let backup = recipe.backup.unwrap().run.join("\n");
+        // A copy of the file alone misses what is still in the write-ahead log.
+        assert!(backup.contains(".backup") && backup.contains("integrity_check"));
+        assert!(!backup.contains("cp "), "{backup}");
+    }
+
     #[test]
     fn the_example_file_parses() {
         let text = include_str!("../../../../examples/ship.toml");
@@ -223,6 +327,8 @@ mod tests {
                 assert!(!command.contains(".cargo/bin"), "{command}");
                 assert!(!command.contains("styr service"), "{command}");
                 assert!(!command.contains("claude-lead"), "{command}");
+                assert!(!command.contains("devicectl"), "{command}");
+                assert!(!command.contains("install-ios"), "{command}");
             }
         }
     }

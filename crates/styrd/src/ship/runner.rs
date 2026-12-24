@@ -6,12 +6,13 @@
 //! (held while it lives). styrd only reads the state.
 
 use crate::daemon::checks::{self, Shell};
-use crate::daemon::worktrees::{branch_tip, fast_forward, git};
+use crate::daemon::worktrees::{branch_tip, fast_forward, git, remove};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use styr_core::checks::{CheckCommand, ChecksState};
 use styr_core::event::now_ms;
@@ -23,6 +24,9 @@ const HEALTH_AGAIN: Duration = Duration::from_secs(2);
 /// Of a failed step's output, kept for the card.
 const OUTPUT_LINES: usize = 40;
 const OUTPUT_CHARS: usize = 4_000;
+/// Something a dead runner left gets this long after each signal.
+const LEFTOVER_TERM: Duration = Duration::from_secs(2);
+const LEFTOVER_KILL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const NOTHING: &str = "Nothing was installed.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,11 +104,16 @@ fn files(dir: &Path) -> PathBuf {
 
 /// The lock of a run, if nobody holds it.
 fn try_lock(dir: &Path) -> Result<Option<File>> {
+    try_lock_file(&dir.join("lock"))
+}
+
+fn try_lock_file(path: &Path) -> Result<Option<File>> {
     let file = File::options()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
-        .open(dir.join("lock"))?;
+        .open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -114,6 +123,87 @@ fn try_lock(dir: &Path) -> Result<Option<File>> {
 
 pub(super) fn is_running(dir: &Path) -> bool {
     matches!(try_lock(dir), Ok(None))
+}
+
+/// The file everything a step starts keeps locked.
+fn hold_path(dir: &Path, kind: ShipStepKind) -> PathBuf {
+    dir.join(format!("running-{}", kind.as_str()))
+}
+
+/// Whether the process group a dead runner's command had is still there.
+#[derive(PartialEq)]
+enum Leftover {
+    Gone,
+    Ours,
+    /// There is such a group, but its leader is gone or another user's (`sudo`).
+    Unsure,
+}
+
+fn leftover((pid, started): (u32, (u64, u64))) -> Leftover {
+    let exists = {
+        // SAFETY: signal 0 only asks.
+        let answer = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+        answer == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    match crate::daemon::caller::started(pid) {
+        _ if !exists => Leftover::Gone,
+        Some(now) if now == started && now != (0, 0) => Leftover::Ours,
+        // The number belongs to a later process.
+        Some(now) if now != (0, 0) && started != (0, 0) => Leftover::Gone,
+        _ => Leftover::Unsure,
+    }
+}
+
+/// Stop what a dead runner's `kind` step left running. An error means that
+/// something of it may still be, so its targets mustn't be touched.
+fn stop_leftover(dir: &Path, kind: ShipStepKind) -> Result<()> {
+    let path = hold_path(dir, kind);
+    let mut signals = [
+        (libc::SIGTERM, LEFTOVER_TERM),
+        (libc::SIGKILL, LEFTOVER_KILL),
+    ]
+    .into_iter();
+    let mut until = Instant::now();
+    loop {
+        let held = try_lock_file(&path)?.is_none();
+        let text = std::fs::read_to_string(&path)?;
+        let mut words = text.split(' ').map(|w| w.parse::<u64>().ok());
+        let group = (|| {
+            let pid = u32::try_from(words.next()??).ok().filter(|pid| *pid > 1)?;
+            Some((pid, (words.next()??, words.next()??)))
+        })();
+        let left = group.map_or(Leftover::Gone, leftover);
+        if !held && left == Leftover::Gone {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            let Some((signal, wait)) = signals.next() else {
+                bail!(
+                    "something from the interrupted {} is still running",
+                    kind.as_str()
+                );
+            };
+            if let Some((pid, _)) = group
+                && (left == Leftover::Ours || (held && left == Leftover::Unsure))
+            {
+                // SAFETY: a plain signal to the group a step of this ship made.
+                unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+            }
+            until = Instant::now() + wait;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `dir` has a file with something in it.
+fn holds_something(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => holds_something(&entry.path()),
+            Ok(meta) => meta.is_file() && meta.len() > 0,
+            Err(_) => false,
+        })
+    })
 }
 
 /// How the runner is started.
@@ -246,7 +336,9 @@ type Verdict = std::result::Result<String, (String, String)>;
 impl Runner<'_> {
     fn go(&mut self) {
         self.state.outcome = ShipOutcome::Running;
-        self.after_interruption();
+        if !self.after_interruption() {
+            return;
+        }
         for kind in [
             ShipStepKind::Checks,
             ShipStepKind::Backup,
@@ -257,7 +349,9 @@ impl Runner<'_> {
                 continue;
             };
             let passed = match before {
-                ShipStepState::Passed | ShipStepState::Skipped => true,
+                ShipStepState::Passed => true,
+                // Nothing is installed unchecked, whoever wrote the plan.
+                ShipStepState::Skipped => kind != ShipStepKind::Checks,
                 // From before an interruption.
                 ShipStepState::Failed => false,
                 ShipStepState::Waiting | ShipStepState::Running => {
@@ -267,6 +361,7 @@ impl Runner<'_> {
                             &self.plan.base,
                             Some(&self.plan.base_commit),
                         )
+                        .and_then(|()| self.fresh_tree())
                     {
                         self.finish(kind, Err((format!("{why:#}"), String::new())));
                         return self.end(ShipOutcome::Failed, format!("{why:#} {NOTHING}"));
@@ -288,21 +383,59 @@ impl Runner<'_> {
         self.end(ShipOutcome::Installed, message);
     }
 
-    /// A step that was running when the last runner died. Checks for health can
-    /// be repeated and an undo must be; anything else counts as failed.
-    fn after_interruption(&mut self) {
+    /// The worktree again as it was merged: what is installed is the commit that
+    /// was checked, without anything the checks or the backup left in it.
+    fn fresh_tree(&self) -> Result<()> {
+        let p = &self.plan;
+        let tree = p.tree.to_string_lossy();
+        if remove(&p.repo, &p.tree).is_err() && p.tree.exists() {
+            std::fs::remove_dir_all(&p.tree)?;
+        }
+        let branch = format!("refs/heads/{}", p.branch);
+        git(&p.repo, &["update-ref", &branch, &p.commit])?;
+        let add = ["worktree", "add", "--quiet", "--force", &tree, &p.branch];
+        git(&p.repo, &add).context("couldn't make a fresh worktree")?;
+        ensure!(
+            git(&p.tree, &["rev-parse", "HEAD"])? == p.commit
+                && git(&p.tree, &["status", "--porcelain"])?.is_empty(),
+            "The fresh worktree isn't what was checked."
+        );
+        Ok(())
+    }
+
+    /// A step that was running when the last runner died: what it started is
+    /// stopped first. Checks for health can be repeated and an undo must be;
+    /// anything else counts as failed. `false`: the ship ended here.
+    fn after_interruption(&mut self) -> bool {
         let running = self
             .state
             .steps
             .iter()
             .find(|s| s.state == ShipStepState::Running)
             .map(|s| s.kind);
-        match running {
-            None | Some(ShipStepKind::Health | ShipStepKind::Undo) => {}
-            Some(kind) => {
-                self.finish(kind, Err(("interrupted".into(), String::new())));
-            }
+        let Some(kind) = running else { return true };
+        if let Err(error) = stop_leftover(self.dir, kind) {
+            self.finish(kind, Err((format!("{error:#}"), String::new())));
+            let (outcome, rest) = match kind {
+                ShipStepKind::Install | ShipStepKind::Health | ShipStepKind::Undo => (
+                    ShipOutcome::UndoFailed,
+                    "so the undo wasn't run over it: look at your Mac.",
+                ),
+                _ => (
+                    ShipOutcome::Failed,
+                    "so this ends here. Nothing was installed.",
+                ),
+            };
+            self.end(
+                outcome,
+                format!("The ship was interrupted and {error:#}, {rest}"),
+            );
+            return false;
         }
+        if !matches!(kind, ShipStepKind::Health | ShipStepKind::Undo) {
+            self.finish(kind, Err(("interrupted".into(), String::new())));
+        }
+        true
     }
 
     fn undo(&mut self, why: &str) {
@@ -384,9 +517,17 @@ impl Runner<'_> {
             ShipStepKind::Undo => Some(self.plan.undo.clone()),
         };
         let verdict = match step {
-            None => Ok("nothing to do".into()),
-            Some(step) => self.execute(kind, &step),
+            Some(step) if !step.commands.is_empty() => self.execute(kind, &step),
+            _ if kind == ShipStepKind::Checks => Err(("nothing to run".into(), String::new())),
+            _ => Ok("not needed".into()),
         };
+        let nothing_kept = kind == ShipStepKind::Backup
+            && self.plan.backup.is_some()
+            && !holds_something(&files(self.dir));
+        let verdict = verdict.and_then(|summary| match nothing_kept {
+            true => Err(("it left nothing in $SHIP_DIR".into(), String::new())),
+            false => Ok(summary),
+        });
         let passed = verdict.is_ok();
         self.finish(kind, verdict);
         passed
@@ -421,6 +562,11 @@ impl Runner<'_> {
     }
 
     fn execute(&self, kind: ShipStepKind, step: &PlanStep) -> Verdict {
+        let hold = match try_lock_file(&hold_path(self.dir, kind)) {
+            Ok(Some(file)) => Arc::new(file),
+            Ok(None) => return Err(("an earlier try is still running".into(), String::new())),
+            Err(error) => return Err((format!("{error:#}"), String::new())),
+        };
         let p = &self.plan;
         let var = |name: &str, value: &str| (name.to_owned(), value.to_owned());
         let shell = Shell {
@@ -435,6 +581,7 @@ impl Runner<'_> {
                 var("SHIP_COMMIT", &p.commit),
                 var("SHIP_PREVIOUS", &p.base_commit),
             ],
+            hold: Some(hold),
             ..Default::default()
         };
         let deadline = Instant::now() + Duration::from_secs(step.timeout_secs);

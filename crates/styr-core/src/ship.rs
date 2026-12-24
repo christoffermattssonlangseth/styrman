@@ -152,6 +152,10 @@ pub struct ShipRun {
     /// How it ended, in a sentence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// The worktree of a ship whose undo failed, kept with its branch until the
+    /// owner says that things are right again (`ClientMsg::ClearShip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 /// One repository's card.
