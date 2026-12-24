@@ -414,6 +414,34 @@ unattended: { allow: [inside_worktree, "cargo test"], also: workspace_rules, oth
 - **Apply** (`styr night apply <id> <lead>`) applies the branch as an own-branch session is applied: fast-forward onto a clean checked-out base, and failing checks stop the first try. Applying an idea's branch marks the idea done; until then the idea says "tried 9 Dec, branch ready".
 - **Discard** (`styr night discard <id> <lead>`) removes its branch and worktree.
 
+## Night shift
+
+Night runs try things out. The night shift finishes goals you chose: you keep a short list in order, and at night your live Lead (`styr lead`) takes them one at a time through [goal mode](#give-the-lead-a-goal): build, review by the other agent family, one fix round, the repo's checks. It is off until you turn it on, and it never pushes, merges or installs.
+
+```sh
+styr night shift add "Fix the flaky upload test; done when cargo test passes 20 times" --size small --limit 8
+styr night shift list               # the list, and why nothing is starting
+styr night shift move <id> 1        # next in line
+styr night shift remove <id>
+styr night shift on --from 23:00 --until 07:00
+styr night shift off                # start no more goals (a running one finishes)
+```
+
+Changes to the list only work from your own terminal, since a queued goal is run as your instruction. Write each goal so it can be done without questions.
+
+A goal starts only when all of this holds:
+
+- It is inside your time window (23:00 to 07:00 unless you say otherwise).
+- A Lead is live, has been quiet for 10 minutes and has no helper at work.
+- There is room to spare for both Claude and Codex: weekly usage is at least 5 points behind an even pace and never above 80%, the 5-hour window is at most half used, and the reading is under 12 hours old with a known reset.
+- Fewer than two finished goals are waiting for you to look.
+
+Each goal has a dollar cap (`--limit`, else the size's goal limit). It stops at the cap or at the end of the window: the Lead is told to stop, and new work is left to you. A goal also stops if some of its usage has no price, because the cap can't be checked. While a goal runs, the Lead's Goal Brief shows it, with the cap on top of what that Lead had already spent; its earlier budget comes back afterwards.
+
+In the morning, the brief has a **Night shift** section with each goal's state and the Lead's report. Opening it on your phone or Mac counts as having looked (`styr night shift seen` does the same).
+
+What it does not do: nobody answers approvals at night, so a goal that needs one ends as failed. Set up the permissions your repo's checks need first. The limit of 8 agent-started helpers per Lead goal applies here too.
+
 ## Using it
 
 In any Claude Code, agy or Codex session:

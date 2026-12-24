@@ -294,6 +294,15 @@ impl Daemon {
         Ok(super::tokens::breakdown(prices, rows).0.unwrap_or_default())
     }
 
+    /// What the goal led by `lead` (helpers included) has spent so far.
+    pub(super) fn goal_spend(&self, lead: &SessionId) -> Result<TokenUsage> {
+        let sessions = self.summary_list(false, false, false)?.0;
+        let parents = Self::goal_parents(&sessions);
+        let prices = self.token_prices();
+        let mut g = self.lock();
+        Self::goal_usage(&mut g.store, &prices, lead, &parents, &sessions)
+    }
+
     /// The lead of the shared goal whose brief contains the parent. Callers without
     /// a related session, including new sessions from the phone, have no goal.
     pub(super) fn goal_lead_for(&self, parent: &SessionId) -> Result<Option<SessionId>> {

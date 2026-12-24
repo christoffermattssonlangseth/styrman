@@ -17,6 +17,31 @@ struct MorningBrief: Codable, Equatable, Sendable {
     var tasks: [TaskSummary] = []
     /// Unread mail that needs the owner's attention, in daemon order.
     var mail: [MailNeed] = []
+    /// Night shift goals that ran or are running (newer Macs; decoded only).
+    var shift: [ShiftGoal] = []
+
+    struct ShiftGoal: Codable, Equatable, Sendable, Identifiable {
+        let id: String
+        let goal: String
+        /// "running", "done", "failed" or "stopped"
+        let state: String
+        let report: String?
+        let finishedMs: Int64?
+
+        enum CodingKeys: String, CodingKey {
+            case id, goal, state, report
+            case finishedMs = "finished_ms"
+        }
+
+        var symbol: String {
+            switch state {
+            case "done": "checkmark.circle"
+            case "running": "moon.stars"
+            case "stopped": "stop.circle"
+            default: "xmark.octagon"
+            }
+        }
+    }
 
     struct Night: Codable, Equatable, Sendable, Identifiable {
         let id: String
@@ -169,14 +194,24 @@ struct MorningBrief: Codable, Equatable, Sendable {
         let extra = try decoder.container(keyedBy: ExtraKeys.self)
         tasks = (try? extra.decodeIfPresent(Lossy<TaskSummary>.self, forKey: .tasks))?.values ?? []
         mail = (try? extra.decodeIfPresent(Lossy<MailNeed>.self, forKey: .mail))?.values ?? []
+        shift = (try? extra.decodeIfPresent(Lossy<ShiftGoal>.self, forKey: .shift))?.values ?? []
     }
 
     /// Decoded but not encoded (the app never sends a brief).
-    private enum ExtraKeys: String, CodingKey { case tasks, mail }
+    private enum ExtraKeys: String, CodingKey { case tasks, mail, shift }
 
     var isEmpty: Bool {
         worked.isEmpty && waiting.isEmpty && broke.isEmpty && jobs.isEmpty
-            && nights.isEmpty && tasks.isEmpty && mail.isEmpty
+            && nights.isEmpty && tasks.isEmpty && mail.isEmpty && shift.isEmpty
+    }
+
+    /// "Night shift: 1 done, 1 failed", as the push says it.
+    var shiftHeadline: String? {
+        let parts = ["done", "failed", "stopped", "running"].compactMap { state -> String? in
+            let n = shift.filter { $0.state == state }.count
+            return n > 0 ? "\(n) \(state)" : nil
+        }
+        return parts.isEmpty ? nil : "Night shift: \(parts.joined(separator: ", "))"
     }
 
     /// "4 sessions worked, 2 waiting for you, 1 broke", as the push says it.
@@ -201,7 +236,7 @@ struct MorningBrief: Codable, Equatable, Sendable {
 
     var headline: String {
         let activity = Self.headline(worked: worked.count, waiting: waiting.count, broke: broke.count)
-        var extra = ([jobsHeadline] + nights.map(\.headline)).compactMap { $0 }
+        var extra = ([jobsHeadline] + nights.map(\.headline) + [shiftHeadline]).compactMap { $0 }
         if !mail.isEmpty {
             extra.append(mail.count == 1 ? "1 email needs you" : "\(mail.count) emails need you")
         }

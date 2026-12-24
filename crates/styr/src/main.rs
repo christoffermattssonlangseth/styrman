@@ -3210,6 +3210,15 @@ fn brief_text(b: &styr_core::morning::MorningBrief, now_ms: i64) -> String {
             let _ = writeln!(out, "  {} · {}", r.repo_name, jobs::run_line(r, now_ms));
         }
     }
+    if !b.shift.is_empty() {
+        let _ = writeln!(out, "\nNight shift");
+        for g in &b.shift {
+            let _ = writeln!(out, "  {:<8} {}", g.state.word(), g.goal);
+            if let Some(report) = &g.report {
+                let _ = writeln!(out, "    {report}");
+            }
+        }
+    }
     if !b.nights.is_empty() {
         let _ = writeln!(out, "\nNights");
         for n in &b.nights {
@@ -4054,6 +4063,7 @@ mod tests {
             nights: vec![],
             tasks: vec![],
             mail: vec![],
+            shift: vec![],
         };
         let text = brief_text(&b, now);
         assert!(

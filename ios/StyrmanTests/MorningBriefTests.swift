@@ -81,6 +81,24 @@ struct MorningBriefTests {
         #expect(b.headline == "Night wide: 3 leads, 5 dead ends")
     }
 
+    @Test func nightShiftGoalsDecodeAndJoinTheHeadline() throws {
+        let json = """
+        {"type": "morning_brief", "brief": {
+          "since_ms": 1000, "until_ms": 2000, "worked": [], "waiting": [], "broke": [],
+          "shift": [{"id": "g1", "goal": "Fix the upload test", "state": "done",
+                     "report": "Checks pass", "finished_ms": 1500},
+                    {"id": "g2", "goal": "Next one", "state": "running"}]
+        }}
+        """
+        guard case .morningBrief(let b) = try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)) else {
+            Issue.record("expected .morningBrief")
+            return
+        }
+        #expect(b.shift.first?.report == "Checks pass")
+        #expect(!b.isEmpty)
+        #expect(b.headline == "Night shift: 1 done, 1 running")
+    }
+
     @Test func aTriedIdeaSaysSo() throws {
         let r = try JSONDecoder().decode(
             RemoteIdea.self,

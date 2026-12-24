@@ -271,6 +271,8 @@ async fn run_daemon(
             let agent_watch = tokio::spawn(daemon::agent_watch::run(daemon.clone(), stop_rx.clone()));
             let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
             let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
+            let night_shift =
+                tokio::spawn(daemon::night_shift::run(daemon.clone(), stop_rx.clone()));
             let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
             let workload = tokio::spawn(workload::refresh(daemon.clone(), stop_rx.clone()));
             let reaper = {
@@ -302,6 +304,7 @@ async fn run_daemon(
             let _ = jobs.await;
             let _ = workload.await;
             let _ = usage.await;
+            let _ = night_shift.await;
             let _ = reaper.await;
         };
         let (result, ()) = tokio::join!(serve, maintenance);

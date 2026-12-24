@@ -1139,6 +1139,7 @@ fn human_task_wire_shapes() {
     let old_brief = serde_json::to_value(styr_core::morning::MorningBrief::default()).unwrap();
     assert!(old_brief.get("tasks").is_none());
     assert!(old_brief.get("mail").is_none());
+    assert!(old_brief.get("shift").is_none());
     let decoded: styr_core::morning::MorningBrief = serde_json::from_value(old_brief.clone()).unwrap();
     assert!(decoded.mail.is_empty());
     let mut brief = old_brief;
@@ -1150,6 +1151,10 @@ fn human_task_wire_shapes() {
         "subject": "An update",
         "received_ms": 5000,
         "id": "gmail:owner@example.test:message"
+    }]);
+    brief["shift"] = json!([{
+        "id": "g1", "goal": "Fix the upload test", "state": "done",
+        "report": "Checks pass", "finished_ms": 1500
     }]);
     let parsed: styr_core::morning::MorningBrief = serde_json::from_value(brief.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), brief);

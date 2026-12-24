@@ -163,6 +163,7 @@ pub fn compute(store: &Store, since_ms: i64, now_ms: i64, x: &Extras) -> Result<
         jobs: store.job_runs_since(since_ms)?,
         nights: store.brief_nights(since_ms)?,
         mail: vec![],
+        shift: super::night_shift::brief_goals(store, since_ms)?,
         tasks: x
             .tasks
             .iter()
@@ -325,6 +326,7 @@ pub fn worth_pushing(b: &MorningBrief) -> bool {
         || !b.waiting.is_empty()
         || !b.tasks.is_empty()
         || !b.mail.is_empty()
+        || !b.shift.is_empty()
         || b.broke.iter().any(|x| x.kind != BrokeKind::Warning)
 }
 
@@ -628,6 +630,15 @@ impl Daemon {
         g.store.set_meta(&seen_key(None), &now)?;
         if device.is_some() {
             g.store.set_meta(&seen_key(device), &now)?;
+            // Only the owner's look lets the night shift take more goals.
+            let device = device.unwrap_or_default();
+            if g.store.team_mode()? == crate::policy::Mode::Personal
+                || g.store
+                    .person_for_device(device)?
+                    .is_some_and(|p| p.role == crate::policy::Role::Owner)
+            {
+                super::night_shift::mark_reviewed(&mut g.store)?;
+            }
         }
         Ok(())
     }

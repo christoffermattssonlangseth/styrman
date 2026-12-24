@@ -76,6 +76,8 @@ mod auto_helpers;
 pub(crate) mod briefs;
 #[path = "goal_limits.rs"]
 pub(crate) mod goal_limits;
+#[path = "night_shift.rs"]
+pub(crate) mod night_shift;
 pub(crate) use briefs::{
     DELIVERY_PREFIX as BRIEF_DELIVERY_PREFIX, RESEND_PREFIX as BRIEF_RESEND_PREFIX,
     delivery_id as brief_delivery_id, message_text as brief_message_text,
@@ -7167,6 +7169,10 @@ impl Daemon {
                     .context("run this inside a shared Lead session")?;
                 self.adopt_goal(&lead.id, size, limit_cents)
                     .map(|(revision, budget)| Response::GoalAdopted { revision, budget })
+            }
+            Request::NightShift { shift, launch_id } => {
+                self.night_shift_request(shift, peer_pid, launch_id.as_deref())
+                    .map(|shift| Response::NightShift { shift })
             }
             Request::Budget => Ok(Response::Budget {
                 budget: self.budget(),
