@@ -186,8 +186,13 @@ pub(crate) struct Gate {
 struct Lease {
     permit: Option<Permit>,
     task: Option<tokio::task::JoinHandle<()>>,
-    /// The caller's process, so the place is freed when it dies.
+    /// The `styr turn` process that joined. Only it may poll or leave this place.
     pid: Option<u32>,
+    /// The command it runs: the place outlives a killed wrapper while this lives.
+    child: Option<u32>,
+    token: Option<String>,
+    /// The owner canceled it while it waited; reported once, then dropped.
+    canceled: bool,
     seen: std::time::Instant,
 }
 
@@ -410,7 +415,23 @@ impl Gate {
         command: String,
         cwd: Option<&Path>,
         pid: Option<u32>,
+        token: Option<String>,
     ) -> TurnStatus {
+        // Joining again with the same token (a reply was lost) is the same place.
+        if let Some(token) = &token {
+            let existing = self
+                .turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|(_, l)| l.token.as_ref() == Some(token) && l.pid == pid)
+                .map(|(id, _)| id.clone());
+            if let Some(status) = existing.and_then(|id| self.turn_status(&id)) {
+                return status;
+            }
+        }
+        let label: String = label.chars().take(80).collect();
+        let command = styr_core::workload::safe_command_label(&command);
         let id = ulid::Ulid::generate().to_string().to_lowercase();
         if cwd.is_some_and(|cwd| self.covers(cwd)) {
             return TurnStatus {
@@ -437,6 +458,9 @@ impl Gate {
                 permit: None,
                 task: None,
                 pid,
+                child: None,
+                token,
+                canceled: false,
                 seen: std::time::Instant::now(),
             },
         );
@@ -451,8 +475,11 @@ impl Gate {
                     None
                 }
                 (Ok(permit), None) => Some(permit),
-                (Err(_), _) => {
-                    turns.remove(&task_id);
+                (Err(_), lease) => {
+                    // Canceled (or shutting down): the caller is told, once, not to run.
+                    if let Some(lease) = lease {
+                        lease.canceled = true;
+                    }
                     None
                 }
             };
@@ -478,7 +505,18 @@ impl Gate {
     pub(crate) fn turn_status(&self, id: &str) -> Option<TurnStatus> {
         let running = {
             let turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
-            turns.get(id)?.permit.is_some()
+            let lease = turns.get(id)?;
+            if lease.canceled {
+                return Some(TurnStatus {
+                    id: id.to_owned(),
+                    state: TurnState::Canceled,
+                    ahead: 0,
+                    waiting_on: None,
+                    held: None,
+                    queued_ms: 0,
+                });
+            }
+            lease.permit.is_some()
         };
         let state = self.lock();
         let status = |state_of, ahead, waiting_on, held, since: Option<i64>| TurnStatus {
@@ -530,11 +568,14 @@ impl Gate {
         loop {
             {
                 let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
-                let lease = turns.get_mut(id)?;
+                let lease = turns.get_mut(id).filter(|l| l.pid == pid)?;
                 lease.seen = std::time::Instant::now();
-                lease.pid = pid.or(lease.pid);
             }
             let status = self.turn_status(id)?;
+            if status.state == TurnState::Canceled {
+                self.turn_release(id);
+                return Some(status);
+            }
             if status.state == TurnState::Running || Instant::now() >= deadline {
                 return Some(status);
             }
@@ -545,8 +586,62 @@ impl Gate {
         }
     }
 
-    /// Free a caller's place (its command ended, or it gave up).
-    pub(crate) fn turn_leave(&self, id: &str) -> bool {
+    /// Free a caller's place (its command ended, or it gave up). Only the process
+    /// that joined may; anyone else sees the same answer as for an unknown place.
+    pub(crate) fn turn_leave(&self, id: &str, pid: Option<u32>) -> bool {
+        let owned = self
+            .turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .is_some_and(|lease| lease.pid == pid);
+        owned && self.turn_release(id)
+    }
+
+    /// The command runs as `child`: keep the place while it lives, and take the
+    /// place back if the daemon restarted meanwhile. Heartbeat: sent repeatedly.
+    pub(crate) fn turn_started(
+        self: &Arc<Self>,
+        id: &str,
+        pid: Option<u32>,
+        child: u32,
+        label: String,
+        command: String,
+    ) -> bool {
+        {
+            let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(lease) = turns.get_mut(id) {
+                if lease.pid != pid || lease.permit.is_none() {
+                    return false;
+                }
+                lease.child = Some(child);
+                lease.seen = std::time::Instant::now();
+                return true;
+            }
+        }
+        // Unknown place: the daemon restarted while the command kept running.
+        let label: String = label.chars().take(80).collect();
+        let command = styr_core::workload::safe_command_label(&command);
+        let permit = self.restore(id.to_owned(), WorkloadKind::Checks, label, None, now_ms());
+        if let Some(run) = self.lock().running.iter_mut().find(|r| r.item.id == id) {
+            run.item.command = Some(command);
+        }
+        self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            id.to_owned(),
+            Lease {
+                permit: Some(permit),
+                task: None,
+                pid,
+                child: Some(child),
+                token: None,
+                canceled: false,
+                seen: std::time::Instant::now(),
+            },
+        );
+        true
+    }
+
+    fn turn_release(&self, id: &str) -> bool {
         let lease = self
             .turns
             .lock()
@@ -569,7 +664,8 @@ impl Gate {
             turns
                 .iter()
                 .filter(|(_, lease)| {
-                    lease.pid.is_some_and(|pid| !process_alive(pid))
+                    (lease.pid.is_some_and(|pid| !process_alive(pid))
+                        && !lease.child.is_some_and(process_alive))
                         || (lease.permit.is_none() && lease.seen.elapsed() > TURN_IDLE)
                 })
                 .map(|(id, _)| id.clone())
@@ -577,7 +673,7 @@ impl Gate {
         };
         for id in gone {
             tracing::info!(turn = %id, "freeing the place of a styr turn caller that is gone");
-            self.turn_leave(&id);
+            self.turn_release(&id);
         }
     }
 
@@ -1119,44 +1215,50 @@ mod tests {
     }
 
     async fn running(gate: &Arc<Gate>, id: &str) -> bool {
-        gate.turn_poll(id, None).await.unwrap().state == TurnState::Running
+        gate.turn_poll(id, owner(gate, id)).await.unwrap().state == TurnState::Running
+    }
+
+    fn owner(gate: &Gate, id: &str) -> Option<u32> {
+        gate.turns.lock().unwrap().get(id).and_then(|l| l.pid)
     }
 
     #[tokio::test(start_paused = true)]
     async fn turns_take_their_places_in_order_and_free_them() {
         let gate = gate();
-        let a = gate.turn_enter("a".into(), "cargo test".into(), None, None);
-        let b = gate.turn_enter("b".into(), "xcodebuild".into(), None, None);
+        let a = gate.turn_enter("a".into(), "cargo test".into(), None, None, None);
+        let b = gate.turn_enter("b".into(), "xcodebuild".into(), None, None, None);
         assert!(running(&gate, &a.id).await);
-        let waiting = gate.turn_poll(&b.id, None).await.unwrap();
+        let waiting = gate.turn_poll(&b.id, owner(&gate, &b.id)).await.unwrap();
         assert_eq!(waiting.state, TurnState::Queued);
         assert_eq!(waiting.ahead, 1);
         assert_eq!(waiting.waiting_on.as_deref(), Some("cargo test"));
         let items = gate.snapshot().items;
         assert_eq!(items[1].command.as_deref(), Some("xcodebuild"));
         assert_eq!(items[1].kind, WorkloadKind::Checks);
-        assert!(gate.turn_leave(&a.id));
+        assert!(gate.turn_leave(&a.id, owner(&gate, &a.id)));
         assert!(running(&gate, &b.id).await);
-        assert!(gate.turn_leave(&b.id));
+        assert!(gate.turn_leave(&b.id, owner(&gate, &b.id)));
         assert!(gate.snapshot().items.is_empty());
-        assert!(gate.turn_poll(&b.id, None).await.is_none(), "a freed place is gone");
+        assert!(gate.turn_poll(&b.id, owner(&gate, &b.id)).await.is_none(), "a freed place is gone");
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_waiting_turn_that_leaves_or_is_canceled_frees_the_queue() {
         let gate = gate();
-        let a = gate.turn_enter("a".into(), "a".into(), None, None);
-        let b = gate.turn_enter("b".into(), "b".into(), None, None);
-        let c = gate.turn_enter("c".into(), "c".into(), None, None);
+        let a = gate.turn_enter("a".into(), "a".into(), None, None, None);
+        let b = gate.turn_enter("b".into(), "b".into(), None, None, None);
+        let c = gate.turn_enter("c".into(), "c".into(), None, None, None);
         assert!(running(&gate, &a.id).await);
-        gate.turn_leave(&b.id);
-        gate.turn_leave(&a.id);
+        gate.turn_leave(&b.id, owner(&gate, &b.id));
+        gate.turn_leave(&a.id, owner(&gate, &a.id));
         assert!(running(&gate, &c.id).await);
         // `styr workload cancel` of a waiting turn makes its next poll report it gone.
-        let d = gate.turn_enter("d".into(), "d".into(), None, None);
+        let d = gate.turn_enter("d".into(), "d".into(), None, None, None);
         gate.apply(WorkloadAction::Cancel { id: d.id.clone() }).unwrap();
         tokio::task::yield_now().await;
-        assert!(gate.turn_poll(&d.id, None).await.is_none());
+        let status = gate.turn_poll(&d.id, owner(&gate, &d.id)).await.unwrap();
+        assert_eq!(status.state, TurnState::Canceled, "a cancel is terminal, not a lost place");
+        assert!(gate.turn_status(&d.id).is_none(), "reported once, then gone");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1165,8 +1267,8 @@ mod tests {
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        let a = gate.turn_enter("a".into(), "a".into(), None, Some(pid));
-        let b = gate.turn_enter("b".into(), "b".into(), None, Some(std::process::id()));
+        let a = gate.turn_enter("a".into(), "a".into(), None, Some(pid), None);
+        let b = gate.turn_enter("b".into(), "b".into(), None, Some(std::process::id()), None);
         assert!(running(&gate, &a.id).await);
         gate.reap_turns();
         assert!(running(&gate, &b.id).await, "the dead holder's place was freed");
@@ -1179,8 +1281,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_queued_caller_that_stops_asking_is_dropped() {
         let gate = gate();
-        let a = gate.turn_enter("a".into(), "a".into(), None, None);
-        let b = gate.turn_enter("b".into(), "b".into(), None, None);
+        let a = gate.turn_enter("a".into(), "a".into(), None, None, None);
+        let b = gate.turn_enter("b".into(), "b".into(), None, None, None);
         assert!(running(&gate, &a.id).await);
         std::thread::sleep(Duration::from_millis(1));
         for lease in gate.turns.lock().unwrap().values_mut() {
@@ -1199,10 +1301,10 @@ mod tests {
         let job = gate.enqueue("job".into(), WorkloadKind::Job, "Index".into(), None);
         let _permit = job.wait().await.unwrap();
         gate.track_job_tree("job", Path::new("/trees/job1"));
-        let inside = gate.turn_enter("x".into(), "cargo test".into(), Some(Path::new("/trees/job1/crates")), None);
+        let inside = gate.turn_enter("x".into(), "cargo test".into(), Some(Path::new("/trees/job1/crates")), None, None);
         assert_eq!(inside.state, TurnState::Passthrough);
         assert_eq!(gate.snapshot().items.len(), 1);
-        let outside = gate.turn_enter("x".into(), "cargo test".into(), Some(Path::new("/elsewhere")), None);
+        let outside = gate.turn_enter("x".into(), "cargo test".into(), Some(Path::new("/elsewhere")), None, None);
         assert_eq!(outside.state, TurnState::Queued);
     }
 
@@ -1210,10 +1312,73 @@ mod tests {
     async fn a_paused_queue_says_why_a_turn_waits() {
         let gate = gate();
         gate.apply(WorkloadAction::Pause { paused: true }).unwrap();
-        let a = gate.turn_enter("a".into(), "a".into(), None, None);
-        let status = gate.turn_poll(&a.id, None).await.unwrap();
+        let a = gate.turn_enter("a".into(), "a".into(), None, None, None);
+        let status = gate.turn_poll(&a.id, owner(&gate, &a.id)).await.unwrap();
         assert_eq!(status.held.as_deref(), Some("Workload paused"));
         gate.apply(WorkloadAction::Pause { paused: false }).unwrap();
         assert!(running(&gate, &a.id).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_process_that_joined_can_poll_or_leave() {
+        let gate = gate();
+        let me = std::process::id();
+        let a = gate.turn_enter("a".into(), "a".into(), None, Some(me), None);
+        assert!(running(&gate, &a.id).await);
+        let other = Some(me + 1);
+        assert!(gate.turn_poll(&a.id, other).await.is_none());
+        assert!(!gate.turn_leave(&a.id, other), "another caller cannot free the slot");
+        assert!(!gate.turn_leave(&a.id, None));
+        assert!(gate.turn_status(&a.id).is_some());
+        assert_eq!(owner(&gate, &a.id), Some(me), "a poll never rebinds the owner");
+        assert!(gate.turn_leave(&a.id, Some(me)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn joining_again_with_the_same_token_returns_the_same_place() {
+        let gate = gate();
+        let me = Some(std::process::id());
+        let a = gate.turn_enter("a".into(), "a".into(), None, me, Some("t1".into()));
+        assert!(running(&gate, &a.id).await);
+        // The reply that said "running" was lost: the retry must not queue behind itself.
+        let again = gate.turn_enter("a".into(), "a".into(), None, me, Some("t1".into()));
+        assert_eq!((again.id.as_str(), again.state), (a.id.as_str(), TurnState::Running));
+        assert_eq!(gate.snapshot().items.len(), 1);
+        let other = gate.turn_enter("b".into(), "b".into(), None, me, Some("t2".into()));
+        assert_ne!(other.id, a.id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_place_lasts_while_the_command_runs_and_returns_after_a_restart() {
+        let gate = gate();
+        let mut wrapper = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = wrapper.id();
+        wrapper.wait().unwrap();
+        let a = gate.turn_enter("a".into(), "a".into(), None, Some(dead), None);
+        assert!(running(&gate, &a.id).await);
+        // The command still runs (this process stands in for it) though the wrapper is gone.
+        assert!(gate.turn_started(&a.id, Some(dead), std::process::id(), "a".into(), "a".into()));
+        gate.reap_turns();
+        assert!(gate.turn_status(&a.id).is_some(), "freed while the build still ran");
+        // A fresh daemon (restart) learns of it from the next heartbeat.
+        let fresh = Arc::new(Gate::default());
+        assert!(fresh.snapshot().items.is_empty());
+        let me = Some(std::process::id());
+        assert!(fresh.turn_started("old", me, std::process::id(), "app tests".into(), "xcodebuild -scheme X --token abc".into()));
+        let items = fresh.snapshot().items;
+        assert_eq!((items[0].id.as_str(), items[0].state), ("old", WorkloadState::Running));
+        assert_eq!(items[0].command.as_deref(), Some("xcodebuild"));
+        let next = fresh.turn_enter("b".into(), "b".into(), None, me, None);
+        assert_eq!(next.state, TurnState::Queued, "the restored build still holds the slot");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn raw_arguments_never_reach_the_snapshot() {
+        let gate = gate();
+        let a = gate.turn_enter("run".into(), "npm publish --token=hunter2 https://u:p@h".into(), None, None, None);
+        let snapshot = serde_json::to_string(&gate.snapshot()).unwrap();
+        assert!(!snapshot.contains("hunter2") && !snapshot.contains("u:p@h"), "{snapshot}");
+        assert!(snapshot.contains("npm publish"));
+        gate.turn_leave(&a.id, None);
     }
 }

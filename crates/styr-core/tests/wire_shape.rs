@@ -1593,6 +1593,8 @@ fn turn_wire_shape() {
     for wire in [
         json!({"op":"turn","action":{"action":"enter","label":"cargo test","command":"cargo test","cwd":"/r"}}),
         json!({"op":"turn","action":{"action":"enter","label":"l","command":"c"}}),
+        json!({"op":"turn","action":{"action":"enter","label":"l","command":"c","token":"1-2"}}),
+        json!({"op":"turn","action":{"action":"started","id":"T","child_pid":7,"label":"l","command":"c"}}),
         json!({"op":"turn","action":{"action":"poll","id":"T"}}),
         json!({"op":"turn","action":{"action":"leave","id":"T"}}),
     ] {
@@ -1610,6 +1612,11 @@ fn turn_wire_shape() {
     assert_eq!(serde_json::to_value(bare).unwrap(),
         json!({"id":"T","state":"running","ahead":0,"queued_ms":0}));
     let _ = TurnAction::Poll { id: "T".into() };
+    let canceled: TurnStatus = serde_json::from_value(
+        json!({"id":"T","state":"canceled","ahead":0,"queued_ms":0}),
+    )
+    .unwrap();
+    assert_eq!(canceled.state, TurnState::Canceled);
 }
 
 #[test]

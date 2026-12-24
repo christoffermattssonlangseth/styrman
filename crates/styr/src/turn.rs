@@ -12,15 +12,17 @@ use styr_core::{
 pub(crate) struct Slot(Option<String>);
 
 impl Slot {
-    /// Wait for a place. Never fails the caller's work: if the daemon is missing or
-    /// too old to know the queue, say so and let the command run.
-    pub(crate) fn acquire(label: &str, command: &str) -> Slot {
+    /// Wait for a place. If the daemon is missing or too old to know the queue, say
+    /// so and let the command run. A canceled or lost place is an error: the command
+    /// must not run outside the queue then.
+    pub(crate) fn acquire(label: &str, command: &str) -> Result<Slot> {
         match wait_for_place(label, command) {
-            Ok(id) => Slot(id),
-            Err(error) => {
+            Ok(id) => Ok(Slot(id)),
+            Err(Refusal::Unavailable(error)) => {
                 eprintln!("styr turn: running without the queue ({error:#})");
-                Slot(None)
+                Ok(Slot(None))
             }
+            Err(Refusal::Denied(error)) => Err(error),
         }
     }
 
@@ -60,27 +62,59 @@ fn turn(action: TurnAction, long: bool) -> Result<TurnStatus> {
     }
 }
 
-fn wait_for_place(label: &str, command: &str) -> Result<Option<String>> {
+enum Refusal {
+    /// No daemon, or one that does not know the queue: run without it.
+    Unavailable(anyhow::Error),
+    /// The place was canceled or lost: do not run.
+    Denied(anyhow::Error),
+}
+
+fn wait_for_place(label: &str, command: &str) -> std::result::Result<Option<String>, Refusal> {
     if inside_slot() {
         return Ok(None);
     }
     let cwd = std::env::current_dir()
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned));
+    // The same token on every join of this run, so a lost reply never queues twice.
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        styr_core::event::now_ms()
+    );
     let mut attempts = 0;
+    let mut first = true;
     'enter: loop {
-        let mut status = turn(
+        let enter = turn(
             TurnAction::Enter {
                 label: label.to_owned(),
                 command: command.to_owned(),
                 cwd: cwd.clone(),
+                token: Some(token.clone()),
             },
             false,
-        )?;
+        );
+        let mut status = match enter {
+            Ok(status) => status,
+            Err(error) if first => return Err(Refusal::Unavailable(error)),
+            Err(error) if attempts < 3 => {
+                attempts += 1;
+                eprintln!("styr turn: daemon not answering ({error:#}); retrying");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue 'enter;
+            }
+            Err(error) => return Err(Refusal::Denied(error)),
+        };
+        first = false;
         let mut told = None;
         loop {
             match status.state {
                 TurnState::Passthrough => return Ok(None),
+                TurnState::Canceled => {
+                    return Err(Refusal::Denied(anyhow::anyhow!(
+                        "canceled while queued; the command did not run"
+                    )));
+                }
                 TurnState::Running => {
                     if told.is_some() {
                         eprintln!("styr turn: your turn, running now");
@@ -101,10 +135,10 @@ fn wait_for_place(label: &str, command: &str) -> Result<Option<String>> {
                 Ok(next) => status = next,
                 Err(error) if attempts < 3 => {
                     attempts += 1;
-                    eprintln!("styr turn: lost my place ({error:#}); queueing again");
+                    eprintln!("styr turn: lost my place ({error:#}); joining again");
                     continue 'enter;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(Refusal::Denied(error)),
             }
         }
     }
@@ -129,12 +163,45 @@ pub(crate) fn run(label: Option<String>, command: Vec<String>) -> Result<()> {
     let Some(program) = command.first() else {
         bail!("usage: styr turn -- <command>");
     };
-    let text = command.join(" ");
-    let slot = Slot::acquire(label.as_deref().unwrap_or(&text), &text);
-    let status = std::process::Command::new(program)
+    // The queue shows the program and subcommand only: arguments can hold credentials.
+    let shown = styr_core::workload::safe_command_label(&command.join(" "));
+    let label = label.unwrap_or_else(|| shown.clone());
+    let slot = Slot::acquire(&label, &shown)?;
+    let child = std::process::Command::new(program)
         .args(&command[1..])
         .env(TURN_SLOT_ENV, slot.env())
-        .status();
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => bail!("{program}: {error}"),
+    };
+    // Tell the daemon which process holds the place (and again every few seconds), so
+    // the place outlives a killed wrapper and returns after a daemon restart.
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let beat = slot.0.clone().map(|id| {
+        let (pid, label, shown) = (child.id(), label.clone(), shown.clone());
+        std::thread::spawn(move || {
+            loop {
+                let _ = crate::call(Request::Turn {
+                    action: TurnAction::Started {
+                        id: id.clone(),
+                        child_pid: pid,
+                        label: label.clone(),
+                        command: shown.clone(),
+                    },
+                });
+                use std::sync::mpsc::RecvTimeoutError::Timeout;
+                if !matches!(stopped.recv_timeout(std::time::Duration::from_secs(10)), Err(Timeout)) {
+                    return;
+                }
+            }
+        })
+    });
+    let status = child.wait();
+    drop(stop);
+    if let Some(beat) = beat {
+        let _ = beat.join();
+    }
     drop(slot);
     let status = match status {
         Ok(status) => status,

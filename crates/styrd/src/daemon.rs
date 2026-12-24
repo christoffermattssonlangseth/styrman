@@ -6629,17 +6629,35 @@ impl Daemon {
                 use styr_core::workload::TurnAction;
                 let gone = || anyhow::anyhow!("That place in the queue is gone (canceled, or the daemon restarted). Run the command again.");
                 let turn = match action {
-                    TurnAction::Enter { label, command, cwd } => self.workload.turn_enter(
+                    TurnAction::Enter {
+                        label,
+                        command,
+                        cwd,
+                        token,
+                    } => self.workload.turn_enter(
                         label,
                         command,
                         cwd.as_deref().map(std::path::Path::new),
                         peer_pid,
+                        token,
                     ),
+                    TurnAction::Started {
+                        id,
+                        child_pid,
+                        label,
+                        command,
+                    } => {
+                        anyhow::ensure!(
+                            self.workload.turn_started(&id, peer_pid, child_pid, label, command),
+                            "That place in the queue is not yours."
+                        );
+                        self.workload.turn_status(&id).ok_or_else(gone)?
+                    }
                     TurnAction::Poll { id } => {
                         self.workload.turn_poll(&id, peer_pid).await.ok_or_else(gone)?
                     }
                     TurnAction::Leave { id } => {
-                        self.workload.turn_leave(&id);
+                        self.workload.turn_leave(&id, peer_pid);
                         styr_core::workload::TurnStatus {
                             id,
                             state: styr_core::workload::TurnState::Passthrough,

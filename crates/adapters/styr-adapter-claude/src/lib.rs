@@ -426,8 +426,14 @@ impl AgentAdapter for ClaudeAdapter {
                         .and_then(Value::as_str)
                         .and_then(styr_core::workload::heavy_build_hint)
                 {
+                    let how = match queued {
+                        Some(queued) => format!("Run `{bare}` as `{queued}`"),
+                        None => format!(
+                            "Put `styr turn --` in front of the `{bare}` part of the command (keep the rest as it is)"
+                        ),
+                    };
                     plan.reply = Some(HookDecision::ToolHint(format!(
-                        "Styrman: this Mac runs heavy builds one at a time. Run `{bare}` as `{queued}` so it \
+                        "Styrman: this Mac runs heavy builds one at a time. {how} so it \
                          waits for its place instead of freezing the Mac. This is a suggestion; the command was not blocked."
                     )));
                 }

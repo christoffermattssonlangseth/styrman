@@ -169,7 +169,7 @@ fn quiet_execute() -> Result<bool> {
         .keep();
     prune_logs_best_effort(&logs, &log_dir, 50);
     // Heavy: wait for a place in the Mac's workload queue (a no-op inside a job or night).
-    let _slot = crate::turn::Slot::acquire("styr check", "styr check");
+    let _slot = crate::turn::Slot::acquire("styr check", "styr check")?;
     let mut out = CheckStdout(std::io::stdout().lock(), false);
     quiet_run(&root, &config, &log_dir, &mut out)
 }

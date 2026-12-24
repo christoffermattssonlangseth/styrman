@@ -96,6 +96,18 @@ pub enum TurnAction {
         command: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        /// Chosen by the caller once per run: joining again with it (after a lost
+        /// reply) returns the same place instead of queueing behind itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// The command is running as `child_pid` (repeated as a heartbeat). The place
+    /// then lasts as long as that process, and is restored if the daemon restarted.
+    Started {
+        id: String,
+        child_pid: u32,
+        label: String,
+        command: String,
     },
     /// Wait (a few seconds at most) for the place, then report where it stands.
     Poll { id: String },
@@ -110,6 +122,8 @@ pub enum TurnState {
     Running,
     /// The caller already runs inside queued work (a job or night): run at once, no slot.
     Passthrough,
+    /// The owner canceled it while it waited: the command must not run.
+    Canceled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,9 +145,29 @@ pub struct TurnStatus {
 /// slot, so a `styr turn` or `styr check` it starts goes straight through.
 pub const TURN_SLOT_ENV: &str = "STYR_TURN_SLOT";
 
+/// What the workload list may show of a command: the program and its subcommand,
+/// never the other arguments (they can carry credentials).
+pub fn safe_command_label(command: &str) -> String {
+    let mut words = command.split_whitespace();
+    let program = words.next().unwrap_or("command");
+    let program = program.rsplit('/').next().unwrap_or(program);
+    if program.contains('=') {
+        return "command".into();
+    }
+    let mut label = program.to_owned();
+    if let Some(sub) = words.next()
+        && !sub.starts_with('-')
+        && sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        label.push(' ');
+        label.push_str(sub);
+    }
+    label.chars().take(60).collect()
+}
+
 /// A bare heavy build in a shell command line, and the same line run through
 /// `styr turn`. Used by the agents' before-tool hook to suggest, never to block.
-pub fn heavy_build_hint(command: &str) -> Option<(String, String)> {
+pub fn heavy_build_hint(command: &str) -> Option<(String, Option<String>)> {
     if command.contains("styr turn") || command.contains("styr check") || command.contains("scripts/check") {
         return None;
     }
@@ -167,7 +201,12 @@ pub fn heavy_build_hint(command: &str) -> Option<(String, String)> {
         };
         if heavy {
             let bare = rest.join(" ");
-            return Some((bare.clone(), format!("styr turn -- {bare}")));
+            // Only a command that is nothing but the build can be rewritten safely: a
+            // `cd`, variables, `nice`, pipes or quotes around it would be lost.
+            let plain = command.trim() == bare
+                && !bare.contains(['"', '\'', '$', '`', '(', ')', '<', '>', '\\']);
+            let queued = plain.then(|| format!("styr turn -- {bare}"));
+            return Some((bare, queued));
         }
     }
     None
@@ -175,16 +214,30 @@ pub fn heavy_build_hint(command: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::heavy_build_hint;
+    use super::{heavy_build_hint, safe_command_label};
+
+    #[test]
+    fn labels_never_carry_arguments() {
+        assert_eq!(safe_command_label("cargo test -p styrd"), "cargo test");
+        assert_eq!(safe_command_label("/usr/bin/xcodebuild -scheme X"), "xcodebuild");
+        assert_eq!(safe_command_label("curl https://u:secret@host/x"), "curl");
+        assert_eq!(safe_command_label("npm publish --token=abc"), "npm publish");
+        assert_eq!(safe_command_label("TOKEN=abc cargo test"), "command");
+        assert_eq!(safe_command_label(""), "command");
+    }
 
     #[test]
     fn spots_bare_heavy_builds_only() {
         let hint = |c| heavy_build_hint(c).map(|(_, s)| s);
-        assert_eq!(hint("cargo test -p styrd").as_deref(), Some("styr turn -- cargo test -p styrd"));
-        assert_eq!(
-            hint("cd x && CARGO_BUILD_JOBS=2 nice -n 10 cargo build --release | tail").as_deref(),
-            Some("styr turn -- cargo build --release")
-        );
+        assert_eq!(hint("cargo test -p styrd"), Some(Some("styr turn -- cargo test -p styrd".into())));
+        // Shell context around the build: no rewrite that would drop it.
+        for wrapped in [
+            "cd x && CARGO_BUILD_JOBS=2 nice -n 10 cargo build --release | tail",
+            "cargo test -- \"a|b\"",
+            "CARGO_TARGET_DIR=/t cargo test",
+        ] {
+            assert_eq!(hint(wrapped), Some(None), "{wrapped}");
+        }
         assert!(hint("xcodebuild -scheme Styrman test").is_some());
         assert!(hint("cargo +nightly clippy").is_some());
         assert!(hint("cargo fmt").is_none() && hint("cargo --version").is_none());
