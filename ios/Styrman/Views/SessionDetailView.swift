@@ -1243,7 +1243,8 @@ struct ConversationRows: View, Equatable {
                         WorkLine(items: items, cwd: cwd, sessionId: sessionId, agent: agent,
                                  duration: TextRow.turnDuration(at: index, in: textRows),
                                  turnSeq: TextRow.turnSeq(at: index, in: textRows),
-                                 running: status == .working && id == lastWork).equatable().id(id)
+                                 running: status == .working && id == lastWork).equatable()
+                            .modifier(OnScreenItem(session: sessionId, ids: items.map(\.id))).id(id)
                     }
                 }
             }
@@ -1256,9 +1257,11 @@ struct ConversationRows: View, Equatable {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(tools, id: \.call) { TerminalToolRow(item: $0, cwd: cwd, agent: agent) }
                     }
+                    .modifier(OnScreenItem(session: sessionId, ids: [id]))
                     .id(id)
                 case .tools(let id, let tools):
-                    StepsRow(tools: tools, cwd: cwd).equatable().id(id)
+                    StepsRow(tools: tools, cwd: cwd).equatable()
+                        .modifier(OnScreenItem(session: sessionId, ids: [id])).id(id)
                 }
             }
         }
@@ -1273,7 +1276,8 @@ struct ConversationRows: View, Equatable {
                            openAsks: isNotice ? history.openAsks : [], exchanges: isNotice ? history.exchanges : [],
                            quoteDrafts: quoteDrafts, followUpReady: recordedID == followUpReplyId,
                            recordedID: history.recordedIDs[item.id], liveReply: history.liveReply.flatMap { $0.id == item.id ? $0 : nil })
-            .equatable().id(item.id)
+            .equatable()
+            .modifier(OnScreenItem(session: sessionId, ids: [recordedID])).id(item.id)
     }
 }
 
@@ -5402,6 +5406,9 @@ struct SessionActionsMenu: View, Equatable {
                     Button { showTerminal = true } label: { Label("Terminal", systemImage: "terminal") }
                 }
                 #endif
+                if !connection.isDemo {
+                    LooksWrongButton()
+                }
                 if goalBlocker == nil {
                     Button { giveGoal = true } label: { Label("Give a goal…", systemImage: "target") }
                 }

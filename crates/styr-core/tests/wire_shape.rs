@@ -1586,3 +1586,65 @@ fn screen_glance_replies() {
         assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), msg);
     }
 }
+
+#[test]
+fn looks_wrong_report() {
+    use styr_core::looks_wrong::*;
+
+    let report = LooksWrongReport {
+        note: "twice".into(),
+        app: ScreenApp {
+            version: "0.1.0 (1)".into(),
+            built: "2026-12-23T10:00:00Z".into(),
+            platform: "iPhone".into(),
+            system: "26.0".into(),
+        },
+        sessions: vec![ScreenSession {
+            session: "s1".into(),
+            last_seq: 9,
+            items: vec![ScreenRow {
+                id: "7".into(),
+                kind: "assistant".into(),
+                on_screen: true,
+            }],
+        }],
+        events: vec![ConnectionEvent {
+            at_ms: 5,
+            what: "connected".into(),
+        }],
+        screenshot: None,
+    };
+    let wire = json!({
+        "note": "twice",
+        "app": {"version": "0.1.0 (1)", "built": "2026-12-23T10:00:00Z", "platform": "iPhone", "system": "26.0"},
+        "sessions": [{"session": "s1", "last_seq": 9, "items": [{"id": "7", "kind": "assistant", "on_screen": true}]}],
+        "events": [{"at_ms": 5, "what": "connected"}]
+    });
+    assert_eq!(serde_json::to_value(&report).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<LooksWrongReport>(wire).unwrap(),
+        report
+    );
+    assert_eq!(
+        serde_json::from_value::<LooksWrongReport>(json!({})).unwrap(),
+        LooksWrongReport::default()
+    );
+    assert_eq!(
+        serde_json::to_value(LooksWrongFix {
+            session: None,
+            queued: true
+        })
+        .unwrap(),
+        json!({"queued": true})
+    );
+    assert_eq!(
+        serde_json::to_value(LooksWrongEntry {
+            id: "i".into(),
+            created_ms: 1,
+            note: "n".into(),
+            fix_session: None
+        })
+        .unwrap(),
+        json!({"id": "i", "created_ms": 1, "note": "n"})
+    );
+}

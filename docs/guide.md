@@ -653,6 +653,21 @@ Notes used to be called rules: each folder's rule became one note, word for word
 
 **Team mode:** owners and approvers add, edit, delete and accept notes; members can only suggest one (from the app, it's waiting for an owner or approver); viewers only read them.
 
+## This looks wrong
+
+Report a screen bug without describing it. **Shake the iPhone**, or choose **This looks wrong** from the list's or a session's ⋯ menu (on the Mac: the session's ⋯ menu, or **Help › This Looks Wrong**). The app takes a screenshot first, then opens a sheet where you can type or dictate a few words. **Send to Mac** sends:
+
+- the screenshot and your words,
+- the sessions on screen, with the event numbers of the items in view and the latest ones,
+- the app's version, when it was built, and the system version,
+- the last 40 connection changes.
+
+The report goes to the Mac of the session on screen (else your current Mac) and stays there, in `looks-wrong/` in Styrman's data folder, for 30 days. Screenshots can show private code or mail; nothing is sent anywhere else or committed.
+
+**Fix it** starts a small helper in its own worktree of Styrman's source, with the report as its brief. It uses Claude if set up, else the next agent, and it doesn't merge or push. The Mac finds the source from your sessions, so start a session in that folder once if it says it doesn't know where it is. The helper's usual approvals reach your phone, including reading the screenshot, which is outside its folder. Earlier reports are listed under the sheet, with **Fix it** or **Open the helper**. Only the Mac's owner can report or fix.
+
+While you're typing, a shake stays iOS's undo, and in a card deck it undoes the last card.
+
 ## Continue on another Mac
 
 Open a shared session's menu and choose **Continue on another Mac…**. Pick a connected Mac and an agent, then review the goal, findings, next step, changed files, and unpushed commits. You can edit the handoff notes before sending. The target checks known repository folders for a matching Git remote. Enter a repository path on the target Mac if it cannot find one automatically.

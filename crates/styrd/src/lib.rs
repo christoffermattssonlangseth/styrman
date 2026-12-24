@@ -255,6 +255,7 @@ async fn run_daemon(
             let recovery = tokio::task::spawn_blocking(move || {
                 uploads::prune(&dir);
                 diagnostics::prune(&dir);
+                daemon::looks_wrong::prune(&dir);
                 d.recover_checks(stale_checks);
                 d.recover_review_refs();
                 if let Err(e) = daemon::tokens::ensure_price_config(&dir) {

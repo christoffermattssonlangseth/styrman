@@ -571,6 +571,13 @@ pub fn router_with_catch_up_gap(
             )),
         )
         .route(
+            "/v1/looks-wrong",
+            get(looks_wrong_list).post(looks_wrong_save).layer(
+                axum::extract::DefaultBodyLimit::max(crate::daemon::looks_wrong::MAX_BYTES),
+            ),
+        )
+        .route("/v1/looks-wrong/{id}/fix", post(looks_wrong_fix))
+        .route(
             "/v1/prompt/{session}",
             post(prompt_from_notification).layer(axum::extract::DefaultBodyLimit::max(
                 4 * crate::prompts::MAX_PROMPT_CHARS + 1024,
@@ -1406,6 +1413,66 @@ async fn diagnostics(
             Json(serde_json::json!({"ok": true})).into_response()
         }
         Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// Screen reports ("This looks wrong") show what was on the owner's screen, and
+/// fixing one starts an agent: the owner only.
+const LOOKS_WRONG_OWNER: &str = "Only the owner can report and fix screen problems.";
+
+async fn looks_wrong_save(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(r) = authed_owner(&st, &headers, LOOKS_WRONG_OWNER) {
+        return r;
+    }
+    match st.daemon.save_looks_wrong(&body) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+async fn looks_wrong_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authed_owner(&st, &headers, LOOKS_WRONG_OWNER) {
+        return r;
+    }
+    match st.daemon.looks_wrong_reports() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+async fn looks_wrong_fix(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let (device, person) = match authed_owner(&st, &headers, LOOKS_WRONG_OWNER) {
+        Ok(auth) => auth,
+        Err(r) => return r,
+    };
+    let daemon = st.daemon.clone();
+    let (from, owner) = (device.clone(), person.as_ref().map(|p| p.id.clone()));
+    let result =
+        tokio::task::spawn_blocking(move || daemon.fix_looks_wrong(&id, &from, owner.as_deref()))
+            .await;
+    match result {
+        Ok(Ok(fix)) => {
+            audit_as(
+                &st.daemon,
+                &device,
+                person.as_ref(),
+                AuditEntry::new(AuditKind::StartSession, "started a fix for a screen report"),
+            );
+            Json(fix).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => {
+            tracing::error!("screen report fix: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't start the fix")
+        }
     }
 }
 

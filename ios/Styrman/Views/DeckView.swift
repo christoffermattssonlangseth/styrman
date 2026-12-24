@@ -463,6 +463,9 @@ struct DeckView: View {
             .onReceive(NotificationCenter.default.publisher(for: .styrmanDeviceShaken)) { _ in
                 if let ctrl = activeController { performUndo(ctrl) }
             }
+            // Here the shake undoes: it isn't also a screen report.
+            .onAppear { LooksWrong.shared.shakeTakers += 1 }
+            .onDisappear { LooksWrong.shared.shakeTakers -= 1 }
             #endif
         }
         .modifier(DeckSharingPresentation(sharing: sharing, deckId: deckId, connection: connection))

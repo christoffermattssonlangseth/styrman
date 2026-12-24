@@ -16,6 +16,7 @@ pub mod ids;
 pub mod ipc;
 pub mod forms;
 pub mod jobs;
+pub mod looks_wrong;
 pub mod branches;
 pub mod mail;
 pub mod morning;
