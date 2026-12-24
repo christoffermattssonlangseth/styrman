@@ -1426,6 +1426,7 @@ enum ServerMsg: Decodable, Sendable {
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
         case starts, start
+        case pace
         case providers, budget, usageSupported = "usage_supported", lanURLs = "lan_urls", lanCert = "lan_cert"
         case daemonVersion = "daemon_version", deviceId = "device_id", lastSeq = "last_seq"
         case ids, rules, tasks, paused, ideas, briefs, brief, notes, marks, table, report, routing, reviews
@@ -1469,7 +1470,10 @@ enum ServerMsg: Decodable, Sendable {
                 typeNowSupported: try c.decodeIfPresent(Bool.self, forKey: .typeNowSupported) ?? false)
         case "usage_queue": self = .usageQueue(try c.decode([UsageStart].self, forKey: .starts))
         case "start_queued": self = .startQueued(try c.decode(UsageStart.self, forKey: .start))
-        case "usage": self = .usage(try c.decode([UsageProvider].self, forKey: .providers), try? c.decodeIfPresent(Budget.self, forKey: .budget))
+        case "usage":
+            var budget = try? c.decodeIfPresent(Budget.self, forKey: .budget)
+            budget?.pace = try? c.decodeIfPresent(PacePlan.self, forKey: .pace)
+            self = .usage(try c.decode([UsageProvider].self, forKey: .providers), budget)
         case "projects": self = .projects(try c.decodeIfPresent([PinnedProject].self, forKey: .projects) ?? [])
         case "sessions": self = .sessions(try c.decode([SessionSummary].self, forKey: .sessions))
         case "sessions_core": self = .sessionsCore(try c.decode([SessionSummary].self, forKey: .sessions))

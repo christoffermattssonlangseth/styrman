@@ -136,7 +136,48 @@ struct GoalSpend {
 struct Budget: Decodable, Sendable {
     let atMs: Int64
     let agents: [AgentBudget]
+    /// Weekly pace, gear and keep-free rule; set from the `usage` message, not this object.
+    var pace: PacePlan? = nil
     enum CodingKeys: String, CodingKey { case agents, atMs = "at_ms" }
+}
+
+/// What the Mac says about the week's pace: the gear helpers run in, one forecast per
+/// agent with enough data, and the temporary keep-free rule.
+struct PacePlan: Decodable, Sendable, Equatable {
+    /// "normal", "eco" or "auto" (what was chosen).
+    let gear: String
+    /// "normal" or "eco" (what is in force).
+    let effective: String
+    var forecasts: [PaceForecast] = []
+    let free: KeepFreeRule?
+}
+
+struct PaceForecast: Decodable, Sendable, Equatable, Identifiable {
+    let agent: String
+    let exhaustsAtMs: Int64?
+    let resetsAtMs: Int64
+    var id: String { agent }
+    enum CodingKeys: String, CodingKey {
+        case agent, exhaustsAtMs = "exhausts_at_ms", resetsAtMs = "resets_at_ms"
+    }
+
+    /// "Claude: at this pace, empty Thu 14:00, resets Sat 09:00."
+    func sentence(clock: (Int64) -> String) -> String {
+        let name = agent == "claude" ? "Claude" : agent == "codex" ? "Codex" : agent
+        if let empty = exhaustsAtMs {
+            return "\(name): at this pace, empty \(clock(empty)), resets \(clock(resetsAtMs))."
+        }
+        return "\(name): at this pace, lasts until it resets \(clock(resetsAtMs))."
+    }
+}
+
+struct KeepFreeRule: Decodable, Sendable, Equatable {
+    let claudePercent: Int
+    let codexPercent: Int
+    let untilMs: Int64
+    enum CodingKeys: String, CodingKey {
+        case claudePercent = "claude_percent", codexPercent = "codex_percent", untilMs = "until_ms"
+    }
 }
 
 struct AgentBudget: Decodable, Sendable, Identifiable {

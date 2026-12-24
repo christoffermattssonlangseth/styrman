@@ -27,6 +27,9 @@ struct UsageView: View {
                             )
                             .padding(.top, 40)
                         } else if let budget = connection.budget {
+                            if let pace = budget.pace {
+                                PaceCard(pace: pace, now: context.date)
+                            }
                             BudgetCard(budget: budget, now: context.date)
                             if let providers = connection.usage, !providers.isEmpty {
                                 HeadroomCard(providers: providers, now: context.date)
@@ -385,5 +388,51 @@ struct UsageLine: View {
     /// "5h Window" → "5h", "Weekly Cap" → "Weekly".
     static func short(_ title: String) -> String {
         title.split(separator: " ").first.map(String.init) ?? title
+    }
+}
+
+/// One sentence per agent on where the week is heading, the gear, and the keep-free rule.
+/// Nothing for an agent until there is enough data to say.
+struct PaceCard: View {
+    let pace: PacePlan
+    let now: Date
+
+    private static let clock: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("EEEHHmm")
+        return f
+    }()
+
+    private var gearText: String {
+        switch (pace.gear, pace.effective) {
+        case ("auto", let eff): "Auto, now \(eff == "eco" ? "Eco" : "Normal")"
+        case ("eco", _): "Eco"
+        default: "Normal"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("WEEKLY PACE").font(.caption.weight(.semibold)).tracking(1.2).foregroundStyle(.secondary)
+            if pace.forecasts.isEmpty {
+                Text("Not enough readings yet to say where the week is heading.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(pace.forecasts) { f in
+                Text(f.sentence { Self.clock.string(from: Date(timeIntervalSince1970: Double($0) / 1000)) })
+                    .font(.subheadline)
+            }
+            Text("Helper gear: \(gearText)" + (pace.effective == "eco" ? " · smaller helper models, more room preferred" : ""))
+                .font(.caption).foregroundStyle(.secondary)
+            if let rule = pace.free, rule.untilMs > Int64(now.timeIntervalSince1970 * 1000) {
+                Text("Keeping \(rule.claudePercent)% of Claude and \(rule.codexPercent)% of Codex free until \(Self.clock.string(from: Date(timeIntervalSince1970: Double(rule.untilMs) / 1000)))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text("Change with styr config usage gear eco|normal|auto, or keep 25 15 18:00 on your Mac.")
+                .font(.caption2).foregroundStyle(.tertiary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(Theme.Spacing.lg)
+        .styrmanCard()
     }
 }

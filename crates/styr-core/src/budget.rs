@@ -8,12 +8,80 @@ use serde::{Deserialize, Serialize};
 /// The agents budgets are kept for, as `styr` names them.
 pub const AGENTS: [&str; 3] = ["claude", "codex", "agy"];
 
+/// How helpers are steered by the weekly pace. `Normal` changes nothing (the default);
+/// `Eco` gives helpers one size smaller and prefers the agent with more room; `Auto`
+/// is `Eco` while an agent is forecast to run out well before its weekly reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GearMode {
+    #[default]
+    Normal,
+    Eco,
+    Auto,
+}
+
+impl GearMode {
+    pub fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Eco => "eco",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "normal" => Some(Self::Normal),
+            "eco" => Some(Self::Eco),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    /// The gear in force: `Auto` follows the forecasts.
+    pub fn effective(self, forecasts: &[PaceForecast]) -> Gear {
+        match self {
+            Self::Normal => Gear::Normal,
+            Self::Eco => Gear::Eco,
+            Self::Auto if forecasts.iter().any(PaceForecast::early) => Gear::Eco,
+            Self::Auto => Gear::Normal,
+        }
+    }
+}
+
+/// The gear helper routing uses right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gear {
+    #[default]
+    Normal,
+    Eco,
+}
+
+/// A temporary rule: keep this share of each agent's window free, until `until_ms`.
+/// 0 for an agent means no floor for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FreeRule {
+    pub claude_percent: u8,
+    pub codex_percent: u8,
+    pub until_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsageSettings {
     pub reserve_percent: u8,
     pub wait_minutes: u32,
     pub timeout_minutes: u32,
+    #[serde(skip_serializing_if = "GearMode::is_normal")]
+    pub gear: GearMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free: Option<FreeRule>,
 }
 
 impl Default for UsageSettings {
@@ -22,11 +90,74 @@ impl Default for UsageSettings {
             reserve_percent: 70,
             wait_minutes: 180,
             timeout_minutes: 10,
+            gear: GearMode::Normal,
+            free: None,
         }
     }
 }
 
 impl UsageSettings {
+    /// Why an unattended start should hold: the Claude weekly threshold, or the
+    /// keep-free rule while it runs.
+    pub fn reserve_reason_at(&self, budget: &AgentBudget, now: i64) -> Option<String> {
+        self.reserve_reason(budget)
+            .or_else(|| self.free_reason(budget, now))
+    }
+
+    /// The keep-free rule holds `budget`'s agent: its 5h window (else its tightest) has
+    /// less than the floor free, or no fresh reading exists to say.
+    pub fn free_reason(&self, budget: &AgentBudget, now: i64) -> Option<String> {
+        let rule = self.free.filter(|r| r.until_ms > now)?;
+        let floor = match budget.agent.as_str() {
+            "claude" => rule.claude_percent,
+            "codex" => rule.codex_percent,
+            _ => return None,
+        };
+        if floor == 0 {
+            return None;
+        }
+        let name = match budget.agent.as_str() {
+            "claude" => "Claude",
+            _ => "Codex",
+        };
+        let fresh = |w: &&BudgetWindow| budget.counts(w, now) && !w.uncertain(now);
+        // The 5h window is what the rule protects. Without a fresh one, fall back to the
+        // tightest fresh window only for a plan that has no 5h window at all (a fresh
+        // weekly-only snapshot); otherwise the 5h headroom is unknown, so hold.
+        let five = budget.windows.iter().find(|w| w.kind == "5h");
+        let window = match five {
+            Some(w) if fresh(&w) => Some(w),
+            Some(_) => None,
+            None if weekly_only(&budget.windows, now) => budget
+                .windows
+                .iter()
+                .filter(fresh)
+                .max_by(|a, b| {
+                    AgentBudget::used(a, now).total_cmp(&AgentBudget::used(b, now))
+                }),
+            None => budget
+                .windows
+                .iter()
+                .filter(fresh)
+                .max_by(|a, b| {
+                    AgentBudget::used(a, now).total_cmp(&AgentBudget::used(b, now))
+                })
+                .filter(|_| budget.windows.iter().all(|w| fresh(&w))),
+        };
+        let Some(w) = window else {
+            return Some(format!(
+                "{name} has no fresh 5h reading and the keep-{floor}%-free rule is on"
+            ));
+        };
+        let free = (1.0 - AgentBudget::used(w, now)).clamp(0.0, 1.0) * 100.0;
+        (free < f64::from(floor)).then(|| {
+            format!(
+                "{name} has {free:.0}% of its {} window free; the rule keeps {floor}% free",
+                w.kind
+            )
+        })
+    }
+
     pub fn reserve_reason(&self, budget: &AgentBudget) -> Option<String> {
         if budget.agent != "claude" {
             return None;
@@ -294,6 +425,85 @@ pub fn age(ms: i64) -> String {
     }
 }
 
+const FORECAST_MIN_ELAPSED_MS: f64 = 12.0 * 3_600_000.0;
+const FORECAST_MIN_USED: f64 = 0.03;
+/// `Auto` gear turns to Eco when an agent runs out this long before its reset.
+const EARLY_MS: i64 = 12 * 3_600_000;
+
+/// "At this pace, empty <exhausts_at_ms>, resets <resets_at_ms>": the week's forecast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaceForecast {
+    pub agent: String,
+    /// When the weekly window runs out at the pace so far; none when it lasts to the reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausts_at_ms: Option<i64>,
+    pub resets_at_ms: i64,
+}
+
+impl PaceForecast {
+    /// "Claude: at this pace, empty Thu 14:00, resets Sat 09:00." `clock` formats a time.
+    pub fn sentence(&self, name: &str, clock: impl Fn(i64) -> String) -> String {
+        match self.exhausts_at_ms {
+            Some(at) => format!(
+                "{name}: at this pace, empty {}, resets {}.",
+                clock(at),
+                clock(self.resets_at_ms)
+            ),
+            None => format!(
+                "{name}: at this pace, lasts until it resets {}.",
+                clock(self.resets_at_ms)
+            ),
+        }
+    }
+
+    /// Runs out well before the reset.
+    pub fn early(&self) -> bool {
+        self.exhausts_at_ms
+            .is_some_and(|at| self.resets_at_ms - at >= EARLY_MS)
+    }
+}
+
+/// What the phone shows on Usage: the gear, one forecast per agent that has enough data,
+/// and the keep-free rule if it is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaceView {
+    pub gear: GearMode,
+    pub effective: Gear,
+    #[serde(default)]
+    pub forecasts: Vec<PaceForecast>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free: Option<FreeRule>,
+}
+
+impl Budget {
+    pub fn forecasts(&self) -> Vec<PaceForecast> {
+        self.agents
+            .iter()
+            .filter_map(|a| a.weekly_forecast(self.at_ms))
+            .collect()
+    }
+}
+
+impl UsageSettings {
+    /// The gear in force for `budget`.
+    pub fn gear_now(&self, budget: &Budget) -> Gear {
+        match self.gear {
+            GearMode::Normal => Gear::Normal,
+            mode => mode.effective(&budget.forecasts()),
+        }
+    }
+
+    pub fn pace_view(&self, budget: &Budget) -> PaceView {
+        let forecasts = budget.forecasts();
+        PaceView {
+            gear: self.gear,
+            effective: self.gear.effective(&forecasts),
+            forecasts,
+            free: self.free.filter(|r| r.until_ms > budget.at_ms),
+        }
+    }
+}
+
 const DAY_MS: f64 = 86_400_000.0;
 
 /// What an agent has to spend per day of its week: weekly share left over the days until
@@ -329,6 +539,28 @@ impl AgentBudget {
             days_real: real.unwrap_or(7.0),
             reset_known: reset.is_some(),
             per_day: left / days,
+        })
+    }
+
+    /// Where the week is heading at the pace so far. None until there is enough to say:
+    /// no fresh weekly reading, a reset not known, under 12 hours into the week or under
+    /// 3% used.
+    pub fn weekly_forecast(&self, now: i64) -> Option<PaceForecast> {
+        let w = self
+            .windows
+            .iter()
+            .find(|w| w.kind == "weekly" && self.counts(w, now) && !w.uncertain(now))?;
+        let reset = w.resets_at_ms.filter(|r| *r > now)?;
+        let elapsed = (now - (reset - 7 * DAY_MS as i64)) as f64;
+        let used = Self::used(w, now);
+        if elapsed < FORECAST_MIN_ELAPSED_MS || used < FORECAST_MIN_USED {
+            return None;
+        }
+        let empty = now + ((1.0 - used) / used * elapsed) as i64;
+        Some(PaceForecast {
+            agent: self.agent.clone(),
+            exhausts_at_ms: (empty < reset).then_some(empty),
+            resets_at_ms: reset,
         })
     }
 
@@ -1053,5 +1285,78 @@ mod tests {
         );
         assert_eq!(window_kind(Some(18_000.0), "x"), "5h");
         assert_eq!(window_kind(None, "Weekly Cap"), "weekly");
+    }
+
+    #[test]
+    fn forecast_waits_for_data_then_projects_the_pace() {
+        // 3.5 days into the week (reset in 3.5 days), 70% used: empty in 1.5 days.
+        let a = agent("claude", vec![wk(0.7, Some(3.5))]);
+        let f = a.weekly_forecast(now()).unwrap();
+        let in_days = (f.exhausts_at_ms.unwrap() - now()) as f64 / DAY_MS;
+        assert!((in_days - 1.5).abs() < 0.01, "{in_days}");
+        assert!(f.early());
+        assert_eq!(
+            f.sentence("Claude", |t| format!("t{}", (t - now()) / 3_600_000)),
+            "Claude: at this pace, empty t36, resets t84."
+        );
+        // On track: 30% used half way lasts to the reset.
+        let f = agent("claude", vec![wk(0.3, Some(3.5))]).weekly_forecast(now()).unwrap();
+        assert_eq!(f.exhausts_at_ms, None);
+        assert!(!f.early());
+        assert!(f.sentence("Codex", |_| "Sat".into()).contains("lasts until it resets Sat"));
+        // Too early in the week, too little used, unknown reset, stale reading: nothing.
+        assert!(agent("claude", vec![wk(0.9, Some(6.8))]).weekly_forecast(now()).is_none());
+        assert!(agent("claude", vec![wk(0.01, Some(3.5))]).weekly_forecast(now()).is_none());
+        assert!(agent("claude", vec![wk(0.5, None)]).weekly_forecast(now()).is_none());
+        let mut stale = wk(0.5, Some(3.5));
+        stale.observed_at_ms = now() - 3 * 3_600_000;
+        assert!(agent("claude", vec![stale]).weekly_forecast(now()).is_none());
+    }
+
+    #[test]
+    fn gears_default_to_normal_and_auto_follows_the_forecast() {
+        assert_eq!(UsageSettings::default().gear, GearMode::Normal);
+        let json = serde_json::to_value(UsageSettings::default()).unwrap();
+        assert!(json.get("gear").is_none() && json.get("free").is_none());
+        let fast = budget_of(vec![agent("claude", vec![wk(0.7, Some(3.5))])]);
+        let slow = budget_of(vec![agent("claude", vec![wk(0.3, Some(3.5))])]);
+        let with = |gear| UsageSettings { gear, ..UsageSettings::default() };
+        assert_eq!(with(GearMode::Normal).gear_now(&fast), Gear::Normal);
+        assert_eq!(with(GearMode::Eco).gear_now(&slow), Gear::Eco);
+        assert_eq!(with(GearMode::Auto).gear_now(&fast), Gear::Eco);
+        assert_eq!(with(GearMode::Auto).gear_now(&slow), Gear::Normal);
+    }
+
+    #[test]
+    fn free_rule_holds_below_the_floor_until_it_ends() {
+        let rule = FreeRule { claude_percent: 25, codex_percent: 0, until_ms: now() + 3_600_000 };
+        let s = UsageSettings { free: Some(rule), ..UsageSettings::default() };
+        let mut five = win("5h", 0.8);
+        five.observed_at_ms = now();
+        let claude = agent("claude", vec![five.clone()]);
+        let why = s.free_reason(&claude, now()).unwrap();
+        assert!(why.contains("20% of its 5h window free"), "{why}");
+        assert!(s.reserve_reason_at(&claude, now()).is_some());
+        // Room above the floor, no floor for Codex, a rule that has ended: not held.
+        five.used_fraction = 0.5;
+        assert!(s.free_reason(&agent("claude", vec![five]), now()).is_none());
+        assert!(s.free_reason(&agent("codex", vec![win("5h", 0.99)]), now()).is_none());
+        assert!(s.free_reason(&claude, now() + 3_600_001).is_none());
+        // No fresh reading while the rule is on: held.
+        let unknown = AgentBudget::new("claude");
+        assert!(s.free_reason(&unknown, now()).unwrap().contains("no fresh 5h reading"));
+        // A stale 5h reading at 95% used is not skipped for a fresh weekly one at 20%.
+        let mut stale = win("5h", 0.95);
+        stale.observed_at_ms = now() - 3 * 3_600_000;
+        let mut weekly = win("weekly", 0.2);
+        weekly.observed_at_ms = now();
+        let mixed = agent("claude", vec![stale, weekly.clone()]);
+        assert!(s.free_reason(&mixed, now()).unwrap().contains("no fresh 5h reading"));
+        // A weekly-only plan uses its weekly window; the tightest fresh window wins.
+        let only = agent("claude", vec![weekly]);
+        assert!(s.free_reason(&only, now()).is_none());
+        let mut tight = win("weekly", 0.9);
+        tight.observed_at_ms = now();
+        assert!(s.free_reason(&agent("claude", vec![tight]), now()).is_some());
     }
 }

@@ -966,6 +966,27 @@ private final class RecallTestDaemon: LocalDaemon {
         #expect(budget.agents.first?.probeOkMs == 2000)
     }
 
+    @Test func usagePaceDecodesAndOldDaemonsHaveNone() throws {
+        let old = try decode(ServerMsg.self, #"{"type":"usage","providers":[],"budget":{"at_ms":1,"agents":[]}}"#)
+        guard case .usage(_, let oldBudget) = old else { Issue.record("not usage"); return }
+        #expect(oldBudget?.pace == nil)
+        let frame = """
+        {"type":"usage","providers":[],"budget":{"at_ms":1,"agents":[]},
+         "pace":{"gear":"auto","effective":"eco","forecasts":[
+           {"agent":"claude","exhausts_at_ms":5000,"resets_at_ms":9000},
+           {"agent":"codex","resets_at_ms":9000}],
+          "free":{"claude_percent":25,"codex_percent":15,"until_ms":7000}}}
+        """
+        guard case .usage(_, let budget) = try decode(ServerMsg.self, frame), let pace = budget?.pace else {
+            Issue.record("no pace"); return
+        }
+        #expect(pace.gear == "auto" && pace.effective == "eco")
+        #expect(pace.free?.claudePercent == 25 && pace.free?.untilMs == 7000)
+        let clock: (Int64) -> String = { "t\($0 / 1000)" }
+        #expect(pace.forecasts[0].sentence(clock: clock) == "Claude: at this pace, empty t5, resets t9.")
+        #expect(pace.forecasts[1].sentence(clock: clock) == "Codex: at this pace, lasts until it resets t9.")
+    }
+
     @Test func aSizedSessionSaysWhatItGotAndWhy() throws {
         let json = """
         {"id": "S", "agent": "claude", "native_id": "n", "cwd": "/r", "title": null, "model": "haiku",

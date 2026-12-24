@@ -1605,6 +1605,9 @@ pub enum ServerMsg {
         /// Every source per agent (Karv, Codex's logs, limit messages); newer daemons.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         budget: Option<crate::budget::Budget>,
+        /// The weekly pace sentence data, the gear and the keep-free rule; newer daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pace: Option<crate::budget::PaceView>,
     },
     Folders {
         listing: FolderListing,

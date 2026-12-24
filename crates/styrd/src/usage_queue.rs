@@ -253,6 +253,25 @@ impl Entry {
     }
 }
 
+/// How often a start held by the keep-free rule looks at the meters again.
+const HOLD_RECHECK_MS: i64 = 5 * 60_000;
+
+/// An unattended start the keep-free rule holds: it waits in the queue and is rechecked,
+/// and goes when the room is back or the rule has ended.
+#[derive(Debug)]
+pub(crate) struct KeepFreeHold {
+    pub until_ms: i64,
+    pub why: String,
+}
+
+impl std::fmt::Display for KeepFreeHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Held. {}", self.why)
+    }
+}
+
+impl std::error::Error for KeepFreeHold {}
+
 pub(crate) fn label(agent: AgentKind) -> &'static str {
     crate::budget::display_name(crate::budget::agent_name(agent))
 }
@@ -288,6 +307,17 @@ fn hard_limit(budget: &AgentBudget, now: i64) -> Option<(Option<i64>, String)> {
 }
 
 impl Daemon {
+    /// The keep-free rule's hold on `agent` now: when the rule ends, and why.
+    pub(crate) fn keep_free_hold(&self, agent: AgentKind, budget: &Budget) -> Option<KeepFreeHold> {
+        let settings = self.usage_settings();
+        let rule = settings.free.filter(|r| r.until_ms > budget.at_ms)?;
+        let name = crate::budget::agent_name(agent);
+        let reading = budget.agents.iter().find(|a| a.agent == name)?;
+        settings
+            .free_reason(reading, budget.at_ms)
+            .map(|why| KeepFreeHold { until_ms: rule.until_ms, why })
+    }
+
     pub(crate) fn usage_limit_reason(&self, agent: AgentKind, budget: &Budget) -> Option<String> {
         budget
             .agents
@@ -454,17 +484,26 @@ impl Daemon {
         budget: &Budget,
     ) -> Result<Option<QueuedStart>> {
         let now = budget.at_ms;
-        let Some((reset_ms, reason)) = budget
+        let limit = budget
             .agents
             .iter()
             .find(|r| r.agent == crate::budget::agent_name(requested))
-            .and_then(|r| hard_limit(r, now))
-        else {
+            .and_then(|r| hard_limit(r, now));
+        // Unattended starts the keep-free rule holds wait here and are rechecked.
+        let hold = limit
+            .is_none()
+            .then(|| unattended.then(|| self.keep_free_hold(requested, budget)).flatten())
+            .flatten();
+        let held = hold.is_some();
+        let Some((reset_ms, reason)) = limit.or(hold.map(|h| {
+            (Some(now + HOLD_RECHECK_MS), h.why)
+        })) else {
             return Ok(None);
         };
         let settings = self.usage_settings();
-        let wait_now = wait_ok
-            && reset_ms.is_some_and(|at| {
+        let wait_now = held
+            || wait_ok
+                && reset_ms.is_some_and(|at| {
                 at > now && at - now <= i64::from(settings.wait_minutes) * 60_000
             });
         let substitute = (!wait_now)
@@ -674,8 +713,9 @@ impl Daemon {
         }
         let large = choice.size == Some(TaskSize::Large);
         launch.routed = Some((picked, choice));
-        if large || launch.read_only {
-            let budget = self.budget_for_start(picked, true);
+        let budget = self.budget_for_start(picked, true);
+        let held = launch.is_helper() && self.keep_free_hold(picked, &budget).is_some();
+        if large || launch.read_only || held {
             let name = Path::new(&launch.cwd)
                 .file_name()
                 .map(|n| n.to_string_lossy())
@@ -1309,6 +1349,12 @@ impl Daemon {
             let budget = self.budget_for_start(e.actual, true);
             if e.unattended
                 && !matches!(e.target, Target::Job { .. })
+                && let Some(hold) = self.keep_free_hold(e.actual, &budget)
+            {
+                return Err(hold.into());
+            }
+            if e.unattended
+                && !matches!(e.target, Target::Job { .. })
                 && let Some(why) = self.reserve_reason(e.actual, &budget)
             {
                 anyhow::bail!("{why}");
@@ -1425,6 +1471,12 @@ impl Daemon {
                         }
                         note.push_str(&switched);
                     }
+                }
+                Err(error) if error.downcast_ref::<KeepFreeHold>().is_some() => {
+                    let hold = error.downcast_ref::<KeepFreeHold>().expect("checked");
+                    e.start.state = StartState::Waiting;
+                    e.start.reset_ms = Some(hold.until_ms.min(now + HOLD_RECHECK_MS));
+                    e.start.note = Some(format!("{error:#}"));
                 }
                 Err(error) => {
                     e.start.state = StartState::Failed;
@@ -1675,6 +1727,17 @@ mod tests {
             message: "usage limit reached".into(),
             source: "agent error".into(),
         });
+        queue_for(d, now, agent, false, wait_ok, terminal).unwrap()
+    }
+
+    fn queue_for(
+        d: &Arc<Daemon>,
+        now: i64,
+        agent: AgentBudget,
+        unattended: bool,
+        wait_ok: bool,
+        terminal: bool,
+    ) -> Option<QueuedStart> {
         d.defer_start(
             "start-1".into(),
             "fixture".into(),
@@ -1706,7 +1769,7 @@ mod tests {
                 lead_name: None,
                 agent_origin: false,
             }),
-            false,
+            unattended,
             wait_ok,
             terminal,
             &Budget {
@@ -1715,7 +1778,45 @@ mod tests {
             },
         )
         .unwrap()
-        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn keep_free_rule_holds_unattended_starts_in_the_queue_and_rechecks() {
+        use styr_core::budget::{BudgetWindow, FreeRule};
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let now = now_ms();
+        d.set_free_rule(Some(FreeRule {
+            claude_percent: 0,
+            codex_percent: 25,
+            until_ms: now + 3_600_000,
+        }))
+        .unwrap();
+        let mut codex = AgentBudget::new("codex");
+        codex.add(BudgetWindow {
+            kind: "5h".into(),
+            used_fraction: 0.9,
+            resets_at_ms: Some(now + 3_600_000),
+            source: "fixture".into(),
+            observed_at_ms: now,
+            confidence: Default::default(),
+        });
+        // An attended start is never held.
+        assert!(queue_for(&d, now, codex.clone(), false, true, false).is_none());
+        // An unattended one waits instead of failing, and is rechecked in minutes.
+        let start = queue_for(&d, now, codex, true, false, false).unwrap();
+        assert_eq!(start.state, StartState::Waiting);
+        assert_eq!(start.reset_ms, Some(now + HOLD_RECHECK_MS));
+        assert!(start.reason.contains("10% of its 5h window free"), "{}", start.reason);
+        // Released early but still short of room: back to waiting, never failed.
+        let hold = KeepFreeHold { until_ms: now + 3_600_000, why: "no room".into() };
+        d.complete_usage_start(&start.id, now + 1, Err(hold.into())).unwrap();
+        let again = d.usage_start(&start.id, None).unwrap();
+        assert_eq!(again.state, StartState::Waiting);
+        assert_eq!(again.reset_ms, Some(now + 1 + HOLD_RECHECK_MS));
+        // The rule ending releases it at once.
+        let hold = KeepFreeHold { until_ms: now, why: "no room".into() };
+        d.complete_usage_start(&start.id, now + 2, Err(hold.into())).unwrap();
+        assert!(d.usage_start(&start.id, None).unwrap().reset_ms.unwrap() <= now + 2);
     }
 
     #[tokio::test]

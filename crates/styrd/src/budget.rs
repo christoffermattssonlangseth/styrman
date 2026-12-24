@@ -612,11 +612,10 @@ impl crate::daemon::Daemon {
         agent: styr_core::ids::AgentKind,
         b: &Budget,
     ) -> Option<String> {
-        if agent != styr_core::ids::AgentKind::Claude {
-            return None;
-        }
+        // The Claude weekly threshold, and the keep-free rule for Claude and Codex.
+        let name = agent_name(agent);
         self.usage_settings()
-            .reserve_reason(b.agents.iter().find(|a| a.agent == "claude")?)
+            .reserve_reason_at(b.agents.iter().find(|a| a.agent == name)?, b.at_ms)
     }
 
     pub(crate) fn probe_if_unsure(&self, reading: &AgentBudget, now: i64) -> bool {

@@ -101,6 +101,15 @@ fn clip(value: &str, width: usize) -> String {
 }
 
 pub(crate) fn local_time(at_ms: i64) -> String {
+    local_format(at_ms, c"%m-%d %H:%M")
+}
+
+/// "Thu 14:00": for the weekly pace sentence.
+pub(crate) fn local_weekday_time(at_ms: i64) -> String {
+    local_format(at_ms, c"%a %H:%M")
+}
+
+fn local_format(at_ms: i64, format: &std::ffi::CStr) -> String {
     let seconds = at_ms.div_euclid(1_000) as libc::time_t;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     let mut out = [0; 32];
@@ -109,19 +118,48 @@ pub(crate) fn local_time(at_ms: i64) -> String {
         if libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() {
             return "-".into();
         }
-        libc::strftime(
-            out.as_mut_ptr().cast(),
-            out.len(),
-            c"%m-%d %H:%M".as_ptr(),
-            local.as_ptr(),
-        )
+        libc::strftime(out.as_mut_ptr().cast(), out.len(), format.as_ptr(), local.as_ptr())
     };
     String::from_utf8_lossy(&out[..len]).into_owned()
+}
+
+/// The next time the local clock reads `hour:minute`, in epoch seconds after `now_secs`.
+pub(crate) fn next_local_clock(hour: i32, minute: i32, now_secs: i64) -> Option<i64> {
+    let now = now_secs as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: localtime_r initializes tm on success; mktime only reads and normalizes it.
+    unsafe {
+        if libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+        let mut tm = tm.assume_init();
+        tm.tm_hour = hour;
+        tm.tm_min = minute;
+        tm.tm_sec = 0;
+        tm.tm_isdst = -1;
+        let mut at = libc::mktime(&mut tm);
+        if at <= now {
+            tm.tm_mday += 1;
+            tm.tm_isdst = -1;
+            at = libc::mktime(&mut tm);
+        }
+        (at > now).then_some(at as i64)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_local_clock_is_the_coming_occurrence() {
+        let now = 1_800_000_000;
+        for (h, m) in [(0, 0), (12, 30), (23, 59)] {
+            let at = next_local_clock(h, m, now).unwrap();
+            assert!(at > now && at <= now + 25 * 3600, "{h}:{m} -> {}", at - now);
+            assert!(local_format(at * 1000, c"%H:%M").starts_with(&format!("{h:02}:{m:02}")));
+        }
+    }
 
     #[test]
     fn parses_relative_and_absolute_times() {

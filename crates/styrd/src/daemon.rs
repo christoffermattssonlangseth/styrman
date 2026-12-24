@@ -7375,6 +7375,12 @@ impl Daemon {
                         settings: self.usage_settings(),
                     })
             }
+            Request::UsageKeep { rule } => {
+                self.require_owner_terminal(peer_pid)?;
+                self.set_free_rule(rule).map(|()| Response::UsageConfig {
+                    settings: self.usage_settings(),
+                })
+            }
             Request::GoalBudgetConfig { edit } => {
                 anyhow::ensure!(
                     edit.is_none() || self.caller_is_owner(peer_pid),

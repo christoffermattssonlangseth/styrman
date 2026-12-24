@@ -211,6 +211,13 @@ async fn agents_cannot_revoke_devices_change_rules_sign_in_or_settings() {
         Request::UsageConfig {
             set: Some(("ignored".into(), 1)),
         },
+        Request::UsageKeep {
+            rule: Some(styr_core::budget::FreeRule {
+                claude_percent: 25,
+                codex_percent: 15,
+                until_ms: 1,
+            }),
+        },
         Request::SetAgentWatch {
             mode: AgentWatchMode::Off,
         },

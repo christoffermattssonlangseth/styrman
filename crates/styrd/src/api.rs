@@ -4365,9 +4365,12 @@ impl Connection {
             ClientMsg::GetUsage => {
                 let daemon = self.daemon.clone();
                 self.spawn_job(move || {
+                    let budget = daemon.budget();
+                    let pace = daemon.usage_settings().pace_view(&budget);
                     vec![ServerMsg::Usage {
                         providers: crate::usage::read(daemon.data_dir_path().as_deref()),
-                        budget: Some(daemon.budget()),
+                        budget: Some(budget),
+                        pace: Some(pace),
                     }]
                 });
                 Ok(())

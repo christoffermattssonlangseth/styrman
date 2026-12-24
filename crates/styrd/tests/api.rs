@@ -94,7 +94,12 @@ async fn phone_api_end_to_end() {
     // Usage monitoring reads a Mac app's snapshot: only a Mac offers it.
     assert_eq!(usage_supported, cfg!(target_os = "macos"));
     send(&mut ws, json!({"type": "get_usage"})).await;
-    assert!(matches!(recv(&mut ws).await, ServerMsg::Usage { .. }));
+    // The pace block (gear, forecasts) rides along; Normal is the default gear.
+    let ServerMsg::Usage { pace: Some(pace), .. } = recv(&mut ws).await else {
+        panic!("usage with pace");
+    };
+    assert_eq!(pace.gear, styr_core::budget::GearMode::Normal);
+    assert!(pace.free.is_none());
 
     let http = reqwest::Client::new();
     let live_url = format!("{base}/v1/live");
