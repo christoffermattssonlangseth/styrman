@@ -27,10 +27,10 @@ struct UsageView: View {
                             )
                             .padding(.top, 40)
                         } else if let budget = connection.budget {
-                            BudgetCard(budget: budget, now: context.date)
                             if let pace = budget.pace {
                                 PaceCard(pace: pace, now: context.date)
                             }
+                            BudgetCard(budget: budget, now: context.date)
                             if let providers = connection.usage, !providers.isEmpty {
                                 HeadroomCard(providers: providers, now: context.date)
                                 ForEach(providers) { ProviderCard(provider: $0, now: context.date) }

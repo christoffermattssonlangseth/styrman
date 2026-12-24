@@ -537,6 +537,23 @@ impl Daemon {
             .unwrap_or_default()
     }
 
+    /// Replace the keep-free rule whole: both floors and the expiry in one write.
+    pub fn set_free_rule(&self, rule: Option<FreeRule>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            rule.is_none_or(|r| r.claude_percent <= 100 && r.codex_percent <= 100),
+            "floors are 0–100 percent"
+        );
+        let mut g = self.lock();
+        let mut settings: styr_core::budget::UsageSettings = g
+            .store
+            .meta("usage_settings")?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+        settings.free = rule;
+        g.store
+            .set_meta("usage_settings", &serde_json::to_string(&settings)?)
+    }
+
     pub fn set_usage_setting(&self, key: &str, value: u32) -> anyhow::Result<()> {
         let mut g = self.lock();
         let mut settings: styr_core::budget::UsageSettings = g
@@ -552,25 +569,9 @@ impl Daemon {
             "gear" if value <= 2 => {
                 settings.gear = [GearMode::Normal, GearMode::Eco, GearMode::Auto][value as usize]
             }
-            "keep-claude" | "keep-codex" if value <= 100 => {
-                let mut rule = settings.free.unwrap_or_default();
-                if key == "keep-claude" {
-                    rule.claude_percent = value as u8;
-                } else {
-                    rule.codex_percent = value as u8;
-                }
-                settings.free = Some(rule);
-            }
-            // The rule's end, in epoch seconds; 0 removes the rule.
-            "keep-until" => {
-                settings.free = (value != 0).then(|| FreeRule {
-                    until_ms: i64::from(value) * 1000,
-                    ..settings.free.unwrap_or_default()
-                });
-            }
             _ => anyhow::bail!(
                 "usage settings: reserve 0–100, wait-minutes 0–10080, timeout-minutes 1–1440, \
-                 gear 0–2, keep-claude/keep-codex 0–100, keep-until epoch seconds"
+                 gear 0–2"
             ),
         }
         g.store
@@ -1927,9 +1928,23 @@ mod tests {
             ..SizeRequest::default()
         };
         assert!(d.choose_size_for(AgentKind::Claude, &model, None, true).is_ok());
-        d.set_usage_setting("keep-claude", 25).unwrap();
-        d.set_usage_setting("keep-codex", 15).unwrap();
-        d.set_usage_setting("keep-until", (now / 1000 + 3600) as u32).unwrap();
+        d.set_free_rule(Some(FreeRule {
+            claude_percent: 25,
+            codex_percent: 15,
+            until_ms: now + 3_600_000,
+        }))
+        .unwrap();
+        // Changing an active rule replaces floors and expiry together.
+        d.set_free_rule(Some(FreeRule {
+            claude_percent: 25,
+            codex_percent: 0,
+            until_ms: now + 7_200_000,
+        }))
+        .unwrap();
+        assert_eq!(
+            d.usage_settings().free,
+            Some(FreeRule { claude_percent: 25, codex_percent: 0, until_ms: now + 7_200_000 })
+        );
         let err = d
             .choose_size_for(AgentKind::Claude, &model, None, true)
             .unwrap_err()
@@ -1940,7 +1955,7 @@ mod tests {
         d.budget.lock().unwrap().fixture = Some(claude_budget(now, 0.5, 0.1));
         assert!(d.choose_size_for(AgentKind::Claude, &model, None, true).is_ok());
         d.budget.lock().unwrap().fixture = Some(claude_budget(now, 0.8, 0.1));
-        d.set_usage_setting("keep-until", 0).unwrap();
+        d.set_free_rule(None).unwrap();
         assert!(d.usage_settings().free.is_none());
         assert!(d.choose_size_for(AgentKind::Claude, &model, None, true).is_ok());
     }

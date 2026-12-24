@@ -376,6 +376,10 @@ pub enum Request {
     UsageConfig {
         set: Option<(String, u32)>,
     },
+    /// Replace the keep-free rule (floors and expiry) in one write; none removes it.
+    UsageKeep {
+        rule: Option<crate::budget::FreeRule>,
+    },
     GoalBudgetConfig {
         edit: Option<GoalBudgetEdit>,
     },

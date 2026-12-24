@@ -3558,34 +3558,50 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
         "usage" => {
             // Each pair is one setting for the daemon (`styr config usage gear eco`,
             // `keep 25 15 18:00`: keep 25% of Claude and 15% of Codex free until 18:00).
+            if value == Some("keep") {
+                let rule = match rest {
+                    [off] if off == "off" => None,
+                    [claude, codex, until] => {
+                        let pct = |s: &String| {
+                            s.trim_end_matches('%')
+                                .parse::<u8>()
+                                .ok()
+                                .filter(|p| *p <= 100)
+                                .context("percent between 0 and 100")
+                        };
+                        let (h, m) = until
+                            .split_once(':')
+                            .and_then(|(h, m)| Some((h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)))
+                            .filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m))
+                            .context("time as HH:MM")?;
+                        let now = styr_core::event::now_ms() / 1000;
+                        let at = audit::next_local_clock(h, m, now).context("cannot read the clock")?;
+                        Some(styr_core::budget::FreeRule {
+                            claude_percent: pct(claude)?,
+                            codex_percent: pct(codex)?,
+                            until_ms: at * 1000,
+                        })
+                    }
+                    _ => bail!("expected `styr config usage keep CLAUDE% CODEX% HH:MM` or `keep off`"),
+                };
+                let Response::UsageConfig { settings } = call(Request::UsageKeep { rule })? else {
+                    bail!("unexpected response");
+                };
+                match settings.free {
+                    Some(r) => println!(
+                        "Keeping {}% of Claude and {}% of Codex free until {}",
+                        r.claude_percent, r.codex_percent, audit::local_time(r.until_ms)
+                    ),
+                    None => println!("No keep-free rule"),
+                }
+                return Ok(());
+            }
             let sets: Vec<(String, u32)> = match (value, rest) {
                 (None, []) => vec![],
                 (Some("gear"), [mode]) => {
                     let mode = styr_core::budget::GearMode::parse(mode)
                         .context("gear is normal, eco or auto")?;
                     vec![("gear".into(), mode as u32)]
-                }
-                (Some("keep"), [off]) if off == "off" => vec![("keep-until".into(), 0)],
-                (Some("keep"), [claude, codex, until]) => {
-                    let pct = |s: &String| {
-                        s.trim_end_matches('%')
-                            .parse::<u32>()
-                            .ok()
-                            .filter(|p| *p <= 100)
-                            .context("percent between 0 and 100")
-                    };
-                    let (h, m) = until
-                        .split_once(':')
-                        .and_then(|(h, m)| Some((h.parse::<i32>().ok()?, m.parse::<i32>().ok()?)))
-                        .filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m))
-                        .context("time as HH:MM")?;
-                    let now = (styr_core::event::now_ms() / 1000) as i64;
-                    let at = audit::next_local_clock(h, m, now).context("cannot read the clock")?;
-                    vec![
-                        ("keep-claude".into(), pct(claude)?),
-                        ("keep-codex".into(), pct(codex)?),
-                        ("keep-until".into(), u32::try_from(at)?),
-                    ]
                 }
                 (Some(name @ ("reserve" | "wait-minutes" | "timeout-minutes")), [value]) => {
                     vec![(name.to_owned(), value.parse()?)]

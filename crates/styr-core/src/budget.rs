@@ -121,15 +121,32 @@ impl UsageSettings {
             _ => "Codex",
         };
         let fresh = |w: &&BudgetWindow| budget.counts(w, now) && !w.uncertain(now);
-        let window = budget
-            .windows
-            .iter()
-            .filter(fresh)
-            .find(|w| w.kind == "5h")
-            .or_else(|| budget.windows.iter().filter(fresh).next());
+        // The 5h window is what the rule protects. Without a fresh one, fall back to the
+        // tightest fresh window only for a plan that has no 5h window at all (a fresh
+        // weekly-only snapshot); otherwise the 5h headroom is unknown, so hold.
+        let five = budget.windows.iter().find(|w| w.kind == "5h");
+        let window = match five {
+            Some(w) if fresh(&w) => Some(w),
+            Some(_) => None,
+            None if weekly_only(&budget.windows, now) => budget
+                .windows
+                .iter()
+                .filter(fresh)
+                .max_by(|a, b| {
+                    AgentBudget::used(a, now).total_cmp(&AgentBudget::used(b, now))
+                }),
+            None => budget
+                .windows
+                .iter()
+                .filter(fresh)
+                .max_by(|a, b| {
+                    AgentBudget::used(a, now).total_cmp(&AgentBudget::used(b, now))
+                })
+                .filter(|_| budget.windows.iter().all(|w| fresh(&w))),
+        };
         let Some(w) = window else {
             return Some(format!(
-                "{name} has no fresh usage reading and the keep-{floor}%-free rule is on"
+                "{name} has no fresh 5h reading and the keep-{floor}%-free rule is on"
             ));
         };
         let free = (1.0 - AgentBudget::used(w, now)).clamp(0.0, 1.0) * 100.0;
@@ -1327,6 +1344,19 @@ mod tests {
         assert!(s.free_reason(&claude, now() + 3_600_001).is_none());
         // No fresh reading while the rule is on: held.
         let unknown = AgentBudget::new("claude");
-        assert!(s.free_reason(&unknown, now()).unwrap().contains("no fresh usage reading"));
+        assert!(s.free_reason(&unknown, now()).unwrap().contains("no fresh 5h reading"));
+        // A stale 5h reading at 95% used is not skipped for a fresh weekly one at 20%.
+        let mut stale = win("5h", 0.95);
+        stale.observed_at_ms = now() - 3 * 3_600_000;
+        let mut weekly = win("weekly", 0.2);
+        weekly.observed_at_ms = now();
+        let mixed = agent("claude", vec![stale, weekly.clone()]);
+        assert!(s.free_reason(&mixed, now()).unwrap().contains("no fresh 5h reading"));
+        // A weekly-only plan uses its weekly window; the tightest fresh window wins.
+        let only = agent("claude", vec![weekly]);
+        assert!(s.free_reason(&only, now()).is_none());
+        let mut tight = win("weekly", 0.9);
+        tight.observed_at_ms = now();
+        assert!(s.free_reason(&agent("claude", vec![tight]), now()).is_some());
     }
 }
