@@ -3721,6 +3721,26 @@ impl Connection {
                 self.work_feed = Some(WorkFeed::new());
                 Ok(())
             }
+            ClientMsg::WorkConfirm {
+                session,
+                item,
+                condition,
+                undo,
+                commit,
+            } => {
+                action_reply(
+                    tx,
+                    self.daemon.phone_work_confirm(
+                        self.device.as_str(),
+                        &session,
+                        &item,
+                        condition,
+                        undo,
+                        commit,
+                    ),
+                )
+                .await
+            }
             ClientMsg::WorkOverviewUnsubscribe => {
                 self.work_feed = None;
                 Ok(())
@@ -5433,6 +5453,7 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
     match msg {
         ClientMsg::Forms { request: styr_core::forms::PhoneFormRequest::Run { form, .. }, .. } => (Need::Start, None, &form.repo),
         ClientMsg::Forms { .. } => (Need::Read, None, ""),
+        ClientMsg::WorkConfirm { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. }
         | ClientMsg::DismissQuietReport { .. } | ClientMsg::CreateMacWatch { .. }
@@ -5690,6 +5711,19 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         return Some(AuditEntry::new(AuditKind::Workload, detail));
     }
     let (kind, detail, session) = match msg {
+        ClientMsg::WorkConfirm {
+            session,
+            condition,
+            undo,
+            ..
+        } => (
+            AuditKind::Approve,
+            format!(
+                "{} work condition: {condition}",
+                if *undo { "took back" } else { "confirmed" }
+            ),
+            Some(session),
+        ),
         ClientMsg::TypePromptNow { session, id, .. } => (
             AuditKind::Prompt,
             format!("type queued prompt {id} now"),

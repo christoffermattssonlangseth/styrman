@@ -12,11 +12,15 @@ use super::{BusMsg, Daemon, Inner, caller::LocalCaller};
 use crate::api::Need;
 use crate::store::SessionRecord;
 use crate::store::work_store::WorkOutline;
+use crate::workload::Gate;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+#[path = "work_left.rs"]
+mod work_left;
 use styr_core::SessionStatus;
 use styr_core::checks::ChecksBrief;
 use styr_core::event::now_ms;
@@ -280,7 +284,8 @@ fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
 /// few; the others aren't sent or read): finished or asking helpers, and the
 /// latest checks run of a helper's session or of its own worktree (not the lead's
 /// folder, which every item shares). Never touches the stage.
-fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
+fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
+    let all_helpers = item.helpers.clone();
     // A brief is visible only to viewers of its helper. A manual outline is
     // the lead's, just like a note, even after the original helper is hidden.
     item.outline = g
@@ -382,7 +387,11 @@ fn derive(g: &Inner, viewer: &Viewer, item: &mut WorkItem) {
             .unwrap_or_default(),
         latest,
         status,
+        conditions: vec![],
+        time: None,
     };
+    item.derived.conditions = work_left::conditions(g, item);
+    item.derived.time = work_left::estimate(g, workload, item, &all_helpers, now_ms());
 }
 
 /// `wanted` among `items`: an id, a number from `styr work list` (1 = oldest), a
@@ -427,8 +436,10 @@ impl Daemon {
         let g = self.lock();
         let mut items = g.store.work_items(session)?;
         for item in &mut items {
-            derive(&g, &Viewer::OWNER, item);
+            derive(&g, &self.workload, &Viewer::OWNER, item);
         }
+        drop(g);
+        self.settle_conditions(items.iter_mut());
         Ok(items)
     }
 
@@ -452,8 +463,10 @@ impl Daemon {
             i.stage != WorkStage::Dropped || now - i.updated_ms < PHONE_KEEPS_DROPPED_MS
         });
         for item in &mut items {
-            derive(&g, &viewer, item);
+            derive(&g, &self.workload, &viewer, item);
         }
+        drop(g);
+        self.settle_conditions(items.iter_mut());
         Some(items)
     }
 
@@ -474,7 +487,7 @@ impl Daemon {
             let Some(record) = viewer.session(&g, &item.session) else {
                 continue;
             };
-            derive(&g, &viewer, &mut item);
+            derive(&g, &self.workload, &viewer, &mut item);
             let touched = item
                 .derived
                 .latest
@@ -552,6 +565,11 @@ impl Daemon {
                 at_ms: n.at_ms,
             });
         }
+        drop(g);
+        self.settle_conditions(entries.iter_mut().filter_map(|e| match e {
+            WorkEntry::Feature { item, .. } => Some(item),
+            _ => None,
+        }));
         Some((overview_of(entries), related))
     }
 
@@ -758,7 +776,7 @@ impl Daemon {
         let extra = item.helpers.len().saturating_sub(HELPERS_KEPT);
         item.helpers.drain(..extra);
         item.updated_ms = now;
-        g.store.save_work_item_and_outline(item, outline)?;
+        self.save_timed(&g, item, outline)?;
         Ok(Some(parent))
     }
 
@@ -797,14 +815,14 @@ impl Daemon {
         };
         // Each action reads, changes and saves under one lock, so a helper filed
         // meanwhile (or another edit) isn't lost.
-        let items = match action {
+        let mut items = match action {
             WorkAction::List => match &target {
                 Some(session) => self.work_items(session)?,
                 None => {
                     let g = self.lock();
                     let mut items = g.store.all_work_items(LIST_MAX)?;
                     for item in &mut items {
-                        derive(&g, &Viewer::OWNER, item);
+                        derive(&g, &self.workload, &Viewer::OWNER, item);
                     }
                     items
                 }
@@ -831,7 +849,7 @@ impl Daemon {
                         "unknown session {session}"
                     );
                     g.store.save_work_item(&item)?;
-                    derive(&g, &Viewer::OWNER, &mut item);
+                    derive(&g, &self.workload, &Viewer::OWNER, &mut item);
                 }
                 self.work_changed(&session);
                 vec![item]
@@ -889,14 +907,37 @@ impl Daemon {
                         found.commit = one_line(&commit, 64);
                     }
                     found.updated_ms = now_ms();
-                    g.store.save_work_item_and_outline(&found, outline)?;
-                    derive(&g, &Viewer::OWNER, &mut found);
+                    self.save_timed(&g, &found, outline)?;
+                    derive(&g, &self.workload, &Viewer::OWNER, &mut found);
+                    found
+                };
+                self.work_changed(&found.session);
+                vec![found]
+            }
+            WorkAction::Need { ref item, .. }
+            | WorkAction::Report { ref item, .. }
+            | WorkAction::Confirm { ref item, .. } => {
+                ensure!(
+                    !matches!(action, WorkAction::Confirm { .. }) || caller.is_owner(),
+                    "only the owner can confirm a condition; report what you saw with `styr work report`"
+                );
+                let found = {
+                    let g = self.lock();
+                    let mut found = match &target {
+                        Some(session) => find(&g.store.work_items(session)?, item)?.clone(),
+                        None => g.store.work_item(item.trim())?.context(
+                            "name the session with --session <id>, or give the item's full id",
+                        )?,
+                    };
+                    Self::change_conditions(&g, &mut found, action.clone())?;
+                    derive(&g, &self.workload, &Viewer::OWNER, &mut found);
                     found
                 };
                 self.work_changed(&found.session);
                 vec![found]
             }
         };
+        self.settle_conditions(items.iter_mut());
         Ok(Response::WorkItems { items })
     }
 }
@@ -1532,14 +1573,30 @@ mod tests {
         {
             let g = d.lock();
             let mut item = g.store.work_items(&lead).unwrap().remove(0);
-            derive(&g, &Viewer { scope: None, phone: true }, &mut item);
+            derive(
+                &g,
+                &d.workload,
+                &Viewer {
+                    scope: None,
+                    phone: true,
+                },
+                &mut item,
+            );
             assert_eq!(item.title, "secret-project");
             assert_eq!(item.outline, ["Do it"]);
         }
         d.set_sharing(&native, false).unwrap();
         let g = d.lock();
         let mut item = g.store.work_items(&lead).unwrap().remove(0);
-        derive(&g, &Viewer { scope: None, phone: true }, &mut item);
+        derive(
+            &g,
+            &d.workload,
+            &Viewer {
+                scope: None,
+                phone: true,
+            },
+            &mut item,
+        );
         assert_eq!(item.title, NEUTRAL_TITLE);
         assert!(item.outline.is_empty());
     }
@@ -2124,5 +2181,342 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].helpers.len(), 40, "every helper kept");
         assert_eq!(stored[0].note.as_deref(), Some("edit 39"));
+    }
+
+    #[tokio::test]
+    async fn conditions_need_their_named_evidence() {
+        use styr_core::work::ConditionState;
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let add = WorkAction::Add {
+            title: "Menu".into(),
+            stage: None,
+            note: None,
+        };
+        items(
+            d.handle_from_peer(work(add, None, Some("lead")), Some(AGENT))
+                .await,
+        );
+        let need = WorkAction::Need {
+            item: "1".into(),
+            conditions: "checks(tests): Tests pass; device tap test".into(),
+        };
+        items(
+            d.handle_from_peer(work(need, None, Some("lead")), Some(AGENT))
+                .await,
+        );
+        let report = WorkAction::Report {
+            item: "1".into(),
+            condition: "device tap test".into(),
+            text: "tapped it".into(),
+        };
+        let list = items(
+            d.handle_from_peer(work(report, None, Some("lead")), Some(AGENT))
+                .await,
+        );
+        assert_eq!(
+            list[0].derived.conditions[1].state,
+            ConditionState::Reported
+        );
+
+        // An agent can't confirm; the owner can, but not in place of a checks run.
+        let confirm = |condition: &str| WorkAction::Confirm {
+            item: "1".into(),
+            condition: condition.into(),
+            undo: false,
+        };
+        let refused = d
+            .handle_from_peer(work(confirm("2"), None, Some("lead")), Some(AGENT))
+            .await;
+        assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+        let owner = |action| work(action, Some(lead.clone()), None);
+        let refused = d.handle_from_peer(owner(confirm("1")), Some(OWNER)).await;
+        assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+        let list = items(d.handle_from_peer(owner(confirm("2")), Some(OWNER)).await);
+        assert_eq!(list[0].derived.conditions[0].state, ConditionState::Missing);
+        assert_eq!(
+            list[0].derived.conditions[1].state,
+            ConditionState::Verified
+        );
+
+        // Worked on again: the confirmation is out of date.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for stage in [WorkStage::Review, WorkStage::Fixing] {
+            items(
+                d.handle_from_peer(work(set_stage("1", stage), None, Some("lead")), Some(AGENT))
+                    .await,
+            );
+        }
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list[0].derived.conditions[1].state, ConditionState::Stale);
+    }
+
+    /// In team mode an approver sees the item but can't confirm for the owner,
+    /// and a phone showing an older commit can't confirm the newer one.
+    #[tokio::test]
+    async fn phone_confirm_is_the_owners_and_for_the_shown_commit() {
+        use crate::policy::{Mode, Role};
+        use styr_core::work::ConditionState;
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_team_mode(Mode::Team).unwrap();
+        store.add_workspace("ours", "Ours", &folder, 0).unwrap();
+        for (person, role) in [("ann", Role::Approver), ("olle", Role::Owner)] {
+            let device = format!("{person}-phone");
+            store.add_person(person, person, role, 0).unwrap();
+            store
+                .insert_device(&device, person, device.as_bytes(), 0)
+                .unwrap();
+            store
+                .link_device_to_person(&device, Some(person))
+                .unwrap();
+            store
+                .set_workspace_person("ours", person, true, false)
+                .unwrap();
+        }
+        let d = Daemon::open(store, vec![]).unwrap();
+        let lead = session(&d, "lead", folder.to_str().unwrap());
+        let mut item = item_of(&lead, "menu", &[]);
+        item.commit = Some("bbb".into());
+        {
+            let g = d.lock();
+            g.store.save_work_item(&item).unwrap();
+            let need = WorkAction::Need {
+                item: "menu".into(),
+                conditions: "device tap test".into(),
+            };
+            Daemon::change_conditions(&g, &mut item, need).unwrap();
+        }
+        let confirm = |device: &str, commit: &str| {
+            d.phone_work_confirm(
+                device,
+                &lead,
+                "menu",
+                "device tap test".into(),
+                false,
+                Some(commit.into()),
+            )
+        };
+        let state = || d.work_items(&lead).unwrap()[0].derived.conditions[0].state;
+        assert!(d.phone_work_items("ann-phone", &lead).is_some());
+        assert!(confirm("ann-phone", "bbb").is_err());
+        assert!(confirm("olle-phone", "aaa").is_err());
+        assert_eq!(state(), ConditionState::Missing);
+        confirm("olle-phone", "bbb").unwrap();
+        assert_eq!(state(), ConditionState::Verified);
+    }
+
+    /// A passing run proves only the condition that names one of its checks, and
+    /// only at the item's commit.
+    #[test]
+    fn checks_condition_needs_its_named_check_at_the_items_commit() {
+        use styr_core::checks::{CheckCommand, ChecksBrief};
+        use styr_core::work::ConditionState;
+        let tree = tempfile::tempdir().unwrap();
+        let root = tree.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let first = git(&["rev-parse", "HEAD"]);
+
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let helper = session(&d, "h1", root.to_str().unwrap());
+        let mut item = item_of(&lead, "menu", &[&helper]);
+        let baseline = crate::daemon::checks::fingerprint(&root)
+            .and_then(|f| f.complete())
+            .unwrap();
+        {
+            let mut g = d.lock();
+            let run = ChecksRun {
+                brief: ChecksBrief {
+                    run: "r".into(),
+                    state: ChecksState::Passed,
+                    summary: "3 tests pass".into(),
+                    passed: Some(3),
+                    failed: None,
+                    started_ms: 1,
+                    duration_ms: None,
+                    inferred: false,
+                    failure: None,
+                },
+                session: Some(helper.clone()),
+                root: root.clone(),
+                commands: vec![CheckCommand {
+                    name: "tests".into(),
+                    run: "true".into(),
+                }],
+                output: String::new(),
+                truncated: false,
+                freshness: None,
+            };
+            g.store
+                .save_checks_run(&run, None, Some(&baseline))
+                .unwrap();
+            g.store.save_work_item(&item).unwrap();
+            let need = WorkAction::Need {
+                item: "menu".into(),
+                conditions: "checks(tests): Tests pass; checks(ui): iPhone UI tap test".into(),
+            };
+            Daemon::change_conditions(&g, &mut item, need).unwrap();
+            let unnamed = WorkAction::Need {
+                item: "menu".into(),
+                conditions: "checks: Tests pass".into(),
+            };
+            assert!(Daemon::change_conditions(&g, &mut item, unnamed).is_err());
+        }
+        let states = |commit: Option<&str>| {
+            let mut item = item.clone();
+            item.commit = commit.map(str::to_owned);
+            derive(&d.lock(), &d.workload, &Viewer::OWNER, &mut item);
+            d.settle_conditions([&mut item].into_iter());
+            item.derived
+                .conditions
+                .iter()
+                .map(|c| c.state)
+                .collect::<Vec<_>>()
+        };
+        use ConditionState::{Missing, Stale, Verified};
+        assert_eq!(states(None), [Verified, Missing]);
+        assert_eq!(states(Some(&first[..10])), [Verified, Missing]);
+        assert_eq!(states(Some("0123abc")), [Stale, Missing]);
+    }
+
+    #[test]
+    fn removed_conditions_keep_their_evidence() {
+        use styr_core::work::ConditionState;
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let mut item = item_of(&lead, "menu", &[]);
+        let g = d.lock();
+        g.store.save_work_item(&item).unwrap();
+        let mut need = |conditions: &str| {
+            let action = WorkAction::Need {
+                item: "menu".into(),
+                conditions: conditions.into(),
+            };
+            Daemon::change_conditions(&g, &mut item, action).unwrap();
+            let mut item = item.clone();
+            derive(&g, &d.workload, &Viewer::OWNER, &mut item);
+            item.derived.conditions
+        };
+        need("tap test");
+        let mut confirmed = item_of(&lead, "menu", &[]);
+        let action = WorkAction::Confirm {
+            item: "menu".into(),
+            condition: "1".into(),
+            undo: false,
+        };
+        Daemon::change_conditions(&g, &mut confirmed, action).unwrap();
+        let mut need = |conditions: &str| {
+            let action = WorkAction::Need {
+                item: "menu".into(),
+                conditions: conditions.into(),
+            };
+            Daemon::change_conditions(&g, &mut confirmed, action).unwrap();
+            let mut item = confirmed.clone();
+            derive(&g, &d.workload, &Viewer::OWNER, &mut item);
+            item.derived.conditions
+        };
+        assert_eq!(need("renamed").len(), 1);
+        assert_eq!(need(""), vec![]);
+        let back = need("other; tap test");
+        assert_eq!(back[0].state, ConditionState::Missing);
+        assert_eq!(back[1].state, ConditionState::Verified);
+    }
+
+    #[test]
+    fn waits_count_only_while_nobody_works_and_survive_a_restart() {
+        use super::work_left::idle_waits;
+        // One helper: its own wait. Two at once: only where both stood still.
+        let one = idle_waits(&[(Some((0, 100)), vec![(10, 40)])]);
+        assert_eq!(one, [(10, 40)]);
+        let two = idle_waits(&[
+            (Some((0, 100)), vec![(10, 40)]),
+            (Some((0, 30)), vec![]),
+        ]);
+        assert_eq!(two, [(30, 40)]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let waiter = SessionId::from("waiter");
+        let gate = Arc::new(Gate::default());
+        gate.configure(dir.path());
+        drop(gate.enqueue(
+            "c".into(),
+            styr_core::workload::WorkloadKind::Checks,
+            "Repo".into(),
+            Some(waiter.clone()),
+        ));
+        let after = Arc::new(Gate::default());
+        after.configure(dir.path());
+        assert_eq!(after.waits_of(&waiter, now_ms()).len(), 1);
+    }
+
+    #[test]
+    fn time_left_needs_history_and_leaves_out_waiting() {
+        const MIN: i64 = 60_000;
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let now = now_ms();
+        let mut item = WorkItem {
+            id: "w".into(),
+            session: lead.clone(),
+            title: "Menu".into(),
+            stage: WorkStage::Writing,
+            note: None,
+            outline: vec![],
+            helpers: vec![],
+            commit: None,
+            updated_ms: now - 100 * MIN,
+            derived: Default::default(),
+        };
+        let g = d.lock();
+        d.save_timed(&g, &item, None).unwrap();
+        // Ten minutes writing, an hour needing you, five more writing: 15.
+        for (stage, at) in [
+            (WorkStage::NeedsYou, now - 90 * MIN),
+            (WorkStage::Writing, now - 30 * MIN),
+            (WorkStage::Review, now - 25 * MIN),
+        ] {
+            item.stage = stage;
+            item.updated_ms = at;
+            d.save_timed(&g, &item, None).unwrap();
+        }
+        let repo = "/tmp/work-lead";
+        assert_eq!(
+            g.store.stage_times(repo, "", WorkStage::Writing).unwrap(),
+            [15 * MIN]
+        );
+
+        let estimate = |item: &WorkItem| {
+            let mut item = item.clone();
+            derive(&g, &d.workload, &Viewer::OWNER, &mut item);
+            item.derived.time
+        };
+        for n in 0..4 {
+            g.store
+                .add_stage_time(repo, "", WorkStage::Review, 30 * MIN, n)
+                .unwrap();
+            assert!(estimate(&item).is_none(), "thin history says nothing");
+        }
+        g.store
+            .add_stage_time(repo, "", WorkStage::Review, 30 * MIN, 4)
+            .unwrap();
+        let time = estimate(&item).unwrap();
+        // 25 minutes in, of about 30.
+        assert!((time.due_ms - (now + 5 * MIN)).abs() <= MIN, "{time:?}");
+        assert!((time.slow_ms - (now + 20 * MIN)).abs() <= MIN, "{time:?}");
     }
 }

@@ -115,6 +115,106 @@ pub struct WorkDerived {
     /// line when there's no note. Never a command or tool call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// What has to hold before it's ready (`styr work need`), with the evidence
+    /// for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<WorkCondition>,
+    /// When the current stage usually ends. `None` with too little history, or
+    /// while it waits for someone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<WorkTime>,
+}
+
+/// What can prove a condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionKind {
+    /// A passing checks run of the checkout as it is now.
+    Checks,
+    /// Only the owner saying so.
+    Owner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConditionState {
+    Verified,
+    /// An agent says so; nothing confirms it.
+    Reported,
+    /// There is evidence, but the work or checkout changed after it.
+    Stale,
+    Failed,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCondition {
+    pub text: String,
+    pub kind: ConditionKind,
+    /// The check a `checks` condition needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    pub state: ConditionState,
+    /// The checks run or the owner's confirmation behind the state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// What an agent reported, never counted as verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    /// When the evidence is from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<TimestampMs>,
+}
+
+/// The current stage, against how long it took before (same repo and size).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkTime {
+    /// When it usually ends.
+    pub due_ms: TimestampMs,
+    /// After this it is slower than usual.
+    pub slow_ms: TimestampMs,
+}
+
+impl WorkTime {
+    /// "about 20 min left", "due about now" or "slower than usual".
+    pub fn label(&self, now_ms: TimestampMs) -> String {
+        if now_ms > self.slow_ms {
+            return "slower than usual".into();
+        }
+        let minutes = (self.due_ms - now_ms) / 60_000;
+        match minutes {
+            ..1 => "due about now".into(),
+            1..5 => "a few min left".into(),
+            // Rounded: the history isn't more exact than this.
+            5..90 => format!("about {} min left", (minutes + 2) / 5 * 5),
+            _ => format!("about {} h left", (minutes + 30) / 60),
+        }
+    }
+}
+
+/// "2 of 3 verified · device tap test missing"; `None` without conditions.
+pub fn verified_line(conditions: &[WorkCondition]) -> Option<String> {
+    if conditions.is_empty() {
+        return None;
+    }
+    let verified = conditions
+        .iter()
+        .filter(|c| c.state == ConditionState::Verified)
+        .count();
+    let mut line = format!("{verified} of {} verified", conditions.len());
+    if let Some(open) = conditions
+        .iter()
+        .find(|c| c.state != ConditionState::Verified)
+    {
+        let word = match open.state {
+            ConditionState::Reported => "only reported",
+            ConditionState::Stale => "out of date",
+            ConditionState::Failed => "failed",
+            ConditionState::Missing | ConditionState::Verified => "missing",
+        };
+        line.push_str(&format!(" · {} {word}", open.text));
+    }
+    Some(line)
 }
 
 /// The item entered `stage` at `at_ms`.
@@ -272,6 +372,25 @@ pub enum WorkAction {
         outline: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
+    },
+    /// Replace the completion conditions: semicolon-separated, `checks:` in
+    /// front for one a checks run proves. An empty string clears them.
+    Need {
+        item: String,
+        conditions: String,
+    },
+    /// An agent's claim about a condition (its text or number).
+    Report {
+        item: String,
+        condition: String,
+        text: String,
+    },
+    /// The owner confirms a condition, or takes the confirmation back.
+    Confirm {
+        item: String,
+        condition: String,
+        #[serde(default)]
+        undo: bool,
     },
 }
 

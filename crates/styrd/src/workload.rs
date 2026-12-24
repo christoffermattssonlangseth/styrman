@@ -178,6 +178,52 @@ struct State {
     other_heavy: u32,
     settings: Settings,
     probe: Option<Arc<dyn Probe>>,
+    /// Finished waits of sessions' work (queued, ended), for Work time estimates.
+    waited: VecDeque<(SessionId, i64, i64)>,
+    /// Where `waited` is kept across restarts.
+    waits_file: Option<PathBuf>,
+}
+
+/// Waits remembered.
+const WAITED_KEPT: usize = 500;
+
+fn waited(state: &mut State, item: &WorkloadItem, now: i64) {
+    let Some(session) = &item.session else { return };
+    state
+        .waited
+        .push_back((session.clone(), item.queued_at, now));
+    if state.waited.len() > WAITED_KEPT {
+        state.waited.pop_front();
+    }
+    if let Some(file) = &state.waits_file {
+        let line = format!("{}\t{}\t{now}\n", session.as_str(), item.queued_at);
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+        if let Err(error) = appended {
+            tracing::warn!(%error, "couldn't keep a build queue wait");
+        }
+    }
+}
+
+/// The newest saved waits, with the file cut down to them.
+fn saved_waits(file: &Path) -> VecDeque<(SessionId, i64, i64)> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let lines: Vec<_> = text.lines().collect();
+    let kept = &lines[lines.len().saturating_sub(WAITED_KEPT)..];
+    if kept.len() < lines.len() {
+        let _ = std::fs::write(file, format!("{}\n", kept.join("\n")));
+    }
+    kept.iter()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let session = SessionId::from(parts.next()?);
+            let from = parts.next()?.parse().ok()?;
+            Some((session, from, parts.next()?.parse().ok()?))
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -205,6 +251,9 @@ impl Gate {
         });
         let mut state = self.lock();
         state.settings = settings;
+        let waits = dir.join("workload-waits.tsv");
+        state.waited = saved_waits(&waits);
+        state.waits_file = Some(waits);
         state.probe = Some(Arc::new(SystemProbe(dir.to_owned())));
     }
 
@@ -245,7 +294,8 @@ impl Gate {
                 }
             }
             WorkloadAction::Cancel { id } => {
-                take_waiting(&mut state, &id)?;
+                let entry = take_waiting(&mut state, &id)?;
+                waited(&mut state, &entry.item, now_ms());
                 if state.waiting.is_empty() {
                     state.hold = None;
                 }
@@ -262,7 +312,9 @@ impl Gate {
     pub(crate) fn stop(&self) {
         let mut state = self.lock();
         state.stopped = true;
-        state.waiting.clear();
+        for entry in std::mem::take(&mut state.waiting) {
+            waited(&mut state, &entry.item, now_ms());
+        }
         state.hold = None;
         self.wake();
     }
@@ -275,6 +327,22 @@ impl Gate {
         session: Option<SessionId>,
     ) -> Ticket {
         self.enqueue_after(id, kind, label, session, None)
+    }
+
+    /// When `session`'s work waited in the queue, including a wait going on now.
+    pub(crate) fn waits_of(&self, session: &SessionId, now: i64) -> Vec<(i64, i64)> {
+        let state = self.lock();
+        let done = state
+            .waited
+            .iter()
+            .filter(|(s, ..)| s == session)
+            .map(|(_, from, to)| (*from, *to));
+        let going = state
+            .waiting
+            .iter()
+            .filter(|w| w.item.session.as_ref() == Some(session))
+            .map(|w| (w.item.queued_at, now));
+        done.chain(going).collect()
     }
 
     pub(crate) fn enqueue_after(
@@ -534,7 +602,9 @@ fn is_next(state: &State, id: &str) -> bool {
 fn start(gate: &Arc<Gate>, state: &mut State) -> Permit {
     let mut item = state.waiting.pop_front().expect("checked queue head").item;
     let id = item.id.clone();
-    item.started_at = Some(now_ms());
+    let now = now_ms();
+    item.started_at = Some(now);
+    waited(state, &item, now);
     item.state = WorkloadState::Running;
     state.running.push(Running {
         item,
