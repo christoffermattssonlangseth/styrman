@@ -1486,6 +1486,7 @@ fn work_items_wire_shape() {
                 derived: Default::default(),
             },
         ],
+        wait: None,
     };
     let value = serde_json::to_value(&msg).unwrap();
     assert_eq!(
@@ -1506,7 +1507,7 @@ fn work_items_wire_shape() {
     // Optional fields may be missing; the list too.
     assert_eq!(
         serde_json::from_value::<ServerMsg>(json!({"type":"work_items","session":"S"})).unwrap(),
-        ServerMsg::WorkItems { session: "S".into(), items: vec![] }
+        ServerMsg::WorkItems { session: "S".into(), items: vec![], wait: None }
     );
     for stage in WorkStage::ALL {
         assert_eq!(serde_json::to_value(stage).unwrap(), json!(stage.as_str()));
@@ -1530,6 +1531,66 @@ fn work_items_wire_shape() {
     let edit = json!({"action":"set","item":"1","outline":"Save; Show"});
     let action: WorkAction = serde_json::from_value(edit.clone()).unwrap();
     assert_eq!(serde_json::to_value(action).unwrap(), edit);
+}
+
+/// What a Lead waits for: additive in `work_items`, so old daemons leave it out
+/// and old apps ignore it. The same frame is decoded in ios/StyrmanTests/WorkStripTests.swift.
+#[test]
+fn lead_wait_wire_shape() {
+    use styr_core::ipc::{Request, Response};
+    use styr_core::lead_wait::*;
+    let wait = LeadWait {
+        id: "w".into(),
+        state: LeadWaitState::Waiting,
+        items: vec![
+            LeadWaitItem {
+                kind: LeadWaitKind::Helper,
+                id: "H1".into(),
+                label: "Codex (app)".into(),
+                outcome: LeadWaitOutcome::Done,
+                detail: None,
+            },
+            LeadWaitItem {
+                kind: LeadWaitKind::Check,
+                id: "R".into(),
+                label: "Checks (app)".into(),
+                outcome: LeadWaitOutcome::Pending,
+                detail: None,
+            },
+        ],
+        created_ms: 1,
+        deadline_ms: 1_764_000_000_000,
+        fail_fast: false,
+        note: None,
+    };
+    let shape = json!({
+        "id": "w", "state": "waiting", "created_ms": 1, "deadline_ms": 1764000000000u64,
+        "items": [
+            {"kind": "helper", "id": "H1", "label": "Codex (app)", "outcome": "done"},
+            {"kind": "check", "id": "R", "label": "Checks (app)", "outcome": "pending"}
+        ]
+    });
+    let msg = ServerMsg::WorkItems {
+        session: "S".into(),
+        items: vec![],
+        wait: Some(wait.clone()),
+    };
+    let value = serde_json::to_value(&msg).unwrap();
+    assert_eq!(
+        value,
+        json!({"type": "work_items", "session": "S", "items": [], "wait": shape})
+    );
+    assert_eq!(serde_json::from_value::<ServerMsg>(value).unwrap(), msg);
+    assert_eq!(
+        serde_json::to_value(Response::LeadWait { wait: Some(wait) }).unwrap()["wait"],
+        shape
+    );
+    let request = json!({"op": "lead_wait", "launch_id": "L", "action": {
+        "action": "start", "helpers": ["H1"], "checks": ["R"], "timeout_secs": 60, "fail_fast": true}});
+    let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    let request = json!({"op": "lead_wait", "action": {"action": "cancel"}});
+    assert!(serde_json::from_value::<Request>(request).is_ok());
 }
 
 #[test]

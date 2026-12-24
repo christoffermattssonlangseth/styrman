@@ -230,14 +230,19 @@ impl Viewer {
     };
 
     /// A phone that may still read, with its workspaces; `None` if it may not.
-    fn of_phone(g: &Inner, device: &str) -> Option<Viewer> {
+    pub(super) fn of_phone(g: &Inner, device: &str) -> Option<Viewer> {
         let (person, _) =
             Daemon::check_phone_targets_in(g, device, [(Need::Read, None)], "").ok()?;
         let scope = Daemon::jobs_scope_in(g, person.as_ref()).ok()?;
         Some(Viewer { scope, phone: true })
     }
 
-    fn sees_path(&self, path: &Path) -> bool {
+    /// No workspace limits what they see.
+    pub(super) fn sees_all(&self) -> bool {
+        self.scope.is_none()
+    }
+
+    pub(super) fn sees_path(&self, path: &Path) -> bool {
         if self.scope.is_none() {
             return true;
         }
@@ -246,7 +251,7 @@ impl Viewer {
     }
 
     /// A session they may see: (for a phone) shared, and in their workspaces.
-    fn session(&self, g: &Inner, id: &SessionId) -> Option<SessionRecord> {
+    pub(super) fn session(&self, g: &Inner, id: &SessionId) -> Option<SessionRecord> {
         let record = g.store.session(id).ok().flatten()?;
         if self.phone && !record.shared {
             return None;

@@ -2018,8 +2018,8 @@ struct Connection {
     subs: HashMap<SessionId, u64>,
     /// Keep these across Unsubscribe so a later subscription can clear stale rows.
     shown_prompt_reviews: HashSet<SessionId>,
-    /// Work items last sent per subscribed session (none: nothing shown).
-    shown_work: HashMap<SessionId, Vec<styr_core::work::WorkItem>>,
+    /// The Work strip last sent per subscribed session (none: nothing shown).
+    shown_work: HashMap<SessionId, Strip>,
     /// Strips to recompute: gathered, then read off the loop in one go.
     work_dirty: HashSet<SessionId>,
     work_busy: bool,
@@ -2083,11 +2083,32 @@ impl WorkFeed {
     }
 }
 
-/// What a Work read off the loop found: strips by session (`None`: not to be
-/// shown to this phone), or the Work list.
+/// What a Work read off the loop found: strips by session (empty: nothing to
+/// show this phone), or the Work list.
 enum WorkDone {
-    Strips(Vec<(SessionId, Option<Vec<styr_core::work::WorkItem>>)>),
+    Strips(Vec<(SessionId, Strip)>),
     Overview(Option<(styr_core::work::WorkOverview, HashSet<SessionId>)>),
+}
+
+/// A session's Work strip as one phone may see it: its items, and what a Lead
+/// waits for.
+#[derive(Default, PartialEq)]
+struct Strip {
+    items: Vec<styr_core::work::WorkItem>,
+    wait: Option<styr_core::lead_wait::LeadWait>,
+}
+
+impl Strip {
+    fn read(daemon: &Daemon, device: &str, session: &SessionId) -> Self {
+        Self {
+            items: daemon.phone_work_items(device, session).unwrap_or_default(),
+            wait: daemon.phone_lead_wait(device, session),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.wait.is_none()
+    }
 }
 
 struct PagedHistory {
@@ -3293,8 +3314,8 @@ impl Connection {
     /// A session changed: the strips it owns or helps on may show it differently
     /// (a helper finished or asks, or it is no longer shared).
     fn work_of_session_changed(&mut self, id: &SessionId) {
-        for (owner, items) in &self.shown_work {
-            if owner == id || items.iter().any(|i| i.helpers.contains(id)) {
+        for (owner, strip) in &self.shown_work {
+            if owner == id || strip.items.iter().any(|i| i.helpers.contains(id)) {
                 self.work_dirty.insert(owner.clone());
             }
         }
@@ -3326,8 +3347,8 @@ impl Connection {
             let strips = sessions
                 .into_iter()
                 .map(|s| {
-                    let items = d.phone_work_items(&device, &s);
-                    (s, items)
+                    let strip = Strip::read(&d, &device, &s);
+                    (s, strip)
                 })
                 .collect();
             let _ = out.send(WorkDone::Strips(strips));
@@ -3358,11 +3379,10 @@ impl Connection {
         match found {
             WorkDone::Strips(strips) => {
                 self.work_busy = false;
-                for (session, items) in strips {
+                for (session, strip) in strips {
                     // Unsubscribed meanwhile: its next subscription sends it afresh.
                     if self.subs.contains_key(&session) {
-                        self.show_work_items(tx, &session, items.unwrap_or_default())
-                            .await?;
+                        self.show_work_items(tx, &session, strip).await?;
                     }
                 }
             }
@@ -3384,29 +3404,30 @@ impl Connection {
     }
 
     /// A subscribed session's Work strip, if it differs from what the phone shows:
-    /// sent when it has items, or when it had some before (an empty list clears it).
+    /// sent when it shows something, or did before (an empty one clears it).
     async fn show_work_items(
         &mut self,
         tx: &mut Tx,
         session: &SessionId,
-        items: Vec<styr_core::work::WorkItem>,
+        strip: Strip,
     ) -> anyhow::Result<()> {
         let shown = self.shown_work.get(session);
-        if shown.map_or(items.is_empty(), |shown| *shown == items) {
+        if shown.map_or(strip.is_empty(), |shown| *shown == strip) {
             return Ok(());
         }
         send(
             tx,
             &ServerMsg::WorkItems {
                 session: session.clone(),
-                items: items.clone(),
+                items: strip.items.clone(),
+                wait: strip.wait.clone(),
             },
         )
         .await?;
-        if items.is_empty() {
+        if strip.is_empty() {
             self.shown_work.remove(session);
         } else {
-            self.shown_work.insert(session.clone(), items);
+            self.shown_work.insert(session.clone(), strip);
         }
         Ok(())
     }
@@ -4354,9 +4375,8 @@ impl Connection {
                 // One session's bounded strip, read here so it arrives ahead of the
                 // history (and doesn't wait behind busy blocking work); later
                 // changes are read off the loop.
-                let items = self.daemon.phone_work_items(self.device.as_str(), &session);
-                self.show_work_items(tx, &session, items.unwrap_or_default())
-                    .await?;
+                let strip = Strip::read(&self.daemon, self.device.as_str(), &session);
+                self.show_work_items(tx, &session, strip).await?;
                 if let Some(tail) = tail.filter(|tail| *tail > 0 && since_seq == 0)
                     && let Some((head, from, older_requests)) =
                         self.daemon.phone_window(&self.device, &session, tail.min(HISTORY_PAGE))?

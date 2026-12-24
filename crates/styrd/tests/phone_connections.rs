@@ -8199,7 +8199,7 @@ async fn work_items_reach_a_subscribed_phone_and_follow_changes() {
     phone.subscribe(&session, 0).await;
     async fn next_items(phone: &mut Phone, session: &SessionId) -> Vec<styr_core::work::WorkItem> {
         loop {
-            if let ServerMsg::WorkItems { session: id, items } = phone.recv().await {
+            if let ServerMsg::WorkItems { session: id, items, .. } = phone.recv().await {
                 assert_eq!(&id, session);
                 return items;
             }
@@ -8257,6 +8257,54 @@ async fn work_items_reach_a_subscribed_phone_and_follow_changes() {
             _ => {}
         }
     }
+}
+
+/// A Lead's wait reaches its subscribed phone in the Work strip, also without any
+/// items, and leaves it when it is over.
+#[tokio::test]
+async fn a_leads_wait_shows_in_its_strip_and_clears() {
+    use styr_core::lead_wait::{LeadWait, LeadWaitAction, LeadWaitOutcome};
+    let home = tempfile::tempdir().unwrap();
+    let paths = Paths::in_dir(home.path());
+    let server = Server::open(&paths.db);
+    let (_lead_script, lead) = share(&server, "waiting-lead", home.path()).await;
+    let (_script, helper) = share(&server, "awaited-helper", home.path()).await;
+    rusqlite::Connection::open(&paths.db)
+        .unwrap()
+        .execute("UPDATE sessions SET role = 'lead' WHERE id = ?1", [lead.as_str()])
+        .unwrap();
+    let mut phone = server.connect().await;
+    phone.hello().await;
+    phone.subscribe(&lead, 0).await;
+    phone.backfill(&lead).await;
+    async fn next_wait(phone: &mut Phone) -> Option<LeadWait> {
+        loop {
+            if let ServerMsg::WorkItems { items, wait, .. } = phone.recv().await {
+                assert!(items.is_empty());
+                return wait;
+            }
+        }
+    }
+    let ask = |action| {
+        server.daemon.handle_as_test_owner(Request::LeadWait {
+            action,
+            session: Some(lead.clone()),
+            launch_id: None,
+        })
+    };
+    let started = ask(LeadWaitAction::Start {
+        helpers: vec![helper.to_string()],
+        checks: vec![],
+        timeout_secs: None,
+        fail_fast: false,
+    })
+    .await;
+    assert!(matches!(started, Response::LeadWait { wait: Some(_) }), "{started:?}");
+    let shown = next_wait(&mut phone).await.expect("the wait");
+    assert_eq!(shown.items.len(), 1);
+    assert_eq!(shown.items[0].outcome, LeadWaitOutcome::Pending);
+    ask(LeadWaitAction::Cancel).await;
+    assert_eq!(next_wait(&mut phone).await, None);
 }
 
 /// The Work list feed: sent at once on subscribe (empty too, replacing what an

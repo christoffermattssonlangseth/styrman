@@ -98,6 +98,8 @@ pub(crate) mod handoff;
 mod ideas;
 #[path = "work_items.rs"]
 pub(crate) mod work_items;
+#[path = "lead_wait.rs"]
+pub(crate) mod lead_wait;
 #[path = "learn.rs"]
 pub(crate) mod learn;
 #[path = "mail.rs"]
@@ -210,6 +212,8 @@ pub struct Daemon {
     brief_gates: briefs::BriefGates,
     goal_gate: goal_limits::Gate,
     permit_publishing: goal_permit::Publishing,
+    /// One change to the Leads' waits at a time (`lead_wait.rs`).
+    lead_wait_gate: Mutex<()>,
     pub(crate) prompts: crate::prompts::Prompts,
     pub(crate) terminals: crate::terminals::Terminals,
     /// Terminals of your own, opened from the app (`crate::shells`).
@@ -625,6 +629,7 @@ impl Daemon {
             brief_gates: Default::default(),
             goal_gate: Default::default(),
             permit_publishing: Default::default(),
+            lead_wait_gate: Default::default(),
             prompts: Default::default(),
             terminals: Default::default(),
             shells: Default::default(),
@@ -3929,7 +3934,7 @@ impl Daemon {
                 "the session that asked for the reply closed or stopped sharing"
             );
         }
-        Ok(())
+        lead_wait::admit(&inner.store, prompt)
     }
 
     fn peer_asker_active(inner: &Inner, session: &SessionId, since: u64) -> Result<bool> {
@@ -6290,6 +6295,14 @@ impl Daemon {
             } => {
                 let caller = self.local_caller(peer_pid, launch_id.as_deref());
                 self.handle_work(caller, session, action)
+            }
+            Request::LeadWait {
+                action,
+                session,
+                launch_id,
+            } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                self.handle_lead_wait(caller, session, action)
             }
             Request::ListTasks => self
                 .task_snapshot()

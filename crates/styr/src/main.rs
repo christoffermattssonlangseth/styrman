@@ -366,7 +366,10 @@ enum Cmd {
         json: bool,
     },
     /// Start a shared Lead session that watches and reports across repositories.
+    #[command(args_conflicts_with_subcommands = true)]
     Lead {
+        #[command(subcommand)]
+        action: Option<lead::LeadCmd>,
         /// The starting folder. Defaults to your home directory.
         #[arg(short = 'C', long)]
         dir: Option<std::path::PathBuf>,
@@ -2108,7 +2111,8 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Repos { since, json } => repos::run(&since, json)?,
-        Cmd::Lead { dir, agent, name, new } => lead::run(dir, parse_agent(&agent)?, name, new)?,
+        Cmd::Lead { action: Some(action), .. } => lead::command(action)?,
+        Cmd::Lead { action: None, dir, agent, name, new } => lead::run(dir, parse_agent(&agent)?, name, new)?,
         Cmd::Goal {
             action,
             checks,

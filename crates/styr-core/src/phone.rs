@@ -1535,6 +1535,9 @@ pub enum ServerMsg {
         session: SessionId,
         #[serde(default)]
         items: Vec<crate::work::WorkItem>,
+        /// What a Lead waits for before Styrman wakes it, while it waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<crate::lead_wait::LeadWait>,
     },
     /// The Work list across sessions, jobs and nights (`work_overview_subscribe`):
     /// sent at once and whenever it changes; each one replaces the last.

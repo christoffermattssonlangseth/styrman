@@ -51,6 +51,8 @@ extension URLSessionWebSocketTask: DaemonSocket {
 @Observable
 final class SessionWork {
     var items: [WorkItem] = []
+    /// What the session (a Lead) waits for, while it does.
+    var wait: LeadWait?
     /// A subscription was asked for and no list has come yet: the daemon sends one
     /// only when there are items, so rows still here when it completes are stale.
     @ObservationIgnored var awaitingSubscription = false
@@ -1445,10 +1447,11 @@ final class DaemonConnection {
             }
         case .workOverview(let overview):
             setWorkOverview(overview)
-        case .workItems(let sid, let items):
+        case .workItems(let sid, let items, let wait):
             let work = work(for: sid)
             work.awaitingSubscription = false
             if work.items != items { work.items = items }
+            if work.wait != wait { work.wait = wait }
         case .promptReviews(let sid, let reviews):
             timeline(for: sid).applyPromptReviews(reviews)
             saveOutbox()
@@ -2246,6 +2249,7 @@ final class DaemonConnection {
         guard let work = workBySession[id], work.awaitingSubscription else { return }
         work.awaitingSubscription = false
         if !work.items.isEmpty { work.items = [] }
+        if work.wait != nil { work.wait = nil }
     }
 
     /// A session's work items (empty until the daemon sends some). Creating the

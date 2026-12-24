@@ -633,9 +633,29 @@ The permit adds these limits to the rules of [night runs](#night-runs), and its 
 
 In team mode only an owner can allow or revoke a permit, and a workspace rule about a request goes before it.
 
+### Let the Lead wait for results
+
+A Lead that has handed out work can end its turn and be woken when the results are in:
+
+```sh
+styr lead wait 7Q2M9XKD 4F8TB1ZC --check .    # two helpers and this repo's running checks
+styr lead wait                                # what it waits for
+styr lead wait --cancel
+```
+
+Name helpers by session ID (or a unique part of it) and checks by run ID from `styr workload`, or by the folder of a repository whose checks are running or queued. When every result is done, failed or cancelled, Styrman sends the Lead one message that lists them, with the end of each helper's work and each run's summary. `--fail-fast` wakes it at the first failure or cancellation instead. After `--timeout` (4 hours unless you say otherwise, at most 7 days) it is woken with what there is and told to report what is missing to you.
+
+The wait survives a daemon restart and follows a Lead that starts fresh. A helper counts as finished when its turn ends with nothing more queued for it. A Lead has one wait at a time, for up to eight results, and a result it was told once doesn't count again: waiting for the same helper again means its next answer.
+
+A Lead can only wait for its own crew: helpers it or its helpers started, sessions it gave their latest work, and check runs of those or its own. From your own terminal you can name any shared session. In team mode nothing from outside the Lead's workspaces is accepted, since everyone there can read its conversation; a result that has moved outside by the time it is sent is withheld.
+
+Styrman calls the wait off, with a line in the Lead's conversation and without waking it, when you stop the Lead's turn, change the goal the wait was set under, give it its first goal, or end or unshare the Lead. From your own terminal, `styr lead wait --cancel --session <id>` does the same, also while the message is queued or held for your choice about a cold context, until the Lead has it. The message approves nothing: pushing, merging, installing and settings still need your OK. If the goal has used up its limit by then, the message says so and tells the Lead to start nothing more.
+
+While a Lead waits, its Work strip says for how many results; open the strip to see which.
+
 ### Work strip
 
-A session that starts helpers gets a **Work** strip above its conversation, one line such as "3 in progress · 1 ready to install". Tap it to see one row per feature, with its stage (writing, review, fixing, checks, ready, installed, needs you, dropped) and a note. Tap a row for its helper sessions (tap one to open it) and its commit. The strip is collapsed by default and only shown on sessions that have work items. Open, it shows up to six rows, the ones needing you first; the Work list has the rest. Phones only see shared sessions and helpers, and in team mode only those in their workspaces.
+A session that starts helpers gets a **Work** strip above its conversation, one line such as "3 in progress · 1 ready to install". Tap it to see one row per feature, with its stage (writing, review, fixing, checks, ready, installed, needs you, dropped) and a note. Tap a row for its helper sessions (tap one to open it) and its commit. The strip is collapsed by default and only shown on sessions that have work items or a Lead waiting for results. Open, it shows up to six rows, the ones needing you first; the Work list has the rest. Phones only see shared sessions and helpers, and in team mode only those in their workspaces.
 
 Styrman adds an item when a session starts a helper. It is titled by what the brief asks for: its `GOAL:` line, else a `Task:`, `Fix:` or `Feature:` line, else the first sentence that asks for something ("Fix…", "Add…"), past any `Context:` lead-in and the rules and files lists, cut to about 48 characters. `styr work set --title` replaces it. Under the title is the item's note (`--note`), else the first sentence of what its helper last said, else the stage. A later helper whose brief names the same title, or that works in the same worktree, joins that item. A read-only reviewer of its worktree or commit moves it to review, and a new writing helper after that moves it to fixing. A helper waiting on a permission or question makes the item show **Needs you**, whatever its stage. The latest "Done, checked" run of a helper's session or worktree shows in the item's details. When every helper has stopped the row says "helper finished". Ready and Installed only appear when the agent or you set them: a finished helper or a passing run doesn't count. The agent moves items along from its own session:
 

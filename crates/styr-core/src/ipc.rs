@@ -392,6 +392,14 @@ pub enum Request {
         #[serde(default)]
         end: bool,
     },
+    /// `styr lead wait`: the caller's own Lead session (the owner may name one).
+    LeadWait {
+        action: crate::lead_wait::LeadWaitAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     /// Continue a session's work with another agent in its folder (`styr handoff`);
     /// `to: None` picks the agent with the most room.
     Handoff {
@@ -1103,6 +1111,10 @@ pub enum Response {
     },
     GoalPermit {
         permit: Option<crate::phone::GoalPermit>,
+    },
+    LeadWait {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<crate::lead_wait::LeadWait>,
     },
     HandedOff {
         session: SessionId,

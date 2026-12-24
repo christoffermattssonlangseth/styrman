@@ -492,6 +492,10 @@ impl Daemon {
         id: &SessionId,
         e: &mut Entry,
     ) -> Result<Option<QueuedPrompt>> {
+        {
+            let g = self.lock();
+            e.held.retain(|p| g.store.goal_still_waiting(id, p));
+        }
         if e.held.is_empty() {
             return Ok(None);
         }

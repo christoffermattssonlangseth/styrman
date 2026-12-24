@@ -9,7 +9,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
 };
-use styr_core::event::{Event, EventKind, EventSource, Level, TimestampMs};
+use styr_core::event::{Event, EventKind, EventSource, Level, TimestampMs, TurnEndReason};
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId, ToolCallId};
 use styr_core::ipc::SessionUpdate;
 use styr_core::phone::{GoalBudget, Task, TaskState};
@@ -2455,6 +2455,91 @@ impl Store {
         ).optional()?.unwrap_or(false))
     }
 
+    /// The end of the session's latest turn, unless a prompt or turn came after it.
+    pub(crate) fn finished_turn(&self, id: &SessionId) -> Result<Option<(u64, TurnEndReason)>> {
+        let Some(seq) = self.last_turn_end_seq(id)? else {
+            return Ok(None);
+        };
+        let superseded = self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM events WHERE session_id = ?1 AND seq > ?2
+                 AND kind IN ('turn_started', 'user_message')",
+            )?
+            .exists(params![id.as_str(), seq as i64])?;
+        if superseded {
+            return Ok(None);
+        }
+        Ok(self
+            .events_since(id, seq - 1, 1)?
+            .pop()
+            .and_then(|event| match event.kind {
+                EventKind::TurnEnded { reason, .. } => Some((seq, reason)),
+                _ => None,
+            }))
+    }
+
+    pub(crate) fn last_turn_end_seq(&self, id: &SessionId) -> Result<Option<u64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seq FROM events WHERE session_id = ?1 AND kind = 'turn_ended'
+                 ORDER BY seq DESC LIMIT 1",
+                [id.as_str()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|seq| seq as u64))
+    }
+
+    /// What the agent said last in the turn that ended at `end`.
+    pub(crate) fn turn_reply(&self, id: &SessionId, end: u64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT CASE
+                    WHEN kind = 'turn_ended' THEN json_extract(body, '$.last_message')
+                    WHEN json_extract(body, '$.mode') = 'final' THEN json_extract(body, '$.text')
+                 END AS reply
+                 FROM events WHERE session_id = ?1 AND seq <= ?2
+                   AND seq > (SELECT COALESCE(MAX(seq), 0) FROM events
+                              WHERE session_id = ?1 AND seq < ?2 AND kind = 'turn_ended')
+                   AND kind IN ('assistant_message', 'turn_ended') AND json_valid(body)
+                   AND trim(reply, char(9, 10, 13, 32)) != ''
+                 ORDER BY seq DESC LIMIT 1",
+                params![id.as_str(), end as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The error a turn that ended at `end` stopped with, if the agent gave one.
+    pub(crate) fn turn_error(&self, id: &SessionId, end: u64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT json_extract(body, '$.message') FROM events
+                 WHERE session_id = ?1 AND seq < ?2 AND kind = 'error' AND json_valid(body)
+                   AND seq > (SELECT COALESCE(MAX(seq), 0) FROM events
+                              WHERE session_id = ?1 AND seq < ?2 AND kind = 'turn_ended')
+                 ORDER BY seq DESC LIMIT 1",
+                params![id.as_str(), end as i64],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Whether a turn of this session was stopped by hand at or after `since_ms`.
+    pub(crate) fn interrupted_since(&self, id: &SessionId, since_ms: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM events WHERE session_id = ?1 AND kind = 'turn_ended' AND at_ms >= ?2
+                 AND (CASE WHEN json_valid(body) THEN json_extract(body, '$.reason') END) = 'interrupted'",
+            )?
+            .exists(params![id.as_str(), since_ms])?)
+    }
+
     pub fn last_prompt_device(&self, session: &SessionId) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -3040,6 +3125,12 @@ impl Store {
         let at = styr_core::event::now_ms();
         let deadline = (route != "replacement")
             .then_some(at + crate::prompts::PICKUP_GRACE.as_millis() as i64);
+        for key in members.iter().filter_map(|m| m.key.as_deref()) {
+            ensure!(
+                crate::daemon::lead_wait::wake_allowed(self, key)?,
+                "the Lead's wait was called off"
+            );
+        }
         let tx = self.conn.transaction()?;
         for (index, member) in members.iter().enumerate() {
             let count = tx.execute(
@@ -3056,7 +3147,8 @@ impl Store {
 
     pub(crate) fn goal_still_waiting(&self, session: &SessionId, prompt: &QueuedPrompt) -> bool {
         prompt.key.as_deref().is_none_or(|key| {
-            !key.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX)
+            !(key.starts_with(crate::daemon::BRIEF_DELIVERY_PREFIX)
+                || key.starts_with(crate::daemon::lead_wait::WAKE_PREFIX))
                 || self.waiting_key(session, key).unwrap_or(true)
         })
     }
@@ -3064,7 +3156,35 @@ impl Store {
     pub(crate) fn waiting_key(&self, session: &SessionId, key: &str) -> Result<bool> {
         Ok(self.conn.prepare_cached(
             "SELECT 1 FROM queued_prompts WHERE session = ?1 AND prompt_id = ?2 AND batch IS NULL",
-        )?.exists(params![session.as_str(), key])?)
+        )?.exists(params![session.as_str(), key])?
+            && crate::daemon::lead_wait::wake_allowed(self, key)?)
+    }
+
+    /// Where a prompt still on its way is: `None` if it isn't queued (any more),
+    /// else whether it was handed over, and is still expected to be picked up.
+    pub(crate) fn prompt_on_its_way(
+        &self,
+        session: &SessionId,
+        id: &str,
+    ) -> Result<Option<(bool, bool)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT batch IS NOT NULL, COALESCE(review_after_ms > ?3, 0) FROM queued_prompts
+                 WHERE session = ?1 AND prompt_id = ?2 AND NOT anonymous
+                 ORDER BY batch IS NULL LIMIT 1",
+                params![session.as_str(), id, styr_core::event::now_ms()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Whether `device` has a prompt for `session` that it hasn't taken yet.
+    pub(crate) fn has_prompt_from(&self, session: &SessionId, device: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM queued_prompts WHERE session = ?1 AND device = ?2")?
+            .exists(params![session.as_str(), device])?)
     }
 
     pub(crate) fn replacement_prompt_claims(&self) -> Result<Vec<(SessionId, String)>> {
@@ -3161,6 +3281,18 @@ impl Store {
             .prepare_cached(
                 "SELECT 1 FROM queued_prompts WHERE session = ?1
              AND ((batch IS NULL AND queue != 'cache') OR review_after_ms > ?2)",
+            )?
+            .exists(params![session.as_str(), styr_core::event::now_ms()])?)
+    }
+
+    /// A prompt for `session` that its agent hasn't taken up: queued, held for the
+    /// owner's fresh-start choice, or handed over moments ago.
+    pub(crate) fn has_untaken_prompt(&self, session: &SessionId) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM queued_prompts WHERE session = ?1
+             AND (batch IS NULL OR review_after_ms > ?2)",
             )?
             .exists(params![session.as_str(), styr_core::event::now_ms()])?)
     }
