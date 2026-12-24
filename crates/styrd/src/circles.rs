@@ -35,17 +35,21 @@ struct Paused {
     lead: Option<SessionId>,
     /// The owner still has to be pushed (done by the periodic task).
     owner_due: bool,
+    #[serde(default)]
+    owner_tries: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct State {
+pub(crate) struct State {
     /// Start of the window the checks look at; moves on when the helper is resumed.
     since_ms: i64,
     /// Times the Lead resumed it after a hit.
     retries: u32,
     /// Seen mid-turn; the pause happens when the turn ends.
     pending: Option<String>,
+    /// The checkout when the window started: a change means a file changed.
+    fingerprint: Option<String>,
     paused: Option<Paused>,
 }
 
@@ -86,11 +90,14 @@ pub(crate) fn circle_reason(
 
 fn edited(events: &[Event], since: i64) -> bool {
     events.iter().filter(|e| e.at_ms >= since).any(|e| match &e.kind {
-        EventKind::ToolCall { tool, status, output, .. } => {
-            (matches!(tool.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move)
-                && *status != ToolStatus::Failed)
-                || matches!(output, Some(styr_core::event::ToolOutput::Diff { .. }))
-        }
+        EventKind::ToolCall { tool, status, output, .. } => match output {
+            // An empty diff is a no-op edit.
+            Some(styr_core::event::ToolOutput::Diff { diff, .. }) => !diff.trim().is_empty(),
+            _ => {
+                matches!(tool.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move)
+                    && *status == ToolStatus::Completed
+            }
+        },
         _ => false,
     })
 }
@@ -104,6 +111,24 @@ fn command_running(events: &[Event], since: i64) -> bool {
         }
     }
     latest.values().any(|s| matches!(s, ToolStatus::Pending | ToolStatus::Running))
+}
+
+/// One transition at a time (check, pause, resume, acknowledgement). Never held
+/// while sending a prompt, so it cannot invert with the prompt gate.
+static TRANSITIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Events decoded per check (the newest ones of the window).
+const TAIL_EVENTS: u64 = 20_000;
+/// Failed owner pushes retried this many times.
+const OWNER_TRIES: u32 = 10;
+
+/// What the checkout looks like: HEAD, status and the diff's numbers. A change
+/// means a file changed, however it was written (also through a shell command).
+fn fingerprint(cwd: &std::path::Path) -> Option<String> {
+    use crate::changes::git;
+    let head = git(cwd, &["rev-parse", "HEAD"]).ok()?;
+    let status = git(cwd, &["status", "--porcelain"]).ok()?;
+    let diff = git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default();
+    Some(format!("{head}\n{status}\n{diff}"))
 }
 
 impl Daemon {
@@ -132,6 +157,11 @@ impl Daemon {
         }
     }
 
+    /// True while the helper is held: nothing queued may reach it.
+    pub(crate) fn circles_paused(&self, id: &SessionId) -> bool {
+        self.circles_state(id).paused.is_some()
+    }
+
     /// The helper's turn just ended.
     pub(super) fn circles_turn_ended(&self, id: &SessionId) {
         if let Err(error) = self.circles_check(id, true) {
@@ -157,20 +187,39 @@ impl Daemon {
         {
             return Ok(());
         }
+        let first = self.circles_state(id);
+        if first.paused.is_some() {
+            return Ok(());
+        }
+        // Slow reads (events, git) happen before the transition lock.
+        let events = {
+            let g = self.lock();
+            let from = g.store.window_start_seq(id, first.since_ms, TAIL_EVENTS)?;
+            g.store.events_since(id, from, TAIL_EVENTS as u32 + 1_000)?
+        };
+        let read_only = self.lock().store.meta(&format!("{READ_ONLY_PREFIX}{id}"))?.is_some();
+        let now_print = s.cwd.as_deref().and_then(fingerprint);
+        let spent = self.circles_spent(id, first.since_ms);
+        let now = now_ms();
+
+        let _turn = TRANSITIONS.lock().unwrap_or_else(|p| p.into_inner());
+        // The state may have changed while reading: decide on the current one.
         let mut state = self.circles_state(id);
         if state.paused.is_some() {
             return Ok(());
         }
-        let events = self.lock().store.events_since(id, 0, 100_000)?;
-        let read_only = self.lock().store.meta(&format!("{READ_ONLY_PREFIX}{id}"))?.is_some();
-        let now = now_ms();
+        let changed = matches!((&state.fingerprint, &now_print), (Some(a), Some(b)) if a != b);
+        if state.fingerprint.is_none() && now_print.is_some() {
+            state.fingerprint = now_print.clone();
+            self.save_circles_state(id, &state)?;
+        }
         let reason = circle_reason(
             &events,
             state.since_ms,
             now,
             ladder::DEFAULT_STUCK_MINUTES,
             ladder::process_started(),
-            self.circles_spent(id, state.since_ms),
+            spent.filter(|_| !changed),
             read_only,
         )
         .or_else(|| state.pending.clone());
@@ -185,42 +234,45 @@ impl Daemon {
             }
             return Ok(());
         }
-        self.pause_helper(id, &s, state, reason)
-    }
-
-    fn pause_helper(
-        &self,
-        id: &SessionId,
-        s: &styr_core::ipc::SessionSummary,
-        mut state: State,
-        reason: String,
-    ) -> Result<()> {
         let lead = s
             .helper_of
             .as_ref()
             .map(|l| self.fresh_successor(l))
             .filter(|l| self.summary(l).ok().flatten().is_some_and(|x| x.shared && x.status != SessionStatus::Done));
+        // Saved before anyone is told, so a restart cannot leave a message about
+        // a pause that never took effect.
+        let tell_lead = lead.clone().filter(|_| state.retries == 0);
+        state.pending = None;
+        let at_ms = now_ms();
+        state.paused = Some(Paused {
+            reason: reason.clone(),
+            at_ms,
+            lead: lead.clone(),
+            owner_due: tell_lead.is_none(),
+            owner_tries: 0,
+        });
+        self.save_circles_state(id, &state)?;
+        drop(_turn);
+
         let name = s.name.clone().or_else(|| s.title.clone()).unwrap_or_else(|| id.to_string());
         let mut told_lead = false;
-        // The Lead gets the first hit; the owner hears when its retry failed.
-        if let Some(lead) = lead.as_ref().filter(|_| state.retries == 0) {
+        if let Some(lead) = tell_lead {
             let text = format!(
                 "Styrman paused helper {id} ({name}): {reason}. Its work is kept. You may retry once \
                  (send it a clearer instruction with `styr send {id} \"...\"`), reassign the task, or drop it. \
                  The owner is told only if the retry fails."
             );
-            told_lead = self
-                .send_prompt(lead, &text, DeviceId::from("styrman"), None)
-                .is_ok();
+            told_lead = self.send_prompt(&lead, &text, DeviceId::from("styrman"), None).is_ok();
+            if !told_lead {
+                // The Lead could not be reached: the owner hears instead.
+                let _turn = TRANSITIONS.lock().unwrap_or_else(|p| p.into_inner());
+                let mut state = self.circles_state(id);
+                if let Some(p) = state.paused.as_mut().filter(|p| p.at_ms == at_ms) {
+                    p.owner_due = true;
+                    self.save_circles_state(id, &state)?;
+                }
+            }
         }
-        state.pending = None;
-        state.paused = Some(Paused {
-            reason: reason.clone(),
-            at_ms: now_ms(),
-            lead: lead.clone(),
-            owner_due: !told_lead,
-        });
-        self.save_circles_state(id, &state)?;
         let native = NativeSessionRef::new(s.agent, s.native_id.clone());
         let who = if told_lead { "Its Lead was told" } else { "You were told" };
         let _ = self.ingest(
@@ -237,12 +289,14 @@ impl Daemon {
         Ok(())
     }
 
-    /// Called before a prompt reaches a session. While a helper is paused only
-    /// its Lead or the owner may send to it; that message is the resume.
-    pub(super) fn circles_prompt(&self, id: &SessionId, device: &DeviceId) -> Result<()> {
+    /// Called before a prompt is delivered. While a helper is paused only its
+    /// Lead (once) or the owner may send to it. Returns the state to put back if
+    /// delivery then fails, so a refused prompt neither resumes nor uses the retry.
+    pub(super) fn circles_prompt(&self, id: &SessionId, device: &DeviceId) -> Result<Option<State>> {
+        let _turn = TRANSITIONS.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.circles_state(id);
         let Some(paused) = state.paused.clone() else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(sender) = device.as_str().strip_prefix(peers::AGENT_DEVICE_PREFIX) {
             let sender = self.fresh_successor(&SessionId::from(sender));
@@ -252,33 +306,70 @@ impl Daemon {
                     paused.reason
                 );
             }
+            if state.retries >= 1 {
+                bail!(
+                    "this helper went in circles again after its retry ({}). Only the owner can resume it.",
+                    paused.reason
+                );
+            }
+        } else if Self::requires_text_prompt(&self.lock().store, device)? {
+            // Team mode: a member who is not the owner cannot resume it.
+            bail!("this helper is paused ({}). Only its Lead or the owner can resume it.", paused.reason);
         }
-        // Start a new window so the same history does not trip the checks again.
+        let before = state.clone();
+        // A new window so the same history does not trip the checks again.
         state.paused = None;
         state.pending = None;
         state.retries += 1;
         state.since_ms = now_ms();
+        state.fingerprint = None;
         self.save_circles_state(id, &state).context("saving the resumed helper")?;
         self.notify_session_changed(id);
-        Ok(())
+        Ok(Some(before))
     }
 
-    /// Owners that still have to hear about a pause, and the pause text.
-    fn circles_owner_due(&self) -> Vec<(SessionId, String)> {
+    /// Delivery was refused after `circles_prompt` resumed the helper: undo it.
+    pub(super) fn circles_restore(&self, id: &SessionId, before: State) {
+        let _turn = TRANSITIONS.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.save_circles_state(id, &before);
+        self.notify_session_changed(id);
+    }
+
+    /// Pauses whose owner still has to be told (and how often it was tried).
+    fn circles_owner_due(&self) -> Vec<(SessionId, i64, String)> {
         let rows = self.lock().store.meta_with_prefix(STATE_PREFIX).unwrap_or_default();
-        rows.into_iter()
-            .filter_map(|(key, value)| {
-                let state: State = serde_json::from_str(&value).ok()?;
-                let paused = state.paused.filter(|p| p.owner_due)?;
-                Some((SessionId::from(key.strip_prefix(STATE_PREFIX)?), paused.reason))
-            })
-            .collect()
+        let mut due = vec![];
+        for (key, value) in rows {
+            let Some(id) = key.strip_prefix(STATE_PREFIX).map(SessionId::from) else {
+                continue;
+            };
+            if !self.lock().store.session(&id).ok().flatten().is_some() {
+                // The helper was deleted: its pause goes with it.
+                let mut g = self.lock();
+                let _ = g.store.delete_meta(&key);
+                let _ = g.store.delete_meta(&format!("{READ_ONLY_PREFIX}{id}"));
+                continue;
+            }
+            let Ok(state) = serde_json::from_str::<State>(&value) else {
+                continue;
+            };
+            if let Some(p) = state.paused.filter(|p| p.owner_due) {
+                due.push((id, p.at_ms, p.reason));
+            }
+        }
+        due
     }
 
-    fn circles_owner_told(&self, id: &SessionId) {
+    /// The push for the pause made at `at_ms` went out (or has no one to reach,
+    /// or ran out of tries). A newer pause is left alone.
+    fn circles_owner_done(&self, id: &SessionId, at_ms: i64, delivered: bool) {
+        let _turn = TRANSITIONS.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.circles_state(id);
-        if let Some(p) = state.paused.as_mut() {
-            p.owner_due = false;
+        if let Some(p) = state.paused.as_mut().filter(|p| p.at_ms == at_ms) {
+            p.owner_tries += 1;
+            if delivered || p.owner_tries >= OWNER_TRIES {
+                p.owner_due = false;
+            }
             let _ = self.save_circles_state(id, &state);
         }
     }
@@ -309,7 +400,7 @@ pub(crate) async fn run(d: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<b
         })
         .await
         .unwrap_or_default();
-        for (id, reason) in due {
+        for (id, at_ms, reason) in due {
             let note = crate::push::Notification {
                 title: "A helper is going in circles".into(),
                 body: format!("{reason}. It is paused and its work is kept."),
@@ -322,8 +413,11 @@ pub(crate) async fn run(d: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<b
                 collapse_id: Some(format!("circles-{id}")),
                 request: None,
             };
-            d.push_to_devices(&note, true).await;
-            d.circles_owner_told(&id);
+            let results = d.push_to_devices(&note, true).await;
+            // No paired phone: nobody to reach. Otherwise one success is enough.
+            let delivered = results.is_empty()
+                || results.iter().any(|(_, r)| matches!(r, crate::push::SendResult::Sent));
+            d.circles_owner_done(&id, at_ms, delivered);
         }
     }
 }
@@ -407,6 +501,10 @@ mod tests {
         assert_eq!(r.as_deref(), Some("spent $3.50 with no file changed"));
         assert!(circle_reason(&events, 0, 3000, 15, 0, Some(2.9), false).is_none());
         assert!(circle_reason(&events, 0, 3000, 15, 0, Some(9.0), true).is_none());
+        // A no-op edit (empty diff) is not a file change.
+        let noop = tool("n", ToolKind::Edit, ToolStatus::Completed, Some(styr_core::event::ToolOutput::Diff { path: "a".into(), diff: " ".into() }));
+        let nothing = vec![turn.clone(), ev(1500, noop), end.clone()];
+        assert!(circle_reason(&nothing, 0, 3000, 15, 0, Some(9.0), false).is_some());
         let edited = vec![turn, ev(1500, tool("e", ToolKind::Edit, ToolStatus::Completed, None)), end];
         assert!(circle_reason(&edited, 0, 3000, 15, 0, Some(9.0), false).is_none());
     }
@@ -448,6 +546,29 @@ mod tests {
         d.ingest(&update, EventSource::Hook, kinds).unwrap();
     }
 
+    #[test]
+    fn window_start_reads_only_the_newest_events() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let id = session(&d, "w");
+        put(&d, &id, (0..50).map(|_| EventKind::TurnStarted { turn: None }).collect());
+        let g = d.lock();
+        let last = g.store.events_since(&id, 0, 1000).unwrap().last().unwrap().seq;
+        assert_eq!(g.store.window_start_seq(&id, 0, 10).unwrap(), last - 10);
+        assert!(g.store.window_start_seq(&id, 0, 10_000).unwrap() < 5);
+        assert_eq!(g.store.window_start_seq(&id, i64::MAX, 10_000).unwrap(), last);
+    }
+
+    #[test]
+    fn a_deleted_helpers_pause_is_dropped() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let gone = SessionId::from("never-existed");
+        let mut state = State::default();
+        state.paused = Some(Paused { reason: "x".into(), at_ms: 1, lead: None, owner_due: true, owner_tries: 0 });
+        d.save_circles_state(&gone, &state).unwrap();
+        assert!(d.circles_owner_due().is_empty());
+        assert_eq!(d.circles_state(&gone), State::default());
+    }
+
     #[tokio::test]
     async fn a_looping_helper_is_paused_after_its_turn_and_only_its_lead_resumes_it() {
         let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
@@ -472,14 +593,46 @@ mod tests {
         let stranger = DeviceId::from(format!("agent:{other}").as_str());
         assert!(d.circles_prompt(&helper, &stranger).is_err());
         assert!(d.circles_state(&helper).paused.is_some());
+        // Queued prompts are held while paused.
+        assert!(d.circles_paused(&helper));
+        assert!(!d.pump_terminal(&helper));
         let lead_device = DeviceId::from(format!("agent:{lead}").as_str());
-        d.circles_prompt(&helper, &lead_device).unwrap();
+        // A refused delivery neither resumes nor spends the retry.
+        // A hook waiting for a prompt does not receive a queued one while paused.
+        d.prompts.submit(&helper, crate::prompts::QueuedPrompt::new("queued", stranger.clone(), None));
+        let wait = Duration::from_millis(50);
+        assert!(d.wait_for_prompt(&helper, wait).await.is_none());
+        let undo = d.circles_prompt(&helper, &lead_device).unwrap().unwrap();
+        assert!(d.circles_state(&helper).paused.is_none());
+        d.circles_restore(&helper, undo);
+        let state = d.circles_state(&helper);
+        assert!(state.paused.is_some());
+        assert_eq!(state.retries, 0);
+        let before = d.circles_prompt(&helper, &lead_device).unwrap();
+        assert!(before.is_some());
+        // Resumed: the held prompt is delivered, intact.
+        assert_eq!(d.wait_for_prompt(&helper, wait).await.unwrap().text, "queued");
         let state = d.circles_state(&helper);
         assert!(state.paused.is_none());
         assert_eq!(state.retries, 1);
         // The old errors no longer count in the new window.
         d.circles_turn_ended(&helper);
         assert!(d.circles_state(&helper).paused.is_none());
+        // After the one retry went wrong again, the Lead may not resume it a second time.
+        let mut again = d.circles_state(&helper);
+        again.paused = Some(Paused { reason: "x".into(), at_ms: 5, lead: Some(lead.clone()), owner_due: true, owner_tries: 0 });
+        d.save_circles_state(&helper, &again).unwrap();
+        assert!(d.circles_prompt(&helper, &lead_device).is_err());
+        assert!(d.circles_prompt(&helper, &DeviceId::from("phone")).unwrap().is_some());
+        // An acknowledgement for an older pause does not clear a newer one.
+        d.save_circles_state(&helper, &again).unwrap();
+        d.circles_owner_done(&helper, 4, true);
+        assert!(d.circles_state(&helper).paused.unwrap().owner_due);
+        // A failed push is retried, a delivered one is cleared.
+        d.circles_owner_done(&helper, 5, false);
+        assert!(d.circles_state(&helper).paused.unwrap().owner_due);
+        d.circles_owner_done(&helper, 5, true);
+        assert!(!d.circles_state(&helper).paused.unwrap().owner_due);
         // An ordinary session (no Lead) is never touched.
         put(&d, &other, vec![failed("x"), failed("y"), failed("z")]);
         d.circles_turn_ended(&other);

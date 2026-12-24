@@ -754,6 +754,23 @@ impl Daemon {
     pub(super) fn send_user_prompt(
         &self,
         id: &SessionId,
+        prompt: QueuedPrompt,
+    ) -> Result<Delivery> {
+        // A paused helper takes only its Lead's or the owner's message; that
+        // resumes it, and a refused delivery puts the pause back.
+        let before = self.circles_prompt(id, &prompt.device)?;
+        let result = self.send_user_prompt_resumed(id, prompt);
+        if result.is_err()
+            && let Some(before) = before
+        {
+            self.circles_restore(id, before);
+        }
+        result
+    }
+
+    fn send_user_prompt_resumed(
+        &self,
+        id: &SessionId,
         mut prompt: QueuedPrompt,
     ) -> Result<Delivery> {
         let s = self
@@ -761,7 +778,6 @@ impl Daemon {
             .filter(|s| s.shared)
             .context("unknown session")?;
         ensure!(s.status != SessionStatus::Done, "the session has ended");
-        self.circles_prompt(id, &prompt.device)?;
         ensure!(
             s.accepts_prompts,
             "This session wasn't started through Styrman, so it can't take messages from the phone. Start it again in a new terminal tab after `styr setup`."
