@@ -269,7 +269,7 @@ fn the_list_can_be_reordered_and_checked() {
 async fn running(d: &Arc<Daemon>) -> (SessionId, String) {
     let lead = lead(d);
     let now = night();
-    d.budget.lock().unwrap().fixture = Some(budget(now_ms(), 0.30));
+    d.budget.lock().unwrap().fixture = Some(budget(now, 0.30));
     d.lock()
         .store
         .set_brief(&lead, "the owner's earlier goal", 1)
