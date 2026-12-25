@@ -473,6 +473,7 @@ mod tests {
     #[test]
     fn a_failed_check_is_never_hidden_by_a_newer_pass() {
         let run = |state, started_ms| ChecksBrief {
+            rehearsed: false,
             run: format!("{started_ms}"),
             state,
             summary: String::new(),
@@ -561,7 +562,9 @@ mod tests {
         let (d, lead) = lead_with_goal(dir.path());
         d.file_goal_report(&lead, draft()).unwrap();
         let mut run = ChecksRun {
+            rehearsal: None,
             brief: ChecksBrief {
+                rehearsed: false,
                 run: "late".into(),
                 state: ChecksState::Failed,
                 summary: "1 failing".into(),

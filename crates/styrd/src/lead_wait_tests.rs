@@ -200,7 +200,9 @@ impl Crew {
 
     fn check(&self, id: &str, state: ChecksState, summary: &str) {
         let run = ChecksRun {
+            rehearsal: None,
             brief: ChecksBrief {
+                rehearsed: false,
                 run: id.into(),
                 state,
                 summary: summary.into(),

@@ -582,7 +582,7 @@ impl Daemon {
             let Some(cwd) = viewer.session(&g, &item.session).and_then(|r| r.cwd) else {
                 continue;
             };
-            derive(&g, &viewer, &mut item);
+            derive(&g, &self.workload, &viewer, &mut item);
             out.push((item, cwd));
         }
         Some(out)
@@ -2397,7 +2397,9 @@ mod tests {
         {
             let mut g = d.lock();
             let run = ChecksRun {
+                rehearsal: None,
                 brief: ChecksBrief {
+                    rehearsed: false,
                     run: "r".into(),
                     state: ChecksState::Passed,
                     summary: "3 tests pass".into(),

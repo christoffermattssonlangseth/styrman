@@ -181,6 +181,7 @@ extension TimelineItem {
         case .notice: "notice"
         case .file: "file"
         case .checks: "checks"
+        case .goalReport: "goal_report"
         }
     }
 }

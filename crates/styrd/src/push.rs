@@ -1646,6 +1646,7 @@ mod tests {
         let update = |state, answer: Option<&str>| EventKind::GoalReportUpdate {
             report_id: "r".into(),
             checks: Some(ChecksBrief {
+                rehearsed: false,
                 run: "1".into(),
                 state,
                 summary: "2 failing".into(),

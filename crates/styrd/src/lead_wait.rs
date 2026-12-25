@@ -1148,7 +1148,7 @@ impl Daemon {
         } else {
             out += " Continue with what you were waiting to do.";
         }
-        if let Some((used, limit)) = self.goal_spend(lead)?
+        if let Some((used, limit)) = self.goal_spend_limit(lead)?
             && used >= limit
         {
             out += &format!(
@@ -1159,7 +1159,7 @@ impl Daemon {
     }
 
     /// Estimated spend and limit of the lead's goal, in dollars, if it has a limit.
-    fn goal_spend(&self, lead: &SessionId) -> Result<Option<(f64, f64)>> {
+    fn goal_spend_limit(&self, lead: &SessionId) -> Result<Option<(f64, f64)>> {
         let budget = self.lock().store.goal_budget(lead)?;
         let Some(limit) = budget.and_then(|b| b.limit_cents) else {
             return Ok(None);

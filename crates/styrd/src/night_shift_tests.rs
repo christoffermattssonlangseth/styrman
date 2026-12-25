@@ -553,7 +553,9 @@ async fn done_needs_the_other_familys_review_and_passing_checks() {
         .complete()
         .unwrap();
     let run = styr_core::checks::ChecksRun {
+        rehearsal: None,
         brief: styr_core::checks::ChecksBrief {
+            rehearsed: false,
             run: "c1".into(),
             state: styr_core::checks::ChecksState::Passed,
             summary: "3 tests pass".into(),
