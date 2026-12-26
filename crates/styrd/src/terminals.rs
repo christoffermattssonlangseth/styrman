@@ -128,6 +128,9 @@ struct PendingMenuOutcome {
     reply: Option<oneshot::Sender<anyhow::Result<PermissionAnswer>>>,
 }
 
+/// How long the screen may keep drawing a menu the phone answered.
+const ANSWERED_MENU_GRACE: Duration = Duration::from_secs(5);
+
 pub(crate) const FALLBACK_KEYS: [(&str, &str); 6] = [
     ("esc", "Esc"),
     ("up", "↑"),
@@ -268,6 +271,9 @@ struct Inner {
     modes: HashMap<String, String>,
     /// The permission menu currently on screen, per launch.
     on_screen: HashMap<String, ScreenPermission>,
+    /// The menu (by the wrapper's menu id) the phone just answered, per launch: the
+    /// screen still shows it for a moment, and that is not a new question.
+    answered_menus: HashMap<String, (RequestId, Instant)>,
     /// A picker whose layout cannot safely be offered as a permission card.
     blocked_without_card: HashMap<String, Instant>,
     /// The screen is gone or its answer was handed off, but SQLite rejected the outcome.
@@ -854,7 +860,13 @@ impl Terminals {
             (&p.session == session && &p.request == request).then(|| launch.clone())
         });
         if let Some(launch) = &launch {
-            g.on_screen.remove(launch);
+            if let Some(answered) = g.on_screen.remove(launch)
+                && answered.answer_submitted.is_some()
+                && let Some(menu_id) = answered.menu_id
+            {
+                g.answered_menus
+                    .insert(launch.clone(), (menu_id, Instant::now()));
+            }
             g.menu_checks.remove(launch);
         }
         let mut failed = false;
@@ -1548,6 +1560,25 @@ impl Daemon {
                 .any(|answer| answer.launch == launch && answer.menu_id == menu_id)
         {
             return Ok(false); // The original answer is already known to have reached this menu.
+        }
+        // The menu the phone just answered is still drawn for a moment. Same menu id
+        // (it never left the screen) within the grace: not a second question. A menu that
+        // left and came back has a new id, and one still there after the grace is asked again.
+        {
+            let mut g = self.terminals.lock();
+            match (&prompt, &menu_id) {
+                (None, _) => {
+                    g.answered_menus.remove(launch);
+                }
+                (Some(_), Some(id)) => {
+                    if g.answered_menus.get(launch).is_some_and(|(answered, at)| {
+                        answered == id && at.elapsed() < ANSWERED_MENU_GRACE
+                    }) {
+                        return Ok(false);
+                    }
+                }
+                (Some(_), None) => {}
+            }
         }
         // Legacy reports may include a screen that our parser can read in row
         // order. Hook labels alone still cannot establish a terminal mapping.
@@ -3025,6 +3056,65 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_menu_the_phone_answered_is_not_asked_again_while_it_is_still_drawn() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (_, session, request) = report_run_menu(&d);
+        let (prompt, menu_id) = {
+            let g = d.terminals.lock();
+            (g.on_screen["L"].prompt.clone(), g.on_screen["L"].menu_id.clone())
+        };
+        let answer = d.answer_permission(&session, &request, "opt-0", "phone".into());
+        tokio::pin!(answer);
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        let TerminalAction::AnswerMenu { attempt, .. } =
+            d.attach_terminal("L", false).await.unwrap()
+        else {
+            panic!("expected the answer");
+        };
+        d.finish_menu_answer("L", &attempt, TerminalMenuOutcome::Sent)
+            .unwrap();
+        assert!(answer.await.is_ok());
+        assert!(!d.terminals.lock().on_screen.contains_key("L"));
+
+        // The screen still draws the menu (same id): no second card.
+        d.terminal_prompt("L", Some(prompt.clone()), menu_id.clone())
+            .unwrap();
+        assert!(!d.terminals.lock().on_screen.contains_key("L"));
+        // It left, and the same question came back later: a new id, a new card.
+        d.terminal_prompt("L", None, None).unwrap();
+        d.terminal_prompt("L", Some(prompt.clone()), Some(RequestId::generate()))
+            .unwrap();
+        assert!(d.terminals.lock().on_screen.contains_key("L"));
+    }
+
+    #[tokio::test]
+    async fn an_answered_menu_still_there_after_the_grace_is_asked_again() {
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let (_, session, request) = report_run_menu(&d);
+        let (prompt, menu_id) = {
+            let g = d.terminals.lock();
+            (g.on_screen["L"].prompt.clone(), g.on_screen["L"].menu_id.clone())
+        };
+        let answer = d.answer_permission(&session, &request, "opt-0", "phone".into());
+        tokio::pin!(answer);
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        let TerminalAction::AnswerMenu { attempt, .. } =
+            d.attach_terminal("L", false).await.unwrap()
+        else {
+            panic!("expected the answer");
+        };
+        d.finish_menu_answer("L", &attempt, TerminalMenuOutcome::Sent)
+            .unwrap();
+        assert!(answer.await.is_ok());
+        // The key never took: after the grace the menu is asked about again.
+        if let Some((_, at)) = d.terminals.lock().answered_menus.get_mut("L") {
+            *at = Instant::now() - ANSWERED_MENU_GRACE - Duration::from_secs(1);
+        }
+        d.terminal_prompt("L", Some(prompt), menu_id).unwrap();
+        assert!(d.terminals.lock().on_screen.contains_key("L"));
     }
 
     #[tokio::test(start_paused = true)]

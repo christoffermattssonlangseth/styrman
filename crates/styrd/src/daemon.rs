@@ -6443,8 +6443,9 @@ impl Daemon {
                 cmux_workspace,
                 force,
                 name,
+                replace,
             } => {
-                self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force, name)
+                self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force, replace, name)
                     .await
             }
             Request::Ingest {

@@ -271,7 +271,8 @@ struct MacMainView: View {
                         renameText = leadRow.session.name ?? ""
                         appState.renaming = leadRow.session
                     }, goal: machines.connection(for: leadRow.session.id).goalBlocker(for: leadRow.session) == nil
-                        ? { goalLead = leadRow.session } : nil)
+                        ? { goalLead = leadRow.session } : nil,
+                        openEarlier: { appState.selection = .session($0) })
                     .giveGoal($goalLead)
                 }
             }

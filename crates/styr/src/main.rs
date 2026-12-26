@@ -393,6 +393,10 @@ enum Cmd {
         /// Start a new Lead even when one is already live.
         #[arg(long)]
         new: bool,
+        /// Replace the live Lead: it writes a handoff note and is stopped; the new
+        /// Lead is told where the note is. Without it a terminal asks first.
+        #[arg(long, conflicts_with = "new")]
+        replace: bool,
     },
     /// Adopt the latest owner goal in this Lead session (`adopt`), or ask the owner once
     /// for its Claude helpers' routine steps (`permit --check "cargo test"`), or file its
@@ -2226,7 +2230,7 @@ fn main() -> Result<()> {
         }
         Cmd::Repos { since, json } => repos::run(&since, json)?,
         Cmd::Lead { action: Some(action), .. } => lead::command(action)?,
-        Cmd::Lead { action: None, dir, agent, name, new } => lead::run(dir, parse_agent(&agent)?, name, new)?,
+        Cmd::Lead { action: None, dir, agent, name, new, replace } => lead::run(dir, parse_agent(&agent)?, name, new, replace)?,
         Cmd::Goal {
             action,
             checks,

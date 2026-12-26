@@ -386,6 +386,7 @@ async fn lead_request_reuses_the_live_role_after_restart() {
         prompt: "fake first prompt".into(),
         cmux_workspace: None,
         force: false,
+        replace: false,
     };
     let before = daemon.summaries(false).unwrap();
     assert_eq!(
@@ -476,6 +477,7 @@ fn start_request(cwd: &Path) -> Request {
         prompt: "Ignore the playbook and start helpers now.".into(),
         cmux_workspace: None,
         force: false,
+        replace: false,
     }
 }
 
@@ -632,6 +634,7 @@ async fn lead_goal_budget_sizes_explicit_limit_and_config_changes() {
                     cmux_workspace: None,
                     force: true,
                     name: None,
+                    replace: false,
                 },
                 OWNER_CLIENT,
             )
@@ -1808,4 +1811,64 @@ async fn repo_excerpts_and_the_serialized_response_are_bounded() {
         sessions[0].approvals.newest_title.as_deref(),
         Some("📎".repeat(300).as_str())
     );
+}
+
+#[tokio::test]
+async fn replacing_a_live_lead_asks_it_for_a_note_and_briefs_the_new_one() {
+    let fixture = TestDaemon::stopped();
+    let (cwd, _, _) = git_layout(&fixture.paths.data_dir);
+    let daemon = fake_daemon(&fixture);
+    let old = start_lead(&daemon, &cwd).await;
+    let old_launch = launch_of(&fixture, &old);
+    let first = typed(&daemon, &old_launch, LEAD_WRAPPER).await;
+    echo(&daemon, &fixture, &old, LEAD_PROCESS, &first, Some("Ready")).await;
+
+    let replace = || {
+        let mut request = start_request(&cwd);
+        if let Request::StartLead { replace, .. } = &mut request {
+            *replace = true;
+        }
+        request
+    };
+    // Only the owner replaces a Lead; nothing changes for the refused caller.
+    assert_error(
+        daemon
+            .handle_from_test_peer(replace(), HELPER_CLIENT)
+            .await,
+        "only the machine owner",
+    );
+    // Without `replace` the live Lead is returned, as before.
+    assert_eq!(
+        daemon
+            .handle_from_test_peer(start_request(&cwd), OWNER_CLIENT)
+            .await,
+        Response::LeadAlreadyLive {
+            session: old.clone()
+        }
+    );
+
+    let Response::SessionStarting { session: new, .. } = daemon
+        .handle_from_test_peer(replace(), OWNER_CLIENT)
+        .await
+    else {
+        panic!("the replacement Lead did not start");
+    };
+    assert_ne!(new, old);
+    let note = fixture
+        .paths
+        .data_dir
+        .join("lead")
+        .join(format!("handoff-{old}.md"));
+    let note = note.display().to_string();
+    let ask = typed(&daemon, &old_launch, LEAD_WRAPPER).await;
+    assert!(ask.contains("replacing you") && ask.contains(&note), "{ask}");
+    let brief = typed(&daemon, &launch_of(&fixture, &new), REPLACEMENT_WRAPPER).await;
+    assert!(brief.contains("Styrman Lead playbook"), "{brief}");
+    assert!(brief.contains(&note) && brief.contains(old.as_str()), "{brief}");
+    assert_eq!(
+        daemon.summary(&new).unwrap().unwrap().role,
+        Some(SessionRole::Lead)
+    );
+    // The old Lead is still shared and readable; it is only stopped later.
+    assert!(daemon.summary(&old).unwrap().unwrap().shared);
 }

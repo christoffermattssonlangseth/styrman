@@ -4912,7 +4912,7 @@ impl Connection {
                 });
                 Ok(())
             }
-            ClientMsg::StartLead { agent, name } => {
+            ClientMsg::StartLead { agent, name, replace } => {
                 let (daemon, jobs, device) =
                     (self.daemon.clone(), self.jobs.clone(), self.device.clone());
                 tokio::spawn(async move {
@@ -4925,7 +4925,7 @@ impl Connection {
                         };
                         let cwd = crate::launcher::home()?;
                         match daemon
-                            .start_lead(agent, cwd, None, false, device.into(), name)
+                            .start_lead(agent, cwd, None, false, replace, device.into(), name)
                             .await?
                         {
                             IpcResponse::SessionStarting { session, .. }

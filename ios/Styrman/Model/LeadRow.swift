@@ -27,6 +27,14 @@ struct LeadRepoLine: Equatable, Identifiable, Sendable {
 struct LeadRow: Equatable, Sendable {
     let session: SessionSummary
     let repos: [LeadRepoLine]
+    /// Other live Lead sessions (older than `session`): never list rows of their own;
+    /// the expanded Lead row shows them, newest first.
+    var earlier: [SessionSummary] = []
+
+    func earlierTitle(_ s: SessionSummary) -> String {
+        let name = (s.name ?? "").isEmpty ? "Lead" : s.name!
+        return "Earlier \(name)"
+    }
 
     var collapsedRepos: ArraySlice<LeadRepoLine> {
         repos.prefix(5).prefix { $0.needYou > 0 || $0.working > 0 }
@@ -80,12 +88,24 @@ struct LeadIndex: Equatable, Sendable {
     let row: LeadRow?
     private let repoOf: [String: String]
     private let parentOf: [String: String]
+    /// Live Leads other than the pinned one: left out of the list rows.
+    private var foldedLeads: Set<String> = []
 
     static let none = LeadIndex(row: nil, repoOf: [:], parentOf: [:])
 
     /// A live (not done) lead session is the cheap test; the newest one wins.
     static func hasLead(in sessions: [SessionSummary]) -> Bool {
         sessions.contains { $0.role == "lead" && $0.status != .done }
+    }
+
+    /// The name of the newest live Lead (its own name, else "Lead"); nil when none runs.
+    static func liveLeadName(in sessions: [SessionSummary]) -> String? {
+        guard let lead = sessions
+            .filter({ $0.role == "lead" && $0.status != .done })
+            .max(by: { $0.createdMs < $1.createdMs })
+        else { return nil }
+        let name = lead.name ?? ""
+        return name.isEmpty ? "Lead" : name
     }
 
     /// The repo a session belongs to: its own-branch repo or folder, widened to the
@@ -112,10 +132,13 @@ struct LeadIndex: Equatable, Sendable {
     }
 
     static func build(from sessions: [SessionSummary], extraRoots: [String] = []) -> LeadIndex {
-        guard let lead = sessions
-            .filter({ $0.role == "lead" && $0.status != .done })
-            .max(by: { $0.updatedMs < $1.updatedMs })
-        else { return .none }
+        // The pinned Lead is the newest one started, not the last one to move: a
+        // replaced Lead still finishing its handoff must not keep the pin.
+        let leads = sessions
+            .filter { $0.role == "lead" && $0.status != .done }
+            .sorted { ($0.createdMs, $0.updatedMs, $0.id) > ($1.createdMs, $1.updatedMs, $1.id) }
+        guard let lead = leads.first else { return .none }
+        let earlier = Array(leads.dropFirst())
         // Known roots: every own-branch repo, plus the caller's (pinned projects). The
         // outermost root wins, so a nested one folds into its parent repo.
         let roots = Array(Set(sessions.compactMap { $0.ownBranchRepo }.map(normalizedRepo) + extraRoots.map(normalizedRepo)))
@@ -148,7 +171,8 @@ struct LeadIndex: Equatable, Sendable {
                 if $0.title != $1.title { return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
                 return $0.repo < $1.repo
             }
-        return LeadIndex(row: LeadRow(session: lead, repos: lines), repoOf: repoOf, parentOf: parentOf)
+        return LeadIndex(row: LeadRow(session: lead, repos: lines, earlier: earlier), repoOf: repoOf, parentOf: parentOf,
+                         foldedLeads: Set(earlier.map(\.id)))
     }
 
     private static func lastName(_ path: String) -> String {
@@ -164,10 +188,11 @@ struct LeadIndex: Equatable, Sendable {
     /// The pinned session is omitted from list rows by default.
     func filter(_ sessions: [SessionSummary], repo: String?, includePinnedLead: Bool = false) -> [SessionSummary] {
         guard let row else { return sessions }
-        let hiddenID = includePinnedLead ? nil : row.session.id
+        var hidden = foldedLeads
+        if !includePinnedLead { hidden.insert(row.session.id) }
         guard let repo else {
-            guard let hiddenID else { return sessions }
-            return sessions.filter { $0.id != hiddenID }
+            guard !hidden.isEmpty else { return sessions }
+            return sessions.filter { !hidden.contains($0.id) }
         }
         var keep = Set(repoOf.filter { $0.value == repo }.keys)
         for id in Array(keep) {
@@ -179,6 +204,6 @@ struct LeadIndex: Equatable, Sendable {
                 hops += 1
             }
         }
-        return sessions.filter { $0.id != hiddenID && keep.contains($0.id) }
+        return sessions.filter { !hidden.contains($0.id) && keep.contains($0.id) }
     }
 }

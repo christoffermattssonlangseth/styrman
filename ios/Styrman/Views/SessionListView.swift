@@ -2721,7 +2721,7 @@ private struct LeadSection: View {
             let blocked = machines.connection(for: row.session.id).goalBlocker(for: row.session) != nil
             LeadRowView(row: row, selectedRepo: selectedRepo, open: { open(row.session.id) },
                         pick: pick, rename: { renaming = row.session },
-                        goal: blocked ? nil : { goaling = row.session })
+                        goal: blocked ? nil : { goaling = row.session }, openEarlier: open)
                 .renameSession($renaming)
                 .giveGoal($goaling)
                 .swipeActions(edge: .trailing) {

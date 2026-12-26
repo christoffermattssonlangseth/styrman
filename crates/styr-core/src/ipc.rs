@@ -247,6 +247,10 @@ pub enum Request {
         prompt: String,
         cmux_workspace: Option<String>,
         force: bool,
+        /// Replace the live Lead: it writes a handoff note and is stopped after its
+        /// turn; the new Lead is told where the note is. Without it a live Lead is returned.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
     },
     /// Append already-normalized events (protocol adapters, tests, the fake agent).
     Ingest {

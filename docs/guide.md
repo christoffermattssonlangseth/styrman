@@ -752,12 +752,17 @@ highest-priority groups and prints a warning to stderr.
 `styr lead [-C <dir>] [--agent claude|codex|agy] [--name <name>]` starts a shared session named
 **Lead** by default. Only the machine owner can start it, and `styr lead` is personal-mode
 only for now. It uses Claude in your home directory by default. If a Lead is
-already live, the command prints its session ID. Use `styr lead --new` to
-start another. The Lead follows the [playbook](lead.md), gives you one short
+already live, a terminal asks **Start a fresh Lead? The current one writes a handoff note and
+stops. [y/N]**; without a terminal the command prints its session ID and the options.
+`styr lead --replace` is the same as answering yes: the live Lead is asked to write a handoff
+note (`lead/handoff-<session>.md` in the data directory) and to end its turn, and Styrman then
+stops it (it stays shared and readable; it is not ended). The new Lead is told where the note is
+and keeps the old one's name. Only the machine owner may do this. Use `styr lead --new` to
+start another Lead beside the live one. The Lead follows the [playbook](lead.md), gives you one short
 update per repo, and starts helpers only when you ask. Its notes live at
 `lead/notes.md` in the Styrman data directory so it can pick up after a restart.
 A fresh Lead receives its predecessor’s handoff privately.
-When no Lead is showing, hold **+** in the app and choose **Start Lead** to start one on the current Mac. You can give it a name when starting it or rename it from the Lead row’s context menu.
+When no Lead is showing, hold **+** in the app and choose **Start Lead** to start one on the current Mac. If one is running, the app first asks **Start a fresh Kapten?** (with the Lead’s name): the current one writes a handoff note and stops; **Cancel** changes nothing. There is only ever one Lead row at the top, showing the newest Lead; any other live Lead is listed as **Earlier Lead** inside that row when you expand it, never as an ordinary session. You can give it a name when starting it or rename it from the Lead row’s context menu.
 
 In the app (iPhone, Mac Catalyst and the native Mac), a live Lead is pinned at the top
 of the session list with its name and status. Under it is one line per repo:

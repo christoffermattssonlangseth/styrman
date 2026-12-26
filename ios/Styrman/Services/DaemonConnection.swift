@@ -3378,12 +3378,12 @@ final class DaemonConnection {
         return true
     }
 
-    func startLead(name: String?) {
+    func startLead(name: String?, replace: Bool = false) {
         guard state == .connected else {
             startLeadError = "Not connected to your Mac."
             return
         }
-        send(.startLead(name: name)) { [weak self] in
+        send(.startLead(name: name, replace: replace)) { [weak self] in
             self?.startLeadError = "The Lead request didn't reach the Mac. Try again."
         }
     }

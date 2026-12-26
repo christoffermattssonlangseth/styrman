@@ -10,6 +10,8 @@ struct LeadRowView: View {
     let rename: () -> Void
     /// Nil when this device can't give the Lead a goal: the item is then left out.
     let goal: (() -> Void)?
+    /// Opens an earlier Lead from the expanded row.
+    var openEarlier: (String) -> Void = { _ in }
     @State private var disclosure = LeadRepoDisclosure.initial
 
     private var statusText: String {
@@ -61,7 +63,7 @@ struct LeadRowView: View {
                         Button(action: goal) { Label("Give a goal…", systemImage: "target") }
                     }
                 }
-                if !row.repos.isEmpty {
+                if !row.repos.isEmpty || !row.earlier.isEmpty {
                     Button {
                         disclosure = disclosure.isExpanded ? .folded : .preview
                     } label: {
@@ -120,6 +122,22 @@ struct LeadRowView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("lead-repos-toggle")
             }
+            if disclosure.isExpanded {
+                ForEach(row.earlier, id: \.id) { older in
+                    Button { openEarlier(older.id) } label: {
+                        HStack {
+                            Text(row.earlierTitle(older))
+                            Spacer(minLength: 8)
+                            Text(older.status == .working ? "working" : "wrapping up")
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    .accessibilityIdentifier("lead-earlier-\(older.id)")
+                }
+            }
             if let clearTitle = row.clearFilterTitle(for: selectedRepo) {
                 Button(clearTitle) { pick(nil) }
                     .font(.caption)
@@ -150,6 +168,8 @@ struct StartLeadMenu<Label: View>: View {
     let label: () -> Label
     @State private var namingLead = false
     @State private var name = ""
+    /// The running Lead's name while we ask whether to replace it; nil: not asking.
+    @State private var replacing: String?
 
     var body: some View {
         Menu {
@@ -157,7 +177,12 @@ struct StartLeadMenu<Label: View>: View {
             if showStartLead {
                 Button("Start Lead") {
                     name = ""
-                    namingLead = true
+                    // Read when tapped, not in `body`: the menu must not watch every session.
+                    if let live = LeadIndex.liveLeadName(in: connection.sessions) {
+                        replacing = live
+                    } else {
+                        namingLead = true
+                    }
                 }
                 .disabled(connection.isDemo || connection.state != .connected)
             }
@@ -173,6 +198,18 @@ struct StartLeadMenu<Label: View>: View {
                 connection.startLead(name: trimmed.isEmpty ? nil : trimmed)
             }
             Button("Cancel", role: .cancel) {}
+        }
+        .alert("Start a fresh \(replacing ?? "Lead")?", isPresented: Binding(
+            get: { replacing != nil },
+            set: { if !$0 { replacing = nil } }
+        )) {
+            Button("Start fresh") {
+                connection.startLead(name: nil, replace: true)
+                replacing = nil
+            }
+            Button("Cancel", role: .cancel) { replacing = nil }
+        } message: {
+            Text("The current one writes a handoff note and stops.")
         }
         .alert("Styrman", isPresented: Binding(
             get: { !namingLead && connection.startLeadError != nil },
