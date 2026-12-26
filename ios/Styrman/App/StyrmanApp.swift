@@ -226,6 +226,10 @@ struct StyrmanApp: App {
                 // styrman://session/<id>: from the Live Activity or the widget.
                 if url.scheme == "styrman", url.host() == "session", let id = url.pathComponents.dropFirst().first {
                     machines.open(session: id)
+                } else if url.scheme == "styrman", let result = AppLink.parse(url) {
+                    // styrman://form/… and styrman://new?…: a prefilled screen, never a start.
+                    // Unpaired: no Mac to open it on, so pair first; the link is dropped.
+                    if machines.paired { machines.requestedAppLink = .init(result: result) } else { showPairing = true }
                 } else if let link = PairingLink(url: url) {
                     pendingLink = link
                 }
@@ -298,6 +302,8 @@ struct RootView: View {
             } else {
                 SessionLayoutView()
                     .modifier(StopAllPresentation(machines: machines))
+                    // Links from other apps (both the classic list and the Workbench).
+                    .modifier(AppLinkPresenter())
             }
         }
         .onChange(of: machines.all.map(\.credentials?.deviceId)) {

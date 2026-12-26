@@ -85,10 +85,12 @@ private struct MachineForms: View {
     }
 }
 
-private struct SavedRunFormView: View {
+struct SavedRunFormView: View {
     let form: SavedRunForm
     let connection: DaemonConnection
     let openSession: (String) -> Void
+    /// Set when opened from a `styrman://form/…` link: the values it carried.
+    var prefill: AppLinkPrefill?
     @State private var values: [String: String]
     @State private var preview: String?
     @State private var draft = ""
@@ -96,15 +98,28 @@ private struct SavedRunFormView: View {
     @State private var busy = false
     @State private var error: String?
 
-    init(form: SavedRunForm, connection: DaemonConnection, openSession: @escaping (String) -> Void) {
+    init(form: SavedRunForm, connection: DaemonConnection, prefill: AppLinkPrefill? = nil,
+         openSession: @escaping (String) -> Void) {
         self.form = form
         self.connection = connection
         self.openSession = openSession
-        _values = State(initialValue: form.initialValues)
+        self.prefill = prefill
+        var initial = form.initialValues
+        // Only the form's own fields; the form's own rules check them as usual.
+        for field in form.fields { if let v = prefill?.values[field.name] { initial[field.name] = v } }
+        _values = State(initialValue: initial)
     }
 
     var body: some View {
         Form {
+            if let prefill {
+                Section {
+                    Label("Opened from a link", systemImage: "link")
+                    LabeledContent("Folder", value: prefill.checkout)
+                } footer: {
+                    Text("Nothing has run. Check the inputs below, then press Run.")
+                }
+            }
             Section {
                 if !form.description.isEmpty { Text(form.description) }
                 LabeledContent("Repository", value: form.repoName)

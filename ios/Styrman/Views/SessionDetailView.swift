@@ -42,6 +42,7 @@ struct SessionDetailView: View {
     /// A reply's code to type into the session's own terminal.
     @State private var runInTerminal: String?
     @State private var inlineCodeChoice: String?
+    @State private var luntaMissing = false
     @State private var showFiles = false
     @State private var showModel = false
     @State private var showUsage = false
@@ -174,6 +175,11 @@ struct SessionDetailView: View {
                         webPreview = preview
                         return .handled
                     }
+                    if url.scheme?.lowercased() == LuntaLink.scheme {
+                        // Only the lunta://open shape is linked; if Lunta isn't there, say so.
+                        LuntaLink.open(url) { opened in if !opened { luntaMissing = true } }
+                        return .handled
+                    }
                     if let code = InlineCommand.text(for: url) {
                         inlineCodeChoice = code
                         return .handled
@@ -191,6 +197,11 @@ struct SessionDetailView: View {
                     }
                 }
                 .modifier(DocumentFilePreview(file: $mentioned))
+                .alert("Lunta isn't installed", isPresented: $luntaMissing) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text("This link opens a paper in Lunta on this device.")
+                }
                 // Fetching it from the Mac takes a moment: say so.
                 .overlay(alignment: .top) {
                     if let opening {

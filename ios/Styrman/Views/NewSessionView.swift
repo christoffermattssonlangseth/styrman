@@ -22,15 +22,29 @@ struct NewSessionView: View {
     @State private var selectNext = false
     @State private var checkoutCheck: Task<Void, Never>?
     @State private var checkoutWarning: String?
+    /// From a `styrman://new` link: prefilled, never started by itself.
+    @State private var linkResolved = false
+    @State private var linkFolderUnknown = false
+    @State private var linkAgentMissing = false
+    /// The Mac's spelling of the linked folder, while the Mac checks where it really points.
+    @State private var linkPendingDir: String?
+    @State private var linkFolderChecked = false
+    @State private var linkFolderMoved = false
 
     var prefillCurrentFolder = false
 
     var project: MachineProject?
 
-    init(prefillCurrentFolder: Bool = false, project: MachineProject? = nil) {
+    var link: NewSessionLink?
+
+    init(prefillCurrentFolder: Bool = false, project: MachineProject? = nil,
+         link: NewSessionLink? = nil, linkMachine: DaemonConnection? = nil) {
         self.prefillCurrentFolder = prefillCurrentFolder
         self.project = project
-        _machine = State(initialValue: project?.connection)
+        self.link = link
+        _machine = State(initialValue: project?.connection ?? linkMachine)
+        _agent = State(initialValue: link?.agent)
+        _firstMessage = State(initialValue: link?.prompt ?? "")
         _folder = State(initialValue: project?.project.root)
         _browsing = State(initialValue: project?.project.root)
     }
@@ -87,6 +101,7 @@ struct NewSessionView: View {
         let listing = connection.folders
         NavigationStack {
             Form {
+                if let link { linkBanner(link) }
                 if machines.several {
                     Section("Machine") {
                         if machines.all.count > 3 {
@@ -287,6 +302,7 @@ struct NewSessionView: View {
             }
             .onChange(of: listing?.path) { _, path in
                 showFiles = false
+                linkListingArrived(listing)
                 if selectNext, let path { folder = path; selectNext = false }
                 if prefillCurrentFolder, folder == nil { folder = listing?.home }
             }
@@ -306,11 +322,96 @@ struct NewSessionView: View {
             }
             .onChange(of: listing?.agents, initial: true) { _, agents in
                 if agent == nil { agent = agents?.first }
+                resolveLink(connection.folders)
                 if let compare, !(agents ?? []).contains(compare) { self.compare = nil }
             }
             .onChange(of: agent) { _, newAgent in
                 if compare == newAgent { compare = nil }
             }
+            // The pinned projects can arrive after the folder list: look again.
+            .onChange(of: connection.projects) { _, _ in
+                if linkFolderUnknown { checkLinkFolder(connection.folders) }
+            }
+        }
+    }
+
+    @ViewBuilder private func linkBanner(_ link: NewSessionLink) -> some View {
+        Section {
+            Label("Opened from a link", systemImage: "link")
+            if let want = link.agent {
+                LabeledContent("Agent", value: want.displayName)
+                if linkAgentMissing {
+                    Text("\(want.displayName) isn't set up on this Mac; pick another agent.")
+                        .font(.footnote).foregroundStyle(Theme.error)
+                }
+            }
+            if let dir = link.dir {
+                LabeledContent("Folder", value: dir)
+                if linkFolderUnknown {
+                    Text("\(AppLinkFolder.unknownMessage), so it isn't selected. Choose a folder below.")
+                        .font(.footnote).foregroundStyle(Theme.error)
+                } else if linkFolderMoved {
+                    Text("This folder points somewhere else on your Mac, so it isn't selected. Choose a folder below.")
+                        .font(.footnote).foregroundStyle(Theme.error)
+                } else if linkPendingDir != nil {
+                    Text("Checking this folder with your Mac…").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if let prompt = link.prompt {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Prompt").font(.footnote).foregroundStyle(.secondary)
+                    Text(prompt).textSelection(.enabled)
+                }
+            }
+        } footer: {
+            Text("Nothing has started. Check this, then press Start.")
+        }
+    }
+
+    /// Once the Mac's folder list is here: check the agent, then the folder.
+    private func resolveLink(_ listing: FolderListing?) {
+        guard let link, let listing else { return }
+        if !linkResolved {
+            linkResolved = true
+            if let want = link.agent, !listing.agents.contains(want) {
+                linkAgentMissing = true
+                agent = listing.agents.first
+            }
+        }
+        checkLinkFolder(listing)
+    }
+
+    /// Select the link's folder only if the Mac already knows it (a recent folder, a pinned
+    /// project or a session's folder; matched by canonical Unicode, not by the link's
+    /// spelling), and only after the Mac has resolved it to the very same path (a symlink
+    /// that points elsewhere is refused). The Mac's spelling is what gets sent.
+    private func checkLinkFolder(_ listing: FolderListing?) {
+        guard let link, let dir = link.dir, let listing, !linkFolderChecked || linkFolderUnknown else { return }
+        let known = listing.recent + connection.projects.map(\.root) + connection.sessions.compactMap(\.cwd)
+        guard let spelling = AppLinkFolder.match(dir, among: known) else {
+            linkFolderUnknown = true
+            return
+        }
+        linkFolderUnknown = false
+        linkFolderChecked = true
+        if AppLinkFolder.key(listing.path) == AppLinkFolder.key(spelling) {
+            folder = listing.path
+            browsing = listing.path
+        } else {
+            linkPendingDir = spelling
+            connection.listFolders(spelling)
+        }
+    }
+
+    /// The Mac's answer for the folder we asked it to resolve.
+    private func linkListingArrived(_ listing: FolderListing?) {
+        guard let pending = linkPendingDir, let listing else { return }
+        linkPendingDir = nil
+        if AppLinkFolder.key(listing.path) == AppLinkFolder.key(pending) {
+            folder = listing.path
+            browsing = listing.path
+        } else {
+            linkFolderMoved = true
         }
     }
 
