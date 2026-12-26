@@ -297,6 +297,9 @@ final class DaemonConnection {
     }
     /// The new-session picker's current folder listing.
     private(set) var folders: FolderListing?
+    /// Counts every folder listing the Mac sent, even one equal to the last (a
+    /// symlink that resolves to the folder already shown changes nothing else).
+    private(set) var foldersReceived = 0
     /// Uncommitted changes asked for, per session.
     private(set) var changes: [String: (branch: String?, files: [FileDiff], truncated: Bool, ahead: Int?, review: ChangesReviewInfo?)] = [:]
     /// Sessions with a commit or push on its way.
@@ -1491,6 +1494,7 @@ final class DaemonConnection {
             self.budget = budget
         case .folders(let listing):
             folders = listing
+            foldersReceived += 1
         case .changes(let sid, let branch, let diff, let truncated, let ahead, let review):
             changes[sid] = (branch, GitChanges.files(diff), truncated, ahead, review)
         case .models(let sid, let list):
