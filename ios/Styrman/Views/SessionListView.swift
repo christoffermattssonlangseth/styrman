@@ -503,6 +503,7 @@ struct SessionListView: View {
                         machines.request(id, on: conn)
                     }
                 }
+                .modifier(AppLinkPresenter())
     }
 
     // Kept apart from `body`: in one expression it's too much for the type checker.

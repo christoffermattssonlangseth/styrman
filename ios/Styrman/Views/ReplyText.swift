@@ -298,7 +298,7 @@ struct ReplyText: View {
             interpretedSyntax: .inlineOnlyPreservingWhitespace, appliesSourcePositionAttributes: linkCommands
         )
         let parsed = (try? AttributedString(markdown: s, options: options)) ?? AttributedString(s)
-        let withCommands = linkCommands ? InlineCommand.linked(parsed, source: s) : parsed
+        let withCommands = LuntaLink.linked(linkCommands ? InlineCommand.linked(parsed, source: s) : parsed)
         #if os(iOS)
         if commands { return FileMention.linked(WebPreviewURL.linked(withCommands)) }
         #endif

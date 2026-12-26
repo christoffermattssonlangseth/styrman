@@ -226,6 +226,9 @@ struct StyrmanApp: App {
                 // styrman://session/<id>: from the Live Activity or the widget.
                 if url.scheme == "styrman", url.host() == "session", let id = url.pathComponents.dropFirst().first {
                     machines.open(session: id)
+                } else if url.scheme == "styrman", let result = AppLink.parse(url) {
+                    // styrman://form/… and styrman://new?…: a prefilled screen, never a start.
+                    machines.requestedAppLink = .init(result: result)
                 } else if let link = PairingLink(url: url) {
                     pendingLink = link
                 }

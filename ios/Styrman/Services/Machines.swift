@@ -41,6 +41,14 @@ final class Machines {
     }
     var requestedDeck: RequestedDeck?
 
+    /// A `styrman://form/…` or `styrman://new…` link from another app, waiting for the
+    /// session list to show its prefilled screen (nothing starts by itself).
+    struct RequestedAppLink: Identifiable, Equatable {
+        let id = UUID()
+        let result: Result<AppLink, AppLinkError>
+    }
+    var requestedAppLink: RequestedAppLink?
+
     struct RequestedTask: Equatable, Sendable {
         let id: String
         let machine: String?

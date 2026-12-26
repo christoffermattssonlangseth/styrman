@@ -22,15 +22,25 @@ struct NewSessionView: View {
     @State private var selectNext = false
     @State private var checkoutCheck: Task<Void, Never>?
     @State private var checkoutWarning: String?
+    /// From a `styrman://new` link: prefilled, never started by itself.
+    @State private var linkResolved = false
+    @State private var linkFolderUnknown = false
+    @State private var linkAgentMissing = false
 
     var prefillCurrentFolder = false
 
     var project: MachineProject?
 
-    init(prefillCurrentFolder: Bool = false, project: MachineProject? = nil) {
+    var link: NewSessionLink?
+
+    init(prefillCurrentFolder: Bool = false, project: MachineProject? = nil,
+         link: NewSessionLink? = nil, linkMachine: DaemonConnection? = nil) {
         self.prefillCurrentFolder = prefillCurrentFolder
         self.project = project
-        _machine = State(initialValue: project?.connection)
+        self.link = link
+        _machine = State(initialValue: project?.connection ?? linkMachine)
+        _agent = State(initialValue: link?.agent)
+        _firstMessage = State(initialValue: link?.prompt ?? "")
         _folder = State(initialValue: project?.project.root)
         _browsing = State(initialValue: project?.project.root)
     }
@@ -87,6 +97,7 @@ struct NewSessionView: View {
         let listing = connection.folders
         NavigationStack {
             Form {
+                if let link { linkBanner(link) }
                 if machines.several {
                     Section("Machine") {
                         if machines.all.count > 3 {
@@ -306,11 +317,60 @@ struct NewSessionView: View {
             }
             .onChange(of: listing?.agents, initial: true) { _, agents in
                 if agent == nil { agent = agents?.first }
+                resolveLink(connection.folders)
                 if let compare, !(agents ?? []).contains(compare) { self.compare = nil }
             }
             .onChange(of: agent) { _, newAgent in
                 if compare == newAgent { compare = nil }
             }
+        }
+    }
+
+    @ViewBuilder private func linkBanner(_ link: NewSessionLink) -> some View {
+        Section {
+            Label("Opened from a link", systemImage: "link")
+            if let want = link.agent {
+                LabeledContent("Agent", value: want.displayName)
+                if linkAgentMissing {
+                    Text("\(want.displayName) isn't set up on this Mac; pick another agent.")
+                        .font(.footnote).foregroundStyle(Theme.error)
+                }
+            }
+            if let dir = link.dir {
+                LabeledContent("Folder", value: dir)
+                if linkFolderUnknown {
+                    Text("\(AppLinkFolder.unknownMessage), so it isn't selected. Choose a folder below.")
+                        .font(.footnote).foregroundStyle(Theme.error)
+                }
+            }
+            if let prompt = link.prompt {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Prompt").font(.footnote).foregroundStyle(.secondary)
+                    Text(prompt).textSelection(.enabled)
+                }
+            }
+        } footer: {
+            Text("Nothing has started. Check this, then press Start.")
+        }
+    }
+
+    /// Once the Mac's folder list is here: select the link's folder if the Mac knows it
+    /// (a recent folder, a pinned project or a session's folder), else say so.
+    private func resolveLink(_ listing: FolderListing?) {
+        guard let link, !linkResolved, let listing else { return }
+        linkResolved = true
+        if let want = link.agent, !listing.agents.contains(want) {
+            linkAgentMissing = true
+            agent = listing.agents.first
+        }
+        guard let dir = link.dir else { return }
+        let known = listing.recent + connection.projects.map(\.root) + connection.sessions.compactMap(\.cwd)
+        if AppLinkFolder.isKnown(dir, among: known) {
+            folder = AppLinkFolder.normalized(dir)
+            browsing = folder
+            connection.listFolders(folder)
+        } else {
+            linkFolderUnknown = true
         }
     }
 
