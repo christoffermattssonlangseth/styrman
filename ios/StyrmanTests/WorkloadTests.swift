@@ -35,7 +35,9 @@ struct WorkloadTests {
             (.workloadSubscribe, ["type": "workload_subscribe"]),
             (.workloadUnsubscribe, ["type": "workload_unsubscribe"]),
             (.workloadMoveFirst(id: "job"), ["type": "workload_move_first", "id": "job"]),
-            (.workloadCancel(id: "night"), ["type": "workload_cancel", "id": "night"])
+            (.workloadCancel(id: "night"), ["type": "workload_cancel", "id": "night"]),
+            (.workloadStop(id: "run"), ["type": "workload_stop", "id": "run"]),
+            (.workloadKeepWaiting(id: "run"), ["type": "workload_keep_waiting", "id": "run"])
         ]
         for (command, expected) in commands {
             let frame = try JSONEncoder().encode(command)
@@ -45,6 +47,21 @@ struct WorkloadTests {
         let fields = try #require(JSONSerialization.jsonObject(with: pause) as? [String: Any])
         #expect(fields["type"] as? String == "workload_pause")
         #expect(fields["paused"] as? Bool == false)
+    }
+
+    @Test func stuckRunsDecodeAndOldOnesDecodeWithout() throws {
+        let json = """
+        {"items": [
+          {"id": "a", "kind": "checks", "label": "Repo", "queued_at": 1, "started_at": 2,
+           "state": "running", "stuck_ms": 1500000},
+          {"id": "b", "kind": "checks", "label": "Repo", "queued_at": 1, "started_at": 2,
+           "state": "running"},
+          {"id": "c", "kind": "job", "label": "Job", "queued_at": 1, "state": "waiting"}
+        ], "paused": false, "other_heavy": 0}
+        """
+        let snapshot = try JSONDecoder().decode(WorkloadSnapshot.self, from: Data(json.utf8))
+        #expect(snapshot.items.map(\.looksStuck) == [true, false, false])
+        #expect(snapshot.items.first?.stuckMs == 1_500_000)
     }
 
     @Test func turnItemsCarryTheirCommandAndOldOnesDecodeWithout() throws {

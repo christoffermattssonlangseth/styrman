@@ -1539,6 +1539,8 @@ fn workload_wire_shape() {
         json!({"type":"workload_move_first","id":"C"}),
         json!({"type":"workload_cancel","id":"J"}),
         json!({"type":"workload_pause","paused":false}),
+        json!({"type":"workload_stop","id":"C"}),
+        json!({"type":"workload_keep_waiting","id":"C"}),
     ] {
         let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(msg).unwrap(), wire);
@@ -1546,7 +1548,7 @@ fn workload_wire_shape() {
     let wire = json!({
         "type":"workload",
         "items":[
-            {"id":"C","kind":"checks","label":"Repo","queued_at":1,"started_at":2,"state":"running"},
+            {"id":"C","kind":"checks","label":"Repo","queued_at":1,"started_at":2,"state":"running","stuck_ms":1500000},
             {"id":"J","kind":"job","label":"Index","queued_at":3,"session":"S","state":"held"}
         ],
         "paused":false,"auto_hold":"Disk low","other_heavy":3,"build_bytes":38000000000_u64

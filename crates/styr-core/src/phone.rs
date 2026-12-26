@@ -497,6 +497,14 @@ pub enum ClientMsg {
     WorkloadPause {
         paused: bool,
     },
+    /// Stop a running item that looks stuck.
+    WorkloadStop {
+        id: String,
+    },
+    /// Keep waiting for a run flagged as stuck: it is not flagged again.
+    WorkloadKeepWaiting {
+        id: String,
+    },
     RecallPrompt {
         session: SessionId,
         id: String,

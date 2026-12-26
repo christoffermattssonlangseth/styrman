@@ -467,6 +467,7 @@ fn wake_of(store: &Store, wait: &Stored) -> Result<Wake> {
 fn settle(
     g: &Inner,
     queued: &HashSet<String>,
+    stuck: &HashMap<String, String>,
     lead: &SessionId,
     by_owner: bool,
     item: &mut StoredItem,
@@ -490,6 +491,9 @@ fn settle(
         LeadWaitKind::Check => {
             match run {
                 Some(run) => match run.run.brief.state {
+                    ChecksState::Running if stuck.contains_key(&item.item.id) => {
+                        item.settle(LeadWaitOutcome::Failed, stuck[&item.item.id].clone())
+                    }
                     ChecksState::Running => {}
                     ChecksState::Passed => {
                         item.settle(LeadWaitOutcome::Done, run.run.brief.summary)
@@ -498,6 +502,10 @@ fn settle(
                         item.settle(LeadWaitOutcome::Failed, run.run.brief.summary)
                     }
                 },
+                // Still running but flagged by the stuck-run watchdog: that is a result.
+                None if stuck.contains_key(&item.item.id) => {
+                    item.settle(LeadWaitOutcome::Failed, stuck[&item.item.id].clone())
+                }
                 None if queued.contains(&item.item.id) => {}
                 None => item.settle(
                     LeadWaitOutcome::Cancelled,
@@ -678,6 +686,7 @@ impl Daemon {
             "a wait can hold at most {MAX_ITEMS} results"
         );
         let queued = self.queued_checks();
+        let stuck = self.workload.stuck_runs();
         let now = now_ms();
         let mut g = self.lock();
         if let Some(open) = wait_of(&g, lead)?.filter(Stored::open) {
@@ -719,7 +728,7 @@ impl Daemon {
                     item.after = last.max(seen).map(|seq| (helper, seq));
                 }
             }
-            settle(&g, &queued, lead, by_owner, item)?;
+            settle(&g, &queued, &stuck, lead, by_owner, item)?;
         }
         let wait = Stored {
             lead: lead.clone(),
@@ -880,6 +889,18 @@ impl Daemon {
         Ok(run(found.brief.run, Some(found.root), found.session, label))
     }
 
+    /// Who a stuck run's alert is about: the Lead of the session the run is for, or
+    /// that session itself when it has none.
+    pub(crate) fn lead_of_run(&self, session: &SessionId) -> SessionId {
+        let g = self.lock();
+        g.store
+            .meta(&format!("{}{session}", crate::peers::HELPER_OF_KEY))
+            .ok()
+            .flatten()
+            .map(|lead| Self::fresh_successor_in(&g.store, &SessionId::from(lead.as_str())))
+            .unwrap_or_else(|| session.clone())
+    }
+
     fn queued_checks(&self) -> HashSet<String> {
         self.workload
             .snapshot()
@@ -938,16 +959,23 @@ impl Daemon {
             return Ok(());
         }
         let queued = self.queued_checks();
+        let stuck = self.workload.stuck_runs();
         for wait in waits {
             let id = wait.wait.id.clone();
-            if let Err(error) = self.tick_lead_wait(wait, &queued, now) {
+            if let Err(error) = self.tick_lead_wait(wait, &queued, &stuck, now) {
                 tracing::warn!(wait = %id, "could not follow a Lead's wait: {error:#}");
             }
         }
         Ok(())
     }
 
-    fn tick_lead_wait(&self, mut wait: Stored, queued: &HashSet<String>, now: i64) -> Result<()> {
+    fn tick_lead_wait(
+        &self,
+        mut wait: Stored,
+        queued: &HashSet<String>,
+        stuck: &HashMap<String, String>,
+        now: i64,
+    ) -> Result<()> {
         let mut g = self.lock();
         let lead = Self::fresh_successor_in(&g.store, &wait.lead);
         let expired_record = wait.finished_ms.is_some_and(|at| now - at > KEEP_MS);
@@ -1037,7 +1065,7 @@ impl Daemon {
         let open = wait.items.iter().filter(|i| i.pending()).count();
         let by_owner = wait.by_owner;
         for item in &mut wait.items {
-            settle(&g, queued, &lead, by_owner, item)?;
+            settle(&g, queued, stuck, &lead, by_owner, item)?;
         }
         if wait.items.iter().filter(|i| i.pending()).count() != open {
             save(&mut g, &wait)?;

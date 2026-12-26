@@ -16,6 +16,10 @@ pub(crate) enum WorkloadCmd {
     First { id: String },
     /// Cancel a waiting item.
     Cancel { id: String },
+    /// Stop a running item that looks stuck (its processes get SIGTERM, then SIGKILL).
+    Stop { id: String },
+    /// Keep waiting for a run flagged as stuck: it is not flagged again.
+    KeepWaiting { id: String },
 }
 
 pub(crate) fn run(action: Option<WorkloadCmd>) -> Result<()> {
@@ -25,6 +29,8 @@ pub(crate) fn run(action: Option<WorkloadCmd>) -> Result<()> {
         Some(WorkloadCmd::Resume) => WorkloadAction::Pause { paused: false },
         Some(WorkloadCmd::First { id }) => WorkloadAction::MoveFirst { id },
         Some(WorkloadCmd::Cancel { id }) => WorkloadAction::Cancel { id },
+        Some(WorkloadCmd::Stop { id }) => WorkloadAction::Stop { id },
+        Some(WorkloadCmd::KeepWaiting { id }) => WorkloadAction::KeepWaiting { id },
     };
     let Response::Workload { workload } = super::call(Request::Workload { action })? else {
         bail!("This daemon does not support the workload queue.");
@@ -54,6 +60,9 @@ pub(crate) fn run(action: Option<WorkloadCmd>) -> Result<()> {
         );
         if let Some(session) = item.session {
             print!("  session {session}");
+        }
+        if let Some(idle) = item.stuck_ms {
+            print!("  LOOKS STUCK: no CPU for {}", super::ago(idle));
         }
         println!();
     }
