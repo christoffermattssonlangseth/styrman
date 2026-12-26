@@ -3706,7 +3706,7 @@ struct StepEntry: View {
                 Button { withAnimation(.snappy) { open.toggle() } } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(StepsRow.title(item, cwd: cwd))
-                            .font(compact ? .footnote : .body)
+                            .font(compact ? .footnote : nil)
                             .lineLimit(open ? nil : 1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if item.status == .failed {
