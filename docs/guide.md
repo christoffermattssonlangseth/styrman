@@ -28,6 +28,10 @@ styr doctor --fix   # repairs it, one line per fix
 
 `styr setup` is the whole install: it starts the background service, installs hooks for the agents it finds (Claude Code, agy, Codex), routes them through Styrman, checks Tailscale, and then shows the pairing QR right away if no phone is paired yet. Scan it, and it ends with what to try next (start an agent, approve something from the phone). It installs the Claude Code plugin from a copy built into `styr`, so you don't need to keep the checkout around. It asks before touching your shell config and backs that file up first. `styr setup --yes` answers yes to everything, for scripts. `styr pair` still shows a fresh QR code on its own (a second phone, or after the five minutes ran out).
 
+### Many helpers at once
+
+Each helper agent holds a few connections to the daemon. macOS gives background jobs only 256 open files by default, so with about a dozen busy helpers the daemon could run out and new calls failed with "Too many open files". The daemon now raises its own limit to 10240 at startup, and `styr service install` writes the same limit into the launchd job. Nothing to set; the limit only goes up, never down.
+
 ### `styr doctor` and `--fix`
 
 `styr doctor` checks every part and ends with what's wrong and who can fix it, for example "3 things can be fixed: run `styr doctor --fix`". `styr doctor --fix` then works through the list, one line per fix:

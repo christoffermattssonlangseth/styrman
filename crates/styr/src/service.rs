@@ -64,6 +64,16 @@ pub fn plist(program: &Path, log: &Path) -> String {
 		<key>PATH</key>
 		<string>/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin</string>
 	</dict>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>10240</integer>
+	</dict>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>10240</integer>
+	</dict>
 	<key>StandardOutPath</key>
 	<string>{l}</string>
 	<key>StandardErrorPath</key>
@@ -309,6 +319,15 @@ mod tests {
         );
         assert!(p.contains("<string>/Users/a b/.cargo/bin/styrd</string>"));
         assert!(p.contains("<key>KeepAlive</key>\n\t<true/>"));
+        // Many helpers each hold sockets; launchd's default soft limit is 256.
+        for key in ["SoftResourceLimits", "HardResourceLimits"] {
+            assert!(
+                p.contains(&format!(
+                    "<key>{key}</key>\n\t<dict>\n\t\t<key>NumberOfFiles</key>\n\t\t<integer>10240</integer>"
+                )),
+                "{key} missing NumberOfFiles 10240"
+            );
+        }
         let out = Command::new("plutil")
             .args(["-lint", "-"])
             .stdin(std::process::Stdio::piped())

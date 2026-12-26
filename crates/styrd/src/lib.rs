@@ -8,6 +8,7 @@ pub mod checkpoints;
 pub mod daemon;
 pub mod diagnostics;
 mod fcm;
+pub mod fd_limit;
 pub mod files;
 pub mod follow;
 pub mod gatekeeper;
