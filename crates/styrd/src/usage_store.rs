@@ -160,6 +160,29 @@ impl Store {
         Ok(())
     }
 
+    /// Each sample since `since` with its time, oldest first.
+    pub(crate) fn token_samples_since(
+        &self,
+        id: &SessionId,
+        since: i64,
+    ) -> Result<Vec<(i64, Option<String>, Tokens)>> {
+        let mut stmt = self.conn.prepare("SELECT at,model,input,output,cache_read,cache_write FROM token_samples WHERE session=?1 AND at>=?2 ORDER BY at")?;
+        Ok(stmt
+            .query_map(params![id.as_str(), since], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    Tokens {
+                        input: r.get::<_, i64>(2)? as u64,
+                        output: r.get::<_, i64>(3)? as u64,
+                        cache_read: r.get::<_, i64>(4)? as u64,
+                        cache_write: r.get::<_, i64>(5)? as u64,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Lifetime counts (i64::MAX) or the counts at a finished ladder step.
     /// Keep raw counts so changes to model prices still apply on every read.
     pub(crate) fn summary_token_totals(
