@@ -1138,6 +1138,14 @@ impl Daemon {
             }
             tokio::time::sleep(pause).await;
         }
+        if !stopped()
+            && let Some(until) = self.workload.quiet_until()
+        {
+            // Planned before the hours were set: it still must not start here.
+            bail!(
+                "quiet hours on this Mac until {until}: night runs won't start here, use the work Mac"
+            );
+        }
         if !stopped() {
             let wait = self
                 .workload

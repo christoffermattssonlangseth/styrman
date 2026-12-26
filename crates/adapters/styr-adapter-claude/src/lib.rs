@@ -577,6 +577,9 @@ impl AgentAdapter for ClaudeAdapter {
             ("SessionStart", HookDecision::SessionContext(text)) => Some(json!({
                 "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
             })),
+            ("UserPromptSubmit", HookDecision::SessionContext(text)) => Some(json!({
+                "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}
+            })),
             (_, HookDecision::PassThrough) => None,
             ("PreToolUse", HookDecision::ToolHint(text)) => Some(json!({
                 "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}

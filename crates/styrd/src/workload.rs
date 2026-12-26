@@ -328,6 +328,8 @@ pub(crate) struct Gate {
     revision: watch::Sender<()>,
     /// Places held for `styr turn` callers. Lock order: never take `state` first.
     turns: Mutex<HashMap<String, Lease>>,
+    /// Serializes changes to the quiet hours file (never held with `state`).
+    quiet_io: Mutex<()>,
 }
 
 /// A `styr turn` caller's place: waiting in the queue, or running with its permit.
@@ -342,6 +344,20 @@ struct Lease {
     /// The owner canceled it while it waited; reported once, then dropped.
     canceled: bool,
     seen: std::time::Instant,
+}
+
+/// The answer to a `styr turn` in quiet hours. `Canceled` so that an older CLI, which
+/// doesn't know `quiet_until`, stops at once instead of polling a place that isn't there.
+fn quiet_turn(id: String, until: String) -> TurnStatus {
+    TurnStatus {
+        id,
+        state: TurnState::Canceled,
+        ahead: 0,
+        waiting_on: None,
+        held: Some(format!("held until {until} (quiet hours), run it again then")),
+        queued_ms: 0,
+        quiet_until: Some(until),
+    }
 }
 
 /// A waiting caller that stopped asking this long ago is gone.
@@ -371,17 +387,19 @@ impl Gate {
             tracing::warn!(path = %file.display(), %error, "using default workload thresholds");
             Settings::default()
         });
-        let mut state = self.lock();
-        state.settings = settings;
         let waits = dir.join("workload-waits.tsv");
-        state.waited = saved_waits(&waits);
-        state.waits_file = Some(waits);
-        state.probe = Some(Arc::new(SystemProbe(dir.to_owned())));
-        let quiet = dir.join("quiet-hours");
-        state.quiet = std::fs::read_to_string(&quiet)
+        let waited = saved_waits(&waits);
+        let quiet_file = dir.join("quiet-hours");
+        let quiet = std::fs::read_to_string(&quiet_file)
             .ok()
             .and_then(|text| QuietWindow::parse(text.trim()).ok());
-        state.quiet_file = Some(quiet);
+        let mut state = self.lock();
+        state.settings = settings;
+        state.waited = waited;
+        state.waits_file = Some(waits);
+        state.probe = Some(Arc::new(SystemProbe(dir.to_owned())));
+        state.quiet = quiet;
+        state.quiet_file = Some(quiet_file);
     }
 
     /// When quiet hours end, if they are on now ("08:00").
@@ -397,7 +415,8 @@ impl Gate {
     /// `styr config quiet-hours [22:00-08:00|off]`: set (or just read) this Mac's
     /// quiet hours. Returns what to tell the owner.
     pub(crate) fn quiet_config(&self, set: Option<&str>) -> Result<String> {
-        let mut state = self.lock();
+        // One change at a time; the disk is touched without holding the queue's lock.
+        let _change = self.quiet_io.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(text) = set {
             let text = text.trim();
             let window = if matches!(text.to_ascii_lowercase().as_str(), "off" | "none" | "") {
@@ -405,19 +424,27 @@ impl Gate {
             } else {
                 Some(QuietWindow::parse(text)?)
             };
-            if let Some(file) = &state.quiet_file {
+            let file = self.lock().quiet_file.clone();
+            if let Some(file) = file {
                 match window {
-                    Some(window) => std::fs::write(file, format!("{}\n", window.label()))?,
-                    None => match std::fs::remove_file(file) {
+                    Some(window) => {
+                        let tmp = file.with_extension("tmp");
+                        std::fs::write(&tmp, format!("{}\n", window.label()))?;
+                        std::fs::rename(&tmp, &file)?;
+                    }
+                    None => match std::fs::remove_file(&file) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                         _ => {}
                     },
                 }
             }
+            let mut state = self.lock();
             state.quiet = window;
             state.released.clear();
+            drop(state);
             self.wake();
         }
+        let state = self.lock();
         Ok(match state.quiet {
             None => "Quiet hours: off".to_owned(),
             Some(window) => match state.quiet_at(now_ms()) {
@@ -702,15 +729,7 @@ impl Gate {
         // Quiet hours: don't queue, and don't make the caller wait for hours (its own
         // command time limit would kill a silent wait). It runs again in the morning.
         if let Some(until) = self.quiet_until() {
-            return TurnStatus {
-                id,
-                state: TurnState::Queued,
-                ahead: 0,
-                waiting_on: None,
-                held: Some(format!("held until {until} (quiet hours), run it again then")),
-                queued_ms: 0,
-                quiet_until: Some(until),
-            };
+            return quiet_turn(id, until);
         }
         let ticket = self.enqueue_item(
             id.clone(),
@@ -844,6 +863,19 @@ impl Gate {
                 let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
                 let lease = turns.get_mut(id).filter(|l| l.pid == pid)?;
                 lease.seen = std::time::Instant::now();
+            }
+            // The hours began while it waited: tell it now, don't let it poll all night.
+            let quiet = {
+                let state = self.lock();
+                let waiting = state.waiting.iter().any(|w| w.item.id == id);
+                let window = state.quiet_at(now_ms());
+                window
+                    .filter(|_| waiting && state.quiet_holds(id))
+                    .map(QuietWindow::end_label)
+            };
+            if let Some(until) = quiet {
+                self.turn_release(id);
+                return Some(quiet_turn(id.to_owned(), until));
             }
             let status = self.turn_status(id)?;
             if status.state == TurnState::Canceled {
@@ -1086,7 +1118,11 @@ impl Sample {
         if state.hold.is_some() {
             return Ok(None);
         }
-        Ok(Some(start(&self.gate, &mut state)))
+        // The probe took a moment: the hours may have begun meanwhile.
+        if state.quiet_holds(&self.id) {
+            return Ok(None);
+        }
+        Ok(Some(start(&self.gate, &mut state, &self.id)))
     }
 }
 
@@ -1107,17 +1143,29 @@ fn check_waiting(state: &State, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The item that may start next: the first one quiet hours don't hold (so a Run now
+/// item isn't stuck behind a held one), else the front (which then waits, timed).
+fn head(state: &State) -> Option<&Waiting> {
+    state
+        .waiting
+        .iter()
+        .find(|entry| !state.quiet_holds(&entry.item.id))
+        .or_else(|| state.waiting.front())
+}
+
 fn is_next(state: &State, id: &str) -> bool {
     !state.paused
         && state.running.is_empty()
-        && state
-            .waiting
-            .front()
-            .is_some_and(|entry| entry.item.id == id)
+        && head(state).is_some_and(|entry| entry.item.id == id)
 }
 
-fn start(gate: &Arc<Gate>, state: &mut State) -> Permit {
-    let mut item = state.waiting.pop_front().expect("checked queue head").item;
+fn start(gate: &Arc<Gate>, state: &mut State, id: &str) -> Permit {
+    let index = state
+        .waiting
+        .iter()
+        .position(|entry| entry.item.id == id)
+        .expect("checked queue head");
+    let mut item = state.waiting.remove(index).expect("found above").item;
     let id = item.id.clone();
     state.released.remove(&id);
     let now = now_ms();
@@ -1159,7 +1207,7 @@ impl Ticket {
             }));
         }
         state.hold = None;
-        Ok(Admission::Running(start(&self.gate, state)))
+        Ok(Admission::Running(start(&self.gate, state, &self.id)))
     }
 
     /// Keep a coalesced check's place while updating the turn it will report to.
@@ -1733,7 +1781,8 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_secs(120)).await;
         assert!(!waiter.is_finished(), "still held at night");
-        at(&gate, 8, 1);
+        // The clock moves without a wake-up: only the timed recheck can notice.
+        gate.lock().minute_clock = Some(Arc::new(|| 8 * 60 + 1));
         tokio::time::sleep(QUIET_RECHECK * 2).await;
         assert!(waiter.await.unwrap().is_ok());
     }
@@ -1769,6 +1818,7 @@ mod tests {
         at(&gate, 23, 30);
         let status = gate.turn_enter("tests".into(), "cargo test".into(), None, None, None);
         assert_eq!(status.quiet_until.as_deref(), Some("08:00"));
+        assert_eq!(status.state, TurnState::Canceled, "an older CLI stops at once");
         assert!(status.held.as_deref().unwrap().contains("held until 08:00 (quiet hours), run it again then"));
         assert!(gate.snapshot().items.is_empty(), "nothing queued");
         assert!(gate.turn_status(&status.id).is_none());
@@ -1803,5 +1853,57 @@ mod tests {
         let third = gate();
         third.configure(dir.path());
         assert_eq!(third.quiet_config(None).unwrap(), "Quiet hours: off");
+    }
+
+    struct BeginsQuiet(Arc<Gate>);
+
+    impl Probe for BeginsQuiet {
+        fn pressure(&self) -> Pressure {
+            // The hours begin while the pressure is being measured.
+            self.0.lock().minute_clock = Some(Arc::new(|| 22 * 60 + 1));
+            Pressure::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hours_that_begin_during_the_pressure_probe_still_hold_the_item() {
+        let gate = gate();
+        gate.quiet_config(Some("22:00-08:00")).unwrap();
+        at(&gate, 21, 59);
+        gate.lock().probe = Some(Arc::new(BeginsQuiet(gate.clone())));
+        let ticket = gate.enqueue("a".into(), WorkloadKind::Checks, "A".into(), None);
+        assert!(ticket.try_start().unwrap().is_none(), "no permit after 22:00");
+        assert_eq!(gate.snapshot().quiet_held, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_turn_is_told_when_the_hours_begin() {
+        let gate = gate();
+        gate.quiet_config(Some("22:00-08:00")).unwrap();
+        at(&gate, 21, 59);
+        let _busy = gate.restore("busy".into(), WorkloadKind::Job, "J".into(), None, now_ms());
+        let status = gate.turn_enter("t".into(), "cargo test".into(), None, Some(1), None);
+        assert_eq!(status.state, TurnState::Queued);
+        at(&gate, 22, 0);
+        let told = gate.turn_poll(&status.id, Some(1)).await.unwrap();
+        assert_eq!(told.state, TurnState::Canceled);
+        assert_eq!(told.quiet_until.as_deref(), Some("08:00"));
+        // The aborted waiter drops its ticket once it is next polled.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(gate.snapshot().items.iter().all(|i| i.id == "busy"), "its place is gone");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_now_is_not_stuck_behind_a_held_item_moved_ahead_of_it() {
+        let gate = gate();
+        gate.quiet_config(Some("22:00-08:00")).unwrap();
+        at(&gate, 1, 0);
+        let first = gate.enqueue("a".into(), WorkloadKind::Checks, "A".into(), None);
+        let second = gate.enqueue("b".into(), WorkloadKind::Checks, "B".into(), None);
+        gate.apply(WorkloadAction::RunNow { id: "b".into() }).unwrap();
+        gate.apply(WorkloadAction::MoveFirst { id: "a".into() }).unwrap();
+        assert!(first.try_start().unwrap().is_none());
+        assert!(second.try_start().unwrap().is_some());
     }
 }

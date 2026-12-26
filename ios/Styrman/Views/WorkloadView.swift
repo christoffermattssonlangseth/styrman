@@ -58,7 +58,8 @@ private struct WorkloadView: View {
                         }
                         if let reason = snapshot.autoHold {
                             Label(reason, systemImage: "exclamationmark.triangle")
-                        } else if let until = snapshot.quietUntil {
+                        }
+                        if let until = snapshot.quietUntil, !(snapshot.autoHold ?? "").hasPrefix("Quiet hours") {
                             Label("Quiet hours until \(until)", systemImage: "moon.zzz")
                         }
                         if let held = snapshot.quietHeldText {

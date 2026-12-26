@@ -500,6 +500,10 @@ impl Daemon {
             } else if let Some(why) = self.shift_stop_reason(run, now)? {
                 return self.shift_stop(run, &why);
             } else if !run.sent {
+                // After a restart in quiet hours: no model work on this Mac until morning.
+                if self.workload.quiet_until_at(now).is_some() {
+                    return Ok(());
+                }
                 return self.shift_send(goal, now);
             }
         }

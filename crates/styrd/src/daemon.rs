@@ -1271,6 +1271,12 @@ impl Daemon {
             }
             return Ok(HookDecision::Permission(outcome));
         }
+        // A session opened before the window began still learns of it at its next turn.
+        if hook.event == "UserPromptSubmit"
+            && let Some(until) = self.workload.quiet_until()
+        {
+            return Ok(HookDecision::SessionContext(quiet_hint(&until)));
+        }
         Ok(HookDecision::PassThrough)
     }
 
