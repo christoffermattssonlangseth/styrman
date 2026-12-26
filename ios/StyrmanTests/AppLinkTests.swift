@@ -170,7 +170,8 @@ struct LuntaLinkTests {
     @Test func markdownLinksKeepOnlyAllowedSchemes() {
         let md = "[a](file:///etc/passwd) [b](javascript:alert(1)) [c](styrman-file://open?path=/x) [d](custom://x) [e](https://example.com) [f](mailto:a@b.se)"
         let links = ReplyText.inlineProse(md).runs.compactMap(\.link)
-        #expect(links == [url("https://example.com"), url("mailto:a@b.se")])
+        // The app's own file link opens a read-only preview from the Mac, as before.
+        #expect(links == [url("styrman-file://open?path=/x"), url("https://example.com"), url("mailto:a@b.se")])
     }
 
     @Test func plainSchemesStayAsTheyWere() {
