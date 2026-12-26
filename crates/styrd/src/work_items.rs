@@ -332,20 +332,31 @@ fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
     let first_visible = all_helpers
         .iter()
         .find_map(|h| viewer.session(g, h).map(|r| (h.clone(), r)));
-    // A title styrd took from the brief (not one the lead set) becomes a short
-    // feature name: the helper's branch, else its worktree folder, else the first
-    // line without its "Context:" label.
-    if item.title != NEUTRAL_TITLE
+    // A title styrd took from the brief (never one the lead set) becomes a short
+    // feature name: the helper's branch, else its worktree folder (a GOAL title
+    // only yields to a branch), else the first line without its "Context:" label.
+    let (title_set, stage_set_ms, reached) = g
+        .store
+        .work_marks(&item.id)
+        .unwrap_or((false, 0, None));
+    if !title_set
+        && item.title != NEUTRAL_TITLE
         && g.store.work_title_source(&item.id).ok().flatten().is_none()
     {
         let noted = g.store.work_title_auto(&item.id).ok().flatten();
         if noted.is_some() || work_card::looks_like_brief(&item.title) {
+            let goal = noted.as_ref().is_some_and(|(_, goal)| *goal);
             let live = first_visible
                 .as_ref()
-                .and_then(|(_, record)| own_feature_name(record, lead_cwd.as_deref()));
+                .and_then(|(_, record)| own_feature_name(record, lead_cwd.as_deref(), goal));
+            // The name noted at filing belongs to the first helper: only for
+            // those who see that helper.
+            let filed_by_visible = first_visible
+                .as_ref()
+                .is_some_and(|(h, _)| all_helpers.first() == Some(h));
             let stored = noted
-                .filter(|name| !name.is_empty())
-                .filter(|_| first_visible.is_some());
+                .map(|(name, _)| name)
+                .filter(|name| !name.is_empty() && filed_by_visible);
             item.title = live
                 .or(stored)
                 .unwrap_or_else(|| work_card::strip_label(&item.title));
@@ -353,12 +364,15 @@ fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
     }
     // No outline yet: a short one from the helper's first prompt (not for an
     // outline the lead cleared on purpose, and only for those who see the helper).
-    if item.outline.is_empty()
-        && g.store.work_outline(&item.id).ok().flatten().is_none()
-        && let Some((helper, _)) = &first_visible
-        && let Ok(Some(prompt)) = g.store.first_user_prompt(helper)
-    {
-        item.outline = outline_from_brief(&prompt);
+    if item.outline.is_empty() && g.store.work_outline(&item.id).ok().flatten().is_none() {
+        let prompt = all_helpers
+            .iter()
+            .filter(|h| viewer.session(g, h).is_some())
+            .take(HELPERS_SHOWN)
+            .find_map(|h| g.store.first_user_prompt(h).ok().flatten());
+        if let Some(prompt) = prompt {
+            item.outline = outline_from_brief(&prompt);
+        }
     }
     let asking = helpers
         .iter()
@@ -422,49 +436,67 @@ fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
         .unwrap_or_default();
     let now = now_ms();
     // Stage from evidence after the item started: commits on, and a merge of, the
-    // helpers' branches (read from git's files), and a passing checks run.
+    // helpers' branches (git's files, read earlier outside the lock), and a
+    // passing checks run. Never over a stage the lead set, and what was reached
+    // stays reached.
     let since = steps
         .first()
         .map(|s| s.at_ms)
         .or_else(|| helpers.first().map(|(_, r)| r.created_ms));
-    if let Some(since) = since
-        && rank_open(item.stage)
-    {
-        let mut evidence = work_card::Evidence {
-            checks_passed: checks
-                .as_ref()
-                .is_some_and(|c| c.state == ChecksState::Passed && c.started_ms >= since),
-            ..Default::default()
+    let mut git_ms = 0;
+    let mut evidence = work_card::Evidence::default();
+    for (_, record) in &helpers {
+        let Some(facts) = record
+            .cwd
+            .as_ref()
+            .filter(|c| Some(*c) != lead_cwd.as_ref())
+            .and_then(|cwd| work_card::cached(cwd))
+        else {
+            continue;
         };
-        for (_, record) in &helpers {
-            let Some(cwd) = record.cwd.as_ref().filter(|c| Some(*c) != lead_cwd.as_ref()) else {
-                continue;
-            };
-            let Some(tree) = work_card::Tree::of(cwd) else {
-                continue;
-            };
-            let Some(branch) = tree.branch() else {
-                continue;
-            };
-            evidence.committed |= tree.committed_since(&branch, since);
-            evidence.merged |= tree.merged_since(&branch, since);
+        git_ms = git_ms
+            .max(facts.commit_ms.unwrap_or(0))
+            .max(facts.merged_ms.unwrap_or(0));
+        if let Some(since) = since {
+            evidence.committed |= facts.commit_ms.is_some_and(|at| at > since);
+            evidence.merged |= facts.merged_ms.is_some_and(|at| at > since);
         }
-        item.stage = work_card::lifted(item.stage, evidence);
     }
-    // Quiet for over a day with no helper working: say so.
+    if let Some(since) = since {
+        evidence.checks_passed = checks
+            .as_ref()
+            .is_some_and(|c| c.state == ChecksState::Passed && c.started_ms >= since);
+        if stage_set_ms == 0 && rank_open(item.stage) {
+            let (shown, now_reached) = work_card::settled(item.stage, reached, evidence);
+            if now_reached != reached
+                && let Some(stage) = now_reached
+            {
+                let _ = g.store.set_work_reached(&item.id, stage);
+            }
+            item.stage = shown;
+        }
+    }
+    // Quiet for over a day with no helper working (any of them, seen or not):
+    // say so.
+    let working = all_helpers.iter().any(|h| {
+        g.trackers.get(h).is_some_and(|t| {
+            matches!(
+                t.status(),
+                SessionStatus::Working | SessionStatus::NeedsApproval
+            )
+        })
+    });
     let states: Vec<SessionStatus> = helpers
         .iter()
         .filter_map(|(h, _)| g.trackers.get(h).map(|t| t.status()))
         .collect();
-    let working = states
-        .iter()
-        .any(|s| matches!(s, SessionStatus::Working | SessionStatus::NeedsApproval));
     let idle = if working || item.stage.is_closed() {
         None
     } else {
         let touched = latest
             .as_ref()
-            .map_or(item.updated_ms, |l| l.at_ms.max(item.updated_ms));
+            .map_or(item.updated_ms, |l| l.at_ms.max(item.updated_ms))
+            .max(git_ms);
         let helper = if states.contains(&SessionStatus::Waiting) {
             Some("waiting")
         } else if states.contains(&SessionStatus::Error) {
@@ -500,13 +532,21 @@ fn rank_open(stage: WorkStage) -> bool {
 }
 
 /// The feature a helper in a checkout of its own works on: its branch, else the
-/// folder. `None` in the lead's own folder, which every item shares.
-fn own_feature_name(record: &SessionRecord, lead_cwd: Option<&Path>) -> Option<String> {
+/// folder (not with `branch_only`). `None` in the lead's own folder, which every
+/// item shares. The branch is what `work_card::refresh` last read: no file I/O.
+fn own_feature_name(
+    record: &SessionRecord,
+    lead_cwd: Option<&Path>,
+    branch_only: bool,
+) -> Option<String> {
     let cwd = record.cwd.as_deref().filter(|c| Some(*c) != lead_cwd)?;
-    work_card::Tree::of(cwd)
-        .and_then(|tree| tree.branch())
+    work_card::cached(cwd)
+        .and_then(|facts| facts.branch)
         .and_then(|branch| work_card::feature_name(&branch))
         .or_else(|| {
+            if branch_only {
+                return None;
+            }
             work_card::feature_name(&cwd.file_name()?.to_string_lossy())
         })
 }
@@ -547,9 +587,30 @@ fn find<'a>(items: &'a [WorkItem], wanted: &str) -> Result<&'a WorkItem> {
 }
 
 impl Daemon {
+    /// Read git's files for the helpers of `session`'s items (or of the recent
+    /// items of all sessions) into `work_card`'s cache. File I/O, so call it
+    /// before taking the lock to derive, never while holding it.
+    fn warm_work_git(&self, session: Option<&SessionId>) {
+        let cwds: Vec<PathBuf> = {
+            let g = self.lock();
+            let items = match session {
+                Some(s) => g.store.work_items(s),
+                None => g.store.recent_work_items(now_ms() - STALE_MS, OVERVIEW_ITEMS),
+            }
+            .unwrap_or_default();
+            items
+                .iter()
+                .flat_map(|i| i.helpers.iter().rev().take(HELPERS_SHOWN))
+                .filter_map(|h| g.store.session(h).ok().flatten().and_then(|r| r.cwd))
+                .collect()
+        };
+        work_card::refresh(&cwds);
+    }
+
     /// A session's work items, oldest first, with their live part filled in
     /// (`styr work list`).
     pub(crate) fn work_items(&self, session: &SessionId) -> Result<Vec<WorkItem>> {
+        self.warm_work_git(Some(session));
         let g = self.lock();
         let mut items = g.store.work_items(session)?;
         for item in &mut items {
@@ -568,6 +629,7 @@ impl Daemon {
         device: &str,
         session: &SessionId,
     ) -> Option<Vec<WorkItem>> {
+        self.warm_work_git(Some(session));
         let now = now_ms();
         let g = self.lock();
         let viewer = Viewer::of_phone(&g, device)?;
@@ -591,6 +653,7 @@ impl Daemon {
     /// redraw it; `None` unless it may read. Features of shared sessions in its
     /// workspaces, job runs and nights in them; each from a bounded query.
     pub(crate) fn work_overview(&self, device: &str) -> Option<(WorkOverview, HashSet<SessionId>)> {
+        self.warm_work_git(None);
         let now = now_ms();
         let g = self.lock();
         let viewer = Viewer::of_phone(&g, device)?;
@@ -757,6 +820,15 @@ impl Daemon {
         brief: Option<&str>,
         read_only: bool,
     ) {
+        // The helper's branch, read before the lock that files the item.
+        let cwd = self
+            .lock()
+            .store
+            .session(helper)
+            .ok()
+            .flatten()
+            .and_then(|r| r.cwd);
+        work_card::refresh(&cwd.into_iter().collect::<Vec<_>>());
         match self.file_helper_work(parent, helper, brief, read_only) {
             Ok(Some(owner)) => self.work_changed(&owner),
             Ok(None) => {}
@@ -927,17 +999,16 @@ impl Daemon {
                         derived: Default::default(),
                     };
                     // Styrd's title, not the lead's: shown as the feature name.
-                    if !work_card::has_goal(brief) {
-                        let name = g
-                            .store
-                            .session(helper)
-                            .ok()
-                            .flatten()
-                            .filter(|_| own_tree.is_some())
-                            .and_then(|r| own_feature_name(&r, parent_cwd.as_deref()))
-                            .unwrap_or_default();
-                        g.store.set_work_title_auto(&item.id, Some(&name))?;
-                    }
+                    let goal = work_card::has_goal(brief);
+                    let name = g
+                        .store
+                        .session(helper)
+                        .ok()
+                        .flatten()
+                        .filter(|_| own_tree.is_some())
+                        .and_then(|r| own_feature_name(&r, parent_cwd.as_deref(), goal))
+                        .unwrap_or_default();
+                    g.store.set_work_title_auto(&item.id, Some((&name, goal)))?;
                     items.push(item);
                     items.len() - 1
                 }
@@ -998,6 +1069,7 @@ impl Daemon {
         };
         // Each action reads, changes and saves under one lock, so a helper filed
         // meanwhile (or another edit) isn't lost.
+        self.warm_work_git(target.as_ref());
         let mut items = match action {
             WorkAction::List => match &target {
                 Some(session) => self.work_items(session)?,
@@ -1032,6 +1104,10 @@ impl Daemon {
                         "unknown session {session}"
                     );
                     g.store.save_work_item(&item)?;
+                    g.store.mark_work_title_set(&item.id)?;
+                    if stage.is_some() {
+                        g.store.mark_work_stage_set(&item.id, now_ms())?;
+                    }
                     derive(&g, &self.workload, &Viewer::OWNER, &mut item);
                 }
                 self.work_changed(&session);
@@ -1078,6 +1154,8 @@ impl Daemon {
                     };
                     if let Some(stage) = stage {
                         found.stage = stage;
+                        // Even the same stage again: the lead has spoken.
+                        g.store.mark_work_stage_set(&found.id, now_ms())?;
                     }
                     if let Some(note) = note {
                         found.note = note;
@@ -1086,6 +1164,7 @@ impl Daemon {
                         found.title = title;
                         g.store.set_work_title_source(&found.id, None)?;
                         g.store.set_work_title_auto(&found.id, None)?;
+                        g.store.mark_work_title_set(&found.id)?;
                     }
                     if let Some(commit) = commit {
                         found.commit = one_line(&commit, 64);
@@ -2789,14 +2868,14 @@ mod tests {
             stage: None,
             note: None,
             outline: None,
-            title: Some("Mail: caller check".into()),
+            title: Some("Task: Release plan".into()),
             commit: None,
         };
         items(
             d.handle_from_peer(work(set, None, Some("lead")), Some(AGENT))
                 .await,
         );
-        assert_eq!(d.work_items(&lead).unwrap()[0].title, "Mail: caller check");
+        assert_eq!(d.work_items(&lead).unwrap()[0].title, "Task: Release plan");
     }
 
     #[tokio::test]
@@ -2815,17 +2894,23 @@ mod tests {
         file("old", Some(1), None);
         file("committed", Some(later), None);
         file("merged", Some(later), Some(later + 60));
+        file("pinned", Some(later), None);
         let stages = || -> Vec<WorkStage> {
             d.work_items(&lead).unwrap().iter().map(|i| i.stage).collect()
         };
         assert_eq!(
             stages(),
-            [WorkStage::Writing, WorkStage::Fixing, WorkStage::Ready]
+            [WorkStage::Writing, WorkStage::Fixing, WorkStage::Ready, WorkStage::Fixing]
         );
 
         // A stage the lead set past the evidence stays; a closed one too.
         let ids: Vec<_> = d.work_items(&lead).unwrap().into_iter().map(|i| i.id).collect();
-        for (id, stage) in [(&ids[1], WorkStage::Review), (&ids[2], WorkStage::Dropped)] {
+        // Also the stage the card already had: the lead said it.
+        for (id, stage) in [
+            (&ids[1], WorkStage::Review),
+            (&ids[2], WorkStage::Dropped),
+            (&ids[3], WorkStage::Writing),
+        ] {
             items(
                 d.handle_from_peer(work(set_stage(id, stage), None, Some("lead")), Some(AGENT))
                     .await,
@@ -2833,7 +2918,7 @@ mod tests {
         }
         assert_eq!(
             stages(),
-            [WorkStage::Writing, WorkStage::Review, WorkStage::Dropped]
+            [WorkStage::Writing, WorkStage::Review, WorkStage::Dropped, WorkStage::Writing]
         );
         // Derived only: the stored stage is untouched.
         let stored = d.lock().store.work_items(&lead).unwrap();

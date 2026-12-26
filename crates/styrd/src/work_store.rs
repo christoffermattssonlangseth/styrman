@@ -44,7 +44,16 @@ CREATE TABLE IF NOT EXISTS work_item_title_from (
 -- with the feature name found when the helper started ('' when none).
 CREATE TABLE IF NOT EXISTS work_item_title_auto (
     item  TEXT PRIMARY KEY,
-    name  TEXT NOT NULL DEFAULT ''
+    name  TEXT NOT NULL DEFAULT '',
+    -- The brief has a GOAL line: only a branch renames it.
+    goal  INTEGER NOT NULL DEFAULT 0
+);
+-- What the lead set on a card, and the furthest stage evidence reached.
+CREATE TABLE IF NOT EXISTS work_item_marks (
+    item          TEXT PRIMARY KEY,
+    title_set     INTEGER NOT NULL DEFAULT 0,
+    stage_set_ms  INTEGER NOT NULL DEFAULT 0,
+    reached       TEXT
 );
 CREATE TABLE IF NOT EXISTS work_item_conditions (
     item  TEXT PRIMARY KEY,
@@ -201,32 +210,81 @@ impl Store {
         Ok(())
     }
 
-    /// `Some(name)` when styrd took `item`'s title from a helper's brief (`name`
-    /// is the feature name noted then, empty if none); `None` for a title the
-    /// lead set.
-    pub(crate) fn work_title_auto(&self, item: &str) -> Result<Option<String>> {
+    /// `Some((name, goal))` when styrd took `item`'s title from a helper's brief
+    /// (`name` is the feature name noted then, empty if none; `goal`: the brief
+    /// had a GOAL line); `None` for a title the lead set.
+    pub(crate) fn work_title_auto(&self, item: &str) -> Result<Option<(String, bool)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT name FROM work_item_title_auto WHERE item = ?1",
+                "SELECT name, goal FROM work_item_title_auto WHERE item = ?1",
                 [item],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
             )
             .optional()?)
     }
 
-    /// Record (`Some(name)`) or forget (`None`) that `item`'s title is styrd's.
-    pub(crate) fn set_work_title_auto(&self, item: &str, name: Option<&str>) -> Result<()> {
-        match name {
-            Some(name) => self.conn.execute(
-                "INSERT INTO work_item_title_auto (item, name) VALUES (?1, ?2)
-                 ON CONFLICT(item) DO UPDATE SET name = excluded.name",
-                params![item, name],
+    /// Record (`Some`) or forget (`None`) that `item`'s title is styrd's.
+    pub(crate) fn set_work_title_auto(&self, item: &str, auto: Option<(&str, bool)>) -> Result<()> {
+        match auto {
+            Some((name, goal)) => self.conn.execute(
+                "INSERT INTO work_item_title_auto (item, name, goal) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(item) DO UPDATE SET name = excluded.name, goal = excluded.goal",
+                params![item, name, goal as i64],
             )?,
             None => self
                 .conn
                 .execute("DELETE FROM work_item_title_auto WHERE item = ?1", [item])?,
         };
+        Ok(())
+    }
+
+    /// (title set by the lead, when the lead last set the stage (0: never), the
+    /// furthest stage evidence reached).
+    pub(crate) fn work_marks(&self, item: &str) -> Result<(bool, i64, Option<WorkStage>)> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT title_set, stage_set_ms, reached FROM work_item_marks WHERE item = ?1",
+                [item],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? != 0,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map_or((false, 0, None), |(title, stage, reached)| {
+            (title, stage, reached.as_deref().and_then(WorkStage::parse))
+        }))
+    }
+
+    pub(crate) fn mark_work_title_set(&self, item: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO work_item_marks (item, title_set) VALUES (?1, 1)
+             ON CONFLICT(item) DO UPDATE SET title_set = 1",
+            [item],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_work_stage_set(&self, item: &str, at_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO work_item_marks (item, stage_set_ms) VALUES (?1, ?2)
+             ON CONFLICT(item) DO UPDATE SET stage_set_ms = excluded.stage_set_ms",
+            params![item, at_ms.max(1)],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_work_reached(&self, item: &str, stage: WorkStage) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO work_item_marks (item, reached) VALUES (?1, ?2)
+             ON CONFLICT(item) DO UPDATE SET reached = excluded.reached",
+            params![item, stage.as_str()],
+        )?;
         Ok(())
     }
 
@@ -446,6 +504,10 @@ impl Store {
     pub(crate) fn delete_work_of(tx: &rusqlite::Connection, session: &SessionId) -> Result<()> {
         tx.execute(
             "DELETE FROM work_item_conditions WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
+            [session.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM work_item_marks WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
             [session.as_str()],
         )?;
         tx.execute(
