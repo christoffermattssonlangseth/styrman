@@ -70,6 +70,9 @@ pub fn launchable_agents() -> Vec<AgentKind> {
     if cfg!(test) {
         return styr_core::size::SIZED_AGENTS.to_vec();
     }
+    if launches_off() {
+        return vec![];
+    }
     let Ok(home) = home() else { return vec![] };
     [
         (AgentKind::Claude, "claude"),
@@ -80,6 +83,12 @@ pub fn launchable_agents() -> Vec<AgentKind> {
     .filter(|(_, bin)| home.join(".styrman/bin").join(bin).exists())
     .map(|(a, _)| a)
     .collect()
+}
+
+/// `STYR_NO_LAUNCH=1`: this daemon starts no agent, terminal or shell (the crash
+/// rehearsal's fake daemon, where random taps reach Start session and the like).
+pub fn launches_off() -> bool {
+    std::env::var("STYR_NO_LAUNCH").as_deref() == Ok("1")
 }
 
 fn command_name(agent: AgentKind) -> Option<&'static str> {
@@ -592,6 +601,9 @@ pub(crate) fn open_detached(
     launch: &str,
     _workspace: Option<&str>,
 ) -> Result<&'static str> {
+    if launches_off() {
+        bail!("this daemon starts nothing on the Mac (STYR_NO_LAUNCH)");
+    }
     let tmux = tmux_bin().context("detached Styrman helpers require tmux")?;
     let out = std::process::Command::new(tmux)
         .args(tmux_args(cwd, command, launch, &login_shell()))
@@ -619,6 +631,9 @@ pub(crate) fn open_terminal(
     // A regression in a routing/queue unit test must not open a real agent.
     if cfg!(test) {
         bail!("unit tests must use a fake terminal opener");
+    }
+    if launches_off() {
+        bail!("this daemon starts nothing on the Mac (STYR_NO_LAUNCH)");
     }
     let mut why = vec![];
     if let Some(cmux) = cmux_bin() {

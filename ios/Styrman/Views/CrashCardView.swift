@@ -79,6 +79,8 @@ struct CrashCardView: View {
         }
         .styrmanCard(accentBar: Theme.error, codeTitle: card.title)
         .accessibilityIdentifier("crash-card")
+        // The Mac's word wins once it changes (the helper it knew of finished).
+        .onChange(of: card.fixSession) { helper = nil }
     }
 
     private var stack: some View {
@@ -131,7 +133,7 @@ struct CrashCardView: View {
         error = nil
         Task {
             do {
-                try await connection.crashDone(card.key)
+                try await connection.crashDone(card.key, seen: card.crashedMs.first)
                 onDone()
             } catch {
                 self.error = error.localizedDescription

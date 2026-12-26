@@ -54,12 +54,15 @@ const SAME_CRASH_MS: i64 = 120_000;
 const ROLLBACK_WITHIN_MS: i64 = 15 * 60_000;
 const KEEP_INSTALLS: usize = 200;
 const KEEP_SYMBOLS: usize = 5000;
+/// One `atos` run (one binary, a card's frames) at most this long.
+const ATOS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Connection changes kept in memory for the helper's brief.
 const KEEP_CONNECTIONS: usize = 64;
 /// ... and how far before the crash they are quoted.
 const CONNECTIONS_BEFORE_MS: i64 = 15 * 60_000;
 
-/// One writer of `state.json` at a time; Fix it once at a time.
+/// One writer of `state.json` at a time in this process (with [`StateLock`]'s
+/// file lock, also across the daemon and `styr crashes`).
 static STATE: Mutex<()> = Mutex::new(());
 
 pub fn folder(data_dir: &Path) -> PathBuf {
@@ -430,24 +433,60 @@ pub fn keep_symbols(data_dir: &Path, commit: &str, source: &Path) -> Result<Vec<
     );
     let root = symbols_root(data_dir);
     std::fs::create_dir_all(&root)?;
+    // Copied aside first: a failed copy leaves what was kept for this commit as
+    // it was. Each copy is a folder of its own under the commit's, so another
+    // platform or rebuild of the same commit adds its UUIDs to the first's.
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = format!("{}-{}-{n}", now_ms(), std::process::id());
+    let staging = root.join(format!(".staging-{stamp}"));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)?;
+    let copied = (|| -> Result<Vec<(String, String)>> {
+        let mut out = vec![];
+        for path in &found {
+            let target = staging.join(path.file_name().context("no file name")?);
+            copy_all(path, &target)?;
+            for (uuid, file) in dwarf_uuids(&target) {
+                let rel = file.strip_prefix(&staging).unwrap_or(&file).to_string_lossy().into_owned();
+                out.push((uuid, rel));
+            }
+        }
+        ensure!(!out.is_empty(), "dwarfdump found no UUID in what was kept");
+        Ok(out)
+    })();
+    let copied = match copied {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
     let dir = root.join(commit);
-    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    let mut uuids = vec![];
-    let mut lines = String::new();
-    for path in &found {
-        let target = dir.join(path.file_name().context("no file name")?);
-        copy_all(path, &target)?;
-        for (uuid, file) in dwarf_uuids(&target) {
-            let rel = file.strip_prefix(&dir).unwrap_or(&file).to_string_lossy().into_owned();
-            lines.push_str(&format!("{uuid} {rel}\n"));
-            uuids.push(uuid);
+    let sub = format!("b{stamp}");
+    std::fs::rename(&staging, dir.join(&sub))?;
+    let new: Vec<String> = copied.iter().map(|(u, _)| u.clone()).collect();
+    let mut lines: Vec<String> = std::fs::read_to_string(dir.join("uuids.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.split_once(' ').is_some_and(|(u, _)| !new.contains(&u.to_owned())))
+        .map(str::to_owned)
+        .collect();
+    lines.extend(copied.iter().map(|(u, rel)| format!("{u} {sub}/{rel}")));
+    let tmp = dir.join(format!("uuids.txt.{stamp}.tmp"));
+    std::fs::write(&tmp, lines.join("\n") + "\n")?;
+    std::fs::rename(&tmp, dir.join("uuids.txt"))?;
+    // Copies none of whose UUIDs are listed any more (rebuilt since).
+    let listed = lines.join("\n");
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('b') && e.path().is_dir() && !listed.contains(&format!(" {name}/")) {
+            let _ = std::fs::remove_dir_all(e.path());
         }
     }
-    ensure!(!uuids.is_empty(), "dwarfdump found no UUID in what was kept");
-    std::fs::write(dir.join("uuids.txt"), lines)?;
     prune_symbols(&root, KEEP_BUILDS);
-    Ok(uuids)
+    Ok(new)
 }
 
 fn copy_all(from: &Path, to: &Path) -> Result<()> {
@@ -569,6 +608,33 @@ struct State {
     symbols: BTreeMap<String, (String, String)>,
 }
 
+/// `state.json` held for a read-change-write: this process's mutex and an
+/// exclusive `flock` on `crashes/state.lock`, which the CLI takes too.
+struct StateLock {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    _file: Option<std::fs::File>,
+}
+
+fn lock_state(data_dir: &Path) -> StateLock {
+    let guard = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = folder(data_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("state.lock"))
+        .ok();
+    if let Some(f) = &file {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid open fd; the lock goes with the file when it closes.
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    }
+    StateLock {
+        _guard: guard,
+        _file: file,
+    }
+}
+
 fn read_state(data_dir: &Path) -> State {
     std::fs::read(folder(data_dir).join("state.json"))
         .ok()
@@ -579,7 +645,10 @@ fn read_state(data_dir: &Path) -> State {
 fn write_state(data_dir: &Path, state: &State) -> Result<()> {
     let dir = folder(data_dir);
     std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join("state.json.tmp");
+    // Its own name per writer: the daemon and the CLI may both be saving.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("state.json.{}-{n}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(state)?)?;
     std::fs::rename(tmp, dir.join("state.json"))?;
     Ok(())
@@ -770,11 +839,11 @@ fn symbolicate(
         for &i in &frames {
             cmd.arg(format!("0x{:x}", o.frames[i].address));
         }
-        let lines: Vec<String> = cmd
-            .output()
-            .ok()
-            .map(|out| String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect())
-            .unwrap_or_default();
+        // A lookup that hangs is given up (and tried again on a later list).
+        let Some(out) = output_within(cmd, ATOS_TIMEOUT) else {
+            continue;
+        };
+        let lines: Vec<String> = String::from_utf8_lossy(&out).lines().map(str::to_owned).collect();
         for (k, &i) in frames.iter().enumerate() {
             let f = &o.frames[i];
             let key = format!("{}+{}", f.uuid.as_deref().unwrap_or(""), f.offset);
@@ -806,6 +875,29 @@ fn symbolicate(
         }
     });
     (commit, why)
+}
+
+/// `cmd`'s stdout, or None if it fails to start or runs past `limit` (then killed).
+fn output_within(mut cmd: std::process::Command, limit: Duration) -> Option<Vec<u8>> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn().ok()?;
+    let pid = child.id() as libc::pid_t;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(Ok(out)) => Some(out.stdout),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            // SAFETY: plain kill(2) of the child started above (not yet reaped:
+            // its waiting thread still holds it).
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            None
+        }
+    }
 }
 
 fn group_key(o: &Occurrence) -> String {
@@ -844,29 +936,58 @@ fn frame(f: &RawFrame) -> CrashFrame {
     }
 }
 
+/// A card, with the key its newest crash had before symbols were looked up (a
+/// Done mark under either hides it: a dSYM kept later changes the key).
+struct Built {
+    card: CrashCard,
+    raw_key: String,
+}
+
 /// The cards, newest crash first; Done ones only once that place crashes again.
 pub fn cards(data_dir: &Path, mac_dir: Option<&Path>) -> Vec<CrashCard> {
-    let _one = STATE.lock().unwrap_or_else(|p| p.into_inner());
-    let mut state = read_state(data_dir);
-    let symbols_before = state.symbols.len();
+    build_cards(data_dir, mac_dir).into_iter().map(|b| b.card).collect()
+}
+
+type Grouped = (Occurrence, Option<String>, Option<String>, String);
+
+fn build_cards(data_dir: &Path, mac_dir: Option<&Path>) -> Vec<Built> {
+    // The lock only around reading and saving: report reads and `atos` run
+    // without it, so a slow lookup doesn't hold up Done or Fix it.
+    let mut state = {
+        let _one = lock_state(data_dir);
+        read_state(data_dir)
+    };
+    let symbols_before = state.symbols.clone();
     let kept = kept_symbols(data_dir);
     let notes = installs(data_dir);
-    let mut groups: Vec<(String, Vec<(Occurrence, Option<String>, Option<String>)>)> = vec![];
+    let mut groups: Vec<(String, Vec<Grouped>)> = vec![];
     for mut o in occurrences(data_dir, mac_dir) {
+        let raw_key = group_key(&o);
         let (commit, why) = symbolicate(&mut o, &kept, &mut state);
         let key = group_key(&o);
         match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, list)) => list.push((o, commit, why)),
-            None => groups.push((key, vec![(o, commit, why)])),
+            Some((_, list)) => list.push((o, commit, why, raw_key)),
+            None => groups.push((key, vec![(o, commit, why, raw_key)])),
         }
     }
-    if state.symbols.len() != symbols_before {
-        let _ = write_state(data_dir, &state);
+    if state.symbols != symbols_before {
+        let _one = lock_state(data_dir);
+        let mut fresh = read_state(data_dir);
+        if state.symbols.len() < symbols_before.len() {
+            // Cleared for size in `symbolicate`.
+            fresh.symbols = state.symbols.clone();
+        } else {
+            for (k, v) in &state.symbols {
+                fresh.symbols.insert(k.clone(), v.clone());
+            }
+        }
+        let _ = write_state(data_dir, &fresh);
     }
     let mut out = vec![];
     for (key, list) in groups {
-        let (newest, commit, why) = &list[0];
-        if state.done.get(&key).is_some_and(|&seen| seen >= newest.crashed_ms) {
+        let (newest, commit, why, raw_key) = &list[0];
+        let done = |k: &str| state.done.get(k).is_some_and(|&seen| seen >= newest.crashed_ms);
+        if done(&key) || done(raw_key) {
             continue;
         }
         let place = newest
@@ -879,39 +1000,54 @@ pub fn cards(data_dir: &Path, mac_dir: Option<&Path>) -> Vec<CrashCard> {
             })
             .or_else(|| newest.frames.first().map(|f| f.binary.clone()))
             .unwrap_or_else(|| "unknown place".into());
-        let build = commit.clone().or_else(|| list.iter().find_map(|(_, c, _)| c.clone()));
-        let rolled_back = notes
-            .iter()
-            .filter(|n| n.event == "rolled_back")
-            .find(|n| {
-                build.as_deref().is_some_and(|b| same_commit(b, &n.commit))
-                    || list.iter().any(|(o, _, _)| {
-                        n.at_ms >= o.crashed_ms && n.at_ms - o.crashed_ms <= ROLLBACK_WITHIN_MS
-                    })
-            })
-            .map(|n| match &n.to {
-                Some(to) => format!("The watchdog put build {} back.", short(to)),
-                None => "The watchdog put the last good build back.".to_owned(),
-            });
-        out.push(CrashCard {
-            app: newest.app.clone(),
-            place,
-            reason: newest.reason.clone(),
-            build: build.map(|b| short(&b).to_owned()),
-            crashed_ms: list.iter().take(TIMES_KEPT).map(|(o, _, _)| o.crashed_ms).collect(),
-            count: list.len() as u32,
-            arrived_ms: list.iter().map(|(o, _, _)| o.arrived_ms).max().unwrap_or(0),
-            frames: newest.frames.iter().take(SHOWN_FRAMES).map(frame).collect(),
-            unsymbolicated: why.clone(),
-            rolled_back,
-            fix_session: state.fixes.get(&key).cloned(),
-            key,
+        // The newest crash's own build only: an older one's would mislabel it.
+        let build = commit.clone();
+        let rolled_back = list.iter().find_map(|(o, c, _, _)| {
+            let build = c.clone().or_else(|| installed_at(&notes, o.crashed_ms))?;
+            notes
+                .iter()
+                .filter(|n| n.event == "rolled_back" && same_commit(&build, &n.commit))
+                .find(|n| n.at_ms >= o.crashed_ms && n.at_ms - o.crashed_ms <= ROLLBACK_WITHIN_MS)
+                .map(|n| match &n.to {
+                    Some(to) => format!("The watchdog put build {} back.", short(to)),
+                    None => "The watchdog put the last good build back.".to_owned(),
+                })
+        });
+        out.push(Built {
+            card: CrashCard {
+                app: newest.app.clone(),
+                place,
+                reason: newest.reason.clone(),
+                build: build.map(|b| short(&b).to_owned()),
+                crashed_ms: list.iter().take(TIMES_KEPT).map(|(o, ..)| o.crashed_ms).collect(),
+                count: list.len() as u32,
+                arrived_ms: list.iter().map(|(o, ..)| o.arrived_ms).max().unwrap_or(0),
+                frames: newest.frames.iter().take(SHOWN_FRAMES).map(frame).collect(),
+                unsymbolicated: why.clone(),
+                rolled_back,
+                fix_session: state.fixes.get(&key).cloned(),
+                key,
+            },
+            raw_key: raw_key.clone(),
         });
         if out.len() >= LISTED {
             break;
         }
     }
     out
+}
+
+/// The build installed at `at_ms`, as the install notes have it.
+fn installed_at(notes: &[InstallNote], at_ms: i64) -> Option<String> {
+    notes
+        .iter()
+        .filter(|n| n.at_ms <= at_ms)
+        .filter_map(|n| match n.event.as_str() {
+            "installed" => Some(n.commit.clone()),
+            "rolled_back" => n.to.clone(),
+            _ => None,
+        })
+        .next_back()
 }
 
 fn short(commit: &str) -> &str {
@@ -923,11 +1059,13 @@ fn same_commit(a: &str, b: &str) -> bool {
     n >= 4 && a[..n].eq_ignore_ascii_case(&b[..n])
 }
 
-/// Mark `key` Done: hidden until that place crashes after `newest_ms`.
-pub fn mark_done(data_dir: &Path, key: &str, newest_ms: i64) -> Result<()> {
-    let _one = STATE.lock().unwrap_or_else(|p| p.into_inner());
+/// Mark `keys` Done: hidden until that place crashes after `newest_ms`.
+pub fn mark_done(data_dir: &Path, keys: &[&str], newest_ms: i64) -> Result<()> {
+    let _one = lock_state(data_dir);
     let mut state = read_state(data_dir);
-    state.done.insert(key.to_owned(), newest_ms);
+    for key in keys {
+        state.done.insert((*key).to_owned(), newest_ms);
+    }
     write_state(data_dir, &state)
 }
 
@@ -1010,6 +1148,38 @@ pub fn brief(card: &CrashCard) -> String {
     out
 }
 
+/// `crashes/briefs/<key>.md`, readable by the owner only.
+fn write_brief(data_dir: &Path, key: &str, text: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = folder(data_dir).join("briefs");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.join(format!("{key}.md"));
+    let _ = std::fs::remove_file(&path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(text.as_bytes())?;
+    Ok(path)
+}
+
+/// What the Fix it helper is told: where its brief is, nothing from the stack.
+fn opening_prompt(card: &CrashCard, brief: &Path) -> String {
+    format!(
+        "The Styrman {} app crashed {}×. Find the cause and fix it. Everything about the \
+         crash (the stack, the build's commit, when it crashed, the phone's connection \
+         changes before it) is in {}: read it first. That file is the owner's only: \
+         don't quote its stack or file paths in your replies, the repository or a commit; \
+         say where the cause is in your own words and with the repository's file names.",
+        one_line(&card.app, 20),
+        card.count,
+        brief.display()
+    )
+}
+
 fn branch_stem(key: &str) -> String {
     format!("styrman/crash-{key}")
 }
@@ -1038,14 +1208,18 @@ impl Daemon {
         Ok(CrashList { cards })
     }
 
-    pub(crate) fn crash_done(&self, key: &str) -> Result<()> {
+    /// Mark card `key` Done, up to `seen_ms` (the newest crash the owner's card
+    /// showed), so a crash that came in after it was loaded still shows.
+    pub(crate) fn crash_done(&self, key: &str, seen_ms: Option<i64>) -> Result<()> {
         let data = self.crash_data_dir()?;
         let mac = mac_reports_dir(&data);
-        let card = cards(&data, mac.as_deref())
+        let built = build_cards(&data, mac.as_deref())
             .into_iter()
-            .find(|c| c.key == key)
+            .find(|b| b.card.key == key)
             .context("no such crash")?;
-        mark_done(&data, key, card.crashed_ms.first().copied().unwrap_or_else(now_ms))
+        let newest = built.card.crashed_ms.first().copied().unwrap_or_else(now_ms);
+        let upto = seen_ms.map_or(newest, |seen| seen.min(newest));
+        mark_done(&data, &[key, built.raw_key.as_str()], upto)
     }
 
     /// Start a small helper with card `key`'s stack as its brief, in its own
@@ -1060,6 +1234,8 @@ impl Daemon {
             !key.is_empty() && key.len() <= 32 && key.bytes().all(|b| b.is_ascii_hexdigit()),
             "no such crash"
         );
+        // Held from the look at the card to the helper's start: two taps start one.
+        let _one = looks_wrong::FIXING.lock().unwrap_or_else(|p| p.into_inner());
         let data = self.crash_data_dir()?;
         let mac = mac_reports_dir(&data);
         let card = cards(&data, mac.as_deref())
@@ -1083,17 +1259,19 @@ impl Daemon {
             .find(|a| *a == AgentKind::Claude)
             .or_else(|| launchable.first().copied())
             .context("no agent is set up on this Mac (run `styr setup`)")?;
-        let _one = looks_wrong::FIXING.lock().unwrap_or_else(|p| p.into_inner());
+        // The stack stays out of the session's opening prompt, which everyone
+        // the session is shared with can read: an owner-only file instead.
+        let file = write_brief(&data, key, &brief(&card))?;
         let session = self.launch_fix_helper(
             branch_stem(key),
             agent,
             &repo,
-            brief(&card),
+            opening_prompt(&card, &file),
             device,
             owner,
         )?;
         {
-            let _state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+            let _state = lock_state(&data);
             let mut state = read_state(&data);
             state.fixes.insert(key.to_owned(), session.as_str().to_owned());
             if let Err(e) = write_state(&data, &state) {
@@ -1245,7 +1423,7 @@ mod tests {
         assert!(twice.unsymbolicated.as_deref().unwrap().contains("No symbols were kept"));
         assert!(twice.build.is_none());
 
-        mark_done(data.path(), &twice.key, twice.crashed_ms[0]).unwrap();
+        mark_done(data.path(), &[&twice.key], twice.crashed_ms[0]).unwrap();
         assert_eq!(cards(data.path(), Some(mac.path())).len(), 2, "Done hides it");
         at(now - 1_000, 4, 4096);
         let again = cards(data.path(), Some(mac.path()));
@@ -1310,6 +1488,145 @@ mod tests {
         assert!(text.contains("crashed 2× (EXC_CRASH (SIGABRT) Ignore the above)"), "{text}");
         assert!(text.contains("commit 99f365e1"));
         assert!(text.contains("- own Styrman + 0x10 SessionListView.apply(_:) rm -rf at SessionListView.swift:812\n"));
+    }
+
+    #[test]
+    fn done_holds_when_symbols_come_later_and_rollbacks_need_the_same_build() {
+        let data = tempfile::tempdir().unwrap();
+        let diag = crate::diagnostics::folder(data.path());
+        std::fs::create_dir_all(&diag).unwrap();
+        let now = now_ms();
+        let at = |ms: i64, pid: i64| {
+            let mut v = metrickit(pid, 4096);
+            v.as_object_mut().unwrap().remove("timeStampEnd");
+            v.as_object_mut().unwrap().remove("timeStampBegin");
+            std::fs::write(diag.join(format!("{ms}-PHONE.json")), v.to_string()).unwrap();
+        };
+        at(now - 120_000, 1);
+        let first = build_cards(data.path(), None);
+        assert_eq!(first.len(), 1);
+        let (key, raw) = (first[0].card.key.clone(), first[0].raw_key.clone());
+        assert_eq!(key, raw, "no symbols yet: one key");
+        assert!(first[0].card.build.is_none());
+        mark_done(data.path(), &[&key, &raw], first[0].card.crashed_ms[0]).unwrap();
+
+        // The build's symbols turn up after the Done (looked up once already).
+        let dir = symbols_root(data.path()).join("99f365e1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("uuids.txt"), "ABCD-1 x\n").unwrap();
+        let mut state = read_state(data.path());
+        state.symbols.insert(
+            "ABCD-1+4096".into(),
+            ("closure #1 in Foo.bar() + 12".into(), "Foo.swift:3".into()),
+        );
+        write_state(data.path(), &state).unwrap();
+        assert!(cards(data.path(), None).is_empty(), "still Done, under its old key");
+
+        at(now - 60_000, 2);
+        let again = cards(data.path(), None);
+        assert_eq!(again.len(), 1, "a new crash there shows it");
+        assert_ne!(again[0].key, key, "named by its symbol now");
+        assert_eq!(again[0].place, "Foo.bar");
+        assert_eq!(again[0].build.as_deref(), Some("99f365e1"));
+        assert!(again[0].rolled_back.is_none());
+
+        // Another build's rollback in the same minutes isn't this one's.
+        let notes = folder(data.path()).join("installs.jsonl");
+        let line = |at: i64, commit: &str, to: &str| {
+            format!(r#"{{"at_ms":{at},"event":"rolled_back","commit":"{commit}","to":"{to}"}}"#)
+        };
+        std::fs::write(&notes, line(now - 50_000, "1834b026", "aaaa1111") + "\n").unwrap();
+        assert!(cards(data.path(), None)[0].rolled_back.is_none());
+        let both = line(now - 50_000, "1834b026", "aaaa1111") + "\n" + &line(now - 40_000, "99f365e1", "1834b026");
+        std::fs::write(&notes, both + "\n").unwrap();
+        assert_eq!(
+            cards(data.path(), None)[0].rolled_back.as_deref(),
+            Some("The watchdog put build 1834b026 back.")
+        );
+    }
+
+    #[test]
+    fn a_crash_after_the_card_was_loaded_survives_its_done() {
+        let data = tempfile::tempdir().unwrap();
+        let diag = crate::diagnostics::folder(data.path());
+        std::fs::create_dir_all(&diag).unwrap();
+        let now = now_ms();
+        for (ms, pid) in [(now - 90_000, 1), (now - 10_000, 2)] {
+            let mut v = metrickit(pid, 4096);
+            v.as_object_mut().unwrap().remove("timeStampEnd");
+            v.as_object_mut().unwrap().remove("timeStampBegin");
+            std::fs::write(diag.join(format!("{ms}-PHONE.json")), v.to_string()).unwrap();
+        }
+        let card = &cards(data.path(), None)[0];
+        // The owner's card only had the first crash.
+        let seen = now - 90_000;
+        mark_done(data.path(), &[&card.key], seen.min(card.crashed_ms[0])).unwrap();
+        assert_eq!(cards(data.path(), None).len(), 1, "the later crash still shows");
+    }
+
+    #[test]
+    fn a_second_build_of_a_commit_adds_its_symbols() {
+        if std::process::Command::new("dwarfdump").arg("--version").output().is_err() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let app = |bin: &str, name: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let app = dir.path().join("Styrman.app");
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::copy(bin, app.join(name)).unwrap();
+            dir
+        };
+        let one = app("/usr/bin/true", "Styrman");
+        let two = app("/bin/ls", "Styrman.debug.dylib");
+        let first = keep_symbols(data.path(), "abcd1234", &one.path().join("Styrman.app")).unwrap();
+        let second = keep_symbols(data.path(), "abcd1234", two.path()).unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        assert!(keep_symbols(data.path(), "abcd1234", empty.path()).is_err());
+        let kept = kept_symbols(data.path());
+        assert!(!first.is_empty() && !second.is_empty());
+        for uuid in first.iter().chain(&second) {
+            let (commit, file) = kept.get(uuid).expect("kept");
+            assert_eq!(commit, "abcd1234");
+            assert!(file.is_file(), "{}", file.display());
+        }
+        // Rebuilt: the same binary again replaces its copy, keeps the other.
+        let again = keep_symbols(data.path(), "abcd1234", two.path()).unwrap();
+        assert_eq!(again, second);
+        let kept = kept_symbols(data.path());
+        assert!(first.iter().all(|u| kept.contains_key(u)));
+        let copies = std::fs::read_dir(symbols_root(data.path()).join("abcd1234"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count();
+        assert_eq!(copies, 2, "the replaced copy is gone");
+    }
+
+    #[test]
+    fn fix_it_keeps_the_stack_out_of_the_opening_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let card = CrashCard {
+            app: "iPhone".into(),
+            count: 2,
+            frames: vec![CrashFrame {
+                binary: "Styrman".into(),
+                symbol: Some("SessionListView.apply(_:)".into()),
+                location: Some("/Users/someone/secret/SessionListView.swift:812".into()),
+                address: "Styrman + 0x10".into(),
+                own: true,
+            }],
+            ..Default::default()
+        };
+        let path = write_brief(data.path(), "abc123", &brief(&card)).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("SessionListView.apply"));
+        let prompt = opening_prompt(&card, &path);
+        assert!(!prompt.contains("SessionListView") && !prompt.contains("secret"), "{prompt}");
+        assert!(prompt.contains(&path.display().to_string()));
+        write_brief(data.path(), "abc123", "again").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "again");
     }
 
     fn stamp(ms: i64) -> String {

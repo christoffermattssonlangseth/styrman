@@ -8,6 +8,11 @@
 //! `DIR/link-iphone` appears with a `styrman://pair` link for the app's
 //! `STYR_AUTOPAIR`. Runs for `--seconds` (default 600) or until `DIR/stop`
 //! exists, then prints what it did.
+//!
+//! The app's random taps reach Start session, Start a Lead, Fix it, a shell and
+//! the like, so this daemon starts nothing on the Mac: `STYR_NO_LAUNCH=1` (no
+//! agent, terminal, tmux or shell) and a throwaway `HOME` (no agent set up, no
+//! cmux password, no real reports or config read).
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -15,6 +20,14 @@ use styr_testkit::TestDaemon;
 use styr_testkit::chaos::{Chaos, ChaosConfig};
 
 fn main() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    // SAFETY: first thing in main, before any other thread exists.
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("STYR_NO_LAUNCH", "1");
+        std::env::set_var("STYR_NO_PROBE", "1");
+        std::env::remove_var("STYR_HOME");
+    }
     let mut seed: Option<u64> = None;
     let mut port: u16 = 47219;
     let mut seconds: u64 = 600;
@@ -43,6 +56,7 @@ fn main() -> anyhow::Result<()> {
     let mut daemon = TestDaemon::start_as_owner_on_port(port);
     let mut chaos = Chaos::new(ChaosConfig::new(seed), Some(control.clone()));
     chaos.begin(&daemon);
+    chaos.make_lead(&mut daemon);
     std::fs::write(control.join("ready"), seed.to_string())?;
 
     let end = Instant::now() + Duration::from_secs(seconds);
@@ -54,5 +68,7 @@ fn main() -> anyhow::Result<()> {
         "CHAOS done seed={seed}: {} turns, {} hooks, {} drops, {} deleted, {} ended",
         r.turns, r.hooks, r.drops, r.deleted, r.ended
     );
+    drop(daemon);
+    drop(home);
     Ok(())
 }

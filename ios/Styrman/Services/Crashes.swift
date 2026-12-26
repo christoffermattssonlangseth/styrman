@@ -16,8 +16,11 @@ extension DaemonConnection {
         return try JSONDecoder().decode(CrashFix.self, from: data)
     }
 
-    func crashDone(_ key: String) async throws {
-        let (data, status) = try await httpCall("v1/crashes/\(key)/done", method: "POST", body: Data("{}".utf8), timeout: 20)
+    /// `seen`: the newest crash time the card showed, so one that came in after
+    /// it was loaded isn't dismissed with it.
+    func crashDone(_ key: String, seen: Int64?) async throws {
+        let query = seen.map { "?seen=\($0)" } ?? ""
+        let (data, status) = try await httpCall("v1/crashes/\(key)/done\(query)", method: "POST", body: Data("{}".utf8), timeout: 20)
         guard status == 200 else { throw Self.crashFailure(status, data) }
     }
 

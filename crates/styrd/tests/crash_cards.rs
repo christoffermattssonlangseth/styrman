@@ -83,3 +83,85 @@ async fn a_phone_crash_is_one_card_for_the_owner() {
     assert_eq!(body["cards"][0]["count"], 3, "{body}");
     d.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_team_member_sees_no_crash_and_can_start_no_fix() {
+    use styr_core::ipc::{Request, Response};
+    let d = Daemon::start().await;
+    let diag = d.paths.data_dir.join("diagnostics");
+    std::fs::create_dir_all(&diag).unwrap();
+    std::fs::write(diag.join(format!("{}-PHONE.json", now_ms() - 1_000)), crash(1).to_string()).unwrap();
+    let mut people = vec![];
+    for (name, role) in [("Owner", "owner"), ("Ann", "member")] {
+        let Response::PersonAdded { person } = d
+            .call(Request::AddPerson {
+                name: name.into(),
+                role: role.into(),
+            })
+            .await
+        else {
+            panic!("expected a person");
+        };
+        people.push(person.id);
+    }
+    d.call(Request::SetTeamMode {
+        mode: "team".into(),
+    })
+    .await;
+    let mut tokens = vec![];
+    for person in &people {
+        let Response::Pairing { code, urls, .. } = d
+            .call(Request::CreatePairingFor {
+                person: person.clone(),
+            })
+            .await
+        else {
+            panic!("expected a pairing");
+        };
+        let phone: styr_core::phone::PairResponse = pair(&d, &http_base(&urls[0]), &code)
+            .await
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        tokens.push((http_base(&urls[0]), phone.token));
+    }
+    let http = reqwest::Client::new();
+    let (base, owner) = &tokens[0];
+    let body: Value = http
+        .get(format!("{base}/v1/crashes"))
+        .bearer_auth(owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = body["cards"][0]["key"].as_str().expect("the owner's card").to_owned();
+
+    let (base, ann) = &tokens[1];
+    let list = http.get(format!("{base}/v1/crashes")).bearer_auth(ann).send().await.unwrap();
+    assert_eq!(list.status(), 403, "a member doesn't see the stack");
+    for what in ["fix", "done"] {
+        let r = http
+            .post(format!("{base}/v1/crashes/{key}/{what}"))
+            .bearer_auth(ann)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{what} is the owner's");
+    }
+    // Ann's tries changed nothing: the owner's card is still there.
+    let body: Value = http
+        .get(format!("{base}/v1/crashes"))
+        .bearer_auth(owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["cards"][0]["key"], key.as_str());
+    d.stop().await;
+}

@@ -45,7 +45,18 @@ run with `REHEARSAL_SEED=<seed>`. Run the chaos daemon alone with
 `cargo run -p styr-testkit --bin styr-chaos-daemon -- --control /tmp/chaos --seed 7`
 (`touch /tmp/chaos/pair-x` makes `/tmp/chaos/link-x`, a link for `STYR_AUTOPAIR`).
 
-The installer (`install-ios.sh`, kept outside the repository) uses it like this:
+The rehearsal builds the app as `<STYRMAN_BUNDLE_ID>.rehearsal` (the installed
+apps keep their pairing and data), on simulators it makes for itself ("Styrman
+Rehearsal iPhone" / "iPad"); the Mac pass signs that id with
+`-allowProvisioningUpdates`. The chaos daemon runs with `STYR_NO_LAUNCH=1` and a
+throwaway `HOME`, so nothing it is asked to start (agents, terminals, tmux, shells,
+`styr doctor --live`) starts. A pass that didn't pair, never reached a root, or
+didn't print `REHEARSAL DONE` is `REHEARSAL BROKEN`.
+
+The installer (`install-ios.sh`, kept outside the repository) uses it like this.
+Ship it refuses an `install-ios.sh` whose lines (comments aside) don't name
+`crash-rehearsal.sh`, `crashes keep-symbols`, `crashes installed` and
+`crashes rolled-back`:
 
 ```sh
 # Before the device build, in a throwaway checkout of the commit:
@@ -56,10 +67,14 @@ git worktree remove --force $R
 # Build with a dSYM, and keep the symbols for the crash cards (last 10 builds):
 xcodebuild … DEBUG_INFORMATION_FORMAT=dwarf-with-dsym
 styr crashes keep-symbols $SHA $DD/Build/Products/Debug-iphoneos
-# After the install, and when the watchdog puts the known-good build back:
+# After the install, and where it puts the known-good build back:
 styr crashes installed $SHA
 styr crashes rolled-back $SHA --to $(cat $L/known-good/COMMIT)
 ```
+
+`phone-watchdog.sh` adds the same `styr crashes rolled-back` line where it restores
+the known-good build, and `install-cat.sh` can run the Mac pass alone
+(`REHEARSAL_PASSES=mac`).
 
 ## Repository layout
 

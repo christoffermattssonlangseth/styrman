@@ -139,6 +139,13 @@ impl TestDaemon {
         self.spawn();
     }
 
+    /// Stop, run `f` on the stopped daemon's files, and start again.
+    pub fn while_stopped(&mut self, f: impl FnOnce(&Paths)) {
+        self.shutdown();
+        f(&self.paths);
+        self.spawn();
+    }
+
     pub fn shutdown(&mut self) {
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());

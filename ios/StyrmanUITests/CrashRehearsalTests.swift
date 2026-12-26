@@ -12,6 +12,10 @@ import XCTest
 /// Everything random comes from one seed, printed first as `REHEARSAL seed=N`:
 /// `STYR_REHEARSAL_SEED=N` replays the run. Other settings: `STYR_AUTOPAIR` (the
 /// pairing link), `STYR_REHEARSAL_SECONDS` (default 180).
+///
+/// It only counts as rehearsed when the last line is `REHEARSAL DONE`: the app
+/// paired, every root was reached and sheets or menus were opened. Otherwise it
+/// fails with `REHEARSAL BROKEN` (the script refuses the install either way).
 @MainActor
 final class CrashRehearsalTests: XCTestCase {
     /// Labels never tapped: they would unpair, delete or end things, or leave the app.
@@ -36,6 +40,9 @@ final class CrashRehearsalTests: XCTestCase {
     private var app: XCUIApplication!
     private var rng = Rng(state: 1)
     private var log: [String] = []
+    private var reached: Set<Root> = []
+    /// Taps after which a sheet, popover, menu or alert was up.
+    private var opened = 0
 
     func testRandomTapsWhileTheStreamMisbehaves() throws {
         let env = ProcessInfo.processInfo.environment
@@ -44,18 +51,29 @@ final class CrashRehearsalTests: XCTestCase {
         print("REHEARSAL seed=\(seed)")
         rng = Rng(state: seed)
         guard let link = env["STYR_AUTOPAIR"], !link.isEmpty else {
-            throw XCTSkip("STYR_AUTOPAIR (the chaos daemon's pairing link) is not set")
+            XCTFail("REHEARSAL BROKEN: STYR_AUTOPAIR (the chaos daemon's pairing link) is not set")
+            return
         }
         app = XCUIApplication()
         app.launchEnvironment = ["STYR_AUTOPAIR": link, "STYR_NO_PUSH": "1", "STYR_NO_BANNER": "1",
                                  "STYR_HANG_WATCH": env["STYR_HANG_WATCH"] ?? "2"]
         app.launch()
-        // Paired once the chaos sessions are listed.
-        let chaos = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] 'probe'"))
-        _ = chaos.firstMatch.waitForExistence(timeout: 30)
+        // Paired once the chaos sessions are listed (the Lead row, or a turn of one).
+        guard paired(timeout: 60) else {
+            XCTFail("REHEARSAL BROKEN seed=\(seed): the app didn't pair with the chaos daemon in 60 s "
+                    + "(still on its setup screen?)")
+            return
+        }
 
         let end = Date().addingTimeInterval(seconds)
         var step = 0
+        // Every root once first, a few taps in each, then at random.
+        for root in Root.allCases {
+            step += 1
+            go(to: root)
+            for _ in 0..<3 { tapSomething() }
+            guard alive(step: step, seed: seed) else { return }
+        }
         while Date() < end {
             step += 1
             switch rng.below(10) {
@@ -65,8 +83,35 @@ final class CrashRehearsalTests: XCTestCase {
             default: tapSomething()
             }
             guard alive(step: step, seed: seed) else { return }
+            if step % 40 == 0, !paired(timeout: 20) {
+                XCTFail("REHEARSAL BROKEN seed=\(seed): no session listed after step \(step) (unpaired?). "
+                        + "Last steps:\n" + log.joined(separator: "\n"))
+                return
+            }
         }
-        print("REHEARSAL done seed=\(seed) steps=\(step)")
+        let missed = Root.allCases.filter { !reached.contains($0) }
+        guard missed.isEmpty, opened >= 3 else {
+            XCTFail("REHEARSAL BROKEN seed=\(seed): never reached \(missed.map { "\($0)" }) or opened too "
+                    + "few sheets and menus (\(opened)) in \(step) steps")
+            return
+        }
+        print("REHEARSAL DONE seed=\(seed) steps=\(step) opened=\(opened)")
+    }
+
+    /// A chaos session is on screen, or comes back from the list within `timeout`.
+    private func paired(timeout: TimeInterval) -> Bool {
+        let listed = NSPredicate(format: "label CONTAINS[c] 'turn' OR label CONTAINS[c] 'probe' OR identifier == 'lead-row'")
+        let any = app.descendants(matching: .any).matching(listed).firstMatch
+        if any.exists { return true }
+        for _ in 0..<3 { back() }
+        return any.waitForExistence(timeout: timeout)
+    }
+
+    /// A sheet, popover, menu or alert is up.
+    private func somethingOpen() -> Bool {
+        app.sheets.count > 0 || app.popovers.count > 0 || app.menus.count > 0 || app.alerts.count > 0
+            || first(app.buttons, label: "Close") != nil || first(app.buttons, label: "Done") != nil
+            || first(app.buttons, label: "Cancel") != nil
     }
 
     private func note(_ what: String) {
@@ -97,26 +142,28 @@ final class CrashRehearsalTests: XCTestCase {
         note("root \(root)")
         // Close whatever is open first, then go from the list.
         for _ in 0..<3 { back() }
+        let ok: Bool
         switch root {
         case .inbox:
-            first(app.buttons, label: "Inbox")?.tap()
+            if let inbox = first(app.buttons, label: "Inbox") { inbox.tap(); ok = true } else { ok = false }
         case .workList:
-            tapIfThere(app.buttons["work-row"].firstMatch)
+            ok = tapIfThere(app.buttons["work-row"].firstMatch)
         case .workDetail:
-            tapIfThere(app.buttons["work-row"].firstMatch)
-            tapIfThere(pick(app.buttons.matching(identifier: "work-list-row")))
+            ok = tapIfThere(app.buttons["work-row"].firstMatch)
+                && tapIfThere(pick(app.buttons.matching(identifier: "work-list-row")))
         case .session:
-            tapIfThere(pick(app.descendants(matching: .any)
+            ok = tapIfThere(pick(app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label CONTAINS[c] 'probe' OR label CONTAINS[c] 'turn'"))))
         case .settings:
-            if let settings = first(app.buttons, label: "Settings") { settings.tap() }
+            if let settings = first(app.buttons, label: "Settings") { settings.tap(); ok = true }
             else if let more = first(app.buttons, label: "More") {
                 more.tap()
-                first(app.buttons, label: "Settings")?.tap()
-            }
+                if let settings = first(app.buttons, label: "Settings") { settings.tap(); ok = true } else { ok = false }
+            } else { ok = false }
         case .lead:
-            tapIfThere(app.descendants(matching: .any)["lead-row"].firstMatch)
+            ok = tapIfThere(app.descendants(matching: .any)["lead-row"].firstMatch)
         }
+        if ok { reached.insert(root) } else { note("root \(root) not found") }
     }
 
     private func pick(_ query: XCUIElementQuery) -> XCUIElement {
@@ -124,8 +171,11 @@ final class CrashRehearsalTests: XCTestCase {
         return count == 0 ? query.firstMatch : query.element(boundBy: rng.below(count))
     }
 
-    private func tapIfThere(_ element: XCUIElement) {
-        if element.waitForExistence(timeout: 2), element.isHittable { element.tap() }
+    @discardableResult
+    private func tapIfThere(_ element: XCUIElement) -> Bool {
+        guard element.waitForExistence(timeout: 2), element.isHittable else { return false }
+        element.tap()
+        return true
     }
 
     /// Close a sheet, popover or menu, or go back one screen.
@@ -178,5 +228,6 @@ final class CrashRehearsalTests: XCTestCase {
         note("tap \"\(target.label.prefix(60))\"")
         let origin = app.coordinate(withNormalizedOffset: .zero)
         origin.withOffset(CGVector(dx: target.frame.midX, dy: target.frame.midY)).tap()
+        if somethingOpen() { opened += 1 }
     }
 }

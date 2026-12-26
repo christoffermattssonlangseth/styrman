@@ -284,6 +284,25 @@ impl Chaos {
         }
     }
 
+    /// Make the big session the Lead with two work items on the side sessions, so
+    /// the app shows its Lead row and Work list (a short restart: the role is only
+    /// set when a lead is launched, work items when a lead starts helpers).
+    pub fn make_lead(&self, daemon: &mut TestDaemon) {
+        let Some(id) = daemon.session_by_native(&self.big).map(|s| s.id.as_str().to_owned()) else {
+            return;
+        };
+        let helpers: Vec<String> = self
+            .sides
+            .iter()
+            .filter_map(|s| daemon.session_by_native(&s.id).map(|s| s.id.as_str().to_owned()))
+            .collect();
+        daemon.while_stopped(|paths| {
+            if let Err(e) = styrd::mark_lead_offline(&paths.db, &id, "Lead", &helpers) {
+                eprintln!("CHAOS couldn't make the big session the Lead: {e:#}");
+            }
+        });
+    }
+
     /// Run steps until `deadline`.
     pub fn run_until(&mut self, daemon: &mut TestDaemon, deadline: Instant) {
         while Instant::now() < deadline {

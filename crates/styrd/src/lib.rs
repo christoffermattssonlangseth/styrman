@@ -193,6 +193,37 @@ pub async fn run_with_test_ship(
     .await
 }
 
+/// Make session `id` the Lead in the database at `db`, with a work item under way
+/// and one that needs you on `helpers`, while no daemon runs on it (the crash
+/// rehearsal's fake daemon, so the app shows its Lead row and Work list).
+#[cfg(feature = "testkit")]
+pub fn mark_lead_offline(db: &std::path::Path, id: &str, name: &str, helpers: &[String]) -> Result<()> {
+    use styr_core::ids::SessionId;
+    use styr_core::work::{WorkItem, WorkStage};
+    let mut store = store::Store::open(db)?;
+    let lead = SessionId::new(id.to_owned());
+    store.mark_lead(&lead, name)?;
+    let now = styr_core::event::now_ms();
+    for (n, (title, stage)) in [("Chaos work under way", WorkStage::Writing), ("Chaos work that needs you", WorkStage::NeedsYou)]
+        .into_iter()
+        .enumerate()
+    {
+        store.save_work_item(&WorkItem {
+            id: format!("chaos-work-{n}"),
+            session: lead.clone(),
+            title: title.into(),
+            stage,
+            note: Some("From the crash rehearsal's fake daemon".into()),
+            outline: vec!["Step one".into(), "Step two".into()],
+            helpers: helpers.iter().skip(n).take(2).map(|h| SessionId::new(h.clone())).collect(),
+            commit: None,
+            updated_ms: now,
+            derived: Default::default(),
+        })?;
+    }
+    Ok(())
+}
+
 /// The detached process that carries out a ship (`styrd ship-run <dir>`,
 /// daemon/ship/runner.rs).
 pub fn run_ship(dir: Option<&str>) -> Result<()> {

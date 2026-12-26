@@ -28,7 +28,8 @@ final class CrashCardTests: XCTestCase {
 
     func testTheSummarySaysWhereWhichBuildAndHowOftenToday() {
         let calendar = Calendar(identifier: .gregorian)
-        let now = Date()
+        // Noon, so "a minute earlier" is the same day.
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 14, hour: 12))!
         let card = CrashCard(key: "k", app: "iPhone", place: "SessionListView.apply", build: "99f365e1",
                              crashedMs: [ms(now), ms(now.addingTimeInterval(-60))], count: 2)
         XCTAssertEqual(card.title, "iPhone app crashed")

@@ -9,20 +9,30 @@
 #
 # Usage: crash-rehearsal.sh <checkout>
 #   <checkout> is a throwaway checkout of the commit to install: its ios/project.yml
-#   gets the UI test target added. Nothing of the owner's Styrman is touched; the
-#   fake daemon has its own home folder and port.
+#   gets the UI test target added. Nothing of the owner's Styrman is touched:
+#   - the app is built as its own app (bundle id <the app's>.rehearsal), so the
+#     installed iPhone and Mac apps, their pairing and data stay as they are;
+#   - the simulators are its own ("Styrman Rehearsal iPhone" / "... iPad", made
+#     on first use), never a developer's;
+#   - the fake daemon has its own home folder and port and starts no agent,
+#     terminal or shell on the Mac (STYR_NO_LAUNCH).
+# Passes: the iPhone app on an iPhone simulator, on an iPad simulator (the wide
+# layout), and the Mac app (Mac Catalyst: the one install-cat.sh puts in
+# /Applications) on this Mac. The Mac pass moves the real pointer for its two
+# minutes. The native StyrmanMac target isn't rehearsed: no installer puts it on
+# this Mac.
 # Environment (all optional):
 #   REHEARSAL_SEED=N              replay a run (the seed is printed on every run)
-#   REHEARSAL_IPHONE_SECONDS=180  tapping time on an iPhone simulator
-#   REHEARSAL_IPAD_SECONDS=120    on an iPad simulator (the Mac's wide layout); 0 skips
-#   REHEARSAL_MAC=1               also the Mac (Catalyst) app on this Mac; off by
-#                                 default: it moves the real pointer and replaces the
-#                                 running Mac app while it runs
-#   REHEARSAL_OUT=DIR             where a failed run is kept (default: Styrman's data
-#                                 folder, crash-rehearsals/)
+#   REHEARSAL_PASSES="iphone ipad mac"  which passes (install-cat.sh: "mac")
+#   REHEARSAL_IPHONE_SECONDS=180  tapping time on the iPhone simulator
+#   REHEARSAL_IPAD_SECONDS=120    on the iPad simulator
+#   REHEARSAL_MAC_SECONDS=120     the Mac app
+#   REHEARSAL_OUT=DIR             where a failed run is kept, in a folder of its own
+#                                 (default: Styrman's data folder, crash-rehearsals/)
 #   REHEARSAL_QUIET_OK=1          run during quiet hours (22:00-08:00) anyway
 # Prints one last line: REHEARSAL OK, REHEARSAL CRASH (exit 1), REHEARSAL BROKEN
-# (exit 2: it couldn't run) or NOT REHEARSED (exit 3: quiet hours).
+# (exit 2: it couldn't run, or a pass didn't finish) or NOT REHEARSED (exit 3:
+# quiet hours). Anything but OK refuses the install.
 set -u
 W=${1:?usage: crash-rehearsal.sh <checkout>}
 W=${W:A}
@@ -42,13 +52,17 @@ fi
 SEED=${REHEARSAL_SEED:-$(( (RANDOM << 15 | RANDOM) % 999999999 + 1 ))}
 SHA=$(git -C "$W" rev-parse --short HEAD 2>/dev/null || echo unknown)
 DATA=${STYR_HOME:-$HOME/Library/Application Support/Styrman}
-OUT=${REHEARSAL_OUT:-$DATA/crash-rehearsals/$(date +%Y%m%d-%H%M%S)-$SHA}
+# Always a new folder of this run's own: only that is removed after a good run.
+OUT=${REHEARSAL_OUT:-$DATA/crash-rehearsals}/$(date +%Y%m%d-%H%M%S)-$SHA-$$
 TMP=$(mktemp -d /private/tmp/crash-rehearsal.XXXXXX)
 CTL=$TMP/control
 TGT=${CARGO_TARGET_DIR:-/private/tmp/crash-rehearsal-target}
 DD=${REHEARSAL_DD:-/private/tmp/crash-rehearsal-dd}
 PORT=${REHEARSAL_PORT:-47219}
 B=$(sed -nE 's/^STYRMAN_BUNDLE_ID *= *//p' "$W/ios/Signing.xcconfig" | head -1)
+[ -n "$B" ] || { echo "REHEARSAL BROKEN: no STYRMAN_BUNDLE_ID in Signing.xcconfig"; exit 2; }
+RB=$B.rehearsal
+PASSES=${REHEARSAL_PASSES:-iphone ipad mac}
 mkdir -p "$OUT" "$CTL"
 echo "REHEARSAL seed=$SEED commit=$SHA (replay with REHEARSAL_SEED=$SEED)"
 
@@ -103,52 +117,83 @@ for i in $(seq 1 100); do [ -f "$CTL/ready" ] && break; sleep 0.3; done
 reports() { ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i '^Styrman' | sort; }
 reports > "$TMP/before"
 
-sim() { xcrun simctl list devices available | grep -m1 -E "^ +$1" | grep -oE '[0-9A-F-]{36}'; }
+# The rehearsal's own simulator <name> ("iPhone"/"iPad"), made from the newest
+# iOS runtime and the first device type matching <type> the first time.
+own_sim() {
+  local name="Styrman Rehearsal $1" type=$2 id
+  id=$(xcrun simctl list devices available | grep -F "    $name (" | grep -m1 -oE '[0-9A-F-]{36}')
+  if [ -z "$id" ]; then
+    local dt=$(xcrun simctl list devicetypes | grep -m1 -E "^$type" | grep -oE 'com\.apple\.CoreSimulator\.SimDeviceType\.[A-Za-z0-9-]+')
+    local rt=$(xcrun simctl list runtimes available | grep -E '^iOS' | tail -1 | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]+')
+    [ -n "$dt" ] && [ -n "$rt" ] && id=$(xcrun simctl create "$name" "$dt" "$rt" 2>/dev/null)
+  fi
+  echo $id
+}
 
-# pass <name> <destination> <seconds> [sim id]
+# pass <name> <destination> <seconds> [own sim id]
 pass() {
   local name=$1 dest=$2 secs=$3 id=${4:-}
   rm -f "$CTL/link-$name"; touch "$CTL/pair-$name"
   for i in $(seq 1 50); do [ -f "$CTL/link-$name" ] && break; sleep 0.2; done
   [ -f "$CTL/link-$name" ] || broken "no pairing link for $name (chaos.log)"
+  touch "$TMP/start-$name"
   if [ -n "$id" ]; then
     xcrun simctl boot $id 2>/dev/null || true
-    # A fresh app each time: no pairing left from an earlier run.
-    [ -n "$B" ] && xcrun simctl uninstall $id $B 2>/dev/null || true
+    # A fresh rehearsal app each time: no pairing left from an earlier run.
+    xcrun simctl uninstall $id $RB 2>/dev/null || true
   fi
   echo "REHEARSAL $name: ${secs}s of random taps"
+  local mac=()
+  [ -z "$id" ] && mac=(-allowProvisioningUpdates)
   TEST_RUNNER_STYR_AUTOPAIR="$(cat "$CTL/link-$name")" TEST_RUNNER_STYR_REHEARSAL_SEED=$SEED \
   TEST_RUNNER_STYR_REHEARSAL_SECONDS=$secs TEST_RUNNER_STYR_HANG_WATCH=2 \
   nice -n 10 xcodebuild test -scheme Styrman -destination "$dest" -derivedDataPath "$DD" \
     -only-testing:StyrmanUITests/CrashRehearsalTests -resultBundlePath "$OUT/$name.xcresult" \
-    ENABLE_DEBUG_DYLIB=NO > "$OUT/$name.log" 2>&1
+    $mac STYRMAN_BUNDLE_ID=$RB ENABLE_DEBUG_DYLIB=NO > "$OUT/$name.log" 2>&1
   local code=$?
-  if [ -n "$id" ] && [ -n "$B" ]; then
-    local box=$(xcrun simctl get_app_container $id $B data 2>/dev/null)
-    [ -n "$box" ] && [ -f "$box/Library/Caches/styrman-hang.txt" ] && cp "$box/Library/Caches/styrman-hang.txt" "$OUT/$name-hang.txt"
+  local hang=
+  if [ -n "$id" ]; then
+    local box=$(xcrun simctl get_app_container $id $RB data 2>/dev/null)
+    [ -n "$box" ] && hang="$box/Library/Caches/styrman-hang.txt"
     xcrun simctl shutdown $id 2>/dev/null || true
+  else
+    for f in ~/Library/Containers/$RB/Data/Library/Caches/styrman-hang.txt ~/Library/Caches/styrman-hang.txt; do
+      [ -f "$f" ] && [ "$f" -nt "$TMP/start-$name" ] && hang=$f
+    done
   fi
-  if grep -qE 'REHEARSAL CRASH|Test Case .* failed' "$OUT/$name.log"; then return 1; fi
-  if [ $code -ne 0 ]; then
-    grep -qE 'error:|Testing failed' "$OUT/$name.log" && ! grep -q 'Test Case' "$OUT/$name.log" \
-      && broken "the $name pass didn't build or start ($name.log)"
+  [ -n "$hang" ] && [ -f "$hang" ] && cp "$hang" "$OUT/$name-hang.txt"
+  if grep -qE 'REHEARSAL CRASH|Test Case .* failed' "$OUT/$name.log" && ! grep -q 'REHEARSAL BROKEN' "$OUT/$name.log"; then
     return 1
   fi
+  grep -q 'REHEARSAL BROKEN' "$OUT/$name.log" \
+    && broken "the $name pass couldn't rehearse: $(grep -m1 -oE 'REHEARSAL BROKEN[^\"]*' "$OUT/$name.log")"
+  if [ $code -ne 0 ] && ! grep -q 'Test Case' "$OUT/$name.log"; then
+    broken "the $name pass didn't build or start ($name.log)"
+  fi
+  [ $code -eq 0 ] || return 1
+  # A skipped or cut-short test also "succeeds": only the test's own last line counts.
+  grep -q "REHEARSAL DONE seed=$SEED" "$OUT/$name.log" \
+    || broken "the $name pass didn't finish its taps (no REHEARSAL DONE in $name.log)"
   return 0
 }
 
 failed=
-IPHONE=$(sim "iPhone 17 \\(" ); [ -n "$IPHONE" ] || IPHONE=$(sim "iPhone")
-[ -n "$IPHONE" ] || broken "no iPhone simulator"
-pass iphone "id=$IPHONE" ${REHEARSAL_IPHONE_SECONDS:-180} $IPHONE || failed="$failed iphone"
-if [ -z "$failed" ] && [ "${REHEARSAL_IPAD_SECONDS:-120}" -gt 0 ]; then
-  IPAD=$(sim "iPad")
-  if [ -n "$IPAD" ]; then pass ipad "id=$IPAD" ${REHEARSAL_IPAD_SECONDS:-120} $IPAD || failed="$failed ipad"
-  else echo "(no iPad simulator: iPad pass skipped)"; fi
-fi
-if [ -z "$failed" ] && [ "${REHEARSAL_MAC:-}" = 1 ]; then
-  pass mac "platform=macOS,variant=Mac Catalyst" ${REHEARSAL_MAC_SECONDS:-120} || failed="$failed mac"
-fi
+for p in ${=PASSES}; do
+  [ -z "$failed" ] || break
+  case $p in
+    iphone)
+      IPHONE=$(own_sim iPhone "iPhone 17 \\("); [ -n "$IPHONE" ] || IPHONE=$(own_sim iPhone "iPhone")
+      [ -n "$IPHONE" ] || broken "couldn't make the rehearsal's iPhone simulator"
+      pass iphone "id=$IPHONE" ${REHEARSAL_IPHONE_SECONDS:-180} $IPHONE || failed="$failed iphone" ;;
+    ipad)
+      IPAD=$(own_sim iPad "iPad Pro"); [ -n "$IPAD" ] || IPAD=$(own_sim iPad "iPad")
+      [ -n "$IPAD" ] || broken "couldn't make the rehearsal's iPad simulator"
+      pass ipad "id=$IPAD" ${REHEARSAL_IPAD_SECONDS:-120} $IPAD || failed="$failed ipad" ;;
+    mac)
+      pass mac "platform=macOS,variant=Mac Catalyst" ${REHEARSAL_MAC_SECONDS:-120} || failed="$failed mac" ;;
+    *) broken "unknown pass $p (iphone, ipad, mac)" ;;
+  esac
+done
 
 # 4. Any new crash report counts, even one the test didn't see.
 reports > "$TMP/after"

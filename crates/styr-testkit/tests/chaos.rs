@@ -63,3 +63,16 @@ fn a_seeded_run_keeps_going_and_pairs_on_request() {
     assert!(chaos.report.turns > 0);
     assert!(daemon.session_by_native(chaos.big_session()).is_some());
 }
+
+#[test]
+fn the_big_session_can_be_the_lead() {
+    let mut daemon = TestDaemon::start_as_owner_on_port(0);
+    let mut chaos = Chaos::new(quick(3), None);
+    chaos.begin(&daemon);
+    chaos.make_lead(&mut daemon);
+    let big = daemon.session_by_native(chaos.big_session()).expect("still there");
+    assert_eq!(big.role, Some(styr_core::ipc::SessionRole::Lead));
+    chaos.apply(&mut daemon, Step::Turns { side: None, turns: 1 });
+    let big = daemon.session_by_native(chaos.big_session()).unwrap();
+    assert_eq!(big.role, Some(styr_core::ipc::SessionRole::Lead), "stays the Lead");
+}

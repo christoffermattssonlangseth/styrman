@@ -1488,16 +1488,24 @@ async fn crash_list(State(st): State<AppState>, headers: HeaderMap) -> Response 
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CrashDoneQuery {
+    /// The newest crash time the card showed (ms); later crashes stay.
+    #[serde(default)]
+    seen: Option<i64>,
+}
+
 async fn crash_done(
     State(st): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path(key): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CrashDoneQuery>,
 ) -> Response {
     if let Err(r) = authed_owner(&st, &headers, CRASHES_OWNER) {
         return r;
     }
     let daemon = st.daemon.clone();
-    match tokio::task::spawn_blocking(move || daemon.crash_done(&key)).await {
+    match tokio::task::spawn_blocking(move || daemon.crash_done(&key, query.seen)).await {
         Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
         Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
         Err(e) => {
