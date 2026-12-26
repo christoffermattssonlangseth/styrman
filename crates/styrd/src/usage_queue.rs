@@ -1373,7 +1373,17 @@ impl Daemon {
         match &e.target {
             Target::Session(launch) => {
                 let device = launch.device.as_str();
-                if device != "cli" && !device.starts_with(crate::peers::AGENT_DEVICE_PREFIX) {
+                if let Some(app) = device.strip_prefix(super::apps::APP_DEVICE_PREFIX) {
+                    // Another app's start (docs/apps.md): its token must still be
+                    // active and bound to this folder.
+                    let token = self
+                        .app_token_active(app)
+                        .context("The app no longer has access.")?;
+                    ensure!(
+                        token.person_id == launch.owner && Path::new(&launch.cwd) == token.dir,
+                        "The app no longer has access."
+                    );
+                } else if device != "cli" && !device.starts_with(crate::peers::AGENT_DEVICE_PREFIX) {
                     let (person, _) = self
                         .check_phone_targets(device, [(crate::api::Need::Start, None)], &launch.cwd)
                         .map_err(|(_, _, reason)| anyhow::anyhow!("{reason}"))?;

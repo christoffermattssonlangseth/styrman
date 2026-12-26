@@ -1083,6 +1083,18 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         review: bool,
     },
+    /// The owner allowed another app (a `styrman://pair-app` link) to run agents in
+    /// `dir`: owner only. Answered with `app_pairing_code`, or an `error` with id
+    /// `app-pairing`. `dir` is absolute or starts with `~/` (the daemon expands it
+    /// against its own home); `challenge` is base64url(SHA-256(verifier)).
+    ApproveAppPairing {
+        app: String,
+        dir: String,
+        challenge: String,
+        /// The link's `callback`: must be the one allowed for `app`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        callback: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1740,6 +1752,24 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         undo_seq: Option<u64>,
     },
+    /// The one-time code for an allowed app pairing (2 minutes, single use).
+    /// Open `callback_url` (the app's callback with `code`, `mac`, `pin`, `dir`).
+    AppPairingCode {
+        app: String,
+        code: String,
+        /// This Mac's app-API base URL (MagicDNS when known), e.g. `http://mac.tail.ts.net:4719`.
+        mac_url: String,
+        /// SHA-256 of the local-network certificate, when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+        /// The canonical folder the token will be bound to.
+        dir: String,
+        /// The folder for people (`~/Lunta Agent`).
+        dir_display: String,
+        callback_url: String,
+        expires_ms: TimestampMs,
+        host: String,
+    },
 }
 
 /// Review data for an owner viewing a session's Changes.
@@ -1846,7 +1876,7 @@ pub fn pair_link(ws_url: &str, code: &str, host: &str) -> String {
 }
 
 /// Percent-encode everything but RFC 3986 unreserved characters.
-fn pct(s: &str) -> String {
+pub(crate) fn pct(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

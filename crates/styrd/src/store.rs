@@ -296,6 +296,8 @@ impl Store {
         conn.execute_batch(usage_store::SCHEMA)?;
         conn.execute_batch(roundup_store::SCHEMA)?;
         conn.execute_batch(task_token_store::SCHEMA)?;
+        // Other apps' tokens (app_store.rs): a new table, created if missing.
+        conn.execute_batch(app_store::SCHEMA)?;
         // v3: APNs device tokens.
         let has_push: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'push_token'")?
@@ -3828,6 +3830,8 @@ mod branch_store;
 pub(crate) mod size_store;
 #[path = "task_token_store.rs"]
 mod task_token_store;
+#[path = "app_store.rs"]
+pub(crate) mod app_store;
 #[path = "usage_store.rs"]
 mod usage_store;
 #[path = "roundup_store.rs"]

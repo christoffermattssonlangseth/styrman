@@ -142,6 +142,9 @@ pub(crate) enum PhoneDisconnect {
 #[path = "coverage.rs"]
 pub(crate) mod coverage;
 
+#[path = "apps.rs"]
+pub(crate) mod apps;
+
 #[path = "team.rs"]
 pub(crate) mod team;
 
@@ -210,6 +213,8 @@ pub struct Daemon {
     pub auth: crate::auth::Auth,
     pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
     pub auth_throttle: crate::api::AuthThrottle,
+    /// Other apps' start limits (docs/apps.md).
+    pub(crate) app_limits: apps::AppLimits,
     pub(crate) preview: crate::api::preview::Preview,
     api_urls: Mutex<Vec<String>>,
     /// Local-network fallback: `wss://` URLs and the certificate's SHA-256.
@@ -636,6 +641,7 @@ impl Daemon {
             auth: crate::auth::Auth::default(),
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
             auth_throttle: Default::default(),
+            app_limits: Default::default(),
             preview: Default::default(),
             phone_disconnect: broadcast::channel(16).0,
             phone_presence,
@@ -6493,6 +6499,23 @@ impl Daemon {
             Request::CreatePairingFor { person } => {
                 self.owner_terminal(peer_pid, || self.create_pairing(Some(&person)))
             }
+            Request::CreateAppPairing {
+                app,
+                dir,
+                challenge,
+            } => self.owner_terminal(peer_pid, || {
+                let issued = self.create_app_pairing(&app, &dir, challenge.as_deref(), None, None)?;
+                Ok(Response::AppPairing {
+                    app: issued.app.name.into(),
+                    code: issued.code,
+                    expires_ms: issued.expires_ms,
+                    mac_url: issued.mac_url,
+                    pin: issued.pin,
+                    dir: issued.dir.to_string_lossy().into_owned(),
+                    dir_display: issued.dir_display,
+                    host: issued.host,
+                })
+            }),
             Request::ListPeople => self.list_ipc_people(),
             Request::AddPerson { name, role } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
@@ -7686,7 +7709,11 @@ impl Daemon {
                     ))
                 }
             }
-            Request::ListDevices => self.devices().map(|devices| Response::Devices { devices }),
+            // Phones, then other apps' tokens ("Lunta (app) · ~/Lunta Agent").
+            Request::ListDevices => self.devices().and_then(|mut devices| {
+                devices.extend(self.app_devices()?);
+                Ok(Response::Devices { devices })
+            }),
             Request::ScreenGlanceAccess { device, on } => {
                 if let Some(device) = device {
                     self.require_owner_terminal(peer_pid)?;
@@ -7697,6 +7724,9 @@ impl Daemon {
             }
             Request::RevokeDevice { id } => {
                 self.require_owner_terminal(peer_pid)?;
+                if self.revoke_app(&id)? {
+                    return Ok(Response::Ok);
+                }
                 let review_roots = {
                     let mut inner = self.lock();
                     let roots = inner.store.review_roots(Some(&id), None)?;

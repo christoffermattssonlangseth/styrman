@@ -188,6 +188,57 @@ pub fn authorize(mode: Mode, person: Option<&Person>, action: &Action<'_>) -> Re
     }
 }
 
+/// What an app token (docs/apps.md) is bound to: one canonical folder and the
+/// agents it may run.
+#[derive(Debug, Clone, Copy)]
+pub struct AppScope<'a> {
+    pub dir: &'a std::path::Path,
+    pub agents: &'a [styr_core::ids::AgentKind],
+}
+
+/// The session an app action concerns (its canonical folder and agent), or for a
+/// start, the folder and agent asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct AppTarget<'a> {
+    pub cwd: Option<&'a std::path::Path>,
+    pub agent: styr_core::ids::AgentKind,
+}
+
+/// Decide whether an app token may perform `action` on `target`.
+///
+/// The app's own scope first: only sessions (and starts) in its folder, with its
+/// agents, and never `Manage` or notes. Then the same team rules as a phone, as the
+/// person who allowed the pairing: in team mode a viewer's app only reads, and a
+/// member's app only steers that member's sessions.
+pub fn authorize_app(
+    mode: Mode,
+    person: Option<&Person>,
+    scope: &AppScope<'_>,
+    action: &Action<'_>,
+    target: Option<AppTarget<'_>>,
+) -> Result<(), Denied> {
+    if matches!(action, Action::Manage | Action::ProposeNote) {
+        return Err(Denied::new("apps can only use sessions in their own folder"));
+    }
+    let Some(target) = target else {
+        return Err(Denied::new("that session isn't in this app's folder"));
+    };
+    if !scope.agents.contains(&target.agent) {
+        return Err(Denied::new(format!(
+            "this app may not use {}",
+            target.agent.as_str()
+        )));
+    }
+    let in_folder = match action {
+        Action::StartSession { cwd } => std::path::Path::new(cwd) == scope.dir,
+        _ => target.cwd == Some(scope.dir),
+    };
+    if !in_folder {
+        return Err(Denied::new("that session isn't in this app's folder"));
+    }
+    authorize(mode, person, action)
+}
+
 /// Workspace facts resolved from the target folder and the authenticated person.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WorkspaceAccess {
@@ -514,6 +565,59 @@ mod tests {
             name: id.into(),
             role,
         }
+    }
+
+    #[test]
+    fn app_scope_allows_only_its_folder_and_agents() {
+        use std::path::Path;
+        use styr_core::ids::AgentKind::{Antigravity, Claude, Codex};
+        let dir = Path::new("/Users/me/Lunta Agent");
+        let scope = AppScope { dir, agents: &[Claude, Codex] };
+        let here = |agent| Some(AppTarget { cwd: Some(dir), agent });
+        let there = Some(AppTarget { cwd: Some(Path::new("/Users/me/other")), agent: Claude });
+        let sub = Some(AppTarget { cwd: Some(Path::new("/Users/me/Lunta Agent/sub")), agent: Claude });
+        let mine = Action::SendPrompt { session_owner: None };
+        let p = Mode::Personal;
+        for action in [
+            Action::Read,
+            mine.clone(),
+            Action::Answer { session_owner: None },
+            Action::Approve { session_owner: None },
+        ] {
+            assert!(authorize_app(p, None, &scope, &action, here(Claude)).is_ok(), "{action:?}");
+            assert!(authorize_app(p, None, &scope, &action, here(Codex)).is_ok(), "{action:?}");
+            assert!(authorize_app(p, None, &scope, &action, here(Antigravity)).is_err(), "{action:?}");
+            assert!(authorize_app(p, None, &scope, &action, there).is_err(), "{action:?}");
+            assert!(authorize_app(p, None, &scope, &action, sub).is_err(), "{action:?}");
+            assert!(authorize_app(p, None, &scope, &action, None).is_err(), "{action:?}");
+            let nowhere = Some(AppTarget { cwd: None, agent: Claude });
+            assert!(authorize_app(p, None, &scope, &action, nowhere).is_err(), "{action:?}");
+        }
+        let start = |cwd| Action::StartSession { cwd };
+        let t = Some(AppTarget { cwd: None, agent: Claude });
+        assert!(authorize_app(p, None, &scope, &start("/Users/me/Lunta Agent"), t).is_ok());
+        assert!(authorize_app(p, None, &scope, &start("/Users/me/other"), t).is_err());
+        assert!(authorize_app(p, None, &scope, &start("/Users/me/Lunta Agent/.."), t).is_err());
+        let agy = Some(AppTarget { cwd: None, agent: Antigravity });
+        assert!(authorize_app(p, None, &scope, &start("/Users/me/Lunta Agent"), agy).is_err());
+        // Never settings or notes, even in personal mode and in its folder.
+        assert!(authorize_app(p, None, &scope, &Action::Manage, here(Claude)).is_err());
+        assert!(authorize_app(p, None, &scope, &Action::ProposeNote, here(Claude)).is_err());
+
+        // Team mode: the team rules of whoever allowed it still apply.
+        let t = Mode::Team;
+        let viewer = person("v", Role::Viewer);
+        let member = person("m", Role::Member);
+        let owner = person("o", Role::Owner);
+        assert!(authorize_app(t, None, &scope, &Action::Read, here(Claude)).is_err());
+        assert!(authorize_app(t, Some(&viewer), &scope, &Action::Read, here(Claude)).is_ok());
+        assert!(authorize_app(t, Some(&viewer), &scope, &mine, here(Claude)).is_err());
+        let others = Action::SendPrompt { session_owner: Some("o") };
+        let own = Action::SendPrompt { session_owner: Some("m") };
+        assert!(authorize_app(t, Some(&member), &scope, &others, here(Claude)).is_err());
+        assert!(authorize_app(t, Some(&member), &scope, &own, here(Claude)).is_ok());
+        assert!(authorize_app(t, Some(&owner), &scope, &others, here(Claude)).is_ok());
+        assert!(authorize_app(t, Some(&owner), &scope, &others, there).is_err());
     }
 
     #[test]

@@ -63,6 +63,33 @@ impl Daemon {
         if !self.summary(session)?.is_some_and(|s| s.shared) {
             bail!("unknown session {session}");
         }
+        self.write_upload(&safe_name(session.as_str()), name, bytes)
+    }
+
+    /// Save a file another app sent (docs/apps.md) under `uploads/app-<token>/`;
+    /// returns its path.
+    pub(crate) fn save_app_upload(&self, token: &str, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        self.write_upload(&app_folder(token), name, bytes)
+    }
+
+    /// The path of a file app `token` uploaded before, by the name it was given.
+    pub(crate) fn app_upload(&self, token: &str, upload: &str) -> Result<PathBuf> {
+        if upload.is_empty() || safe_name(upload) != upload {
+            bail!("no such upload");
+        }
+        let path = self
+            .data_dir_path()
+            .context("no data folder")?
+            .join("uploads")
+            .join(app_folder(token))
+            .join(upload);
+        if !path.is_file() {
+            bail!("no such upload");
+        }
+        Ok(path)
+    }
+
+    fn write_upload(&self, folder: &str, name: &str, bytes: &[u8]) -> Result<PathBuf> {
         if bytes.is_empty() {
             bail!("the file is empty");
         }
@@ -70,7 +97,7 @@ impl Daemon {
             .data_dir_path()
             .context("no data folder")?
             .join("uploads")
-            .join(safe_name(session.as_str()));
+            .join(folder);
         std::fs::create_dir_all(&dir)?;
         let stamp = chrono_stamp();
         let name = safe_name(name);
@@ -97,6 +124,10 @@ impl Daemon {
             return Ok(path);
         }
     }
+}
+
+fn app_folder(token: &str) -> String {
+    format!("app-{}", safe_name(token))
 }
 
 /// "20261125-223812" in local-ish time (UTC is fine: it's only for ordering).

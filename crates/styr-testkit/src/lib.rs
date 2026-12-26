@@ -8,6 +8,7 @@
 //!   `styr hook <agent> <event>` binary with the payload on stdin, and reports exit
 //!   code and stdout.
 //! - [`load_fixture`]: reads recorded `{"event", "payload"}` JSONL fixtures.
+//! - [`app::FakeApp`]: another app (docs/apps.md) on `/v1/app/ws` with its token.
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -19,6 +20,8 @@ use styr_core::adapter::AgentAdapter;
 use styr_core::ids::AgentKind;
 use styr_core::ipc::{Client, Request, Response, SessionSummary};
 use styr_core::paths::Paths;
+
+pub mod app;
 
 pub struct TestDaemon {
     pub paths: Paths,
