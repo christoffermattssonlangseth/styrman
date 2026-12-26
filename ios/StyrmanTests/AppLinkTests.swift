@@ -22,9 +22,9 @@ struct AppLinkTests {
         guard case .failure = try #require(parse("styrman://form/microscopy?checkout=relative/path")) else {
             Issue.record("a relative checkout must fail"); return
         }
-        guard case .failure = try #require(parse("styrman://form/?checkout=/work/lab")) else {
-            Issue.record("a form link without a slug must fail"); return
-        }
+        // No slug, or a path that isn't a form's: not our link, ignored.
+        #expect(parse("styrman://form/?checkout=/work/lab") == nil)
+        #expect(parse("styrman://form/a/b?checkout=/work/lab") == nil)
     }
 
     @Test func formFieldTooLongIsRefused() throws {
@@ -69,10 +69,56 @@ struct AppLinkTests {
         #expect(parse("styrman://pair?v=1&url=x&code=y") == nil)
         #expect(parse("styrman://unknown/thing") == nil)
         #expect(parse("https://example.com/new?agent=claude") == nil)
-        // A path after `new` is not the link's shape: refused, not opened prefilled.
-        guard case .failure = try #require(parse("styrman://new/extra?agent=claude")) else {
-            Issue.record("a path after new must fail"); return
+        // A path after `new` is an unknown path: ignored.
+        #expect(parse("styrman://new/extra?agent=claude") == nil)
+    }
+
+    @Test func hiddenCharactersAreRefused() throws {
+        for bad in ["%E2%80%AE", "%E2%80%8B", "%E2%81%A6", "%00", "%EF%BB%BF"] {
+            guard case .failure(let error) = try #require(parse("styrman://new?prompt=run%20this\(bad)ok")) else {
+                Issue.record("hidden character \(bad) must fail"); return
+            }
+            #expect(error.message.contains("hidden"))
+            guard case .failure = try #require(parse("styrman://form/x?checkout=/w&note=a\(bad)b")) else {
+                Issue.record("hidden character in a field must fail"); return
+            }
         }
+        // Newlines and tabs are fine in a prompt.
+        #expect(try #require(parse("styrman://new?prompt=a%0Ab%09c")) == .success(.newSession(agent: nil, dir: nil, prompt: "a\nb\tc")))
+    }
+
+    @Test func lengthCountsScalarsNotGraphemes() throws {
+        let marks = "e" + String(repeating: "\u{0301}", count: AppLink.promptLimit)
+        #expect(marks.count == 1)
+        let encoded = marks.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+        guard case .failure = try #require(parse("styrman://new?prompt=\(encoded)")) else {
+            Issue.record("combining marks must count"); return
+        }
+    }
+
+    @Test func dotSegmentsAreRefused() throws {
+        for dir in ["/a/../b", "/a/./b", "/.."] {
+            guard case .failure = try #require(parse("styrman://new?dir=\(dir)")) else {
+                Issue.record("\(dir) must fail"); return
+            }
+        }
+        guard case .failure = try #require(parse("styrman://form/x?checkout=/w/../v")) else {
+            Issue.record("a checkout with .. must fail"); return
+        }
+    }
+
+    @Test func oddFieldNamesAreIgnoredNotEchoed() throws {
+        let longName = String(repeating: "n", count: 5000)
+        let link = try #require(parse("styrman://form/x?checkout=/w&\(longName)=\(String(repeating: "v", count: 5000))&ok=1&bad%E2%80%AEname=2"))
+        #expect(link == .success(.form(slug: "x", checkout: "/w", values: ["ok": "1"])))
+    }
+
+    @Test func folderMatchUsesCanonicalUnicodeAndReturnsTheMacsSpelling() {
+        let decomposed = "/Users/me/Caf\u{0065}\u{0301}"
+        let composed = "/Users/me/Caf\u{00E9}"
+        #expect(AppLinkFolder.match(decomposed, among: [composed]) == composed)
+        #expect(AppLinkFolder.match("/Users/me/Cafe", among: [composed]) == nil)
+        #expect(AppLinkFolder.match("/Users//me/lab/", among: ["/Users/me/lab"]) == "/Users/me/lab")
     }
 
     @Test func knownFolderIsAnExactMatch() {
@@ -81,7 +127,6 @@ struct AppLinkTests {
         #expect(AppLinkFolder.isKnown("/Users/me/work/app/", among: known))
         #expect(AppLinkFolder.isKnown("/Users/me/lab", among: known))
         #expect(!AppLinkFolder.isKnown("/Users/me/work/app/sub", among: known))
-        #expect(!AppLinkFolder.isKnown("/Users/me/work/../secret", among: known))
         #expect(!AppLinkFolder.isKnown("/etc", among: known))
     }
 }
@@ -116,8 +161,25 @@ struct LuntaLinkTests {
         #expect(md.runs.compactMap(\.link) == [url("lunta://open?id=p1")])
     }
 
+    @Test func fragmentLinksAreLeftAlone() {
+        let text = ReplyText.inlineProse("See lunta://open?id=abc#frag and lunta://open?id=ok1")
+        #expect(text.runs.compactMap(\.link) == [url("lunta://open?id=ok1")])
+        #expect(LuntaLink.urls(in: "lunta://open?id=abc#frag").isEmpty)
+    }
+
+    @Test func markdownLinksKeepOnlyAllowedSchemes() {
+        let md = "[a](file:///etc/passwd) [b](javascript:alert(1)) [c](styrman-file://open?path=/x) [d](custom://x) [e](https://example.com) [f](mailto:a@b.se)"
+        let links = ReplyText.inlineProse(md).runs.compactMap(\.link)
+        #expect(links == [url("https://example.com"), url("mailto:a@b.se")])
+    }
+
     @Test func plainSchemesStayAsTheyWere() {
         let text = ReplyText.inlineProse("[docs](https://example.com/x) and custom://thing")
         #expect(text.runs.compactMap(\.link) == [url("https://example.com/x")])
+    }
+
+    @Test func markdownFileMentionsStayLinked() {
+        let text = ReplyText.inlineProse("[notes](/Users/me/work/notes.md) and [pw](file:///etc/passwd) and [x](javascript:alert(1))")
+        #expect(text.runs.compactMap(\.link) == [url("/Users/me/work/notes.md")])
     }
 }

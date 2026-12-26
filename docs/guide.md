@@ -946,10 +946,11 @@ styrman://new?agent=claude|codex&dir=<absolute folder>&prompt=<text>
 
 - **`styrman://form/<slug>`** opens that form's run screen (Forms) with its fields filled in. `checkout` is the folder the form lives in and is required; it must be a folder with forms the Mac already lists, otherwise the screen says "This folder isn't known to Styrman" and fills nothing. Every other parameter is a field name; names the form doesn't have are ignored, and the form's own rules check the values as usual.
 - **`styrman://new`** opens the New session sheet with the agent, folder and prompt filled in; all three are optional. `agent` must be `claude` or `codex` (anything else is refused). `dir` must be a recent folder, a pinned project or a session's folder on the Mac, otherwise it says "This folder isn't known to Styrman" and leaves the folder unselected. The full prompt and folder are shown on the sheet.
-- Paths must be absolute. A prompt over 4000 characters, or any other value over 1000, is refused with a message. Percent-encode values (`%20`, `%26`).
+- Paths must be absolute, with no `.` or `..` parts. A prompt over 4000 characters, or any other value over 1000 (counted in Unicode scalars), is refused with a message, and so is any value with hidden or direction-control characters (zero-width, right-to-left overrides). Field names that aren't plain ASCII are ignored, and so are paths other than `form/<slug>` and `new`. Percent-encode values (`%20`, `%26`).
+- A folder is matched against the Mac's own list by its canonical Unicode spelling, the Mac's spelling is what gets used, and a folder the Mac resolves to a different place (a symlink that moved) is refused.
 - There is no host parameter: the link opens on your paired Mac, and with several Macs the app asks which one first.
 
-In an agent's reply, `lunta://open?id=<paper>` (optionally `&highlight=<id>`) is tappable and opens Lunta. If Lunta isn't installed the app says so. Only that shape is linked, no other `lunta://` address and no other custom scheme.
+In an agent's reply, `lunta://open?id=<paper>` (optionally `&highlight=<id>`) is tappable and opens Lunta. If Lunta isn't installed the app says so. Only that shape is linked, no other `lunta://` address and no other custom scheme. Links written in Markdown in a reply keep working only for `http`, `https` and `mailto`; `file:`, `javascript:` and other schemes are shown as plain text.
 
 ## Shared notes
 

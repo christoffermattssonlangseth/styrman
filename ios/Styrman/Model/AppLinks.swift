@@ -43,12 +43,37 @@ enum AppLink: Equatable {
         }
     }
 
-    private static func parseForm(path: String, params: [String: String], order: [String]) -> Result<AppLink, AppLinkError> {
+    /// A parameter or form field name: plain ASCII, so it is safe to show in a message.
+    static func isPlainName(_ name: String) -> Bool {
+        (1...64).contains(name.utf8.count)
+            && name.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 95 || $0 == 45 || $0 == 46 }
+    }
+
+    /// Length is counted in unicode scalars (a letter with thousands of combining marks is
+    /// one grapheme but thousands of scalars).
+    static func length(_ text: String) -> Int { text.unicodeScalars.count }
+
+    /// Direction overrides, zero-width and other invisible/format characters, and controls
+    /// (a tab or newline is fine): they can disguise text in the screen that shows it.
+    static func hasHiddenCharacters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.properties.generalCategory {
+            case .format, .lineSeparator, .paragraphSeparator, .privateUse, .surrogate, .unassigned: return true
+            case .control: return !["\n", "\t", "\r"].contains(scalar)
+            default: return false
+            }
+        }
+    }
+
+    private static let hiddenMessage = "contains hidden or direction-control characters, so this link was not opened."
+
+    private static func parseForm(path: String, params: [String: String], order: [String]) -> Result<AppLink, AppLinkError>? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard parts.count == 1 else { return .failure(.init(message: "This link doesn't name a form.")) }
+        // Any other path is not a form link: ignored, as unknown paths always were.
+        guard parts.count == 1 else { return nil }
         let slug = String(parts[0])
-        guard slug.count <= 200, slug.allSatisfy({ $0.isLetter || $0.isNumber || "-_.".contains($0) }) else {
-            return .failure(.init(message: "This link doesn't name a form."))
+        guard slug.count <= 200, slug.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }) else {
+            return nil
         }
         guard let checkout = params["checkout"], !checkout.isEmpty else {
             return .failure(.init(message: "This link doesn't say which folder the form is in (checkout)."))
@@ -56,23 +81,28 @@ enum AppLink: Equatable {
         if let problem = pathProblem(checkout, name: "checkout") { return .failure(problem) }
         var values: [String: String] = [:]
         for name in order where name != "checkout" {
+            // Names a form could never have are ignored (and never echoed).
+            guard isPlainName(name) else { continue }
             let value = params[name] ?? ""
-            if value.count > fieldLimit {
+            if length(value) > fieldLimit {
                 return .failure(.init(message: "“\(name)” is longer than \(fieldLimit) characters, so this link was not opened."))
+            }
+            if hasHiddenCharacters(value) {
+                return .failure(.init(message: "“\(name)” \(hiddenMessage)"))
             }
             values[name] = value
         }
         return .success(.form(slug: slug, checkout: checkout, values: values))
     }
 
-    private static func parseNew(path: String, params: [String: String]) -> Result<AppLink, AppLinkError> {
-        guard path.isEmpty || path == "/" else { return .failure(.init(message: "This link isn't one Styrman opens.")) }
+    private static func parseNew(path: String, params: [String: String]) -> Result<AppLink, AppLinkError>? {
+        guard path.isEmpty || path == "/" else { return nil }
         var agent: AgentKind?
         if let raw = params["agent"], !raw.isEmpty {
             switch raw.lowercased() {
             case "claude": agent = .claude
             case "codex": agent = .codex
-            default: return .failure(.init(message: "Unknown agent “\(raw.prefix(40))”: use claude or codex."))
+            default: return .failure(.init(message: "Unknown agent: use claude or codex."))
             }
         }
         var dir: String?
@@ -82,8 +112,11 @@ enum AppLink: Equatable {
         }
         var prompt: String?
         if let raw = params["prompt"], !raw.isEmpty {
-            if raw.count > promptLimit {
+            if length(raw) > promptLimit {
                 return .failure(.init(message: "The prompt is longer than \(promptLimit) characters, so this link was not opened."))
+            }
+            if hasHiddenCharacters(raw) {
+                return .failure(.init(message: "The prompt \(hiddenMessage)"))
             }
             prompt = raw
         }
@@ -91,11 +124,16 @@ enum AppLink: Equatable {
     }
 
     private static func pathProblem(_ path: String, name: String) -> AppLinkError? {
-        if path.count > fieldLimit {
+        if length(path) > fieldLimit {
             return .init(message: "“\(name)” is longer than \(fieldLimit) characters, so this link was not opened.")
         }
-        if !path.hasPrefix("/") {
-            return .init(message: "“\(name)” must be an absolute folder path.")
+        if hasHiddenCharacters(path) {
+            return .init(message: "“\(name)” \(hiddenMessage)")
+        }
+        // Absolute and plain: no `.` or `..` segments, which could alias another folder.
+        let segments = path.split(separator: "/", omittingEmptySubsequences: true)
+        if !path.hasPrefix("/") || segments.contains(".") || segments.contains("..") {
+            return .init(message: "“\(name)” must be an absolute folder path without . or .. parts.")
         }
         return nil
     }
@@ -117,17 +155,24 @@ struct NewSessionLink: Equatable {
 enum AppLinkFolder {
     static let unknownMessage = "This folder isn't known to Styrman"
 
-    /// Whether `path` is exactly one of the folders the Mac already knows (compared without
-    /// a trailing slash). A subfolder of a known folder is not known.
-    static func isKnown(_ path: String, among known: [String]) -> Bool {
-        let wanted = normalized(path)
-        return known.contains { normalized($0) == wanted }
+    /// The Mac's own spelling of the folder `path` names, if it is exactly one of the folders
+    /// the Mac already knows: compared without a trailing slash and by canonical Unicode
+    /// (NFC) scalars, so a look-alike spelling doesn't match. A subfolder of a known
+    /// folder is not known. Send what this returns, never the link's own text.
+    static func match(_ path: String, among known: [String]) -> String? {
+        let wanted = key(path)
+        return known.first { key($0) == wanted }
     }
 
-    static func normalized(_ path: String) -> String {
-        var p = (path as NSString).standardizingPath
-        while p.count > 1, p.hasSuffix("/") { p.removeLast() }
-        return p
+    static func isKnown(_ path: String, among known: [String]) -> Bool {
+        match(path, among: known) != nil
+    }
+
+    /// NFC scalars with repeated and trailing slashes removed (dot segments are refused
+    /// when the link is parsed, so none are collapsed here).
+    static func key(_ path: String) -> [UInt32] {
+        let parts = path.precomposedStringWithCanonicalMapping.split(separator: "/", omittingEmptySubsequences: true)
+        return Array(("/" + parts.joined(separator: "/")).unicodeScalars.map(\.value))
     }
 }
 
@@ -164,22 +209,42 @@ enum LuntaLink {
 
     /// The lunta open-links `text` names, in order (trailing punctuation left out).
     static func urls(in text: String) -> [URL] {
-        text.matches(of: pattern).compactMap { URL(string: String($0.output)) }.filter(isOpenLink)
+        text.matches(of: pattern).filter { text[$0.range.upperBound...].first != "#" }
+            .compactMap { URL(string: String($0.output)) }.filter(isOpenLink)
     }
 
-    /// `a` with each bare lunta open-link made a link, and a Markdown link to any other
-    /// lunta address stripped back to text (it isn't on the list).
-    static func linked(_ a: AttributedString) -> AttributedString {
+    /// Schemes an explicit Markdown link in a reply may use. Anything else (file:,
+    /// javascript:, other custom schemes) is stripped back to text; lunta only in its open shape.
+    static let allowedMarkdownSchemes: Set<String> = ["http", "https", "mailto"]
+
+    static func isAllowedMarkdownLink(_ url: URL) -> Bool {
+        // A file mention (a Markdown file's path, or the app's own file link) opens in the app,
+        // as before; any other path or file: link stays text.
+        if FilePreviewRoute.mentionedPath(for: url) != nil { return true }
+        guard let s = url.scheme?.lowercased() else { return false }
+        return s == scheme ? isOpenLink(url) : allowedMarkdownSchemes.contains(s)
+    }
+
+    /// `a` (fresh from the Markdown parser) with its explicit links limited to the allowed schemes.
+    static func restricted(_ a: AttributedString) -> AttributedString {
         var out = a
         for run in a.runs {
-            if let link = run.link, link.scheme?.lowercased() == scheme, !isOpenLink(link) {
+            if let link = run.link, !isAllowedMarkdownLink(link) {
                 out[run.range].link = nil
             }
         }
+        return out
+    }
+
+    /// `a` with each bare lunta open-link made a link.
+    static func linked(_ a: AttributedString) -> AttributedString {
+        var out = a
         let plain = String(a.characters)
         guard plain.contains("lunta://") else { return out }
         for m in plain.matches(of: pattern) {
             let r = m.range
+            // A fragment makes it a different address than the one we'd link: leave it alone.
+            if plain[r.upperBound...].first == "#" { continue }
             guard let url = URL(string: String(plain[r])), isOpenLink(url) else { continue }
             let start = plain.distance(from: plain.startIndex, to: r.lowerBound)
             let length = plain.distance(from: r.lowerBound, to: r.upperBound)

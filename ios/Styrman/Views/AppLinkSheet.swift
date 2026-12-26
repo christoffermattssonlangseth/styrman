@@ -43,7 +43,17 @@ struct AppLinkSheet: View {
                 Section {
                     ForEach(machines.all.indices, id: \.self) { i in
                         let machine = machines.all[i]
-                        Button(machine.host) { picked = machine }
+                        Button {
+                            picked = machine
+                        } label: {
+                            // Two Macs can share a name: the id tells them apart.
+                            VStack(alignment: .leading) {
+                                Text(machine.host)
+                                if let id = machine.credentials?.deviceId {
+                                    Text(String(id.prefix(8))).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                     }
                 } header: {
                     Text("Open this link on which Mac?")
@@ -90,7 +100,8 @@ struct AppLinkPresenter: ViewModifier {
             }
             .waitingSheet(item: $shown) { request in
                 AppLinkSheet(request: request) { id, conn in
-                    shown = nil
+                    // Only close this link's own sheet (a newer link may be up by now).
+                    if shown?.id == request.id { shown = nil }
                     machines.request(id, on: conn)
                 }
             }
