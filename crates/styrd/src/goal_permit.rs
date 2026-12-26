@@ -53,6 +53,7 @@ pub(super) struct Publishing(Arc<AtomicBool>);
 #[derive(Clone)]
 pub(crate) struct PermitStart {
     permit: String,
+    lead: SessionId,
     checks: Vec<String>,
     restriction: Restriction,
     /// Styrman's hooks for a restricted Claude (none for Codex).
@@ -64,6 +65,13 @@ impl PermitStart {
         matches!(self.restriction, Restriction::Codex)
     }
 
+    /// Added to a Codex helper's first prompt.
+    pub(crate) fn codex_prompt_note(&self) -> Option<String> {
+        self.is_codex().then(|| {
+            "Your sandbox has no network: a build or test that needs new crates or packages fails (cargo is offline). If that happens, say so and report it to the lead instead of working around it.".into()
+        })
+    }
+
     /// What a Codex helper under the permit is told (None for any other agent).
     pub(crate) fn codex_notice(&self) -> Option<String> {
         self.is_codex().then(|| {
@@ -72,26 +80,40 @@ impl PermitStart {
     }
 }
 
-/// The value of `NAME=value` in a command's leading environment (as the launcher quotes
-/// it, in single quotes or bare), or None.
+/// The value of `NAME=value` among the assignments a command starts with (as the launcher
+/// quotes them, in single quotes or bare), or None. Read one word at a time from the
+/// start, so a value that merely contains ` NAME=` doesn't count.
 fn shell_assignment(command: &str, name: &str) -> Option<String> {
-    let needle = format!("{name}=");
-    let at = command.match_indices(&needle).find(|(i, _)| {
-        *i == 0 || command[..*i].ends_with(|c: char| c.is_whitespace())
-    })?;
-    let rest = &command[at.0 + needle.len()..];
-    let mut out = String::new();
-    let mut chars = rest.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => quoted = !quoted,
-            '\\' if !quoted => out.push(chars.next()?),
-            c if c.is_whitespace() && !quoted => break,
-            c => out.push(c),
+    let mut rest = command.trim_start();
+    loop {
+        let eq = rest.find('=')?;
+        let key = &rest[..eq];
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
         }
+        let mut out = String::new();
+        let mut chars = rest[eq + 1..].char_indices();
+        let mut quoted = false;
+        let mut end = rest.len();
+        while let Some((at, c)) = chars.next() {
+            match c {
+                '\'' => quoted = !quoted,
+                '\\' if !quoted => out.push(chars.next()?.1),
+                c if c.is_whitespace() && !quoted => {
+                    end = eq + 1 + at;
+                    break;
+                }
+                c => out.push(c),
+            }
+        }
+        if quoted {
+            return None;
+        }
+        if key == name {
+            return (!out.is_empty()).then_some(out);
+        }
+        rest = rest[end..].trim_start();
     }
-    (!out.is_empty() && !quoted).then_some(out)
 }
 
 /// The checks as they'll be matched, or why one can't be in a permit (a night's rules
@@ -437,7 +459,7 @@ impl Daemon {
                 self.record_notice(
                     &lead,
                     Level::Info,
-                    "Goal permit revoked: its helpers ask again from now on.".into(),
+                    "Goal permit revoked: its Claude helpers ask again from now on. A Codex helper already running keeps its sandbox until it ends.".into(),
                 );
                 return Ok(());
             }
@@ -557,10 +579,65 @@ impl Daemon {
         };
         Ok(Some(Ok(PermitStart {
             permit: permit.id,
+            lead,
             checks: permit.checks,
             restriction,
             plugin,
         })))
+    }
+
+    /// A Codex helper's object store (loose objects only), by its worktree's name.
+    fn permit_store(&self, tree: &Path) -> Result<PathBuf> {
+        let dir = self
+            .data_dir_path()
+            .context("no data folder")?
+            .join("goal-permits/stores");
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir
+            .canonicalize()?
+            .join(tree.file_name().context("a worktree without a name")?))
+    }
+
+    /// Before a Codex helper starts: its store, listed in the repository's alternates so
+    /// the repository sees every commit it makes.
+    fn prepare_permit_store(&self, tree: &Path) -> Result<AttemptGit> {
+        let g = AttemptGit::of(tree, &self.permit_store(tree)?)?;
+        std::fs::create_dir_all(g.objects())?;
+        explore::add_alternate(&g.common, &g.objects())?;
+        Ok(g)
+    }
+
+    /// Whether a Codex helper's store exists for `tree`.
+    pub(crate) fn has_permit_store(&self, tree: &Path) -> bool {
+        self.permit_store(tree)
+            .is_ok_and(|s| std::fs::symlink_metadata(s).is_ok())
+    }
+
+    /// Once its agent has stopped, and before styrd trusts the worktree: the helper's
+    /// objects go into the repository (checked, see `import_store`) and its worktree's
+    /// git links are checked to be the ones git made.
+    pub(crate) fn import_permit_store(&self, repo: &Path, tree: &Path, branch: &str) -> Result<()> {
+        let store = self.permit_store(tree)?;
+        let common = explore::common_dir(repo)?;
+        let staging = self
+            .data_dir_path()
+            .context("no data folder")?
+            .join("goal-permits/staging");
+        explore::import_store(&common, &store, &staging, repo, branch)
+            .map_err(|e| anyhow::anyhow!("the helper's objects were not imported: {e:#}"))?;
+        explore::verify_night_tree(repo, tree)
+    }
+
+    /// A discarded helper's store: out of the alternates and deleted.
+    pub(crate) fn drop_permit_store(&self, repo: &Path, tree: &Path) -> Result<()> {
+        let Ok(store) = self.permit_store(tree) else {
+            return Ok(());
+        };
+        if std::fs::symlink_metadata(&store).is_ok() {
+            explore::remove_alternate(&explore::common_dir(repo)?, &store)?;
+            std::fs::remove_dir_all(&store)?;
+        }
+        Ok(())
     }
 
     /// Opens a helper's terminal in its new worktree `cwd`, restricted, and puts the
@@ -579,7 +656,29 @@ impl Daemon {
     where
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
-        let git = AttemptGit::with_shared_store(cwd)?;
+        // Revoked (or ended) since the start was read: it starts as limited, and asks.
+        let still = self
+            .lock()
+            .store
+            .goal_permit(&start.lead)?
+            .is_some_and(|p| p.id == start.permit && p.state == GoalPermitState::Granted);
+        if !still {
+            for helper in self.terminals.sessions_of(launch) {
+                self.record_notice(
+                    &helper,
+                    Level::Warning,
+                    "The goal permit ended before this helper started, so it asks as usual.".into(),
+                );
+            }
+            return open(title, cwd, command, launch, workspace);
+        }
+        // A Codex helper's commits go to a store of its own, which the repository sees
+        // through its alternates; Claude's go to the repository's own.
+        let git = if start.is_codex() {
+            self.prepare_permit_store(cwd)?
+        } else {
+            AttemptGit::with_shared_store(cwd)?
+        };
         // Codex's sandbox also writes the build folders the launch named.
         let builds: Vec<PathBuf> = ["CARGO_TARGET_DIR", "STYRMAN_SCRATCH_DIR"]
             .iter()

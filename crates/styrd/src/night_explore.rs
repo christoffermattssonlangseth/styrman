@@ -139,12 +139,15 @@ impl Explore {
         if let Some(dir) = std::env::var_os("STYRMAN_AGENT_HELP_DIR") {
             return std::fs::read_to_string(Path::new(&dir).join(format!("{name}.txt"))).ok();
         }
-        let mut cache = self.help_cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, text)) = cache.get(&agent)
-            && at.elapsed() < Duration::from_secs(300)
         {
-            return text.clone();
+            let cache = self.help_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, text)) = cache.get(&agent)
+                && at.elapsed() < Duration::from_secs(300)
+            {
+                return text.clone();
+            }
         }
+        // Not under the lock: a slow probe of one agent doesn't hold up the others.
         let mut cmd = std::process::Command::new(crate::launcher::login_shell());
         cmd.arg("-l")
             .arg("-c")
@@ -154,7 +157,10 @@ impl Explore {
             .ok()
             .map(|(_, out, err)| format!("{out}\n{err}"))
             .filter(|t| t.contains("--"));
-        cache.insert(agent, (std::time::Instant::now(), text.clone()));
+        self.help_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(agent, (std::time::Instant::now(), text.clone()));
         text
     }
 
@@ -412,19 +418,19 @@ impl AttemptGit {
         ]
     }
 
-    /// Folders Codex's `workspace-write` sandbox needs besides the worktree for a commit
-    /// on the attempt's branch: its worktree's git folder, the object store and the
-    /// folders holding its branch's ref and reflog. Codex takes folders, not files, so
-    /// the ref's and reflog's own folders (and the branch's `.lock`) are listed; one that
-    /// doesn't exist is left out.
+    /// What Codex's `workspace-write` sandbox needs besides the worktree for a commit on
+    /// the attempt's branch: its worktree's git folder, its own object store and the
+    /// branch's ref, ref lock and reflog files (the files, never their folders, which
+    /// other helpers' branches share). Off macOS a file that doesn't exist yet can't be
+    /// named, so it is left out.
     pub(crate) fn codex_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.gitdir.clone(), self.store.clone()];
-        for base in ["refs/heads", "logs/refs/heads"] {
-            let file = self.common.join(base).join(&self.branch);
-            if let Some(dir) = file.parent()
-                && dir.is_dir()
-            {
-                roots.push(dir.to_path_buf());
+        let r = self.common.join("refs/heads").join(&self.branch);
+        let lock = PathBuf::from(format!("{}.lock", r.display()));
+        let log = self.common.join("logs/refs/heads").join(&self.branch);
+        for file in [r, lock, log] {
+            if cfg!(target_os = "macos") || file.exists() {
+                roots.push(file);
             }
         }
         roots

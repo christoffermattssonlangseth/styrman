@@ -698,11 +698,55 @@ async fn a_codex_helper_starts_in_its_sandbox_with_its_git_and_build_folders() {
     assert!(command.contains("'--ask-for-approval' 'on-request'"), "{command}");
     assert!(command.contains("network_access=false"), "{command}");
     assert!(command.contains("CARGO_NET_OFFLINE='true'"), "{command}");
-    // Its git folders and its build folders are writable; nothing else is added.
-    let git = AttemptGit::with_shared_store(&f.tree).unwrap();
+    // Its git folder, own object store, branch files and build folders are writable.
+    let store = f.d.permit_store(&f.tree).unwrap();
+    let git = AttemptGit::of(&f.tree, &store).unwrap();
+    let roots = command
+        .split("writable_roots=")
+        .nth(1)
+        .and_then(|r| r.split(']').next())
+        .unwrap()
+        .to_owned();
+    let q = |p: &Path| format!("\"{}\"", p.display());
     for root in git.codex_roots() {
-        assert!(command.contains(&root.to_string_lossy().into_owned()), "{root:?} in {command}");
+        assert!(roots.contains(&q(&root)), "{root:?} in {roots}");
     }
+    assert!(command.contains("GIT_OBJECT_DIRECTORY"), "{command}");
+    // Never the repository's own objects, nor the folders other branches share.
+    assert!(!roots.contains(&q(&git.common.join("objects"))), "{roots}");
+    for dir in ["refs/heads", "logs/refs/heads", "refs/heads/styrman", "logs/refs/heads/styrman"] {
+        assert!(!roots.contains(&q(&git.common.join(dir))), "{dir} in {roots}");
+    }
+    assert!(roots.contains("styrman/helper"), "{roots}");
+    // Its store is in the repository's alternates until it's imported.
+    let alt = std::fs::read_to_string(git.common.join("objects/info/alternates")).unwrap();
+    assert!(alt.lines().any(|l| l == store.to_string_lossy()), "{alt}");
+    // A commit of its own lands in its store; the import adds it to the repository.
+    std::fs::write(f.tree.join("src/b.rs"), "b\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.current_dir(&f.tree).args(args).envs(git.env());
+        assert!(c.output().unwrap().status.success(), "{args:?}");
+    };
+    run(&["add", "."]);
+    run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "second"]);
+    let tip = String::from_utf8(
+        std::process::Command::new("git")
+            .current_dir(&f.tree)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let dir = &tip[..2];
+    assert!(store.join(dir).exists());
+    assert!(!git.common.join("objects").join(dir).join(&tip[2..]).exists());
+    f.d.import_permit_store(&f.tree, &f.tree, "styrman/helper").unwrap();
+    assert!(git.common.join("objects").join(dir).join(&tip[2..]).exists());
+    assert!(!store.exists());
     assert!(command.contains("/b/target"), "{command}");
     assert!(command.contains("/b/scratch"), "{command}");
     assert!(!command.contains("--restricted"), "{command}");
@@ -741,6 +785,36 @@ fn a_launch_names_its_build_folders() {
     assert_eq!(shell_assignment(c, "STYRMAN_SCRATCH_DIR").unwrap(), "/b/scratch");
     assert!(shell_assignment(c, "TARGET_DIR").is_none());
     assert!(shell_assignment("codex", "CARGO_TARGET_DIR").is_none());
+    // A value that holds ` NAME=` is no assignment of that name.
+    let c = "CARGO_TARGET_DIR='/b/x STYRMAN_SCRATCH_DIR=/y/target' STYRMAN_SCRATCH_DIR='/b/s' codex";
+    assert_eq!(shell_assignment(c, "STYRMAN_SCRATCH_DIR").unwrap(), "/b/s");
+    assert_eq!(
+        shell_assignment(c, "CARGO_TARGET_DIR").unwrap(),
+        "/b/x STYRMAN_SCRATCH_DIR=/y/target"
+    );
+    // Only the assignments before the command count.
+    assert!(shell_assignment("codex CARGO_TARGET_DIR=/x", "CARGO_TARGET_DIR").is_none());
+}
+
+#[tokio::test]
+async fn a_permit_revoked_before_the_terminal_opens_starts_the_helper_as_limited() {
+    let f = Fixture::new();
+    let permit = f.grant();
+    let start = f
+        .d
+        .permit_start(&f.lead, AgentKind::Codex)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    f.answer(&permit.id, false).unwrap();
+    let opened = std::cell::RefCell::new(String::new());
+    f.d.open_permitted(&start, "t", &f.tree, "codex", "launch-5", None, |_, _, c, _, _| {
+        *opened.borrow_mut() = c.into();
+        Ok("fake terminal")
+    })
+    .unwrap();
+    assert_eq!(opened.into_inner(), "codex");
+    assert!(!f.d.has_permit_store(&f.tree));
 }
 
 #[tokio::test]

@@ -930,6 +930,13 @@ impl Daemon {
                 },
                 _ => (None, None),
             };
+            // A Codex under the permit hears about its sandbox in its first prompt.
+            if let Some(note) = permit.as_ref().and_then(|p| p.codex_prompt_note()) {
+                launch.prompt = Some(match launch.prompt.take() {
+                    Some(prompt) => format!("{prompt}\n\n{note}"),
+                    None => note,
+                });
+            }
             let id = self.start_worktree_session(
                 agent,
                 &launch.cwd,
