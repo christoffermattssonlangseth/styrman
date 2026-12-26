@@ -942,6 +942,9 @@ impl Daemon {
                 include_handoffs,
                 permit.as_ref(),
             )?;
+            if let Some(text) = permit.as_ref().and_then(|p| p.codex_notice()) {
+                self.record_notice(&id, styr_core::event::Level::Info, text);
+            }
             if let Some(why) = without {
                 self.record_launch_notice(
                     &id,

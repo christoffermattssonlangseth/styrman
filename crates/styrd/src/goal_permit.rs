@@ -8,15 +8,19 @@
 //! started restricted, in a worktree of its own, works under the permit. On top of those
 //! rules a permit covers only what its card lists (`covers`).
 //!
-//! Claude helpers only. Codex asks in its own terminal menu, after its hook returned, and
-//! the menu doesn't say how far outside its sandbox a yes reaches; agy can't be
-//! restricted. Both start as always and ask for everything.
+//! Claude and Codex helpers. A Claude helper's requests are answered by the permit. Codex
+//! asks in its own terminal menu, after its hook returned, and the menu doesn't say how far
+//! outside its sandbox a yes reaches, so a permit never answers it: a Codex helper starts
+//! in its `workspace-write` sandbox (no network) that can also write its git folders and
+//! its build folders, so edits, commits and the checks run without asking, and what leaves
+//! the sandbox still shows Codex's menu. agy can't be restricted: it starts as always and
+//! asks for everything.
 //!
 //! A permit ends for good when it's revoked, the goal's text changes, the lead ends (a
 //! fresh lead takes it along first) or the lead says the goal is done.
 
 use super::night::explore::{
-    AttemptGit, Restriction, action_text, restricted_command, restriction, write_night_plugin,
+    AttemptGit, Restriction, action_text, restricted_command_in, restriction, write_night_plugin,
 };
 use super::night::plan::{INSIDE_WORKTREE, Unattended};
 use super::night::{explore, guard};
@@ -51,7 +55,43 @@ pub(crate) struct PermitStart {
     permit: String,
     checks: Vec<String>,
     restriction: Restriction,
-    plugin: PathBuf,
+    /// Styrman's hooks for a restricted Claude (none for Codex).
+    plugin: Option<PathBuf>,
+}
+
+impl PermitStart {
+    pub(crate) fn is_codex(&self) -> bool {
+        matches!(self.restriction, Restriction::Codex)
+    }
+
+    /// What a Codex helper under the permit is told (None for any other agent).
+    pub(crate) fn codex_notice(&self) -> Option<String> {
+        self.is_codex().then(|| {
+            "Goal permit: this Codex helper runs in Codex's sandbox. It edits and commits in its worktree and builds in its own build folder without asking, with no network: a build that needs new crates or packages fails (cargo is set to offline), so say so and ask the lead rather than working around it. Anything outside the sandbox still shows Codex's menu and asks you.".into()
+        })
+    }
+}
+
+/// The value of `NAME=value` in a command's leading environment (as the launcher quotes
+/// it, in single quotes or bare), or None.
+fn shell_assignment(command: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let at = command.match_indices(&needle).find(|(i, _)| {
+        *i == 0 || command[..*i].ends_with(|c: char| c.is_whitespace())
+    })?;
+    let rest = &command[at.0 + needle.len()..];
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted => out.push(chars.next()?),
+            c if c.is_whitespace() && !quoted => break,
+            c => out.push(c),
+        }
+    }
+    (!out.is_empty() && !quoted).then_some(out)
 }
 
 /// The checks as they'll be matched, or why one can't be in a permit (a night's rules
@@ -387,7 +427,7 @@ impl Daemon {
         let scope = scope_text(&checks);
         let message = match state {
             GoalPermitState::Granted => format!(
-                "I allowed the goal permit: Claude helpers you start from now on with `--worktree` may {scope} without asking. Anything else still asks, and so do Codex and agy helpers. Carry on with the goal."
+                "I allowed the goal permit: Claude helpers you start from now on with `--worktree` may {scope} without asking. Codex helpers work in their own sandbox (edits, commits and builds in their folders, no network) and ask for anything outside it. Anything else still asks, and so do agy helpers. Carry on with the goal."
             ),
             GoalPermitState::Declined => {
                 "I declined the goal permit, so helpers ask as usual. Carry on with the goal."
@@ -492,12 +532,7 @@ impl Daemon {
             return Ok(None);
         };
         match agent {
-            AgentKind::Claude => {}
-            AgentKind::Codex => {
-                return Ok(Some(Err(
-                    "Codex asks in its own terminal menu, which a permit can't answer".into(),
-                )));
-            }
+            AgentKind::Claude | AgentKind::Codex => {}
             _ => {
                 return Ok(Some(Err(format!(
                     "{} can't be limited to its worktree",
@@ -510,12 +545,16 @@ impl Daemon {
             Err(why) => return Ok(Some(Err(why))),
         };
         // `--restricted` leaves out the user's plugins, so Styrman's hooks come along.
-        let plugin = write_night_plugin(
-            &self
-                .data_dir_path()
-                .context("no data folder")?
-                .join("goal-permits/plugin"),
-        )?;
+        // Codex keeps its own hooks.
+        let plugin = match restriction {
+            Restriction::Claude { .. } => Some(write_night_plugin(
+                &self
+                    .data_dir_path()
+                    .context("no data folder")?
+                    .join("goal-permits/plugin"),
+            )?),
+            Restriction::Codex => None,
+        };
         Ok(Some(Ok(PermitStart {
             permit: permit.id,
             checks: permit.checks,
@@ -541,8 +580,25 @@ impl Daemon {
         F: FnOnce(&str, &Path, &str, &str, Option<&str>) -> Result<&'static str>,
     {
         let git = AttemptGit::with_shared_store(cwd)?;
-        let command =
-            restricted_command(command, &start.restriction, &git, Some(&start.plugin), true);
+        // Codex's sandbox also writes the build folders the launch named.
+        let builds: Vec<PathBuf> = ["CARGO_TARGET_DIR", "STYRMAN_SCRATCH_DIR"]
+            .iter()
+            .filter_map(|name| shell_assignment(command, name))
+            .map(PathBuf::from)
+            .collect();
+        let command = restricted_command_in(
+            command,
+            &start.restriction,
+            &git,
+            start.plugin.as_deref(),
+            true,
+            &builds,
+        );
+        if start.is_codex() {
+            // Nothing is answered for it: it runs in its sandbox and asks in its own menu.
+            // Its notice comes with the launch (`PermitStart::codex_notice`).
+            return open(title, cwd, &command, launch, workspace);
+        }
         for helper in self.terminals.sessions_of(launch) {
             let added =
                 self.lock()

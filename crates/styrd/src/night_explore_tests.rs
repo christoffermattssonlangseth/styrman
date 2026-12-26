@@ -203,6 +203,16 @@ fn agents_start_restricted_with_their_own_flags_or_not_at_all() {
         x.join(" "),
         "--sandbox workspace-write --ask-for-approval on-request -c sandbox_workspace_write.network_access=false -c sandbox_workspace_write.writable_roots=[]"
     );
+    // By day it also writes its git folders and the build folders named.
+    let build = PathBuf::from("/b/target");
+    let (env, x) = launch_args_in(&Restriction::Codex, &g, None, true, std::slice::from_ref(&build));
+    let roots = x.last().unwrap();
+    assert!(roots.starts_with("sandbox_workspace_write.writable_roots=[\""), "{roots}");
+    for dir in g.codex_roots().iter().chain([&build]) {
+        assert!(roots.contains(&dir.to_string_lossy().into_owned()), "{dir:?} in {roots}");
+    }
+    assert!(env.contains(&("CARGO_NET_OFFLINE".into(), "true".into())));
+    assert!(!x.join(" ").contains("--restricted"));
 }
 
 fn r_claude() -> Restriction {

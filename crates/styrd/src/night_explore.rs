@@ -412,6 +412,24 @@ impl AttemptGit {
         ]
     }
 
+    /// Folders Codex's `workspace-write` sandbox needs besides the worktree for a commit
+    /// on the attempt's branch: its worktree's git folder, the object store and the
+    /// folders holding its branch's ref and reflog. Codex takes folders, not files, so
+    /// the ref's and reflog's own folders (and the branch's `.lock`) are listed; one that
+    /// doesn't exist is left out.
+    pub(crate) fn codex_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.gitdir.clone(), self.store.clone()];
+        for base in ["refs/heads", "logs/refs/heads"] {
+            let file = self.common.join(base).join(&self.branch);
+            if let Some(dir) = file.parent()
+                && dir.is_dir()
+            {
+                roots.push(dir.to_path_buf());
+            }
+        }
+        roots
+    }
+
     /// The files that tie the worktree to its repository: never written by it.
     fn links(&self) -> Vec<PathBuf> {
         vec![
@@ -439,7 +457,20 @@ pub(crate) fn restricted_command(
     plugin: Option<&Path>,
     may_ask: bool,
 ) -> String {
-    let (env, args) = launch_args(r, g, plugin, may_ask);
+    restricted_command_in(command, r, g, plugin, may_ask, &[])
+}
+
+/// `restricted_command` with more folders a Codex helper by day may write (its build
+/// folders); `extra` is ignored for Claude and at night.
+pub(crate) fn restricted_command_in(
+    command: &str,
+    r: &Restriction,
+    g: &AttemptGit,
+    plugin: Option<&Path>,
+    may_ask: bool,
+    extra: &[PathBuf],
+) -> String {
+    let (env, args) = launch_args_in(r, g, plugin, may_ask, extra);
     let q = super::shell_quote;
     let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
     let args: Vec<String> = args.iter().map(|a| q(a)).collect();
@@ -449,11 +480,25 @@ pub(crate) fn restricted_command(
 /// What starts an attempt's agent restricted: (environment, arguments).
 /// `may_ask`: somebody is there to answer (a goal's helper by day), so Claude may ask
 /// to run a command outside its sandbox; at night it can't.
+#[cfg(test)]
 pub(crate) fn launch_args(
     r: &Restriction,
     g: &AttemptGit,
     plugin: Option<&Path>,
     may_ask: bool,
+) -> (Vec<(String, String)>, Vec<String>) {
+    launch_args_in(r, g, plugin, may_ask, &[])
+}
+
+/// `launch_args`. By day (`may_ask`) Codex's sandbox can also write what a commit and a
+/// build need: the attempt's git folders and `extra` (its build folders); a command that
+/// needs more shows Codex's menu. At night Codex writes in its worktree only.
+pub(crate) fn launch_args_in(
+    r: &Restriction,
+    g: &AttemptGit,
+    plugin: Option<&Path>,
+    may_ask: bool,
+    extra: &[PathBuf],
 ) -> (Vec<(String, String)>, Vec<String>) {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let args = match r {
@@ -491,18 +536,39 @@ pub(crate) fn launch_args(
             }
             a
         }
-        Restriction::Codex => vec![
-            "--sandbox".into(),
-            "workspace-write".into(),
-            "--ask-for-approval".into(),
-            "on-request".into(),
-            "-c".into(),
-            "sandbox_workspace_write.network_access=false".into(),
-            "-c".into(),
-            "sandbox_workspace_write.writable_roots=[]".into(),
-        ],
+        Restriction::Codex => {
+            let roots: Vec<PathBuf> = if may_ask {
+                g.codex_roots().into_iter().chain(extra.iter().cloned()).collect()
+            } else {
+                vec![]
+            };
+            vec![
+                "--sandbox".into(),
+                "workspace-write".into(),
+                "--ask-for-approval".into(),
+                "on-request".into(),
+                "-c".into(),
+                "sandbox_workspace_write.network_access=false".into(),
+                "-c".into(),
+                format!("sandbox_workspace_write.writable_roots={}", toml_paths(&roots)),
+            ]
+        }
     };
-    (g.env(), args)
+    let mut env = g.env();
+    if may_ask && matches!(r, Restriction::Codex) {
+        // No network in the sandbox: cargo says so at once instead of timing out.
+        env.push(("CARGO_NET_OFFLINE".into(), "true".into()));
+    }
+    (env, args)
+}
+
+/// Paths as a TOML array of strings, for a `-c key=[...]` option.
+fn toml_paths(paths: &[PathBuf]) -> String {
+    let items: Vec<String> = paths
+        .iter()
+        .map(|p| serde_json::Value::String(p.to_string_lossy().into_owned()).to_string())
+        .collect();
+    format!("[{}]", items.join(","))
 }
 
 /// Styrman's own Claude Code plugin (its hooks), for a night's `--restricted`

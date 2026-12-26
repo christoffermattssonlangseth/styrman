@@ -651,30 +651,96 @@ async fn a_helper_that_comes_back_without_its_limits_asks() {
 }
 
 #[tokio::test]
-async fn only_claude_helpers_work_under_a_permit_and_the_others_say_why() {
+async fn agy_helpers_say_why_they_work_outside_a_permit() {
+    let f = Fixture::new();
+    f.grant();
+    let why = f.d.permit_start(&f.lead, AgentKind::Antigravity).unwrap().unwrap();
+    assert!(why.err().unwrap().contains("agy can't be limited"));
+}
+
+#[tokio::test]
+async fn a_codex_helper_starts_in_its_sandbox_with_its_git_and_build_folders() {
     let f = Fixture::new();
     let permit = f.grant();
-    for (agent, says) in [
-        (AgentKind::Codex, "Codex asks in its own terminal menu"),
-        (AgentKind::Antigravity, "agy can't be limited"),
-    ] {
-        let why = f.d.permit_start(&f.lead, agent).unwrap().unwrap();
-        assert!(why.err().unwrap().contains(says), "{agent}");
-    }
-    // Even one that is on the permit's list gets no answer from it.
-    let native = NativeSessionRef::new(AgentKind::Codex, "codex");
+    let start = f
+        .d
+        .permit_start(&f.lead, AgentKind::Codex)
+        .unwrap()
+        .expect("a granted permit")
+        .expect("Codex can be restricted");
+    assert!(start.is_codex());
+    assert!(start.codex_notice().unwrap().contains("no network"));
+    let native = super::super::placeholder_native(AgentKind::Codex, "launch-9");
     let update = SessionUpdate {
         cwd: Some(f.tree.clone()),
-        launch_id: Some("launch-1".into()),
+        launch_id: Some("launch-9".into()),
         ..SessionUpdate::for_native(native.clone())
     };
-    f.d.ingest(&update, EventSource::Hook, vec![]).unwrap();
+    f.d.ingest(&update, EventSource::Daemon, vec![]).unwrap();
     let codex = f.d.set_sharing(&native, true).unwrap();
-    f.d.lock()
-        .store
-        .add_goal_permit_helper(&permit.id, &codex, "launch-1", &f.tree)
-        .unwrap();
+    f.d.terminals.link(&codex, "launch-9");
+    let opened = std::cell::RefCell::new(String::new());
+    f.d.open_permitted(
+        &start,
+        "title",
+        &f.tree,
+        "CARGO_TARGET_DIR='/b/target' STYRMAN_SCRATCH_DIR='/b/scratch' codex",
+        "launch-9",
+        None,
+        |_, _, command, _, _| {
+            *opened.borrow_mut() = command.into();
+            Ok("fake terminal")
+        },
+    )
+    .unwrap();
+    let command = opened.into_inner();
+    assert!(command.contains("codex '--sandbox' 'workspace-write'"), "{command}");
+    assert!(command.contains("'--ask-for-approval' 'on-request'"), "{command}");
+    assert!(command.contains("network_access=false"), "{command}");
+    assert!(command.contains("CARGO_NET_OFFLINE='true'"), "{command}");
+    // Its git folders and its build folders are writable; nothing else is added.
+    let git = AttemptGit::with_shared_store(&f.tree).unwrap();
+    for root in git.codex_roots() {
+        assert!(command.contains(&root.to_string_lossy().into_owned()), "{root:?} in {command}");
+    }
+    assert!(command.contains("/b/target"), "{command}");
+    assert!(command.contains("/b/scratch"), "{command}");
+    assert!(!command.contains("--restricted"), "{command}");
+    assert!(!command.contains("--plugin-dir"), "{command}");
+    // The permit answers nothing for it: its menu asks, and it isn't a listed helper.
+    assert!(f.d.lock().store.helper_permit(&codex).unwrap().is_none());
     assert!(f.ask(&codex, &bash("cargo test")).is_none());
+    let _ = permit;
+}
+
+#[tokio::test]
+async fn a_codex_without_the_sandbox_flags_starts_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = open(dir.path());
+    *d.data_dir.lock().unwrap() = Some(dir.path().join("data"));
+    d.explore.use_agent_help(Arc::new(|agent| match agent {
+        AgentKind::Codex => Some("codex-cli 0.1.0\n --model\n".into()),
+        other => help(other),
+    }));
+    let lead = d
+        .set_sharing(&NativeSessionRef::new(AgentKind::Claude, "lead"), true)
+        .unwrap();
+    d.brief_from_start(&lead, "Ship it", std::slice::from_ref(&lead))
+        .unwrap();
+    let permit = d.propose_goal_permit(&lead, &checks()).unwrap();
+    d.answer_goal_permit(&lead, &permit.id, true, "phone".into())
+        .unwrap();
+    let why = d.permit_start(&lead, AgentKind::Codex).unwrap().unwrap();
+    assert!(why.err().unwrap().contains("no --sandbox workspace-write"));
+}
+
+#[test]
+fn a_launch_names_its_build_folders() {
+    let c = "CARGO_TARGET_DIR='/b/it'\\''s/target' STYRMAN_SCRATCH_DIR=/b/scratch codex";
+    assert_eq!(shell_assignment(c, "CARGO_TARGET_DIR").unwrap(), "/b/it's/target");
+    assert_eq!(shell_assignment(c, "STYRMAN_SCRATCH_DIR").unwrap(), "/b/scratch");
+    assert!(shell_assignment(c, "TARGET_DIR").is_none());
+    assert!(shell_assignment("codex", "CARGO_TARGET_DIR").is_none());
 }
 
 #[tokio::test]
