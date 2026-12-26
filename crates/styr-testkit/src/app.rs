@@ -67,7 +67,8 @@ impl FakeApp {
             .expect("send");
     }
 
-    /// The next message (5 s), or None once the socket is closed.
+    /// The next message (5 s), or None once the socket is closed. Types and kinds it
+    /// doesn't know are skipped, as docs/apps.md asks of every client.
     pub async fn next(&mut self) -> Option<AppServerMsg> {
         loop {
             let msg = tokio::time::timeout(Duration::from_secs(5), self.ws.next())
@@ -75,9 +76,11 @@ impl FakeApp {
                 .expect("timed out waiting for the daemon");
             match msg {
                 None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return None,
-                Some(Ok(Message::Text(t))) => {
-                    return Some(serde_json::from_str(t.as_str()).unwrap_or_else(|e| panic!("{e}: {t}")));
-                }
+                Some(Ok(Message::Text(t))) => match serde_json::from_str(t.as_str()) {
+                    Ok(msg) => return Some(msg),
+                    Err(e) if e.to_string().contains("unknown variant") => {}
+                    Err(e) => panic!("{e}: {t}"),
+                },
                 Some(Ok(_)) => {}
             }
         }

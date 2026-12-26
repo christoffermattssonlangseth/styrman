@@ -32,6 +32,8 @@ struct PairState {
     /// One-time codes for other apps (`/v1/app/pair`, docs/apps.md).
     app_codes: HashMap<String, AppCode>,
     failures: u32,
+    /// Wrong app codes: apart from `failures`, so an app never costs a phone its code.
+    app_failures: u32,
 }
 
 /// What an app pairing code was issued for: the app, its folder, the PKCE
@@ -147,8 +149,8 @@ impl Auth {
         (code, expires)
     }
 
-    /// Consume an app code: once, unexpired. A miss counts toward the same brake
-    /// as phone codes (`MAX_FAILURES` wipes every outstanding code).
+    /// Consume an app code: once, unexpired. `MAX_FAILURES` misses wipe every
+    /// outstanding app code (phone codes have their own count).
     pub(crate) fn redeem_app_code(&self, code: &str) -> Option<AppCode> {
         let code = normalize_code(code);
         let now = now_ms();
@@ -161,16 +163,15 @@ impl Auth {
             .cloned();
         match hit {
             Some(k) => {
-                st.failures = 0;
+                st.app_failures = 0;
                 st.app_codes.remove(&k)
             }
             None => {
-                st.failures += 1;
-                if st.failures >= MAX_FAILURES {
-                    tracing::warn!("too many failed pairing attempts; all pairing codes revoked");
-                    st.codes.clear();
+                st.app_failures += 1;
+                if st.app_failures >= MAX_FAILURES {
+                    tracing::warn!("too many failed app pairing attempts; all app codes revoked");
                     st.app_codes.clear();
-                    st.failures = 0;
+                    st.app_failures = 0;
                 }
                 None
             }
@@ -309,6 +310,25 @@ mod tests {
         assert_eq!(parse_token(&token), None);
         assert_eq!(parse_app_token(&token), Some(("01APP", "secret")));
         assert_eq!(parse_app_token(&make_token("01DEV", "s")), None);
+    }
+
+    #[test]
+    fn wrong_app_codes_leave_phone_codes_alone() {
+        let a = Auth::default();
+        let (phone, _) = a.issue_pairing(None, false);
+        let entry = AppCode {
+            app: "lunta".into(),
+            dir: "/tmp/x".into(),
+            challenge: None,
+            person: None,
+            expires_ms: 0,
+        };
+        let (app, _) = a.issue_app_code(entry);
+        for _ in 0..MAX_FAILURES {
+            assert!(a.redeem_app_code("WRONGWRONG").is_none());
+        }
+        assert!(a.redeem_app_code(&app).is_none(), "brute force wiped the app code");
+        assert!(a.redeem(&phone), "the phone's code still works");
     }
 
     #[test]

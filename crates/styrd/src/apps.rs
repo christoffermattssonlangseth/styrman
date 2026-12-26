@@ -1,21 +1,22 @@
 //! Styrman for other apps (docs/apps.md), the daemon's side: one-time pairing
 //! codes, scoped app tokens, the scope check, and the translation of the daemon's
 //! events into the app API (`styr_core::app_api`). The WebSocket lives in
-//! `app_api.rs` beside the phone API.
+//! `app_routes.rs` beside the phone API.
 //!
 //! An app token is bound to one canonical folder (inside home, a git checkout) and
-//! the agents its app may run. Its checks reuse the team policy
-//! (`policy::authorize_app` over `policy::authorize`), as the person who allowed
-//! the pairing. App tokens live in their own table (`app_store.rs`) and use their
+//! the agents its app may run (`policy::app_in_scope`). On top of that it may do what
+//! the person who allowed the pairing may do from their phone: the same check
+//! (`check_phone_targets`), under the device id `app:<token id>`. App tokens live in their own table (`app_store.rs`) and use their
 //! own prefix (`sa1.`), so no phone route accepts them.
 
 use super::Daemon;
-use crate::policy::{self, Action, AppScope, AppTarget, Denied};
+use crate::api::{AuthThrottle, Need};
+use crate::policy::{self, AppScope, AppTarget, Denied};
 use crate::store::app_store::AppTokenRecord;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use styr_core::app_api::{
     self, AppChoice, AppDecision, AppEvent, AppEventKind, AppPairRequest, AppPairResponse,
@@ -24,7 +25,8 @@ use styr_core::app_api::{
 use styr_core::audit::{AuditEntry, AuditKind};
 use styr_core::event::{Event, EventKind, OptionKind, PermissionOutcome, TextMode, now_ms};
 use styr_core::ids::{AgentKind, RequestId, SessionId};
-use styr_core::ipc::SessionSummary;
+use styr_core::ipc::{SessionRole, SessionSummary};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The device id an app acts as (launches, prompts, answers, audit): `app:<token id>`.
 pub(crate) const APP_DEVICE_PREFIX: &str = "app:";
@@ -32,6 +34,8 @@ pub(crate) const APP_DEVICE_PREFIX: &str = "app:";
 /// Starts per app token in `START_WINDOW`.
 const MAX_STARTS: usize = 6;
 const START_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// File downloads and uploads of one app token that may run at the same time.
+const TRANSFERS: usize = 3;
 
 /// A paired app, as its token authenticated it.
 #[derive(Debug, Clone)]
@@ -91,13 +95,59 @@ pub(crate) struct AppPairingIssued {
     pub host: String,
 }
 
-/// Rate limits shared by every connection of a token.
+/// Rate limits, all per token: every connection of an app shares them, so opening
+/// more sockets brings no more.
 #[derive(Default)]
 pub(crate) struct AppLimits {
     starts: Mutex<HashMap<String, Vec<Instant>>>,
+    messages: Mutex<HashMap<String, Bucket>>,
+    requests: Mutex<HashMap<String, Bucket>>,
+    transfers: Mutex<HashMap<String, Arc<Semaphore>>>,
+    saving: Mutex<()>,
+    /// Wrong app tokens and wrong pairing codes, each apart from the phones' throttle.
+    pub(crate) logins: AuthThrottle,
+    pub(crate) pairings: AuthThrottle,
 }
 
 impl AppLimits {
+    /// Counts a WebSocket message: 30 at once, then 5 a second.
+    pub(crate) fn allow_message(&self, token: &str) -> bool {
+        Self::take(&self.messages, token, 30.0, 5.0)
+    }
+
+    /// Counts an HTTP request or a new socket: 60 at once, then 10 a second.
+    pub(crate) fn allow_request(&self, token: &str) -> bool {
+        Self::take(&self.requests, token, 60.0, 10.0)
+    }
+
+    fn take(
+        buckets: &Mutex<HashMap<String, Bucket>>,
+        token: &str,
+        capacity: f64,
+        per_sec: f64,
+    ) -> bool {
+        let mut g = buckets.lock().unwrap_or_else(|p| p.into_inner());
+        g.entry(token.to_owned())
+            .or_insert_with(|| Bucket::new(capacity, per_sec))
+            .take()
+    }
+
+    /// Waits for one of the token's `TRANSFERS` places.
+    pub(crate) async fn transfer(&self, token: &str) -> Option<OwnedSemaphorePermit> {
+        let places = {
+            let mut g = self.transfers.lock().unwrap_or_else(|p| p.into_inner());
+            g.entry(token.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(TRANSFERS)))
+                .clone()
+        };
+        places.acquire_owned().await.ok()
+    }
+
+    /// Held while an upload is measured against the quota and written.
+    pub(crate) fn saving(&self) -> MutexGuard<'_, ()> {
+        self.saving.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Counts a start for `token`; false if it already started `MAX_STARTS` in the window.
     pub(crate) fn allow_start(&self, token: &str) -> bool {
         let mut g = self.starts.lock().unwrap_or_else(|p| p.into_inner());
@@ -112,27 +162,28 @@ impl AppLimits {
     }
 }
 
-/// A token bucket for one connection's messages.
-pub(crate) struct Bucket {
+/// A token bucket: `capacity` at once, then `per_sec`.
+struct Bucket {
+    capacity: f64,
+    per_sec: f64,
     tokens: f64,
     last: Instant,
 }
 
 impl Bucket {
-    const CAPACITY: f64 = 30.0;
-    const PER_SEC: f64 = 5.0;
-
-    pub(crate) fn new() -> Self {
+    fn new(capacity: f64, per_sec: f64) -> Self {
         Self {
-            tokens: Self::CAPACITY,
+            capacity,
+            per_sec,
+            tokens: capacity,
             last: Instant::now(),
         }
     }
 
-    pub(crate) fn take(&mut self) -> bool {
+    fn take(&mut self) -> bool {
         let now = Instant::now();
-        let refill = now.duration_since(self.last).as_secs_f64() * Self::PER_SEC;
-        self.tokens = (self.tokens + refill).min(Self::CAPACITY);
+        let refill = now.duration_since(self.last).as_secs_f64() * self.per_sec;
+        self.tokens = (self.tokens + refill).min(self.capacity);
         self.last = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -146,7 +197,7 @@ impl Bucket {
 /// The pairing link's `dir`: absolute, or starting with exactly `~/` (expanded
 /// against `home`, the daemon user's canonical home). Never bare `~` or `~user`.
 /// Returns the canonical folder: it must exist, be inside `home`, and be the top of
-/// a git checkout (`.git` in it).
+/// a git checkout as git itself sees it (a stray `.git` isn't enough).
 pub(crate) fn resolve_app_dir(raw: &str, home: &Path) -> Result<PathBuf> {
     if raw.is_empty() || raw.contains('\0') {
         bail!("give the app's folder");
@@ -170,7 +221,7 @@ pub(crate) fn resolve_app_dir(raw: &str, home: &Path) -> Result<PathBuf> {
     if !real.is_dir() {
         bail!("{} isn't a folder", real.display());
     }
-    if !real.join(".git").exists() {
+    if crate::checkpoints::git_root(&real).as_ref() != Some(&real) {
         bail!("{} isn't a git checkout", real.display());
     }
     Ok(real)
@@ -368,7 +419,7 @@ impl Daemon {
         })
     }
 
-    /// Whether app token `id` is still active (a queued start rechecks it).
+    /// App token `id`, while it is active.
     pub(crate) fn app_token_active(&self, id: &str) -> Option<AppToken> {
         let record = self.lock().store.app_token(id).ok()??;
         if record.revoked {
@@ -408,8 +459,9 @@ impl Daemon {
             .collect())
     }
 
-    /// Revoke app token `id` and close its connections. False if no such active token.
-    pub(crate) fn revoke_app(&self, id: &str) -> Result<bool> {
+    /// Revoke app token `id` (by `person`, in team mode) and close its connections.
+    /// False if no such active token.
+    pub(crate) fn revoke_app(&self, id: &str, person: Option<String>) -> Result<bool> {
         let Some(token) = self.app_token_active(id) else {
             return Ok(false);
         };
@@ -424,71 +476,100 @@ impl Daemon {
             format!("revoked {} (app)", token.app.label),
         );
         entry = entry.device(token.device());
+        if let Some(person) = person {
+            entry = entry.person(person);
+        }
         self.audit(entry);
         Ok(true)
     }
 
-    /// The shared session `session` if it exists, with its canonical folder.
-    fn app_session(&self, session: &SessionId) -> Option<(SessionSummary, Option<PathBuf>)> {
-        let summary = self.summary(session).ok()??;
-        if !summary.shared {
-            return None;
-        }
-        let cwd = summary.cwd.as_deref().map(canonical);
-        Some((summary, cwd))
+    /// Whether `token`'s own scope covers `session`: shared, in its folder (both the
+    /// session's own folder and the one its agent is in now), one of its agents, and
+    /// not the Lead. Folders are resolved on every call: a link may have moved.
+    fn app_session_in_scope(&self, token: &AppToken, session: &SessionId) -> Result<(), Denied> {
+        let record = self
+            .lock()
+            .store
+            .session(session)
+            .map_err(|_| Denied::new("couldn't look up that session"))?
+            .filter(|r| r.shared);
+        let folders: Vec<PathBuf> = record
+            .iter()
+            .flat_map(|r| [&r.cwd, &r.current_cwd])
+            .flatten()
+            .map(|p| canonical(p))
+            .collect();
+        let target = record.as_ref().map(|r| AppTarget {
+            folders: &folders,
+            agent: r.native.agent,
+            lead: r.role == Some(SessionRole::Lead),
+        });
+        policy::app_in_scope(&token.scope(), target)
     }
 
-    /// May `token` do `action` (on `session`; for a start, with `start_agent`)?
-    /// Reuses the team policy as the person who allowed the pairing. Denials are
-    /// audited "via <app>".
+    /// May `token` do `action` (on `session`) right now? Its own scope first, then what
+    /// the person who allowed the pairing may do from their phone, by the same check
+    /// (role, workspaces, claims, the request's tool); a revoked token fails it.
+    pub(crate) fn app_allowed(
+        &self,
+        token: &AppToken,
+        action: AppAction<'_>,
+        session: Option<&SessionId>,
+    ) -> Result<(), Denied> {
+        match action {
+            // Files for a later message: no session yet.
+            AppAction::Upload => {}
+            AppAction::Start(agent) => {
+                let folders = [canonical(&token.dir)];
+                let target = AppTarget {
+                    folders: &folders,
+                    agent,
+                    lead: false,
+                };
+                policy::app_in_scope(&token.scope(), Some(target))?;
+            }
+            _ => match session {
+                Some(session) => self.app_session_in_scope(token, session)?,
+                None => policy::app_in_scope(&token.scope(), None)?,
+            },
+        }
+        let need = match action {
+            AppAction::Read => Need::Read,
+            // Roles that may start work, wherever: the message that uses it is checked.
+            AppAction::Upload => Need::TaskEdit,
+            AppAction::Start(_) => Need::Start,
+            AppAction::Send => Need::Reply,
+            AppAction::Stop => Need::Prompt,
+            AppAction::Answer(request) => Need::Permission(request),
+        };
+        let g = self.lock();
+        if let (AppAction::Answer(request), Some(session)) = (action, session) {
+            let pending = Self::pending_permission(&g, session, request)
+                .map_err(|_| Denied::new("couldn't look up the permission request"))?;
+            if pending.is_some_and(|(tool, _)| phone_only(&tool.name)) {
+                return Err(Denied::new("that one is answered on your phone"));
+            }
+        }
+        Self::check_phone_targets_in(
+            &g,
+            &token.device(),
+            [(need, session)],
+            &token.dir.to_string_lossy(),
+        )
+        .map(|_| ())
+        .map_err(|(_, _, denied)| denied)
+    }
+
+    /// `app_allowed`, with a refusal audited "via <app>".
     pub(crate) fn authorize_app(
         &self,
         token: &AppToken,
-        action: AppAction,
+        action: AppAction<'_>,
         session: Option<&SessionId>,
-        start_agent: Option<AgentKind>,
     ) -> Result<(), Denied> {
-        let found = session.and_then(|s| self.app_session(s));
-        let owner = session.and_then(|s| self.session_owner(s));
-        let dir = token.dir.to_string_lossy();
-        let policy_action = match action {
-            AppAction::Read => Action::Read,
-            AppAction::Start => Action::StartSession { cwd: &dir },
-            AppAction::Prompt => Action::SendPrompt {
-                session_owner: owner.as_deref(),
-            },
-            AppAction::Answer => Action::Answer {
-                session_owner: owner.as_deref(),
-            },
-            AppAction::Approve => Action::Approve {
-                session_owner: owner.as_deref(),
-            },
-        };
-        let target = match (start_agent, &found) {
-            (Some(agent), _) => Some(AppTarget { cwd: None, agent }),
-            (None, Some((summary, cwd))) => Some(AppTarget {
-                cwd: cwd.as_deref(),
-                agent: summary.agent,
-            }),
-            (None, None) => None,
-        };
-        let result = (|| {
-            let g = self.lock();
-            let mode = g
-                .store
-                .team_mode()
-                .map_err(|_| Denied::new("couldn't read team mode"))?;
-            let person = match &token.person_id {
-                Some(id) => g
-                    .store
-                    .person(id)
-                    .map_err(|_| Denied::new("couldn't look up who allowed this app"))?,
-                None => None,
-            };
-            policy::authorize_app(mode, person.as_ref(), &token.scope(), &policy_action, target)
-        })();
+        let result = self.app_allowed(token, action, session);
         if let Err(denied) = &result {
-            let mut entry = token.audit(AuditKind::Denied, &format!("{action:?}: {denied}"));
+            let mut entry = token.audit(AuditKind::Denied, &format!("{}: {denied}", action.label()));
             if let Some(s) = session {
                 entry = entry.session(s.to_string());
             }
@@ -497,32 +578,47 @@ impl Daemon {
         result
     }
 
+    /// The app whose start `launch` is, if it is one. An error once its token is revoked.
+    pub(super) fn app_of_launch(
+        &self,
+        launch: &super::usage_queue::SessionLaunch,
+    ) -> Result<Option<AppToken>> {
+        let Some(id) = launch.device.as_str().strip_prefix(APP_DEVICE_PREFIX) else {
+            return Ok(None);
+        };
+        self.app_token_active(id)
+            .context("The app no longer has access.")
+            .map(Some)
+    }
+
+    /// The last check before an app's start opens a terminal: `agent` is the one that
+    /// will run, after routing and substitution.
+    pub(super) fn admit_app_launch(
+        &self,
+        token: &AppToken,
+        launch: &super::usage_queue::SessionLaunch,
+        agent: AgentKind,
+    ) -> Result<()> {
+        if token.person_id != launch.owner || Path::new(&launch.cwd) != token.dir {
+            bail!("The app no longer has access.");
+        }
+        self.authorize_app(token, AppAction::Start(agent), None)
+            .map_err(|denied| anyhow::anyhow!("Not allowed: {denied}."))
+    }
+
     /// The shared sessions in the token's folder with its agents.
     pub(crate) fn app_sessions(&self, token: &AppToken) -> Vec<AppSession> {
-        // Team mode: only while the person who allowed it is still on the team.
-        {
-            let g = self.lock();
-            let visible = match g.store.team_mode() {
-                Ok(policy::Mode::Personal) => true,
-                Ok(policy::Mode::Team) => token
-                    .person_id
-                    .as_deref()
-                    .is_some_and(|p| matches!(g.store.person(p), Ok(Some(_)))),
-                Err(_) => false,
-            };
-            if !visible {
-                return vec![];
-            }
-        }
         let Ok(summaries) = self.summaries(false) else {
             return vec![];
         };
         summaries
             .into_iter()
+            // Cheap first: most sessions are in other folders.
             .filter(|s| {
                 s.shared
                     && token.agents.contains(&s.agent)
                     && s.cwd.as_deref().map(canonical).as_deref() == Some(token.dir.as_path())
+                    && self.app_allowed(token, AppAction::Read, Some(&s.id)).is_ok()
             })
             .map(|s| app_session_of(&s))
             .collect()
@@ -622,14 +718,36 @@ pub(crate) fn app_launch(
     }
 }
 
-/// What an app message needs.
+/// Approvals that are about Styrman itself (reading the owner's mail, a goal's budget
+/// reserve), never about work in the folder: apps see them but can't answer them.
+fn phone_only(tool: &str) -> bool {
+    tool == super::mail::APPROVAL_TOOL || tool == super::briefs::RESERVE_TOOL
+}
+
+/// What an app message or request needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppAction {
+pub(crate) enum AppAction<'a> {
     Read,
-    Start,
-    Prompt,
-    Answer,
-    Approve,
+    Upload,
+    /// Start this agent in the token's folder.
+    Start(AgentKind),
+    Send,
+    Stop,
+    /// Answer this approval or question.
+    Answer(&'a RequestId),
+}
+
+impl AppAction<'_> {
+    fn label(self) -> &'static str {
+        match self {
+            AppAction::Read => "read",
+            AppAction::Upload => "upload",
+            AppAction::Start(_) => "start",
+            AppAction::Send => "send",
+            AppAction::Stop => "stop",
+            AppAction::Answer(_) => "answer",
+        }
+    }
 }
 
 pub(crate) fn app_session_of(s: &SessionSummary) -> AppSession {
@@ -697,13 +815,17 @@ pub(crate) fn translate(ev: &Event) -> Option<AppEvent> {
                         .map(|o| o.label.clone())
                 };
                 let mut choices = vec![];
-                if let Some(label) = label(&[OptionKind::AllowOnce]) {
+                if phone_only(&tool.name) {
+                    // No choices: the app can show it, the phone answers it.
+                } else if let Some(label) = label(&[OptionKind::AllowOnce]) {
                     choices.push(AppChoice {
                         decision: AppDecision::Allow,
                         label,
                     });
                 }
-                if let Some(label) = label(&[OptionKind::RejectOnce, OptionKind::RejectAlways]) {
+                if !phone_only(&tool.name)
+                    && let Some(label) = label(&[OptionKind::RejectOnce, OptionKind::RejectAlways])
+                {
                     choices.push(AppChoice {
                         decision: AppDecision::Deny,
                         label,
@@ -784,10 +906,15 @@ pub(crate) fn translate(ev: &Event) -> Option<AppEvent> {
 mod tests {
     use super::*;
 
+    fn git_init(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        crate::changes::git(dir, &["init", "-q"]).unwrap();
+    }
+
     fn home_with_repo() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(t.path()).unwrap().join("home");
-        std::fs::create_dir_all(home.join("Lunta Agent/.git")).unwrap();
+        git_init(&home.join("Lunta Agent"));
         std::fs::create_dir_all(home.join("plain")).unwrap();
         (t, home)
     }
@@ -807,12 +934,20 @@ mod tests {
         }
         // Outside home, even an existing git checkout.
         let outside = t.path().join("outside");
-        std::fs::create_dir_all(outside.join(".git")).unwrap();
+        git_init(&outside);
         assert!(resolve_app_dir(outside.to_str().unwrap(), &home).is_err());
         std::os::unix::fs::symlink(&outside, home.join("out")).unwrap();
         assert!(resolve_app_dir("~/out", &home).is_err(), "a link out of home");
         // Not a git checkout, missing, a file.
         assert!(resolve_app_dir("~/plain", &home).is_err());
+        // A stray `.git`, empty or a file pointing nowhere, and a folder below the top.
+        std::fs::create_dir_all(home.join("stray/.git")).unwrap();
+        assert!(resolve_app_dir("~/stray", &home).is_err());
+        std::fs::create_dir_all(home.join("dangling")).unwrap();
+        std::fs::write(home.join("dangling/.git"), "gitdir: /nowhere\n").unwrap();
+        assert!(resolve_app_dir("~/dangling", &home).is_err());
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        assert!(resolve_app_dir("~/Lunta Agent/sub", &home).is_err());
         assert!(resolve_app_dir("~/missing", &home).is_err());
         std::fs::write(home.join("file"), "x").unwrap();
         assert!(resolve_app_dir("~/file", &home).is_err());
@@ -835,6 +970,193 @@ mod tests {
         assert_eq!(launch.prompt.as_deref(), Some("Summarize"));
         assert!(!launch.worktree && launch.parent.is_none() && launch.role.is_none());
         assert!(app_launch(&token, AgentKind::Claude, "  ".into()).prompt.is_none());
+    }
+
+    /// A paired Lunta for `dir`, allowed by `person`.
+    fn paired(d: &Daemon, dir: &Path, person: Option<&str>) -> AppToken {
+        let id = ulid::Ulid::generate().to_string();
+        d.lock()
+            .store
+            .insert_app_token(&AppTokenRecord {
+                id: id.clone(),
+                app: "lunta".into(),
+                dir: dir.to_string_lossy().into_owned(),
+                agents: vec![AgentKind::Claude, AgentKind::Codex],
+                person_id: person.map(str::to_owned),
+                secret_hash: vec![0; 32],
+                created_ms: 1,
+                last_seen_ms: None,
+                revoked: false,
+            })
+            .unwrap();
+        d.app_token_active(&id).unwrap()
+    }
+
+    fn personal() -> Arc<Daemon> {
+        Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap()
+    }
+
+    /// Shared Claude session `native`, its agent now in `cwd`.
+    fn session_in(d: &Arc<Daemon>, native: &str, cwd: &Path) -> SessionId {
+        let native = styr_core::ids::NativeSessionRef::new(AgentKind::Claude, native);
+        let mut update = styr_core::ipc::SessionUpdate::for_native(native.clone());
+        update.cwd = Some(cwd.into());
+        let source = styr_core::event::EventSource::Hook;
+        d.ingest(&update, source, vec![]).unwrap();
+        d.set_sharing(&native, true).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scope_follows_the_agents_folder_sharing_and_role() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (dir, other) = (root.join("lunta"), root.join("other"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&dir, root.join("link")).unwrap();
+        let d = personal();
+        let app = paired(&d, &dir, None);
+        let read = |s: &SessionId| d.app_allowed(&app, AppAction::Read, Some(s)).is_ok();
+
+        // Opened through a link to the folder: the same folder.
+        let linked = session_in(&d, "linked", &root.join("link"));
+        assert!(read(&linked));
+        // Into a subfolder: the session keeps its own folder, but its agent is elsewhere.
+        let s = session_in(&d, "s", &dir);
+        assert!(read(&s));
+        session_in(&d, "s", &dir.join("sub"));
+        assert_eq!(d.summary(&s).unwrap().unwrap().cwd.as_deref(), Some(&*dir));
+        for action in [AppAction::Read, AppAction::Send, AppAction::Stop] {
+            assert!(d.app_allowed(&app, action, Some(&s)).is_err(), "{action:?}");
+        }
+        assert!(d.app_sessions(&app).iter().all(|x| x.id != s));
+        session_in(&d, "s", &dir);
+        assert!(read(&s), "back in the folder");
+        // Not shared any more.
+        let native = styr_core::ids::NativeSessionRef::new(AgentKind::Claude, "s");
+        d.set_sharing(&native, false).unwrap();
+        assert!(!read(&s));
+        d.set_sharing(&native, true).unwrap();
+        // The Lead, even in the app's folder.
+        let lead = session_in(&d, "lead", &dir);
+        d.mark_lead(&lead, "Lead").unwrap();
+        for action in [AppAction::Read, AppAction::Send, AppAction::Stop] {
+            assert!(d.app_allowed(&app, action, Some(&lead)).is_err(), "{action:?}");
+        }
+        assert!(d.app_sessions(&app).iter().all(|x| x.id != lead));
+
+        // The folder swapped for a link to another one: nothing in it is the app's.
+        std::fs::rename(&dir, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        assert!(!read(&s));
+        let start = AppAction::Start(AgentKind::Claude);
+        assert!(d.app_allowed(&app, start, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn every_launch_is_checked_again_where_it_starts() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (dir, other) = (root.join("lunta"), root.join("other"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let d = personal();
+        let app = paired(&d, &dir, None);
+        let ran = session_in(&d, "ran", &dir);
+        let launch = |approved, expect: Option<AgentKind>| {
+            let launch = app_launch(&app, AgentKind::Claude, "Summarize".into());
+            d.launch_usage_session_with(launch, approved, |agent, launch, _, _, _| {
+                assert_eq!(Some(agent), expect, "started");
+                assert_eq!(Path::new(&launch.cwd), dir);
+                Ok(ran.clone())
+            })
+        };
+        launch(None, Some(AgentKind::Claude)).unwrap();
+        // From the usage queue with a substitute: only an agent the token may run.
+        let because = "out of usage";
+        launch(Some((AgentKind::Codex, because)), Some(AgentKind::Codex)).unwrap();
+        let refused = launch(Some((AgentKind::Antigravity, because)), None).unwrap_err();
+        assert!(refused.to_string().contains("may not use"), "{refused:#}");
+        // The folder became a link to somewhere else since it was allowed.
+        std::fs::rename(&dir, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        launch(None, None).unwrap_err();
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(root.join("moved"), &dir).unwrap();
+        launch(None, Some(AgentKind::Claude)).unwrap();
+        // Revoked while it waited.
+        assert!(d.revoke_app(&app.id, None).unwrap());
+        launch(None, None).unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn in_team_mode_the_app_has_exactly_its_persons_rights() {
+        use crate::daemon::team::tests::{ask, fixture};
+        let f = fixture();
+        let d = &f.d;
+        let app = |person: &str| paired(d, &f.ws, Some(person));
+        let (ada, pat, sam) = (app("p-ada"), app(&f.pat), app(&f.sam));
+        let may = |t: &AppToken, action| d.app_allowed(t, action, Some(&f.sid)).is_ok();
+        let start = AppAction::Start(AgentKind::Claude);
+        let starts = |t: &AppToken| d.app_allowed(t, start, None).is_ok();
+
+        // A command no rule covers: the designated approver's, not the member's own.
+        let request = ask(&f, "R1", "Bash", "rm -rf build");
+        assert!(may(&sam, AppAction::Send) && starts(&sam));
+        assert!(!may(&sam, AppAction::Answer(&request)));
+        assert!(may(&pat, AppAction::Answer(&request)));
+        assert!(may(&ada, AppAction::Answer(&request)));
+
+        // Terminal controls: refused for everyone but an owner, and for unknown tokens.
+        let text_only = |device: String| {
+            Daemon::requires_text_prompt(&d.lock().store, &device.into()).unwrap()
+        };
+        assert!(text_only(sam.device()) && text_only(pat.device()));
+        assert!(!text_only(ada.device()));
+        assert!(text_only("app:01NOSUCHTOKEN".into()));
+        assert!(!text_only("cli".into()));
+        let typed = d
+            .send_prompt(&f.sid, "\u{1b}[A", sam.device().into(), None)
+            .unwrap_err();
+        assert!(typed.to_string().contains("terminal controls"), "{typed:#}");
+
+        // The owner who paired it, demoted and in no workspace: reads only.
+        d.lock().store.set_person_role("p-ada", policy::Role::Approver).unwrap();
+        assert!(may(&ada, AppAction::Read));
+        assert!(!may(&ada, AppAction::Send) && !may(&ada, AppAction::Stop));
+        assert!(!may(&ada, AppAction::Answer(&request)) && !starts(&ada));
+        // A viewer's app reads and nothing else; its waiting start doesn't run.
+        let launch = app_launch(&sam, AgentKind::Claude, "Summarize".into());
+        d.lock().store.set_person_role(&f.sam, policy::Role::Viewer).unwrap();
+        assert!(may(&sam, AppAction::Read));
+        assert!(!may(&sam, AppAction::Send) && !starts(&sam));
+        assert!(d.app_allowed(&sam, AppAction::Upload, None).is_err());
+        let waited = Some((AgentKind::Claude, "usage reset"));
+        d.launch_usage_session_with(launch, waited, |_, _, _, _, _| panic!("a viewer started it"))
+            .unwrap_err();
+        // Removed from the team, then revoked: nothing at all.
+        assert!(may(&pat, AppAction::Read));
+        d.lock().store.remove_person(&f.pat).unwrap();
+        assert!(!may(&pat, AppAction::Read));
+        assert!(d.app_allowed(&pat, AppAction::Upload, None).is_err());
+        assert!(d.app_sessions(&pat).is_empty());
+        assert!(d.revoke_app(&sam.id, Some("p-ada".into())).unwrap());
+        assert!(!may(&sam, AppAction::Read));
+    }
+
+    #[tokio::test]
+    async fn mail_and_budget_approvals_stay_on_the_phone() {
+        use crate::daemon::team::tests::{ask, fixture};
+        let f = fixture();
+        let app = paired(&f.d, &f.ws, Some("p-ada"));
+        for tool in [crate::daemon::mail::APPROVAL_TOOL, crate::daemon::briefs::RESERVE_TOOL] {
+            let request = ask(&f, tool, tool, "");
+            let denied = f
+                .d
+                .app_allowed(&app, AppAction::Answer(&request), Some(&f.sid))
+                .unwrap_err();
+            assert!(denied.to_string().contains("on your phone"), "{denied}");
+        }
     }
 
     #[test]
@@ -932,8 +1254,11 @@ mod tests {
         }
         assert!(!l.allow_start("t"));
         assert!(l.allow_start("other"));
-        let mut b = Bucket::new();
-        let taken = (0..100).filter(|_| b.take()).count();
+        // One budget per token, however many connections ask.
+        let taken = (0..100).filter(|_| l.allow_message("t")).count();
         assert!((30..=31).contains(&taken), "{taken}");
+        assert!(l.allow_message("other"));
+        let taken = (0..200).filter(|_| l.allow_request("t")).count();
+        assert!((60..=63).contains(&taken), "{taken}");
     }
 }

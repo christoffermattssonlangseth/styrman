@@ -3,8 +3,9 @@
 //! phone tokens are refused here, and app tokens everywhere else.
 
 use super::{AppState, bearer, error};
-use crate::daemon::apps::{AppAction, AppPairError, AppToken, Bucket, app_launch, app_session_of, translate};
+use crate::daemon::apps::{AppAction, AppPairError, AppToken, app_launch, app_session_of, translate};
 use crate::daemon::{BusMsg, Daemon, PhoneDisconnect};
+use crate::uploads::AppUploadsFull;
 use axum::Json;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, FromRequest, Query, Request, State};
@@ -18,29 +19,32 @@ use styr_core::app_api::{
     APP_API, APP_FEATURES, AppAttachment, AppClientMsg, AppDecision, AppPairRequest, AppServerMsg,
 };
 use styr_core::audit::AuditKind;
-use styr_core::ids::SessionId;
+use styr_core::ids::{RequestId, SessionId};
 use tokio::sync::broadcast;
 
 /// Attachments per message.
 const MAX_ATTACHMENTS: usize = 10;
 /// History sent per page while subscribing.
-const PAGE: u32 = 500;
+const PAGE: u32 = 200;
 
 pub(super) async fn pair(State(st): State<AppState>, Json(req): Json<AppPairRequest>) -> Response {
-    if st.daemon.auth_throttle.blocked() {
+    let brake = &st.daemon.app_limits.pairings;
+    if brake.blocked() {
         return error(
             StatusCode::TOO_MANY_REQUESTS,
-            "too many failed logins; try again in a minute",
+            "too many failed pairings; try again in a minute",
         );
     }
-    match st.daemon.pair_app(&req) {
+    let daemon = st.daemon.clone();
+    let paired = blocking(move || daemon.pair_app(&req)).await;
+    match paired.unwrap_or_else(|e| Err(AppPairError::Internal(e))) {
         Ok(paired) => Json(paired).into_response(),
         Err(AppPairError::Code) => {
-            st.daemon.auth_throttle.failed();
+            brake.failed();
             error(StatusCode::FORBIDDEN, "that code is wrong, used or expired")
         }
         Err(AppPairError::Verifier) => {
-            st.daemon.auth_throttle.failed();
+            brake.failed();
             error(
                 StatusCode::FORBIDDEN,
                 "the verifier doesn't match; start pairing again",
@@ -53,21 +57,47 @@ pub(super) async fn pair(State(st): State<AppState>, Json(req): Json<AppPairRequ
     }
 }
 
+/// Run `work` (database, files, git) off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("internal error: {e}"))
+}
+
+/// The app behind the request's token, within its request budget. A valid token is
+/// never refused for someone else's wrong ones.
 #[allow(clippy::result_large_err)] // the Err is the ready response, used once
 fn authed_app(st: &AppState, headers: &HeaderMap) -> Result<AppToken, Response> {
-    if st.daemon.auth_throttle.blocked() {
+    let limits = &st.daemon.app_limits;
+    let Some(token) = bearer(headers).and_then(|t| st.daemon.authenticate_app(t)) else {
+        if limits.logins.blocked() {
+            return Err(error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed logins; try again in a minute",
+            ));
+        }
+        limits.logins.failed();
+        return Err(error(StatusCode::UNAUTHORIZED, "missing or invalid app token"));
+    };
+    if !limits.allow_request(&token.id) {
         return Err(error(
             StatusCode::TOO_MANY_REQUESTS,
-            "too many failed logins; try again in a minute",
+            "too many requests; slow down",
         ));
     }
-    match bearer(headers).and_then(|t| st.daemon.authenticate_app(t)) {
-        Some(token) => Ok(token),
-        None => {
-            st.daemon.auth_throttle.failed();
-            Err(error(StatusCode::UNAUTHORIZED, "missing or invalid app token"))
-        }
-    }
+    Ok(token)
+}
+
+fn forbidden(denied: &crate::policy::Denied) -> Response {
+    error(StatusCode::FORBIDDEN, &format!("Not allowed: {denied}."))
+}
+
+/// Returns once app token `id` may have lost its access: revoked, or everyone's
+/// rights changed (then the app connects again under the new ones).
+async fn cut_off(disconnect: &mut broadcast::Receiver<PhoneDisconnect>, id: &str) {
+    while matches!(disconnect.recv().await, Ok(PhoneDisconnect::Device(other)) if other != id) {}
 }
 
 /// An image or PDF an agent showed in a session the app may read.
@@ -80,15 +110,25 @@ pub(super) async fn file(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let session = SessionId::from(session.as_str());
-    if let Err(denied) = st
-        .daemon
-        .authorize_app(&token, AppAction::Read, Some(&session), None)
-    {
-        return error(StatusCode::FORBIDDEN, &format!("Not allowed: {denied}."));
-    }
-    match st.daemon.shown_file(&session, &file) {
-        Ok((bytes, mime)) if mime.starts_with("image/") || mime == "application/pdf" => (
+    let _place = st.daemon.app_limits.transfer(&token.id).await;
+    let d = st.daemon.clone();
+    let read = blocking(move || {
+        let session = SessionId::from(session.as_str());
+        // After the wait for a place: the token may be gone by now.
+        d.authorize_app(&token, AppAction::Read, Some(&session))?;
+        let found = d.shown_picture(&session, &file).ok();
+        if found.is_some() {
+            d.audit(
+                token
+                    .audit(AuditKind::AppRead, &format!("fetched {file}"))
+                    .session(session.to_string()),
+            );
+        }
+        Ok::<_, crate::policy::Denied>(found)
+    })
+    .await;
+    match read {
+        Ok(Ok(Some((bytes, mime)))) => (
             [
                 (header::CONTENT_TYPE, mime),
                 (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
@@ -96,7 +136,9 @@ pub(super) async fn file(
             bytes,
         )
             .into_response(),
-        _ => error(StatusCode::NOT_FOUND, "no such file"),
+        Ok(Ok(None)) => error(StatusCode::NOT_FOUND, "no such file"),
+        Ok(Err(denied)) => forbidden(&denied),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
 
@@ -112,24 +154,60 @@ pub(super) async fn upload(
     Query(q): Query<UploadQuery>,
     mut request: Request,
 ) -> Response {
+    // Listen for revocations before checking the token.
+    let mut disconnect = st.daemon.phone_disconnect.subscribe();
     let token = match authed_app(&st, request.headers()) {
         Ok(t) => t,
         Err(r) => return r,
     };
+    if let Err(denied) = st.daemon.authorize_app(&token, AppAction::Upload, None) {
+        return forbidden(&denied);
+    }
     DefaultBodyLimit::max(crate::uploads::max_bytes(&q.name)).apply(&mut request);
-    let body = match axum::body::Bytes::from_request(request, &st).await {
-        Ok(body) => body,
-        Err(r) => return r.into_response(),
+    let received = async {
+        let place = st.daemon.app_limits.transfer(&token.id).await;
+        let body = axum::body::Bytes::from_request(request, &st).await;
+        body.map(|body| (place, body))
     };
-    match st.daemon.save_app_upload(&token.id, &q.name, &body) {
-        Ok(path) => {
-            let upload = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            Json(serde_json::json!({"upload": upload})).into_response()
+    let (_place, body) = tokio::select! {
+        biased;
+        _ = cut_off(&mut disconnect, &token.id) => {
+            return error(StatusCode::FORBIDDEN, "this app's access changed");
         }
-        Err(e) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        received = received => match received {
+            Ok(received) => received,
+            Err(r) => return r.into_response(),
+        },
+    };
+    let d = st.daemon.clone();
+    let saved = blocking(move || {
+        // The body may have taken a while: check again before anything is written.
+        if let Err(denied) = d.authorize_app(&token, AppAction::Upload, None) {
+            return Err(forbidden(&denied));
+        }
+        let path = d.save_app_upload(&token.id, &q.name, &body).map_err(|e| {
+            let status = if e.is::<AppUploadsFull>() {
+                StatusCode::INSUFFICIENT_STORAGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            error(status, &format!("{e:#}"))
+        })?;
+        let upload = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        d.audit(token.audit(
+            AuditKind::AppRead,
+            &format!("uploaded {upload} ({} bytes)", body.len()),
+        ));
+        Ok(upload)
+    })
+    .await;
+    match saved {
+        Ok(Ok(upload)) => Json(serde_json::json!({"upload": upload})).into_response(),
+        Ok(Err(response)) => response,
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
     }
 }
 
@@ -155,12 +233,16 @@ pub(super) async fn ws(
         })
 }
 
+/// The socket failed: the connection is over.
+struct Gone;
+
 struct AppConn {
     daemon: Arc<Daemon>,
     token: AppToken,
     /// Subscribed sessions → the last seq sent.
     subs: HashMap<SessionId, u64>,
-    bucket: Bucket,
+    /// `list` is audited once per connection: apps ask again and again.
+    listed: bool,
 }
 
 impl AppConn {
@@ -169,338 +251,446 @@ impl AppConn {
             daemon,
             token,
             subs: HashMap::new(),
-            bucket: Bucket::new(),
+            listed: false,
         }
     }
 
     async fn run(
-        mut self,
+        self,
         mut socket: WebSocket,
         mut disconnect: broadcast::Receiver<PhoneDisconnect>,
     ) {
-        // Subscribe before reading any state so nothing falls between history and stream.
-        let mut bus = self.daemon.subscribe();
-        loop {
-            let out = tokio::select! {
-                m = socket.recv() => match m {
-                    Some(Ok(Message::Text(text))) => self.on_text(text.as_str()).await,
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    Some(Ok(_)) => vec![],
-                },
-                b = bus.recv() => match b {
-                    Ok(BusMsg::Event(ev)) => self.on_event(&ev),
-                    Ok(BusMsg::SessionChanged(change)) if self.subs.contains_key(&change.id) => {
-                        match self.daemon.summary(&change.id) {
-                            Ok(Some(s)) => vec![AppServerMsg::Session { session: app_session_of(&s) }],
-                            _ => vec![],
-                        }
-                    }
-                    Ok(_) => vec![],
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let sessions: Vec<_> = self.subs.keys().cloned().collect();
-                        sessions.iter().flat_map(|s| self.backfill(s)).collect()
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
-                d = disconnect.recv() => match d {
-                    Ok(PhoneDisconnect::Device(id)) if id == self.token.id => break,
-                    Ok(PhoneDisconnect::All) => break,
-                    Ok(PhoneDisconnect::Device(_)) => vec![],
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if self.daemon.app_token_active(&self.token.id).is_none() {
-                            break;
-                        }
-                        vec![]
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
-            };
-            for msg in out {
-                let Ok(text) = serde_json::to_string(&msg) else {
-                    continue;
-                };
-                if socket.send(Message::Text(text.into())).await.is_err() {
-                    return;
-                }
-            }
+        let id = self.token.id.clone();
+        // A revocation interrupts anything: a replay to a slow reader, a send that
+        // waits, a handler that hasn't answered.
+        tokio::select! {
+            biased;
+            _ = cut_off(&mut disconnect, &id) => {}
+            _ = self.serve(&mut socket) => {}
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
     }
 
-    fn on_event(&mut self, ev: &styr_core::Event) -> Vec<AppServerMsg> {
+    async fn serve(mut self, socket: &mut WebSocket) -> Result<(), Gone> {
+        // Subscribe before reading any state so nothing falls between history and stream.
+        let mut bus = self.daemon.subscribe();
+        loop {
+            tokio::select! {
+                m = socket.recv() => match m {
+                    Some(Ok(Message::Text(text))) => self.on_text(socket, text.as_str()).await?,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Ok(()),
+                    Some(Ok(_)) => {}
+                },
+                b = bus.recv() => match b {
+                    Ok(BusMsg::Event(ev)) => self.on_event(socket, &ev).await?,
+                    Ok(BusMsg::SessionChanged(change)) if self.subs.contains_key(&change.id) => {
+                        if self.still_reads(socket, &change.id).await?
+                            && let Ok(Some(s)) = self.daemon.summary(&change.id)
+                        {
+                            let session = app_session_of(&s);
+                            send(socket, &AppServerMsg::Session { session }).await?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let subs: Vec<_> = self.subs.iter().map(|(s, n)| (s.clone(), *n)).collect();
+                        for (session, last) in subs {
+                            self.replay(socket, &session, last).await?;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                },
+            }
+        }
+    }
+
+    /// Whether the app may still read subscribed `session`. If not (it moved out of the
+    /// folder, stopped being shared, …) the subscription ends and the app is told.
+    async fn still_reads(
+        &mut self,
+        socket: &mut WebSocket,
+        session: &SessionId,
+    ) -> Result<bool, Gone> {
+        match self
+            .daemon
+            .app_allowed(&self.token, AppAction::Read, Some(session))
+        {
+            Ok(()) => Ok(true),
+            Err(denied) => {
+                self.unsubscribe(socket, session, &denied).await?;
+                Ok(false)
+            }
+        }
+    }
+
+    async fn unsubscribe(
+        &mut self,
+        socket: &mut WebSocket,
+        session: &SessionId,
+        denied: &crate::policy::Denied,
+    ) -> Result<(), Gone> {
+        self.subs.remove(session);
+        let ended = AppServerMsg::Unsubscribed {
+            session: session.clone(),
+            message: format!("Not allowed: {denied}."),
+        };
+        send(socket, &ended).await
+    }
+
+    async fn on_event(
+        &mut self,
+        socket: &mut WebSocket,
+        ev: &styr_core::Event,
+    ) -> Result<(), Gone> {
         let Some(&last) = self.subs.get(&ev.session) else {
-            return vec![];
+            return Ok(());
         };
         if ev.seq <= last {
-            return vec![];
+            return Ok(());
         }
         if ev.seq != last + 1 {
             // The store commits seqs before writers broadcast: fill the gap.
-            return self.backfill(&ev.session);
+            self.replay(socket, &ev.session, last).await?;
+            return Ok(());
+        }
+        if !self.still_reads(socket, &ev.session).await? {
+            return Ok(());
         }
         self.subs.insert(ev.session.clone(), ev.seq);
-        translate(ev)
-            .map(|event| AppServerMsg::Event { event })
-            .into_iter()
-            .collect()
+        match translate(ev) {
+            Some(event) => send(socket, &AppServerMsg::Event { event }).await,
+            None => Ok(()),
+        }
     }
 
-    /// Events after the last one sent, from the store.
-    fn backfill(&mut self, session: &SessionId) -> Vec<AppServerMsg> {
-        let Some(&from) = self.subs.get(session) else {
-            return vec![];
-        };
-        let (out, last) = self.history(session, from);
-        self.subs.insert(session.clone(), last);
-        out
-    }
-
-    fn history(&self, session: &SessionId, mut after: u64) -> (Vec<AppServerMsg>, u64) {
-        let mut out = vec![];
+    /// Send the events of `session` after `after`, a page at a time, with the right to
+    /// read it checked for each page. Returns whether it is subscribed afterwards.
+    async fn replay(
+        &mut self,
+        socket: &mut WebSocket,
+        session: &SessionId,
+        mut after: u64,
+    ) -> Result<bool, Gone> {
+        self.subs.insert(session.clone(), after);
         loop {
-            let Ok(events) = self.daemon.events(session, after, PAGE) else {
-                break;
-            };
-            let n = events.len();
-            for ev in &events {
-                after = after.max(ev.seq);
-                if let Some(event) = translate(ev) {
-                    out.push(AppServerMsg::Event { event });
+            let (d, t, s) = (self.daemon.clone(), self.token.clone(), session.clone());
+            let page = blocking(move || {
+                d.app_allowed(&t, AppAction::Read, Some(&s))?;
+                let events = d.events(&s, after, PAGE).unwrap_or_default();
+                let last = events.iter().map(|ev| ev.seq).max().unwrap_or(after);
+                let more = events.len() == PAGE as usize;
+                let events: Vec<_> = events.iter().filter_map(translate).collect();
+                Ok::<_, crate::policy::Denied>((events, last.max(after), more))
+            })
+            .await
+            .unwrap_or_else(|e| Err(crate::policy::Denied::new(e)));
+            let (events, last, more) = match page {
+                Ok(page) => page,
+                Err(denied) => {
+                    self.unsubscribe(socket, session, &denied).await?;
+                    return Ok(false);
                 }
+            };
+            for event in events {
+                send(socket, &AppServerMsg::Event { event }).await?;
             }
-            if n < PAGE as usize {
-                break;
+            after = last;
+            self.subs.insert(session.clone(), after);
+            if !more {
+                return Ok(true);
             }
         }
-        (out, after)
     }
 
-    async fn on_text(&mut self, text: &str) -> Vec<AppServerMsg> {
-        if !self.bucket.take() {
-            return vec![AppServerMsg::error(
-                "rate_limited",
-                "too many messages; slow down",
-                None,
-            )];
+    async fn on_text(&mut self, socket: &mut WebSocket, text: &str) -> Result<(), Gone> {
+        if !self.daemon.app_limits.allow_message(&self.token.id) {
+            let slow = AppServerMsg::error("rate_limited", "too many messages; slow down", None);
+            return send(socket, &slow).await;
         }
-        match serde_json::from_str::<AppClientMsg>(text) {
-            Ok(msg) => self.on_msg(msg).await,
-            Err(e) => vec![AppServerMsg::error(
-                "bad_request",
-                format!("bad message: {e}"),
-                None,
-            )],
-        }
-    }
-
-    fn denied(denied: &crate::policy::Denied, id: Option<String>) -> Vec<AppServerMsg> {
-        vec![AppServerMsg::error(
-            "denied",
-            format!("Not allowed: {denied}."),
-            id,
-        )]
-    }
-
-    async fn on_msg(&mut self, msg: AppClientMsg) -> Vec<AppServerMsg> {
-        let t = self.token.clone();
-        let d = self.daemon.clone();
+        let msg = match serde_json::from_str::<AppClientMsg>(text) {
+            Ok(msg) => msg,
+            Err(e) => {
+                let bad = AppServerMsg::error("bad_request", format!("bad message: {e}"), None);
+                return send(socket, &bad).await;
+            }
+        };
         match msg {
             AppClientMsg::Hello { api } => {
-                if api < 1 {
-                    return vec![AppServerMsg::error(
+                let t = &self.token;
+                let hello = if api < 1 {
+                    AppServerMsg::error(
                         "unsupported_api",
                         format!("this Mac speaks app API {APP_API}"),
                         None,
-                    )];
-                }
-                vec![AppServerMsg::Hello {
-                    api: APP_API,
-                    features: APP_FEATURES.iter().map(|f| f.to_string()).collect(),
-                    app: t.app.name.into(),
-                    dir: t.dir.to_string_lossy().into_owned(),
-                    agents: t.agents.clone(),
-                    host: Daemon::host_name(),
-                }]
+                    )
+                } else {
+                    AppServerMsg::Hello {
+                        api: APP_API,
+                        features: APP_FEATURES.iter().map(|f| f.to_string()).collect(),
+                        app: t.app.name.into(),
+                        dir: t.dir.to_string_lossy().into_owned(),
+                        agents: t.agents.clone(),
+                        host: Daemon::host_name(),
+                    }
+                };
+                send(socket, &hello).await
             }
-            AppClientMsg::List => vec![AppServerMsg::Sessions {
-                sessions: d.app_sessions(&t),
-            }],
             AppClientMsg::Subscribe { session, after_seq } => {
-                if let Err(denied) = d.authorize_app(&t, AppAction::Read, Some(&session), None) {
-                    return Self::denied(&denied, None);
+                let (d, t, s) = (self.daemon.clone(), self.token.clone(), session.clone());
+                let allowed = blocking(move || {
+                    d.authorize_app(&t, AppAction::Read, Some(&s))?;
+                    d.audit(
+                        t.audit(AuditKind::AppRead, "subscribed")
+                            .session(s.to_string()),
+                    );
+                    Ok::<_, crate::policy::Denied>(())
+                })
+                .await
+                .unwrap_or_else(|e| Err(crate::policy::Denied::new(e)));
+                if let Err(denied) = allowed {
+                    return send(socket, &refused(&denied, None)).await;
                 }
-                let (mut out, last) = self.history(&session, after_seq.unwrap_or(0));
-                self.subs.insert(session.clone(), last);
-                out.push(AppServerMsg::Subscribed {
-                    session,
-                    last_seq: last,
-                });
-                out
+                if self.replay(socket, &session, after_seq.unwrap_or(0)).await? {
+                    let last_seq = self.subs.get(&session).copied().unwrap_or_default();
+                    send(socket, &AppServerMsg::Subscribed { session, last_seq }).await?;
+                }
+                Ok(())
             }
             AppClientMsg::Unsubscribe { session } => {
                 self.subs.remove(&session);
-                vec![]
+                Ok(())
             }
-            AppClientMsg::Start {
-                agent,
-                prompt,
-                attachments,
-                id,
-            } => {
-                if let Err(denied) = d.authorize_app(&t, AppAction::Start, None, Some(agent)) {
-                    return Self::denied(&denied, id);
+            msg => {
+                if matches!(msg, AppClientMsg::List) && !std::mem::replace(&mut self.listed, true) {
+                    self.daemon
+                        .audit(self.token.audit(AuditKind::AppRead, "listed sessions"));
                 }
-                if !d.app_limits.allow_start(&t.id) {
-                    return vec![AppServerMsg::error(
-                        "rate_limited",
-                        "too many new sessions; try again in a few minutes",
-                        id,
-                    )];
+                // A task of its own: once it acts it also finishes (and its audit entry
+                // with it), even if the socket is cut meanwhile.
+                let done = tokio::spawn(act(self.daemon.clone(), self.token.clone(), msg));
+                let replies = done
+                    .await
+                    .unwrap_or_else(|e| vec![AppServerMsg::error("failed", e.to_string(), None)]);
+                for reply in &replies {
+                    send(socket, reply).await?;
                 }
-                let prompt = match attach(&d, &t, prompt, attachments) {
-                    Ok(p) => p,
-                    Err(e) => return vec![AppServerMsg::error("bad_request", format!("{e:#}"), id)],
-                };
-                d.audit(t.audit(
-                    AuditKind::StartSession,
-                    &format!("{} in {}", agent.as_str(), t.dir.display()),
-                ));
-                let launch = app_launch(&t, agent, prompt);
-                let started = {
-                    let d = d.clone();
-                    tokio::task::spawn_blocking(move || d.submit_usage_session(launch, false, false))
-                        .await
-                };
-                match started {
-                    Ok(Ok(Ok(session))) => vec![AppServerMsg::Started { session, id }],
-                    Ok(Ok(Err(queued))) => vec![AppServerMsg::Queued {
-                        message: queued.reason,
-                        id,
-                    }],
-                    Ok(Err(e)) => vec![AppServerMsg::error("failed", format!("{e:#}"), id)],
-                    Err(e) => vec![AppServerMsg::error("failed", e.to_string(), id)],
-                }
-            }
-            AppClientMsg::Send {
-                session,
-                text,
-                attachments,
-                id,
-            } => {
-                if let Err(denied) = d.authorize_app(&t, AppAction::Prompt, Some(&session), None) {
-                    return Self::denied(&denied, id);
-                }
-                let text = match attach(&d, &t, text, attachments) {
-                    Ok(p) => p,
-                    Err(e) => return vec![AppServerMsg::error("bad_request", format!("{e:#}"), id)],
-                };
-                d.audit(
-                    t.audit(AuditKind::Prompt, &text)
-                        .session(session.to_string()),
-                );
-                match d.send_prompt(&session, &text, t.device().into(), None) {
-                    Ok(delivery) => vec![AppServerMsg::Sent {
-                        session,
-                        queued: !matches!(delivery, crate::prompts::Delivery::Delivered),
-                        id,
-                    }],
-                    Err(e) => vec![AppServerMsg::error("failed", format!("{e:#}"), id)],
-                }
-            }
-            AppClientMsg::Answer {
-                request,
-                decision,
-                note,
-                answers,
-                session,
-                id,
-            } => {
-                let session = match session.or_else(|| d.app_request_session(&t, &request)) {
-                    Some(s) => s,
-                    None => {
-                        return vec![AppServerMsg::error(
-                            "not_found",
-                            "no such open request in this app's folder",
-                            id,
-                        )];
-                    }
-                };
-                if let Err(denied) = d.authorize_app(&t, AppAction::Read, Some(&session), None) {
-                    return Self::denied(&denied, id);
-                }
-                let (option, question) =
-                    match d.app_answer_option(&session, &request, decision, answers.as_ref()) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            return vec![AppServerMsg::error("bad_request", format!("{e:#}"), id)];
-                        }
-                    };
-                let need = if question {
-                    AppAction::Answer
-                } else {
-                    AppAction::Approve
-                };
-                if let Err(denied) = d.authorize_app(&t, need, Some(&session), None) {
-                    return Self::denied(&denied, id);
-                }
-                let kind = match (question, decision) {
-                    (true, _) => AuditKind::Answer,
-                    (false, AppDecision::Allow) => AuditKind::Approve,
-                    (false, AppDecision::Deny) => AuditKind::Deny,
-                };
-                let audit = t
-                    .audit(kind, &format!("{option} ({request})"))
-                    .session(session.to_string());
-                let result = d
-                    .answer_permission_with_audit(
-                        &session,
-                        &request,
-                        &option,
-                        t.device().into(),
-                        Some(audit),
-                    )
-                    .await;
-                if let Err(message) = result {
-                    return vec![AppServerMsg::error("failed", message, id)];
-                }
-                let mut out = vec![AppServerMsg::Answered {
-                    request,
-                    id: id.clone(),
-                }];
-                // A deny's note goes to the agent as the next message.
-                if decision == AppDecision::Deny
-                    && let Some(note) = note.filter(|n| !n.trim().is_empty())
-                {
-                    if let Err(denied) = d.authorize_app(&t, AppAction::Prompt, Some(&session), None)
-                    {
-                        out.extend(Self::denied(&denied, id));
-                    } else {
-                        d.audit(
-                            t.audit(AuditKind::Prompt, &note)
-                                .session(session.to_string()),
-                        );
-                        if let Err(e) = d.send_prompt(&session, &note, t.device().into(), None) {
-                            out.push(AppServerMsg::error("failed", format!("{e:#}"), id));
-                        }
-                    }
-                }
-                out
-            }
-            AppClientMsg::Stop { session } => {
-                if let Err(denied) = d.authorize_app(&t, AppAction::Prompt, Some(&session), None) {
-                    return Self::denied(&denied, None);
-                }
-                d.audit(
-                    t.audit(AuditKind::Prompt, "interrupt")
-                        .session(session.to_string()),
-                );
-                match d.interrupt(&session) {
-                    Ok(()) => vec![AppServerMsg::Stopped { session }],
-                    Err(e) => vec![AppServerMsg::error("failed", format!("{e:#}"), None)],
-                }
+                Ok(())
             }
         }
     }
+}
+
+async fn send(socket: &mut WebSocket, msg: &AppServerMsg) -> Result<(), Gone> {
+    let Ok(text) = serde_json::to_string(msg) else {
+        return Ok(());
+    };
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|_| Gone)
+}
+
+fn refused(denied: &crate::policy::Denied, id: Option<String>) -> AppServerMsg {
+    AppServerMsg::error("denied", format!("Not allowed: {denied}."), id)
+}
+
+/// An `attach` or upload that failed, as the app sees it.
+fn attach_error(e: &anyhow::Error, id: Option<String>) -> AppServerMsg {
+    let code = if e.is::<AppUploadsFull>() {
+        "storage_full"
+    } else {
+        "bad_request"
+    };
+    AppServerMsg::error(code, format!("{e:#}"), id)
+}
+
+/// Do what `msg` asks and return the replies.
+async fn act(d: Arc<Daemon>, t: AppToken, msg: AppClientMsg) -> Vec<AppServerMsg> {
+    if let AppClientMsg::Answer {
+        request,
+        decision,
+        note,
+        answers,
+        session,
+        id,
+    } = msg
+    {
+        return answer(d, t, request, decision, note, answers, session, id).await;
+    }
+    match blocking(move || act_now(&d, &t, msg)).await {
+        Ok(reply) => reply.into_iter().collect(),
+        Err(e) => vec![AppServerMsg::error("failed", e, None)],
+    }
+}
+
+/// `list`, `start`, `send` and `stop`, on a blocking thread.
+fn act_now(d: &Arc<Daemon>, t: &AppToken, msg: AppClientMsg) -> Option<AppServerMsg> {
+    Some(match msg {
+        AppClientMsg::List => AppServerMsg::Sessions {
+            sessions: d.app_sessions(t),
+        },
+        AppClientMsg::Start {
+            agent,
+            prompt,
+            attachments,
+            id,
+        } => {
+            if let Err(denied) = d.authorize_app(t, AppAction::Start(agent), None) {
+                return Some(refused(&denied, id));
+            }
+            if !d.app_limits.allow_start(&t.id) {
+                return Some(AppServerMsg::error(
+                    "rate_limited",
+                    "too many new sessions; try again in a few minutes",
+                    id,
+                ));
+            }
+            let prompt = match attach(d, t, prompt, attachments) {
+                Ok(p) => p,
+                Err(e) => return Some(attach_error(&e, id)),
+            };
+            d.audit(t.audit(
+                AuditKind::StartSession,
+                &format!("{} in {}", agent.as_str(), t.dir.display()),
+            ));
+            match d.submit_usage_session(app_launch(t, agent, prompt), false, false) {
+                Ok(Ok(session)) => AppServerMsg::Started { session, id },
+                Ok(Err(queued)) => AppServerMsg::Queued {
+                    message: queued.reason,
+                    id,
+                },
+                Err(e) => AppServerMsg::error("failed", format!("{e:#}"), id),
+            }
+        }
+        AppClientMsg::Send {
+            session,
+            text,
+            attachments,
+            id,
+        } => {
+            if let Err(denied) = d.authorize_app(t, AppAction::Send, Some(&session)) {
+                return Some(refused(&denied, id));
+            }
+            let text = match attach(d, t, text, attachments).and_then(|text| shorten(d, t, text)) {
+                Ok(p) => p,
+                Err(e) => return Some(attach_error(&e, id)),
+            };
+            d.audit(
+                t.audit(AuditKind::Prompt, &text)
+                    .session(session.to_string()),
+            );
+            match d.send_prompt(&session, &text, t.device().into(), None) {
+                Ok(delivery) => AppServerMsg::Sent {
+                    session,
+                    queued: !matches!(delivery, crate::prompts::Delivery::Delivered),
+                    id,
+                },
+                Err(e) => AppServerMsg::error("failed", format!("{e:#}"), id),
+            }
+        }
+        AppClientMsg::Stop { session } => {
+            if let Err(denied) = d.authorize_app(t, AppAction::Stop, Some(&session)) {
+                return Some(refused(&denied, None));
+            }
+            d.audit(
+                t.audit(AuditKind::Prompt, "interrupt")
+                    .session(session.to_string()),
+            );
+            match d.interrupt(&session) {
+                Ok(()) => AppServerMsg::Stopped { session },
+                Err(e) => AppServerMsg::error("failed", format!("{e:#}"), None),
+            }
+        }
+        // Handled by the connection (or `answer`).
+        AppClientMsg::Hello { .. }
+        | AppClientMsg::Subscribe { .. }
+        | AppClientMsg::Unsubscribe { .. }
+        | AppClientMsg::Answer { .. } => return None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // the fields of one message
+async fn answer(
+    d: Arc<Daemon>,
+    t: AppToken,
+    request: RequestId,
+    decision: AppDecision,
+    note: Option<String>,
+    answers: Option<serde_json::Map<String, serde_json::Value>>,
+    session: Option<SessionId>,
+    id: Option<String>,
+) -> Vec<AppServerMsg> {
+    let checked = {
+        let (d, t, request, id) = (d.clone(), t.clone(), request.clone(), id.clone());
+        blocking(move || {
+            let Some(session) = session.or_else(|| d.app_request_session(&t, &request)) else {
+                return Err(AppServerMsg::error(
+                    "not_found",
+                    "no such open request in this app's folder",
+                    id,
+                ));
+            };
+            d.authorize_app(&t, AppAction::Read, Some(&session))
+                .map_err(|denied| refused(&denied, id.clone()))?;
+            let (option, question) = d
+                .app_answer_option(&session, &request, decision, answers.as_ref())
+                .map_err(|e| AppServerMsg::error("bad_request", format!("{e:#}"), id.clone()))?;
+            // The request's own rules: its tool, its workspace, who may approve there.
+            d.authorize_app(&t, AppAction::Answer(&request), Some(&session))
+                .map_err(|denied| refused(&denied, id))?;
+            Ok((session, option, question))
+        })
+        .await
+    };
+    let (session, option, question) = match checked {
+        Ok(Ok(checked)) => checked,
+        Ok(Err(reply)) => return vec![reply],
+        Err(e) => return vec![AppServerMsg::error("failed", e, id)],
+    };
+    let kind = match (question, decision) {
+        (true, _) => AuditKind::Answer,
+        (false, AppDecision::Allow) => AuditKind::Approve,
+        (false, AppDecision::Deny) => AuditKind::Deny,
+    };
+    let audit = t
+        .audit(kind, &format!("{option} ({request})"))
+        .session(session.to_string());
+    let result = d
+        .answer_permission_with_audit(&session, &request, &option, t.device().into(), Some(audit))
+        .await;
+    if let Err(message) = result {
+        return vec![AppServerMsg::error("failed", message, id)];
+    }
+    let mut out = vec![AppServerMsg::Answered {
+        request,
+        id: id.clone(),
+    }];
+    // A deny's note goes to the agent as the next message.
+    if decision == AppDecision::Deny
+        && let Some(note) = note.filter(|n| !n.trim().is_empty())
+    {
+        let send = AppClientMsg::Send {
+            session,
+            text: note,
+            attachments: vec![],
+            id: id.clone(),
+        };
+        match blocking(move || act_now(&d, &t, send)).await {
+            Ok(reply) => out.extend(reply.filter(|r| matches!(r, AppServerMsg::Error { .. }))),
+            Err(e) => out.push(AppServerMsg::error("failed", e, id)),
+        }
+    }
+    out
+}
+
+/// A message too long to type goes as a file the agent reads, like the phone's, but
+/// saved among the app's own uploads so it counts toward its quota.
+fn shorten(d: &Daemon, t: &AppToken, text: String) -> anyhow::Result<String> {
+    if text.chars().count() <= crate::prompts::MAX_PROMPT_CHARS {
+        return Ok(text);
+    }
+    let path = d.save_app_upload(&t.id, "message.md", text.as_bytes())?;
+    Ok(crate::prompts::long_prompt_pointer(&path))
 }
 
 /// `text` with the paths of its attachments (saved under Styrman's data folder)

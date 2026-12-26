@@ -196,47 +196,36 @@ pub struct AppScope<'a> {
     pub agents: &'a [styr_core::ids::AgentKind],
 }
 
-/// The session an app action concerns (its canonical folder and agent), or for a
-/// start, the folder and agent asked for.
+/// The session an app action concerns, or for a start the folder and agent asked for.
 #[derive(Debug, Clone, Copy)]
 pub struct AppTarget<'a> {
-    pub cwd: Option<&'a std::path::Path>,
+    /// Canonical: the session's own folder and the one its agent is in now.
+    pub folders: &'a [std::path::PathBuf],
     pub agent: styr_core::ids::AgentKind,
+    /// The Lead steers the whole Mac: never an app's, whatever its folder.
+    pub lead: bool,
 }
 
-/// Decide whether an app token may perform `action` on `target`.
-///
-/// The app's own scope first: only sessions (and starts) in its folder, with its
-/// agents, and never `Manage` or notes. Then the same team rules as a phone, as the
-/// person who allowed the pairing: in team mode a viewer's app only reads, and a
-/// member's app only steers that member's sessions.
-pub fn authorize_app(
-    mode: Mode,
-    person: Option<&Person>,
-    scope: &AppScope<'_>,
-    action: &Action<'_>,
-    target: Option<AppTarget<'_>>,
-) -> Result<(), Denied> {
-    if matches!(action, Action::Manage | Action::ProposeNote) {
-        return Err(Denied::new("apps can only use sessions in their own folder"));
+/// Whether an app token's own scope covers `target`: only sessions (and starts) that
+/// are in its folder and nowhere else, with its agents, and never the Lead. The rules
+/// for the person who allowed the pairing come on top, the same as for their phone
+/// (`Daemon::authorize_app`).
+pub fn app_in_scope(scope: &AppScope<'_>, target: Option<AppTarget<'_>>) -> Result<(), Denied> {
+    let outside = || Denied::new("that session isn't in this app's folder");
+    let target = target.ok_or_else(outside)?;
+    if target.lead {
+        return Err(Denied::new("apps can't use the Lead"));
     }
-    let Some(target) = target else {
-        return Err(Denied::new("that session isn't in this app's folder"));
-    };
+    if target.folders.is_empty() || target.folders.iter().any(|f| f != scope.dir) {
+        return Err(outside());
+    }
     if !scope.agents.contains(&target.agent) {
         return Err(Denied::new(format!(
             "this app may not use {}",
             target.agent.as_str()
         )));
     }
-    let in_folder = match action {
-        Action::StartSession { cwd } => std::path::Path::new(cwd) == scope.dir,
-        _ => target.cwd == Some(scope.dir),
-    };
-    if !in_folder {
-        return Err(Denied::new("that session isn't in this app's folder"));
-    }
-    authorize(mode, person, action)
+    Ok(())
 }
 
 /// Workspace facts resolved from the target folder and the authenticated person.
@@ -569,55 +558,27 @@ mod tests {
 
     #[test]
     fn app_scope_allows_only_its_folder_and_agents() {
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use styr_core::ids::AgentKind::{Antigravity, Claude, Codex};
-        let dir = Path::new("/Users/me/Lunta Agent");
-        let scope = AppScope { dir, agents: &[Claude, Codex] };
-        let here = |agent| Some(AppTarget { cwd: Some(dir), agent });
-        let there = Some(AppTarget { cwd: Some(Path::new("/Users/me/other")), agent: Claude });
-        let sub = Some(AppTarget { cwd: Some(Path::new("/Users/me/Lunta Agent/sub")), agent: Claude });
-        let mine = Action::SendPrompt { session_owner: None };
-        let p = Mode::Personal;
-        for action in [
-            Action::Read,
-            mine.clone(),
-            Action::Answer { session_owner: None },
-            Action::Approve { session_owner: None },
-        ] {
-            assert!(authorize_app(p, None, &scope, &action, here(Claude)).is_ok(), "{action:?}");
-            assert!(authorize_app(p, None, &scope, &action, here(Codex)).is_ok(), "{action:?}");
-            assert!(authorize_app(p, None, &scope, &action, here(Antigravity)).is_err(), "{action:?}");
-            assert!(authorize_app(p, None, &scope, &action, there).is_err(), "{action:?}");
-            assert!(authorize_app(p, None, &scope, &action, sub).is_err(), "{action:?}");
-            assert!(authorize_app(p, None, &scope, &action, None).is_err(), "{action:?}");
-            let nowhere = Some(AppTarget { cwd: None, agent: Claude });
-            assert!(authorize_app(p, None, &scope, &action, nowhere).is_err(), "{action:?}");
-        }
-        let start = |cwd| Action::StartSession { cwd };
-        let t = Some(AppTarget { cwd: None, agent: Claude });
-        assert!(authorize_app(p, None, &scope, &start("/Users/me/Lunta Agent"), t).is_ok());
-        assert!(authorize_app(p, None, &scope, &start("/Users/me/other"), t).is_err());
-        assert!(authorize_app(p, None, &scope, &start("/Users/me/Lunta Agent/.."), t).is_err());
-        let agy = Some(AppTarget { cwd: None, agent: Antigravity });
-        assert!(authorize_app(p, None, &scope, &start("/Users/me/Lunta Agent"), agy).is_err());
-        // Never settings or notes, even in personal mode and in its folder.
-        assert!(authorize_app(p, None, &scope, &Action::Manage, here(Claude)).is_err());
-        assert!(authorize_app(p, None, &scope, &Action::ProposeNote, here(Claude)).is_err());
-
-        // Team mode: the team rules of whoever allowed it still apply.
-        let t = Mode::Team;
-        let viewer = person("v", Role::Viewer);
-        let member = person("m", Role::Member);
-        let owner = person("o", Role::Owner);
-        assert!(authorize_app(t, None, &scope, &Action::Read, here(Claude)).is_err());
-        assert!(authorize_app(t, Some(&viewer), &scope, &Action::Read, here(Claude)).is_ok());
-        assert!(authorize_app(t, Some(&viewer), &scope, &mine, here(Claude)).is_err());
-        let others = Action::SendPrompt { session_owner: Some("o") };
-        let own = Action::SendPrompt { session_owner: Some("m") };
-        assert!(authorize_app(t, Some(&member), &scope, &others, here(Claude)).is_err());
-        assert!(authorize_app(t, Some(&member), &scope, &own, here(Claude)).is_ok());
-        assert!(authorize_app(t, Some(&owner), &scope, &others, here(Claude)).is_ok());
-        assert!(authorize_app(t, Some(&owner), &scope, &others, there).is_err());
+        let here = PathBuf::from("/Users/me/Lunta Agent");
+        let sub = here.join("sub");
+        let other = PathBuf::from("/Users/me/other");
+        let scope = AppScope { dir: Path::new("/Users/me/Lunta Agent"), agents: &[Claude, Codex] };
+        let check = |folders: &[PathBuf], agent, lead| {
+            app_in_scope(&scope, Some(AppTarget { folders, agent, lead })).is_ok()
+        };
+        assert!(check(&[here.clone()], Claude, false));
+        assert!(check(&[here.clone(), here.clone()], Codex, false));
+        assert!(!check(&[here.clone()], Antigravity, false));
+        assert!(!check(&[here.clone()], Claude, true), "the Lead");
+        assert!(!check(&[other.clone()], Claude, false));
+        assert!(!check(&[sub.clone()], Claude, false));
+        // Started here, but its agent is somewhere else now (or the other way round).
+        assert!(!check(&[here.clone(), sub], Claude, false));
+        assert!(!check(&[here.clone(), other.clone()], Claude, false));
+        assert!(!check(&[other, here], Claude, false));
+        assert!(!check(&[], Claude, false), "no known folder");
+        assert!(app_in_scope(&scope, None).is_err());
     }
 
     #[test]

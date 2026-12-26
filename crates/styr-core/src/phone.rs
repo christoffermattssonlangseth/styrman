@@ -1095,6 +1095,14 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         callback: Option<String>,
     },
+    /// The apps paired with this Mac, for the device list: owner only. Answered with
+    /// `apps`, or an `error` with id `apps`.
+    ListApps,
+    /// Revoke a paired app (`PairedApp::id`): owner only. Its token and sockets stop
+    /// working at once. Answered like `list_apps`.
+    RevokeApp {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1770,6 +1778,21 @@ pub enum ServerMsg {
         expires_ms: TimestampMs,
         host: String,
     },
+    /// The apps paired with this Mac (`ClientMsg::ListApps`, `RevokeApp`).
+    Apps {
+        apps: Vec<PairedApp>,
+    },
+}
+
+/// Another app with an active token (docs/apps.md), as a device list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedApp {
+    pub id: String,
+    /// "Lunta (app) · ~/Lunta Agent".
+    pub name: String,
+    pub created_ms: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<TimestampMs>,
 }
 
 /// Review data for an owner viewing a session's Changes.

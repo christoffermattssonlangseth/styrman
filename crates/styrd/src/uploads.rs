@@ -17,6 +17,14 @@ use styr_core::ids::SessionId;
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
 const KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// What one app token (docs/apps.md) may keep here at a time.
+pub const MAX_APP_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_APP_FILES: usize = 500;
+
+/// An app's upload folder is full (`MAX_APP_BYTES`, `MAX_APP_FILES`).
+#[derive(Debug, thiserror::Error)]
+#[error("this app's uploads are full (at most 500 files, 1 GB); files are removed after a week")]
+pub(crate) struct AppUploadsFull;
 
 pub fn max_bytes(name: &str) -> usize {
     let name = safe_name(name);
@@ -67,8 +75,19 @@ impl Daemon {
     }
 
     /// Save a file another app sent (docs/apps.md) under `uploads/app-<token>/`;
-    /// returns its path.
+    /// returns its path. Fails with `AppUploadsFull` past the app's quota.
     pub(crate) fn save_app_upload(&self, token: &str, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let dir = self
+            .data_dir_path()
+            .context("no data folder")?
+            .join("uploads")
+            .join(app_folder(token));
+        // One at a time, so two uploads can't both take the last of the quota.
+        let _one = self.app_limits.saving();
+        prune_folder(&dir);
+        if !fits(&dir, bytes.len() as u64, MAX_APP_BYTES, MAX_APP_FILES) {
+            return Err(AppUploadsFull.into());
+        }
         self.write_upload(&app_folder(token), name, bytes)
     }
 
@@ -130,6 +149,18 @@ fn app_folder(token: &str) -> String {
     format!("app-{}", safe_name(token))
 }
 
+/// Whether `more` bytes still fit in `dir` under the two limits.
+fn fits(dir: &Path, more: u64, max_bytes: u64, max_files: usize) -> bool {
+    let sizes: Vec<u64> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|f| f.metadata().ok())
+        .map(|m| m.len())
+        .collect();
+    sizes.len() < max_files && sizes.iter().sum::<u64>().saturating_add(more) <= max_bytes
+}
+
 /// "20261125-223812" in local-ish time (UTC is fine: it's only for ordering).
 fn chrono_stamp() -> String {
     let secs = SystemTime::now()
@@ -162,21 +193,26 @@ pub fn prune(data_dir: &Path) {
         return;
     };
     for s in sessions.flatten() {
-        let Ok(files) = std::fs::read_dir(s.path()) else {
-            continue;
-        };
-        for f in files.flatten() {
-            let old = f
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > KEEP);
-            if old {
-                let _ = std::fs::remove_file(f.path());
-            }
-        }
+        prune_folder(&s.path());
         let _ = std::fs::remove_dir(s.path()); // only if now empty
+    }
+}
+
+/// Remove the files in one upload folder that are older than a week.
+fn prune_folder(dir: &Path) {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for f in files.flatten() {
+        let old = f
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > KEEP);
+        if old {
+            let _ = std::fs::remove_file(f.path());
+        }
     }
 }
 
@@ -192,6 +228,23 @@ mod tests {
         assert_eq!(safe_name("a;rm -rf $HOME.txt"), "a_rm -rf _HOME.txt");
         assert_eq!(safe_name(""), "file");
         assert_eq!(chrono_stamp().len(), 15);
+    }
+
+    #[test]
+    fn an_apps_folder_has_a_size_and_a_file_limit() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("app-1");
+        assert!(fits(&dir, 10, 10, 1), "a missing folder is empty");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a"), [0; 6]).unwrap();
+        assert!(fits(&dir, 4, 10, 2));
+        assert!(!fits(&dir, 5, 10, 2), "too many bytes");
+        assert!(!fits(&dir, 1, 10, 1), "too many files");
+        // A file past its week makes room again.
+        let old = std::fs::File::options().write(true).open(dir.join("a")).unwrap();
+        old.set_modified(SystemTime::now() - KEEP - Duration::from_secs(60)).unwrap();
+        prune_folder(&dir);
+        assert!(fits(&dir, 10, 10, 1));
     }
 
     #[test]

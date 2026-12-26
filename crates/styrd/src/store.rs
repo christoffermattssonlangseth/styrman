@@ -3684,7 +3684,11 @@ impl Store {
     }
 
     /// The outer option indicates an active device, the inner an active linked person.
+    /// An app's device id (`app:<token id>`) answers for its token the same way.
     pub(crate) fn active_phone_person(&self, device_id: &str) -> Result<Option<Option<Person>>> {
+        if let Some(app) = device_id.strip_prefix(crate::daemon::apps::APP_DEVICE_PREFIX) {
+            return self.active_app_person(app);
+        }
         Ok(self
             .conn
             .query_row(

@@ -220,6 +220,37 @@ impl Daemon {
         Ok((bytes, mime))
     }
 
+    /// A shown image or PDF, for another app (docs/apps.md): the type is checked before
+    /// anything is read, only a plain file is opened, and at most `MAX_BYTES` are read.
+    pub(crate) fn shown_picture(
+        &self,
+        session: &SessionId,
+        file: &str,
+    ) -> Result<(Vec<u8>, &'static str)> {
+        if file.is_empty() || crate::uploads::safe_name(file) != file || file.contains("..") {
+            bail!("no such file");
+        }
+        let mime = mime_of(Path::new(file))
+            .filter(|m| m.starts_with("image/") || *m == "application/pdf")
+            .context("no such file")?;
+        let path = folder(&self.data_dir_path().context("no data folder")?, session).join(file);
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .context("no such file")?;
+        let meta = opened.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_BYTES {
+            bail!("no such file");
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        opened.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            bail!("no such file");
+        }
+        Ok((bytes, mime))
+    }
+
     /// A file the session mentions or changed (a PDF, image or document), for the phone
     /// to open: `path` as written, relative to the session's folder or absolute. A
     /// bare name is also looked for below each shared session's folder, breadth-first

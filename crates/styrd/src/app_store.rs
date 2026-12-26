@@ -3,6 +3,7 @@
 //! presence code ever sees an app token; `styr devices` lists both.
 
 use super::Store;
+use crate::policy::Person;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 use styr_core::ids::AgentKind;
@@ -91,6 +92,28 @@ impl Store {
             params![id, now],
         )?;
         Ok(())
+    }
+
+    /// Outer: whether app token `id` is active. Inner: the person who allowed it, while
+    /// they're on the team.
+    pub(super) fn active_app_person(&self, id: &str) -> Result<Option<Option<Person>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT p.id, p.name, p.role
+                 FROM app_tokens t
+                 LEFT JOIN people p ON p.id = t.person_id AND p.removed = 0
+                 WHERE t.id = ?1 AND t.revoked = 0",
+                [id],
+                |row| {
+                    if row.get::<_, Option<String>>(0)?.is_some() {
+                        Store::row_to_person(row).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .optional()?)
     }
 
     /// Returns whether an active app token was revoked.

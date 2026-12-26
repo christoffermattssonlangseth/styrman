@@ -8,10 +8,10 @@ The API is version 1 (`api: 1`). It only grows: new message types, kinds and fie
 
 The token is bound to:
 
-- **one folder**: canonical (symlinks resolved), inside the Mac user's home, and the top of a git checkout (it has a `.git`).
+- **one folder**: canonical (symlinks resolved), inside the Mac user's home, and the top of a git checkout (as `git` sees it; a stray `.git` isn't enough).
 - **agents `claude` and `codex`**.
 
-Allowed, only for shared sessions whose folder is exactly that folder (including ones you started there yourself):
+Allowed, only for shared sessions that are in exactly that folder (including ones you started there yourself):
 
 - list, read and subscribe to them;
 - start one (always in that folder);
@@ -20,11 +20,20 @@ Allowed, only for shared sessions whose folder is exactly that folder (including
 - stop the current turn;
 - fetch images and PDFs the agent showed (`styr show`).
 
+"In that folder" means both where the session was started and where its agent is now. If the agent moves to a subfolder or another project, the session is out of the app's reach until it comes back. It is checked again for every message, event, page of history and file. If the folder itself is replaced by a link to somewhere else, the token reaches nothing.
+
+Two kinds of approval are only answered on your phone, even in that folder: access to your mail, and spending a goal's review reserve. The app gets the `approval` event with no `choices`.
+
 Everything else is refused: other sessions and folders (subfolders too), projects, jobs, forms, settings, the file browser, push registration, the Lead, team changes, and creating tokens. A phone token doesn't work on `/v1/app/…`, and an app token doesn't work on any phone route.
 
-- **Team mode:** the app acts as the person who allowed the pairing, and that person's role applies. A viewer's app can only read. A member's app can steer only that member's own sessions. Codes from `styr pair --app` act as the team's owner.
-- **Audit:** every action, and every refusal, is in the audit log as `via Lunta: …` with the device `app:<id>`.
-- **Rate limits:** 30 messages in a burst, then 5 a second per connection. At most 6 starts in 10 minutes per token. Past either limit the reply is `error` with code `rate_limited`.
+- **Team mode:** the app acts as the person who allowed the pairing and may do what that person may do from their phone right now: same role, same workspaces, same rules for who may approve which command. A viewer's app can only read. If the person loses the role or the workspace, or is removed, the app loses it too, also for a start that is still waiting in the usage queue. Only an owner's app may send terminal control characters. Codes from `styr pair --app` act as the team's owner.
+- **Audit:** every action, and every refusal, is in the audit log as `via Lunta: …` with the device `app:<id>`. `list` is logged once per connection.
+- **Agents:** when Styrman switches a start to another agent (usage balancing, or a substitute from the usage queue), it only picks one the token may run.
+- **Limits**, all per token, however many sockets the app opens:
+  - 30 WebSocket messages in a burst, then 5 a second (`error` with code `rate_limited`).
+  - 60 HTTP requests and new sockets in a burst, then 10 a second (`429`). Three uploads or downloads run at a time; more wait.
+  - 6 starts in 10 minutes (`rate_limited`).
+  - 500 uploaded files and 1 GB in all. Files are removed after a week. Past that, an upload gets `507`, and a message with an inline attachment gets code `storage_full`.
 
 ## Pairing (PKCE)
 
@@ -58,7 +67,7 @@ Everything else is refused: other sessions and folders (subfolders too), project
     "agents": ["claude", "codex"], "id": "01JH…"}
    ```
 
-   The code is used up by the first try. A wrong verifier also uses it up, so pairing has to start again. If the code is wrong, used or expired, or the verifier doesn't match, the reply is `403`. If the folder stopped qualifying, it's `400`. Wrong codes count toward the same brake as phone pairing codes.
+   The code is used up by the first try. A wrong verifier also uses it up, so pairing has to start again. If the code is wrong, used or expired, or the verifier doesn't match, the reply is `403`. If the folder stopped qualifying, it's `400`. After too many wrong codes, pairing apps pauses for a minute (`429`). Phones aren't affected.
 
 Without the phone, on the Mac: `styr pair --app lunta --dir "~/Lunta Agent"` prints a code for the same exchange, plus the `mac` and `pin`. Add `--challenge <challenge>` to require the verifier, or `--json` for JSON output. A code without a challenge needs no verifier: it was printed in your own terminal.
 
@@ -81,6 +90,24 @@ Owner only (in team mode, `owner` role). The reply:
 
 On a refusal (unknown app, wrong callback, bad folder, not the owner) the reply is `{"type": "error", "id": "app-pairing", "message": "…"}`.
 
+### Listing and revoking from the Styrman app
+
+Owner only, like the message above:
+
+```json
+{"type": "list_apps"}
+{"type": "revoke_app", "id": "01JH…"}
+```
+
+Both are answered with the apps that still have access:
+
+```json
+{"type": "apps", "apps": [{"id": "01JH…", "name": "Lunta (app) · ~/Lunta Agent",
+ "created_ms": 1798300000000, "last_seen_ms": 1798300500000}]}
+```
+
+`last_seen_ms` is absent until the app has connected. A refusal is `{"type": "error", "id": "apps", "message": "…"}`.
+
 ## The API
 
 `GET /v1/app/ws` with `Authorization: Bearer <token>`, on the Tailscale address or on loopback (`http://127.0.0.1:4719`, for Mac apps): it's the same token on both. Every message is a JSON text frame with a `type`. Replies to `start`, `send` and `answer` echo the optional `id` you sent with them.
@@ -100,7 +127,7 @@ On a refusal (unknown app, wrong callback, bad folder, not the owner) the reply 
 {"type": "stop", "session": "01JH…"}
 ```
 
-- **`subscribe`** first sends the events after `after_seq` (absent or 0 means from the start), then `subscribed {session, last_seq}`, then live events. To resume after a reconnect, subscribe with the last `seq` you saw.
+- **`subscribe`** first sends the events after `after_seq` (absent or 0 means from the start), then `subscribed {session, last_seq}`, then live events. To resume after a reconnect, subscribe with the last `seq` you saw. A subscription ends with `unsubscribed {session, message}` when the app may no longer read the session: its agent left the folder, it is no longer shared, or rights changed. Subscribe again from the last `seq` once `list` shows it.
 - **`answer`**: `allow` picks the agent's "allow once", and `deny` its "deny". A question (`kind: question`) takes `answers` (question → chosen label, or a list of labels) with `decision: allow`. A deny's `note` is sent to the agent as the next message. `session` is optional: the daemon finds the request among the folder's sessions.
 - **Attachments**: either inline, `{"name": "fig.png", "data": "<base64>"}`, or uploaded first with `POST /v1/app/upload?name=fig.png` (the raw bytes, token in the header), which returns `{"upload": "<name>"}`. You can send at most 10 per message. Files go to Styrman's data folder, never into the repository, and their paths are added at the end of the message. Size limits match the phone's (25 MB, or 100 MB for video). A message over the socket can be at most 16 MB.
 - **`stop`** stops the current turn, as the phone's stop button does.
@@ -114,6 +141,7 @@ On a refusal (unknown app, wrong callback, bad folder, not the owner) the reply 
  "status": "waiting", "updated": 1798300000000, "last_seq": 57}]}
 {"type": "session", "session": {"id": "01JH…", "agent": "claude", "status": "working", "updated": 1798300001000, "last_seq": 58}}
 {"type": "subscribed", "session": "01JH…", "last_seq": 57}
+{"type": "unsubscribed", "session": "01JH…", "message": "Not allowed: that session isn't in this app's folder."}
 {"type": "started", "session": "01JH…", "id": "s1"}
 {"type": "queued", "message": "Claude is out of usage until 14:00", "id": "s1"}
 {"type": "sent", "session": "01JH…", "queued": false, "id": "m1"}
@@ -122,7 +150,7 @@ On a refusal (unknown app, wrong callback, bad folder, not the owner) the reply 
 {"type": "error", "code": "denied", "message": "Not allowed: that session isn't in this app's folder.", "id": "m1"}
 ```
 
-`status` is `working`, `needs_approval`, `waiting`, `error` or `done`. Error codes: `denied`, `not_found`, `bad_request`, `rate_limited`, `failed`, `unsupported_api`.
+`status` is `working`, `needs_approval`, `waiting`, `error` or `done`. Error codes: `denied`, `not_found`, `bad_request`, `rate_limited`, `storage_full`, `failed`, `unsupported_api`.
 
 Events: `{"type": "event", "session", "seq", "at_ms", "kind", …}`. `seq` increases within a session. Kinds the app doesn't see (reasoning, plans, checks) are skipped, so there can be gaps in `seq`.
 
@@ -147,8 +175,10 @@ Events: `{"type": "event", "session", "seq", "at_ms", "kind", …}`. `seq` incre
 - **`tool`** gives a summary only, never the input or output.
 - **`resolved`**: `outcome` is `allow`, `deny`, `answered` or `cancelled`. It is sent wherever the request was answered (the app, the phone, the terminal).
 - **`status`** values are `started`, `working` or `ended`.
-- **`file`**: fetch `url` with the token. Only images and PDFs are offered.
+- **`file`**: fetch `url` with the token. Only images and PDFs are offered, up to 25 MB.
 
 ## Revoking
 
-The app is listed with your devices as **Lunta (app) · ~/Lunta Agent**. To revoke it, run `styr devices revoke <id>` (the end of the id is enough). Revoking closes its socket at once and the token stops working.
+The app is listed with your devices as **Lunta (app) · ~/Lunta Agent**. To revoke it, run `styr devices revoke <id>` (the end of the id is enough), or revoke it in the Styrman app once that shows paired apps. The token stops working at once. Its sockets close even in the middle of a replay, an upload in progress is dropped, and a start waiting in the usage queue won't run.
+
+A socket also closes when people, roles or workspaces change in team mode. Connect again: the token still works if its person still has access.

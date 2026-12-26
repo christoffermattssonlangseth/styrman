@@ -2442,6 +2442,7 @@ fn app_api_wire_shape() {
     roundtrip_server(json!({"type": "session", "session": {"id": "S", "agent": "claude",
         "status": "working", "updated": 5, "last_seq": 9}}));
     roundtrip_server(json!({"type": "subscribed", "session": "S", "last_seq": 9}));
+    roundtrip_server(json!({"type": "unsubscribed", "session": "S", "message": "Not allowed."}));
     roundtrip_server(json!({"type": "started", "session": "S", "id": "s1"}));
     roundtrip_server(json!({"type": "queued", "message": "later"}));
     roundtrip_server(json!({"type": "sent", "session": "S", "queued": true, "id": "m1"}));
@@ -2485,4 +2486,14 @@ fn app_api_wire_shape() {
         "expires_ms": 9, "host": "Mac"});
     let msg: ServerMsg = serde_json::from_value(code.clone()).unwrap();
     assert_eq!(serde_json::to_value(msg).unwrap(), code);
+
+    // Paired apps in the phone's device list (owner only).
+    for wire in [json!({"type": "list_apps"}), json!({"type": "revoke_app", "id": "I"})] {
+        let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+    let apps = json!({"type": "apps", "apps": [{"id": "I", "name": "Lunta (app) · ~/Lunta Agent",
+        "created_ms": 5, "last_seen_ms": 9}]});
+    let msg: ServerMsg = serde_json::from_value(apps.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), apps);
 }

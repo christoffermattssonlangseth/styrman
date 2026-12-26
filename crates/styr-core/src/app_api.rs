@@ -291,6 +291,13 @@ pub enum AppServerMsg {
         session: SessionId,
         last_seq: u64,
     },
+    /// A subscription ended: the session left the app's folder (its agent may have
+    /// moved to a subfolder), stopped being shared, or the app may no longer read it.
+    /// Subscribe again from the last seq once `list` shows it.
+    Unsubscribed {
+        session: SessionId,
+        message: String,
+    },
     /// `start` was accepted: the session opens when the agent runs.
     Started {
         session: SessionId,
@@ -319,7 +326,8 @@ pub enum AppServerMsg {
         session: SessionId,
     },
     Error {
-        /// `denied`, `not_found`, `bad_request`, `rate_limited`, `failed`, `unsupported_api`.
+        /// `denied`, `not_found`, `bad_request`, `rate_limited`, `storage_full`, `failed`,
+        /// `unsupported_api`.
         code: String,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

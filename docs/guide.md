@@ -956,7 +956,7 @@ In an agent's reply, `lunta://open?id=<paper>` (optionally `&highlight=<id>`) is
 
 An app such as Lunta can run Claude and Codex through Styrman, in one folder you choose. When the app asks, Styrman shows **Let Lunta run Claude/Codex in ~/Lunta Agent on <Mac>?** and lists what it can and can't do. If you tap Allow, the app gets its own token.
 
-That token only works for that folder, which must be a git checkout inside your home folder. With it the app can list, read, start, message, answer and stop sessions there, including ones you started there yourself. It can't reach other sessions, projects, jobs, settings or files, and it can't make tokens. Everything it does is in `styr audit` as "via Lunta". Its approvals still reach your phone as usual.
+That token only works for that folder, which must be a git checkout inside your home folder. With it the app can list, read, start, message, answer and stop sessions there, including ones you started there yourself. If a session's agent moves to another folder, even a subfolder, the app loses it until it comes back. In team mode the app can do no more than the person who allowed it. It can't reach other sessions, projects, jobs, settings or files, and it can't make tokens. Everything it does is in `styr audit` as "via Lunta". Its approvals still reach your phone as usual, and approvals to read your mail or spend a goal's review reserve can only be answered there.
 
 - **Pairing from the Mac:** `styr pair --app lunta --dir "~/Lunta Agent"` prints a code to type into the app. The code works once and expires in 2 minutes.
 - **Revoking:** the app shows up in `styr devices` as **Lunta (app) · ~/Lunta Agent**. `styr devices revoke <id>` cuts it off at once.

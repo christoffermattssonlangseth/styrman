@@ -1,10 +1,11 @@
 //! Styrman for other apps (docs/apps.md): pairing with a one-time code and PKCE,
 //! the app token's scope (and what it is refused), resume by seq, approvals and
-//! questions answered by the app, and a revoke that cuts its socket.
+//! questions answered by the app, and a revoke that cuts its socket and transfers.
 //!
 //! Every test points HOME at the same scratch home (set once, before any daemon
 //! starts): app folders must be inside home. No test sends a `start` that could
-//! launch an agent; starts are only checked where they are refused.
+//! launch an agent; starts are only checked where they are refused. Allowed starts go
+//! through a fake launcher in `apps.rs`'s own tests.
 
 mod common;
 use common::*;
@@ -25,10 +26,16 @@ fn home() -> &'static Path {
     HOME.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap().keep();
         let home = std::fs::canonicalize(dir).unwrap().join("home");
-        for repo in ["Lunta Agent/.git", "other/.git", "plain"] {
-            std::fs::create_dir_all(home.join(repo)).unwrap();
+        for dir in ["Lunta Agent/sub", "other", "plain", "../outside"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
         }
-        std::fs::create_dir_all(home.parent().unwrap().join("outside/.git")).unwrap();
+        for repo in ["Lunta Agent", "other", "../outside"] {
+            let git = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(home.join(repo))
+                .status();
+            assert!(git.unwrap().success());
+        }
         // SAFETY: set once, before this binary's first daemon starts.
         unsafe { std::env::set_var("HOME", &home) };
         home
@@ -367,17 +374,20 @@ async fn the_token_reaches_only_its_folder() {
         .await;
     assert!(denied(&app.next().await.unwrap()));
 
-    // Messages are rate-limited per connection.
-    for _ in 0..45 {
-        app.send(json!({"type": "list"})).await;
-    }
+    // Messages are rate-limited per token: a second socket brings no second budget.
+    let mut second = FakeApp::connect(&base, token).await.unwrap();
     let mut limited = 0;
-    for _ in 0..45 {
-        if matches!(app.next().await.unwrap(), AppServerMsg::Error { code, .. } if code == "rate_limited") {
-            limited += 1;
+    for app in [&mut app, &mut second] {
+        for _ in 0..40 {
+            app.send(json!({"type": "list"})).await;
+        }
+        for _ in 0..40 {
+            if matches!(app.next().await.unwrap(), AppServerMsg::Error { code, .. } if code == "rate_limited") {
+                limited += 1;
+            }
         }
     }
-    assert!(limited >= 5, "{limited}");
+    assert!(limited >= 35, "{limited}");
     d.stop().await;
 }
 
@@ -545,5 +555,250 @@ async fn devices_list_and_revoke_cut_the_socket() {
         panic!("devices")
     };
     assert!(devices.iter().find(|x| x.id == paired.id).unwrap().revoked);
+    d.stop().await;
+}
+
+/// The phone's next `apps` list, or the error it got instead.
+async fn apps(ws: &mut Ws, msg: Value) -> Result<Vec<styr_core::phone::PairedApp>, String> {
+    send(ws, msg).await;
+    loop {
+        match recv(ws).await {
+            ServerMsg::Apps { apps } => return Ok(apps),
+            ServerMsg::Error { id: Some(id), message } if id == "apps" => return Err(message),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_lists_and_revokes_apps_from_the_phone() {
+    let d = daemon().await;
+    let (mut ws, _) = phone(&d).await;
+    let (mut app, paired) = app(&d).await;
+    let listed = apps(&mut ws, json!({"type": "list_apps"})).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((&*listed[0].id, &*listed[0].name), (&*paired.id, "Lunta (app) · ~/Lunta Agent"));
+    let revoke = json!({"type": "revoke_app", "id": paired.id});
+    assert_eq!(apps(&mut ws, revoke.clone()).await.unwrap(), []);
+    assert!(app.closed().await);
+    apps(&mut ws, revoke).await.unwrap_err();
+    d.stop().await;
+}
+
+/// Puts the agent of `native` in `cwd`, with one message there.
+async fn say(d: &Daemon, native: &str, cwd: &Path, text: &str) {
+    let message = EventKind::AssistantMessage {
+        message: MessageId::from(text),
+        text: text.into(),
+        mode: TextMode::Final,
+    };
+    ingest(d, native, cwd, vec![message]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_subscription_ends_when_the_session_leaves_the_folder() {
+    let d = daemon().await;
+    let session = shared_session(&d, "lunta-4", &lunta()).await;
+    let (mut app, _) = app(&d).await;
+    let secret = |m: &AppServerMsg| format!("{m:?}").contains("secret");
+    let ended = |m: &AppServerMsg| matches!(m, AppServerMsg::Unsubscribed { session: s, .. } if *s == session);
+
+    app.send(json!({"type": "subscribe", "session": session})).await;
+    let (_, last) = history(&mut app).await;
+    // Its agent works in a subfolder, then in another project: nothing of it arrives.
+    for away in [lunta().join("sub"), home().join("other")] {
+        say(&d, "lunta-4", &away, "secret").await;
+        let end = app
+            .until(|m| {
+                assert!(!secret(m), "{m:?}");
+                ended(m)
+            })
+            .await;
+        assert!(ended(&end));
+        say(&d, "lunta-4", &away, "secret too").await;
+        for msg in [
+            json!({"type": "subscribe", "session": session, "after_seq": last}),
+            json!({"type": "send", "session": session, "text": "hi"}),
+            json!({"type": "stop", "session": session}),
+        ] {
+            app.send(msg.clone()).await;
+            let reply = app.next().await.unwrap();
+            assert!(matches!(&reply, AppServerMsg::Error { code, .. } if code == "denied"), "{msg}: {reply:?}");
+        }
+        app.send(json!({"type": "list"})).await;
+        assert_eq!(app.next().await.unwrap(), AppServerMsg::Sessions { sessions: vec![] });
+        // Back in the folder: it can be read again.
+        say(&d, "lunta-4", &lunta(), "back").await;
+        app.send(json!({"type": "subscribe", "session": session, "after_seq": last})).await;
+        app.until(|m| matches!(m, AppServerMsg::Subscribed { .. })).await;
+    }
+    // Sharing turned off ends it too.
+    d.call(Request::Hook {
+        hook: hook("lunta-4", &lunta(), "UserPromptSubmit", json!({"prompt": "/styr off"})),
+    })
+    .await;
+    app.until(ended).await;
+    d.stop().await;
+}
+
+/// Shows `name` in `session` (`styr show`); returns the name it is kept under.
+async fn show(d: &Daemon, session: &SessionId, name: &str) -> String {
+    let path = d.paths.data_dir.join(name);
+    std::fs::write(&path, b"\x89PNG bytes").unwrap();
+    let r = d
+        .call(Request::ShowFile {
+            launch_id: None,
+            session: Some(session.to_string()),
+            path,
+            caption: None,
+            command: None,
+            inputs: vec![],
+        })
+        .await;
+    assert!(matches!(r, Response::Ok), "{r:?}");
+    std::fs::read_dir(d.paths.data_dir.join("shown").join(session.as_str()))
+        .unwrap()
+        .flatten()
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .find(|f| f.ends_with(name))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shown_files_and_uploads_stay_with_their_app() {
+    let d = daemon().await;
+    let base = base(&d).await;
+    let session = shared_session(&d, "lunta-5", &lunta()).await;
+    let (mut first, one) = app(&d).await;
+    let (mut second, two) = app(&d).await;
+    let c = reqwest::Client::new();
+    let get = |file: String| {
+        c.get(format!("{base}/v1/app/file/{session}/{file}")).bearer_auth(&one.token).send()
+    };
+
+    let plot = show(&d, &session, "plot.png").await;
+    let r = get(plot.clone()).await.unwrap();
+    assert_eq!((r.status().as_u16(), &r.headers()["content-type"]), (200, &"image/png".parse().unwrap()));
+    assert_eq!(&r.bytes().await.unwrap()[..], b"\x89PNG bytes");
+    // Only pictures and PDFs, never through a link, and no other names.
+    let data = show(&d, &session, "data.csv").await;
+    let shown = d.paths.data_dir.join("shown").join(session.as_str());
+    std::os::unix::fs::symlink(home().join("other/.git/config"), shown.join("link.png")).unwrap();
+    for file in [data, "link.png".into(), "missing.png".into(), "..%2Fx.png".into()] {
+        assert_eq!(get(file.clone()).await.unwrap().status(), 404, "{file}");
+    }
+    say(&d, "lunta-5", &lunta().join("sub"), "away").await;
+    assert_eq!(get(plot).await.unwrap().status(), 403, "its agent left the folder");
+    say(&d, "lunta-5", &lunta(), "back").await;
+
+    // One app's upload is nothing to another, even in the same folder.
+    let upload = c.post(format!("{base}/v1/app/upload?name=a.txt")).bearer_auth(&one.token).body("hello");
+    let r: Value = upload.send().await.unwrap().json().await.unwrap();
+    let msg = json!({"type": "send", "session": session, "text": "see", "attachments": [{"upload": r["upload"]}]});
+    second.send(msg.clone()).await;
+    let reply = second.next().await.unwrap();
+    assert!(matches!(&reply, AppServerMsg::Error { code, message, .. } if code == "bad_request" && message.contains("no such upload")), "{reply:?}");
+    first.send(msg).await;
+    let reply = first.next().await.unwrap();
+    assert!(!format!("{reply:?}").contains("no such upload"), "{reply:?}");
+
+    first.send(json!({"type": "list"})).await;
+    first.next().await.unwrap();
+    first.send(json!({"type": "subscribe", "session": session})).await;
+    first.until(|m| matches!(m, AppServerMsg::Subscribed { .. })).await;
+    let Response::Audit { entries } = d.call(Request::Audit { since_ms: 0, limit: 200, person: None }).await
+    else {
+        panic!("audit")
+    };
+    for what in ["listed sessions", "subscribed", "fetched ", "uploaded "] {
+        let device = format!("app:{}", one.id);
+        let done = |e: &&styr_core::audit::AuditEntry| {
+            e.device_id.as_ref() == Some(&device) && e.detail.starts_with(&format!("via Lunta: {what}"))
+        };
+        assert_eq!(entries.iter().filter(done).count(), 1, "{what}: {entries:?}");
+    }
+    assert_ne!(one.id, two.id);
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoking_stops_a_replay_to_a_slow_reader_and_an_upload_in_flight() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let d = daemon().await;
+    let base = base(&d).await;
+    let session = shared_session(&d, "lunta-6", &lunta()).await;
+    // Far more history than the socket's buffers hold.
+    let text = "x".repeat(256 * 1024);
+    for page in 0..20 {
+        let events = (0..10)
+            .map(|n| EventKind::AssistantMessage {
+                message: MessageId::from(format!("m{page}-{n}").as_str()),
+                // Each its own: the daemon drops a repeated message.
+                text: format!("{page}-{n} {text}"),
+                mode: TextMode::Final,
+            })
+            .collect();
+        ingest(&d, "lunta-6", &lunta(), events).await;
+    }
+    let Response::Sessions { sessions } = d.call(Request::ListSessions { include_unshared: false }).await
+    else {
+        panic!("sessions")
+    };
+    assert!(sessions[0].last_seq >= 200, "{}", sessions[0].last_seq);
+    let (mut app, paired) = app(&d).await;
+    app.send(json!({"type": "subscribe", "session": session})).await;
+    app.next().await.unwrap(); // it streams; now the reader stalls
+
+    // Meanwhile an upload has sent half its body.
+    let host = base.strip_prefix("http://").unwrap();
+    let mut upload = tokio::net::TcpStream::connect(host).await.unwrap();
+    let head = format!(
+        "POST /v1/app/upload?name=half.txt HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Length: 10\r\n\r\nhalf.",
+        paired.token
+    );
+    upload.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert!(matches!(d.call(Request::RevokeDevice { id: paired.id.clone() }).await, Response::Ok));
+    let mut events = 1;
+    while let Some(msg) = app.next().await {
+        assert!(!matches!(msg, AppServerMsg::Subscribed { .. }), "the replay went on");
+        events += 1;
+    }
+    assert!(events < 200, "{events}");
+
+    let _ = upload.write_all(b"done.").await;
+    let mut reply = vec![0; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), upload.read(&mut reply))
+        .await
+        .expect("the upload is answered")
+        .unwrap();
+    let reply = String::from_utf8_lossy(&reply[..n]).into_owned();
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    let kept = d.paths.data_dir.join("uploads").join(format!("app-{}", paired.id));
+    assert!(!kept.exists(), "nothing was saved");
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_app_logins_lock_no_one_out() {
+    let d = daemon().await;
+    let base = base(&d).await;
+    let (_, paired) = app(&d).await;
+    let c = reqwest::Client::new();
+    let mut last = 0;
+    for _ in 0..25 {
+        let r = c.post(format!("{base}/v1/app/upload?name=x")).bearer_auth("sa1.nobody.x").send();
+        last = r.await.unwrap().status().as_u16();
+    }
+    assert_eq!(last, 429);
+    for _ in 0..25 {
+        last = pair(&base, "WRONGWRONG", None).await.0;
+    }
+    assert_eq!(last, 429, "guessing pairing codes is braked");
+    // The paired app and a phone still get in.
+    assert!(FakeApp::connect(&base, &paired.token).await.is_ok());
+    let (url, token) = paired_phone(&d).await;
+    assert!(connect(&url, &token).await.is_ok());
     d.stop().await;
 }
