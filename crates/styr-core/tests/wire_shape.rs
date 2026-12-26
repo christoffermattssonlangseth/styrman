@@ -1602,6 +1602,7 @@ fn work_items_wire_shape() {
                     status: Some("Testing the delay bounds".into()),
                     conditions: vec![],
                     time: None,
+                    idle: None,
                 },
             },
             WorkItem {

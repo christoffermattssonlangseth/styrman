@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS work_item_title_from (
     item    TEXT PRIMARY KEY,
     helper  TEXT NOT NULL
 );
+-- An item whose title styrd took from a helper's brief (the lead never set it),
+-- with the feature name found when the helper started ('' when none).
+CREATE TABLE IF NOT EXISTS work_item_title_auto (
+    item  TEXT PRIMARY KEY,
+    name  TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS work_item_conditions (
     item  TEXT PRIMARY KEY,
     data  TEXT NOT NULL
@@ -191,6 +197,35 @@ impl Store {
             None => self
                 .conn
                 .execute("DELETE FROM work_item_title_from WHERE item = ?1", [item])?,
+        };
+        Ok(())
+    }
+
+    /// `Some(name)` when styrd took `item`'s title from a helper's brief (`name`
+    /// is the feature name noted then, empty if none); `None` for a title the
+    /// lead set.
+    pub(crate) fn work_title_auto(&self, item: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name FROM work_item_title_auto WHERE item = ?1",
+                [item],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    /// Record (`Some(name)`) or forget (`None`) that `item`'s title is styrd's.
+    pub(crate) fn set_work_title_auto(&self, item: &str, name: Option<&str>) -> Result<()> {
+        match name {
+            Some(name) => self.conn.execute(
+                "INSERT INTO work_item_title_auto (item, name) VALUES (?1, ?2)
+                 ON CONFLICT(item) DO UPDATE SET name = excluded.name",
+                params![item, name],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM work_item_title_auto WHERE item = ?1", [item])?,
         };
         Ok(())
     }
@@ -411,6 +446,10 @@ impl Store {
     pub(crate) fn delete_work_of(tx: &rusqlite::Connection, session: &SessionId) -> Result<()> {
         tx.execute(
             "DELETE FROM work_item_conditions WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
+            [session.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM work_item_title_auto WHERE item IN (SELECT id FROM work_items WHERE session = ?1)",
             [session.as_str()],
         )?;
         tx.execute(

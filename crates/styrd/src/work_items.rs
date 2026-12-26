@@ -4,9 +4,13 @@
 //! line or first line) and adds later helpers to it when their brief names the same
 //! title or they work in the same worktree. A read-only reviewer of an item's
 //! worktree or commit moves it to `review`; a new writing helper on an item past
-//! writing moves it to `fixing`. Nothing else is guessed: when the helpers stop,
+//! writing moves it to `fixing`. Nothing else is stored: when the helpers stop,
 //! the item says so (`helpers_finished`) and stays where it is until the agent
-//! marks it with `styr work set`. See docs/guide.md, "Work strip".
+//! marks it with `styr work set`. What is shown is read live (`derive`): a title
+//! styrd took from a brief shows as the feature name (branch, folder), a stage the
+//! lead left at writing moves on commits, passing checks and a merge into main,
+//! an empty outline is filled from the helper's first prompt, and an item quiet
+//! for a day says how long it has been idle. See docs/guide.md, "Work strip".
 
 use super::{BusMsg, Daemon, Inner, caller::LocalCaller};
 use crate::api::Need;
@@ -19,10 +23,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+#[path = "work_card.rs"]
+mod work_card;
 #[path = "work_left.rs"]
 mod work_left;
 use styr_core::SessionStatus;
-use styr_core::checks::ChecksBrief;
+use styr_core::checks::{ChecksBrief, ChecksState};
 use styr_core::event::now_ms;
 use styr_core::ids::SessionId;
 use styr_core::ipc::Response;
@@ -283,7 +289,8 @@ fn helpers_finished(g: &Inner, helpers: &[SessionId]) -> bool {
 /// Fill in what styrd reads live, from the helpers `viewer` may see (the newest
 /// few; the others aren't sent or read): finished or asking helpers, and the
 /// latest checks run of a helper's session or of its own worktree (not the lead's
-/// folder, which every item shares). Never touches the stage.
+/// folder, which every item shares). Moves a stage only forward, on evidence the
+/// lead has not already passed (`work_card::lifted`), and never in the store.
 fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
     let all_helpers = item.helpers.clone();
     // A brief is visible only to viewers of its helper. A manual outline is
@@ -321,6 +328,38 @@ fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
         .ok()
         .flatten()
         .and_then(|r| r.cwd);
+    // The first helper this viewer may see (the brief is theirs to read).
+    let first_visible = all_helpers
+        .iter()
+        .find_map(|h| viewer.session(g, h).map(|r| (h.clone(), r)));
+    // A title styrd took from the brief (not one the lead set) becomes a short
+    // feature name: the helper's branch, else its worktree folder, else the first
+    // line without its "Context:" label.
+    if item.title != NEUTRAL_TITLE
+        && g.store.work_title_source(&item.id).ok().flatten().is_none()
+    {
+        let noted = g.store.work_title_auto(&item.id).ok().flatten();
+        if noted.is_some() || work_card::looks_like_brief(&item.title) {
+            let live = first_visible
+                .as_ref()
+                .and_then(|(_, record)| own_feature_name(record, lead_cwd.as_deref()));
+            let stored = noted
+                .filter(|name| !name.is_empty())
+                .filter(|_| first_visible.is_some());
+            item.title = live
+                .or(stored)
+                .unwrap_or_else(|| work_card::strip_label(&item.title));
+        }
+    }
+    // No outline yet: a short one from the helper's first prompt (not for an
+    // outline the lead cleared on purpose, and only for those who see the helper).
+    if item.outline.is_empty()
+        && g.store.work_outline(&item.id).ok().flatten().is_none()
+        && let Some((helper, _)) = &first_visible
+        && let Ok(Some(prompt)) = g.store.first_user_prompt(helper)
+    {
+        item.outline = outline_from_brief(&prompt);
+    }
     let asking = helpers
         .iter()
         .find(|(h, _)| {
@@ -377,21 +416,99 @@ fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
         })
         .max_by_key(|(at_ms, _)| *at_ms)
         .map(|(_, said)| said);
+    let steps = g
+        .store
+        .work_steps(&item.id, STEPS_SHOWN)
+        .unwrap_or_default();
+    let now = now_ms();
+    // Stage from evidence after the item started: commits on, and a merge of, the
+    // helpers' branches (read from git's files), and a passing checks run.
+    let since = steps
+        .first()
+        .map(|s| s.at_ms)
+        .or_else(|| helpers.first().map(|(_, r)| r.created_ms));
+    if let Some(since) = since
+        && rank_open(item.stage)
+    {
+        let mut evidence = work_card::Evidence {
+            checks_passed: checks
+                .as_ref()
+                .is_some_and(|c| c.state == ChecksState::Passed && c.started_ms >= since),
+            ..Default::default()
+        };
+        for (_, record) in &helpers {
+            let Some(cwd) = record.cwd.as_ref().filter(|c| Some(*c) != lead_cwd.as_ref()) else {
+                continue;
+            };
+            let Some(tree) = work_card::Tree::of(cwd) else {
+                continue;
+            };
+            let Some(branch) = tree.branch() else {
+                continue;
+            };
+            evidence.committed |= tree.committed_since(&branch, since);
+            evidence.merged |= tree.merged_since(&branch, since);
+        }
+        item.stage = work_card::lifted(item.stage, evidence);
+    }
+    // Quiet for over a day with no helper working: say so.
+    let states: Vec<SessionStatus> = helpers
+        .iter()
+        .filter_map(|(h, _)| g.trackers.get(h).map(|t| t.status()))
+        .collect();
+    let working = states
+        .iter()
+        .any(|s| matches!(s, SessionStatus::Working | SessionStatus::NeedsApproval));
+    let idle = if working || item.stage.is_closed() {
+        None
+    } else {
+        let touched = latest
+            .as_ref()
+            .map_or(item.updated_ms, |l| l.at_ms.max(item.updated_ms));
+        let helper = if states.contains(&SessionStatus::Waiting) {
+            Some("waiting")
+        } else if states.contains(&SessionStatus::Error) {
+            Some("stopped with an error")
+        } else if !states.is_empty() {
+            Some("done")
+        } else {
+            None
+        };
+        work_card::idle_text(now, touched, helper)
+    };
     item.derived = WorkDerived {
         helpers_finished: helpers_finished(g, &item.helpers),
         asking,
         checks,
-        steps: g
-            .store
-            .work_steps(&item.id, STEPS_SHOWN)
-            .unwrap_or_default(),
+        steps,
         latest,
         status,
         conditions: vec![],
         time: None,
+        idle,
     };
     item.derived.conditions = work_left::conditions(g, item);
-    item.derived.time = work_left::estimate(g, workload, item, &all_helpers, now_ms());
+    item.derived.time = work_left::estimate(g, workload, item, &all_helpers, now);
+}
+
+/// Stages evidence may still move forward.
+fn rank_open(stage: WorkStage) -> bool {
+    matches!(
+        stage,
+        WorkStage::Writing | WorkStage::Review | WorkStage::Fixing | WorkStage::Checks
+    )
+}
+
+/// The feature a helper in a checkout of its own works on: its branch, else the
+/// folder. `None` in the lead's own folder, which every item shares.
+fn own_feature_name(record: &SessionRecord, lead_cwd: Option<&Path>) -> Option<String> {
+    let cwd = record.cwd.as_deref().filter(|c| Some(*c) != lead_cwd)?;
+    work_card::Tree::of(cwd)
+        .and_then(|tree| tree.branch())
+        .and_then(|branch| work_card::feature_name(&branch))
+        .or_else(|| {
+            work_card::feature_name(&cwd.file_name()?.to_string_lossy())
+        })
 }
 
 /// `wanted` among `items`: an id, a number from `styr work list` (1 = oldest), a
@@ -809,6 +926,18 @@ impl Daemon {
                         updated_ms: now,
                         derived: Default::default(),
                     };
+                    // Styrd's title, not the lead's: shown as the feature name.
+                    if !work_card::has_goal(brief) {
+                        let name = g
+                            .store
+                            .session(helper)
+                            .ok()
+                            .flatten()
+                            .filter(|_| own_tree.is_some())
+                            .and_then(|r| own_feature_name(&r, parent_cwd.as_deref()))
+                            .unwrap_or_default();
+                        g.store.set_work_title_auto(&item.id, Some(&name))?;
+                    }
                     items.push(item);
                     items.len() - 1
                 }
@@ -956,6 +1085,7 @@ impl Daemon {
                     if let Some(title) = title {
                         found.title = title;
                         g.store.set_work_title_source(&found.id, None)?;
+                        g.store.set_work_title_auto(&found.id, None)?;
                     }
                     if let Some(commit) = commit {
                         found.commit = one_line(&commit, 64);
@@ -1324,7 +1454,12 @@ mod tests {
         let list = d.work_items(&lead).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].helpers, vec![first.clone(), again]);
-        assert_eq!(list[1].title, "Speed up the night chart");
+        // Not a GOAL title, so shown as the feature: the helper's folder.
+        let folder = tree.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            Some(list[1].title.clone()),
+            work_card::feature_name(&folder),
+        );
         assert_eq!(list[1].helpers, vec![other.clone()]);
 
         // A reviewer of the second item's worktree moves it to review; a reviewer
@@ -2576,5 +2711,185 @@ mod tests {
         // 25 minutes in, of about 30.
         assert!((time.due_ms - (now + 5 * MIN)).abs() <= MIN, "{time:?}");
         assert!((time.slow_ms - (now + 20 * MIN)).abs() <= MIN, "{time:?}");
+    }
+
+    /// A checkout of a worktree made of git's files only: `name` under `base`, on
+    /// `branch`, with a commit at `commit_s` and a merge into main at `merge_s`
+    /// (seconds since the epoch).
+    fn fake_worktree(
+        base: &Path,
+        name: &str,
+        branch: &str,
+        commit_s: Option<i64>,
+        merge_s: Option<i64>,
+    ) -> PathBuf {
+        let repo = base.join("repo/.git");
+        let git = repo.join("worktrees").join(name);
+        std::fs::create_dir_all(&git).unwrap();
+        std::fs::write(git.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+        std::fs::write(git.join("commondir"), "../..\n").unwrap();
+        let line = |new: &str, at: i64, msg: &str| {
+            format!("{} {new} A <a@b> {at} +0000\t{msg}\n", "0".repeat(40))
+        };
+        // A tip of its own per worktree, so one merge doesn't count for another.
+        let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        let tip = format!("{hex:0>40}");
+        let log = repo.join("logs/refs/heads").join(branch);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let mut text = line(&"b".repeat(40), 1, "branch: Created from HEAD");
+        if let Some(at) = commit_s {
+            text += &line(&tip, at, "commit: work");
+        }
+        std::fs::write(log, text).unwrap();
+        if let Some(at) = merge_s {
+            std::fs::write(
+                repo.join("logs/refs/heads/main"),
+                line(&tip, at, &format!("merge {branch}: Fast-forward")),
+            )
+            .unwrap();
+        }
+        let tree = base.join(name);
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", git.display())).unwrap();
+        tree
+    }
+
+    #[tokio::test]
+    async fn a_brief_title_shows_as_the_feature_name_and_the_leads_stays() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let tree = fake_worktree(base.path(), "edge", "styrman/p2-edge-turn-pace", None, None);
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let helper = session(&d, "h1", &tree.to_string_lossy());
+        d.note_helper_work(
+            &lead,
+            &helper,
+            Some("Context: Lunta is a reference manager for scientific papers.\nDO: Fix the pace"),
+            false,
+        );
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list[0].title, "Edge turn pace");
+
+        // Without a checkout of its own: the first line, without its label.
+        let other = session(&d, "h2", &repo.path().to_string_lossy());
+        d.note_helper_work(
+            &lead,
+            &other,
+            Some("Context: Lunta is a reference manager for scientific papers."),
+            false,
+        );
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(!list[1].title.starts_with("Context:"), "{}", list[1].title);
+
+        // The lead's own title is never changed.
+        let set = WorkAction::Set {
+            item: list[0].id.clone(),
+            stage: None,
+            note: None,
+            outline: None,
+            title: Some("Mail: caller check".into()),
+            commit: None,
+        };
+        items(
+            d.handle_from_peer(work(set, None, Some("lead")), Some(AGENT))
+                .await,
+        );
+        assert_eq!(d.work_items(&lead).unwrap()[0].title, "Mail: caller check");
+    }
+
+    #[tokio::test]
+    async fn a_stage_follows_commits_and_merges_but_never_goes_back() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let later = now_ms() / 1000 + 600;
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let file = |name: &str, commit: Option<i64>, merge: Option<i64>| {
+            let tree = fake_worktree(base.path(), name, &format!("styrman/{name}-x"), commit, merge);
+            let helper = session(&d, name, &tree.to_string_lossy());
+            d.note_helper_work(&lead, &helper, Some(&format!("Build {name} please")), false);
+        };
+        // A commit before the item started proves nothing.
+        file("old", Some(1), None);
+        file("committed", Some(later), None);
+        file("merged", Some(later), Some(later + 60));
+        let stages = || -> Vec<WorkStage> {
+            d.work_items(&lead).unwrap().iter().map(|i| i.stage).collect()
+        };
+        assert_eq!(
+            stages(),
+            [WorkStage::Writing, WorkStage::Fixing, WorkStage::Ready]
+        );
+
+        // A stage the lead set past the evidence stays; a closed one too.
+        let ids: Vec<_> = d.work_items(&lead).unwrap().into_iter().map(|i| i.id).collect();
+        for (id, stage) in [(&ids[1], WorkStage::Review), (&ids[2], WorkStage::Dropped)] {
+            items(
+                d.handle_from_peer(work(set_stage(id, stage), None, Some("lead")), Some(AGENT))
+                    .await,
+            );
+        }
+        assert_eq!(
+            stages(),
+            [WorkStage::Writing, WorkStage::Review, WorkStage::Dropped]
+        );
+        // Derived only: the stored stage is untouched.
+        let stored = d.lock().store.work_items(&lead).unwrap();
+        assert_eq!(stored[0].stage, WorkStage::Writing);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_item_says_how_long_it_has_been_idle() {
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let helper = session(&d, "h1", "/tmp/work-tree-idle");
+        d.note_helper_work(&lead, &helper, Some("Fix the menu"), false);
+        assert_eq!(d.work_items(&lead).unwrap()[0].derived.idle, None);
+        {
+            let g = d.lock();
+            let mut item = g.store.work_items(&lead).unwrap().remove(0);
+            item.updated_ms = now_ms() - 75 * HOUR_MS;
+            g.store.save_work_item(&item).unwrap();
+        }
+        let idle = d.work_items(&lead).unwrap()[0].derived.idle.clone();
+        assert!(
+            idle.as_deref().is_some_and(|t| t.starts_with("Idle 3 days")),
+            "{idle:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_outline_is_filled_from_the_prompt_for_those_who_see_the_helper() {
+        let d = daemon();
+        let lead = session(&d, "lead", "/tmp/work-lead");
+        let helper = session(&d, "h1", "/tmp/work-tree-outline");
+        // Filed without a brief, so there is no outline yet.
+        d.note_helper_work(&lead, &helper, None, false);
+        assert!(d.work_items(&lead).unwrap()[0].outline.is_empty());
+        let native = d.lock().store.session(&helper).unwrap().unwrap().native;
+        d.ingest(
+            &SessionUpdate::for_native(native.clone()),
+            EventSource::Hook,
+            vec![EventKind::UserMessage {
+                text: "GOAL: Pace\nDO: 1. Read the timeline 2. Write the fix 3. Run the tests".into(),
+                origin: styr_core::event::Origin::Terminal,
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+        let outline = d.work_items(&lead).unwrap()[0].outline.clone();
+        assert!(
+            outline.len() >= 2 && outline.len() <= 4 && outline[0].starts_with("Read"),
+            "{outline:?}"
+        );
+
+        // A phone that can't see the helper gets none of it.
+        d.set_sharing(&native, false).unwrap();
+        let g = d.lock();
+        let mut item = g.store.work_items(&lead).unwrap().remove(0);
+        derive(&g, &d.workload, &Viewer { scope: None, phone: true }, &mut item);
+        assert!(item.outline.is_empty(), "{:?}", item.outline);
     }
 }

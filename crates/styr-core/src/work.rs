@@ -123,6 +123,10 @@ pub struct WorkDerived {
     /// while it waits for someone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time: Option<WorkTime>,
+    /// Nothing changed for over a day and no helper is working: "Idle 3 days ·
+    /// helper waiting". Shown in place of "Updated 3 days ago".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<String>,
 }
 
 /// What can prove a condition.

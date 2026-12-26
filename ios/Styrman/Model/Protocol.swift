@@ -986,6 +986,8 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     let conditions: [Condition]
     /// When the current stage usually ends; nil with too little history.
     let time: Time?
+    /// "Idle 3 days · helper waiting": nothing changed for over a day and no helper works.
+    let idle: String?
 
     struct Condition: Decodable, Sendable, Equatable {
         enum State: String, Sendable { case verified, reported, stale, failed, missing }
@@ -1079,7 +1081,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
     init(id: String, session: String, title: String, stage: Stage, note: String? = nil, outline: [String] = [],
          helpers: [String] = [], commit: String? = nil, updatedMs: Int64 = 0, helpersFinished: Bool = false,
          asking: String? = nil, checks: ChecksBrief? = nil, steps: [Step] = [], latest: Latest? = nil,
-         status: String? = nil, conditions: [Condition] = [], time: Time? = nil) {
+         status: String? = nil, conditions: [Condition] = [], time: Time? = nil, idle: String? = nil) {
         self.id = id
         self.session = session
         self.title = title
@@ -1097,6 +1099,7 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         self.status = status
         self.conditions = conditions
         self.time = time
+        self.idle = idle
     }
 
     init(from decoder: Decoder) throws {
@@ -1118,11 +1121,12 @@ struct WorkItem: Decodable, Sendable, Identifiable, Equatable {
         status = try? c.decodeIfPresent(String.self, forKey: .status)
         conditions = (try? c.decodeIfPresent(Lossy<Condition>.self, forKey: .conditions))?.values ?? []
         time = try? c.decodeIfPresent(Time.self, forKey: .time)
+        idle = try? c.decodeIfPresent(String.self, forKey: .idle)
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, session, title, stage, note, outline, helpers, commit, asking, checks, steps, latest, status
-        case conditions, time
+        case conditions, time, idle
         case updatedMs = "updated_ms"
         case helpersFinished = "helpers_finished"
     }

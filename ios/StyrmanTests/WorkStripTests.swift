@@ -439,4 +439,19 @@ import Testing
         let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(object["commit"] as? String == "abc123")
     }
+
+    @Test func idleTextDecodesAndIsOptional() throws {
+        let frame = #"""
+        {"type":"work_items","session":"S","items":[
+          {"id":"a","session":"S","title":"A","stage":"writing","updated_ms":1,"idle":"Idle 3 days · helper waiting"},
+          {"id":"b","session":"S","title":"B","stage":"writing","updated_ms":1}
+        ]}
+        """#
+        guard case .workItems(_, let items, _) = try JSONDecoder().decode(ServerMsg.self, from: Data(frame.utf8)) else {
+            Issue.record("Expected work items")
+            return
+        }
+        #expect(items[0].idle == "Idle 3 days · helper waiting")
+        #expect(items[1].idle == nil)
+    }
 }

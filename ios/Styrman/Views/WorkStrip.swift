@@ -677,9 +677,16 @@ struct WorkItemSheet: View {
                                     .accessibilityIdentifier("work-time-left")
                             }
                         }
-                        Text("Updated \(updated.formatted(.relative(presentation: .named)))")
-                            .font(.footnote)
-                            .foregroundStyle(Theme.textSecondary)
+                        if let idle = item.idle {
+                            Text(idle)
+                                .font(.footnote)
+                                .foregroundStyle(Theme.textSecondary)
+                                .accessibilityIdentifier("work-idle")
+                        } else {
+                            Text("Updated \(updated.formatted(.relative(presentation: .named)))")
+                                .font(.footnote)
+                                .foregroundStyle(Theme.textSecondary)
+                        }
                     }
                     .padding(.vertical, 2)
                 }
