@@ -99,7 +99,7 @@ pub trait Probe: Send + Sync {
     fn pressure(&self) -> Pressure;
 
     /// CPU seconds used by each root's processes (see the stuck-run watchdog).
-    fn group_cpus(&self, roots: &[u32]) -> HashMap<u32, f64> {
+    fn group_cpus(&self, roots: &[u32]) -> HashMap<u32, stuck::Usage> {
         stuck::system_group_cpus(roots)
     }
 }
@@ -196,6 +196,10 @@ struct State {
     waits_file: Option<PathBuf>,
     /// When the stuck-run watchdog last sampled (ms).
     last_watch: Option<i64>,
+    /// Runs the owner chose **Keep waiting** for, and the file they are kept in
+    /// (a command that outlives a daemon restart stays silenced).
+    silenced: HashSet<String>,
+    silenced_file: Option<PathBuf>,
 }
 
 /// Waits remembered.
@@ -295,6 +299,9 @@ impl Gate {
         let waits = dir.join("workload-waits.tsv");
         state.waited = saved_waits(&waits);
         state.waits_file = Some(waits);
+        let silenced = dir.join("workload-silenced.txt");
+        state.silenced = stuck::saved_silenced(&silenced);
+        state.silenced_file = Some(silenced);
         state.probe = Some(Arc::new(SystemProbe(dir.to_owned())));
     }
 
@@ -721,7 +728,7 @@ impl Gate {
                 lease.child = Some(child);
                 lease.seen = std::time::Instant::now();
                 drop(turns);
-                self.track_process(id, child, Some(&command));
+                self.track_turn_child(id, pid, child, &command);
                 return true;
             }
         }
@@ -732,7 +739,7 @@ impl Gate {
         if let Some(run) = self.lock().running.iter_mut().find(|r| r.item.id == id) {
             run.item.command = Some(command.clone());
         }
-        self.track_process(id, child, Some(&command));
+        self.track_turn_child(id, pid, child, &command);
         self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(
             id.to_owned(),
             Lease {

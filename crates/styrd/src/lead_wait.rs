@@ -487,7 +487,14 @@ fn settle(
         return Ok(());
     }
     match item.item.kind {
-        LeadWaitKind::Helper => settle_helper(g, lead, by_owner, item),
+        LeadWaitKind::Helper => {
+            // Its job's agent is flagged by the stuck-run watchdog: that is a result.
+            if let Some(line) = stuck.get(&item.item.id) {
+                item.settle(LeadWaitOutcome::Failed, line.clone());
+                return Ok(());
+            }
+            settle_helper(g, lead, by_owner, item)
+        }
         LeadWaitKind::Check => {
             match run {
                 Some(run) => match run.run.brief.state {
@@ -887,6 +894,23 @@ impl Daemon {
             .run;
         let label = label(&found.root);
         Ok(run(found.brief.run, Some(found.root), found.session, label))
+    }
+
+    /// Whether `device` gets a stuck run's push: an owner's device, and in team
+    /// mode whoever may see the session the alert is about. In personal mode
+    /// every paired phone (the owner's) does.
+    pub(crate) fn can_receive_stuck(&self, device: &str, session: Option<&SessionId>) -> bool {
+        if self.can_receive_admin(device) {
+            return true;
+        }
+        let mode = self.lock().store.team_mode();
+        if mode.is_ok_and(|mode| mode == crate::policy::Mode::Personal) {
+            return matches!(self.lock().store.active_phone_person(device), Ok(Some(_)));
+        }
+        session.is_some_and(|session| {
+            self.can_receive_notification(device, Some(session), None, false, false)
+                .unwrap_or(false)
+        })
     }
 
     /// Who a stuck run's alert is about: the Lead of the session the run is for, or

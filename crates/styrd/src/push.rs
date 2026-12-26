@@ -931,9 +931,11 @@ impl Daemon {
             self.can_receive_brief_push(device).unwrap_or(false)
         } else if n.category == Some("ADMIN") {
             self.can_receive_admin_request(device, n.request.as_deref())
-        } else if matches!(n.category, Some("AGENT_UPDATE" | "SHIP" | "STUCK_RUN")) {
+        } else if matches!(n.category, Some("AGENT_UPDATE" | "SHIP")) {
             // A ship is about this Mac too.
             self.can_receive_admin(device)
+        } else if n.category == Some("STUCK_RUN") {
+            self.can_receive_stuck(device, n.session.as_ref())
         } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
             self.can_receive_usage(device, n.request.as_deref())
         } else if matches!(n.category, Some("TASK" | "TASK_DUE")) {

@@ -647,6 +647,17 @@ impl Daemon {
                     self.save_ship(&row);
                 }
             }
+            // The step running now is what the stuck-run watchdog samples.
+            if let Some(step) = row
+                .run
+                .steps
+                .iter()
+                .find(|s| s.state == ShipStepState::Running)
+                && let Some(pid) = runner::running_process(dir, step.kind)
+            {
+                self.workload
+                    .track_process(&row.workload_id(), pid, Some(step.kind.as_str()));
+            }
             if runner::is_running(dir) {
                 alive = Some(Instant::now());
             } else if alive.is_none_or(|at| at.elapsed() >= RUNNER_GONE) {

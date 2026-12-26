@@ -288,6 +288,11 @@ pub(crate) fn started(pid: u32) -> Option<(u64, u64)> {
     process(pid).map(|p| p.id.started)
 }
 
+/// A process's parent and start time (its identity), or `None` if there is none.
+pub(crate) fn parent_and_start(pid: u32) -> Option<(u32, (u64, u64))> {
+    process(pid).map(|p| (p.parent, p.id.started))
+}
+
 #[cfg(target_os = "macos")]
 fn process(pid: u32) -> Option<Process> {
     // SAFETY: proc_pidinfo fills a correctly sized writable proc_bsdinfo.
