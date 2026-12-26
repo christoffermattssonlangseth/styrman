@@ -3689,6 +3689,8 @@ struct StepEntry: View {
     let item: ToolItem
     let cwd: String?
     let last: Bool
+    /// The live panel under the working line: footnote-sized, as the "Ran N commands" row.
+    var compact = false
     @State private var open = false
 
     var body: some View {
@@ -3704,6 +3706,7 @@ struct StepEntry: View {
                 Button { withAnimation(.snappy) { open.toggle() } } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(StepsRow.title(item, cwd: cwd))
+                            .font(compact ? .footnote : nil)
                             .lineLimit(open ? nil : 1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if item.status == .failed {
@@ -3711,7 +3714,8 @@ struct StepEntry: View {
                         } else if item.status == .running || item.status == .pending {
                             ProgressView().controlSize(.mini)
                         }
-                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                        Image(systemName: "chevron.right")
+                            .font(compact ? .caption2.weight(.medium) : .caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .rotationEffect(.degrees(open ? 90 : 0))
                     }
@@ -3891,7 +3895,7 @@ struct WorkingRow: View {
                              accessibilityLine: "\(agent.displayName) is working" + (text.map { ": \($0)" } ?? "")) {
                 line(text)
             } row: { item, last in
-                StepEntry(item: item, cwd: cwd, last: last)
+                StepEntry(item: item, cwd: cwd, last: last, compact: true)
             }
         } else {
             line(nil)
