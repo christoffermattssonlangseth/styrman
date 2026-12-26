@@ -28,6 +28,23 @@ fn catch_up_wire_shape() {
 }
 
 #[test]
+fn route_probe_wire_shape() {
+    use styr_core::phone::{ROUTE_PROBE_HEADER, RouteProbeMsg};
+    // The app writes these frames and this header by hand.
+    assert_eq!(ROUTE_PROBE_HEADER, "styr-route-probe");
+    for (msg, wire) in [
+        (RouteProbeMsg::RouteReady, json!({"type": "route_ready"})),
+        (RouteProbeMsg::ClaimRoute, json!({"type": "claim_route"})),
+    ] {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<RouteProbeMsg>(wire).unwrap(), msg);
+    }
+    // Neither is a message of the normal connection.
+    assert!(serde_json::from_value::<ServerMsg>(json!({"type": "route_ready"})).is_err());
+    assert!(serde_json::from_value::<ClientMsg>(json!({"type": "claim_route"})).is_err());
+}
+
+#[test]
 fn hello_catch_up_gap_is_additive() {
     for since in [None, Some(1000)] {
         let mut wire = json!({

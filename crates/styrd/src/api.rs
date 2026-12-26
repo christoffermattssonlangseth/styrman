@@ -1966,9 +1966,28 @@ async fn ws(
     let reports_shown = headers
         .get(styr_core::phone::REQUEST_SHOWN_HEADER)
         .is_some_and(|value| value == "1");
+    let probe = headers
+        .get(styr_core::phone::ROUTE_PROBE_HEADER)
+        .is_some_and(|value| value == "1");
+    let token = bearer(&headers).unwrap_or_default().to_owned();
     upgrade
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
+            let mut disconnect = disconnect;
+            let socket = if probe {
+                let mut stop = st.stop.clone();
+                match hold_route_probe(&st.daemon, &device, &token, socket, &mut disconnect, &mut stop)
+                    .await
+                {
+                    Some(socket) => socket,
+                    None => {
+                        tracing::debug!(%device, "route probe closed unclaimed");
+                        return;
+                    }
+                }
+            } else {
+                socket
+            };
             tracing::info!(%device, "phone connected");
             if let Err(e) = Connection::new(
                 st,
@@ -1987,6 +2006,69 @@ async fn ws(
             }
             tracing::info!(%device, "phone disconnected");
         })
+}
+
+/// How long a route probe may wait for the app to claim it.
+const ROUTE_PROBE_CLAIM: Duration = Duration::from_secs(10);
+
+/// A socket the app opened only to try a route (`ROUTE_PROBE_HEADER`): say the
+/// token was accepted, then wait for the app to claim it. Until then it is not
+/// the phone's connection: it isn't counted as present (so it can't hold back a
+/// push), gets no hello and can't subscribe or send anything. `None`: closed,
+/// timed out, revoked or the daemon is stopping; the socket is dropped.
+async fn hold_route_probe(
+    daemon: &Daemon,
+    device: &str,
+    token: &str,
+    mut socket: WebSocket,
+    disconnect: &mut broadcast::Receiver<PhoneDisconnect>,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<WebSocket> {
+    use styr_core::phone::RouteProbeMsg;
+    let ready = serde_json::to_string(&RouteProbeMsg::RouteReady).ok()?;
+    tokio::time::timeout(ROUTE_PROBE_CLAIM, socket.send(Message::Text(ready.into())))
+        .await
+        .ok()?
+        .ok()?;
+    let revoked = async {
+        loop {
+            match disconnect.recv().await {
+                Ok(PhoneDisconnect::Device(id)) if id != device => {}
+                _ => return,
+            }
+        }
+    };
+    let claimed = {
+        let claim = async {
+            loop {
+                match socket.recv().await? {
+                    Ok(Message::Text(text)) => {
+                        return Some(matches!(
+                            serde_json::from_str::<RouteProbeMsg>(text.as_str()),
+                            Ok(RouteProbeMsg::ClaimRoute)
+                        ));
+                    }
+                    Ok(Message::Close(_)) | Err(_) => return None,
+                    Ok(_) => {} // Ping and pong frames.
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = until_stopped(stop) => false,
+            _ = revoked => false,
+            claimed = tokio::time::timeout(ROUTE_PROBE_CLAIM, claim) => {
+                matches!(claimed, Ok(Some(true)))
+            }
+        }
+    };
+    // Revoked between the upgrade and the claim: never serve it.
+    let still_paired = daemon.authenticate_websocket(token).as_deref() == Some(device);
+    if !claimed || !still_paired {
+        let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+        return None;
+    }
+    Some(socket)
 }
 
 /// The phone's new-session worker, using the same routed/queued path as the CLI.

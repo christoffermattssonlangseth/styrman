@@ -28,6 +28,13 @@ pub const TERMINAL_FALLBACK_KEYS_HEADER: &str = "styr-terminal-fallback-keys";
 /// The app sends `request_shown` when it displays a request, so the Mac can
 /// send the push after all if it doesn't.
 pub const REQUEST_SHOWN_HEADER: &str = "styr-request-shown";
+/// "1": this socket only tries a route, while the app races two of them. The
+/// Mac answers `RouteProbeMsg::RouteReady` once the token is accepted and does
+/// nothing else on it (no hello, no presence, no subscriptions) until the app
+/// sends `RouteProbeMsg::ClaimRoute`; then it is a normal connection and hello
+/// follows. An unclaimed probe is closed after a few seconds. A Mac that
+/// doesn't know the header sends hello at once, as it always has.
+pub const ROUTE_PROBE_HEADER: &str = "styr-route-probe";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).
@@ -442,6 +449,18 @@ impl PushPlatform {
     pub fn valid_fcm_token(token: &str) -> bool {
         (1..=4096).contains(&token.len()) && token.bytes().all(|c| c.is_ascii_graphic())
     }
+}
+
+/// The only frames on a route probe (`ROUTE_PROBE_HEADER`) before it is claimed.
+/// Kept apart from `ClientMsg`/`ServerMsg`: neither side sends them on a
+/// normal connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RouteProbeMsg {
+    /// Mac → phone: the token was accepted over this route.
+    RouteReady,
+    /// Phone → Mac: this route won; serve it as the phone's connection.
+    ClaimRoute,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
