@@ -203,7 +203,7 @@ enum Cmd {
     /// `styr config sizes bias [light|balanced|strong]` controls automatic sizing;
     /// `styr config review large-lines 800` changes the large-diff review threshold;
     /// `styr config tasks agents-to-people on|off` (allow agents to route tasks to
-    /// people or teams); `styr config long-session` (context windows, turn-cost
+    /// people or teams); `styr config quiet-hours 22:00-08:00|off` (hold this Mac's heavy work overnight); `styr config long-session` (context windows, turn-cost
     /// thresholds and cache lifetimes); `styr config goal-budget` (defaults for new Lead goals).
     Config {
         key: String,
@@ -3853,6 +3853,18 @@ fn config(key: &str, value: Option<&str>, rest: &[String], stats: bool) -> Resul
             Ok(())
         }
 
+        "quiet-hours" => {
+            let set = match (value, rest) {
+                (None, []) => None,
+                (Some(window), []) => Some(window.to_owned()),
+                _ => bail!("usage: styr config quiet-hours [22:00-08:00|off]"),
+            };
+            let Response::QuietHours { text } = call(Request::QuietHours { set })? else {
+                bail!("unexpected response");
+            };
+            println!("{text}");
+            Ok(())
+        }
         "long-session" => {
             let set = match (value, rest) {
                 (None, []) => None,

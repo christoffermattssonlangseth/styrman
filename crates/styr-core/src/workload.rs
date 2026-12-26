@@ -66,6 +66,17 @@ pub struct Workload {
     /// Bytes in the build folders Styrman made for worktree sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_bytes: Option<u64>,
+    /// Set while this Mac's quiet hours are on: when they end ("08:00"). Waiting
+    /// work is held until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_until: Option<String>,
+    /// Waiting items held only because of quiet hours.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub quiet_held: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +86,8 @@ pub enum WorkloadAction {
     MoveFirst { id: String },
     Cancel { id: String },
     Pause { paused: bool },
+    /// Start a waiting item now, even in quiet hours.
+    RunNow { id: String },
 }
 
 impl WorkloadAction {
@@ -84,6 +97,7 @@ impl WorkloadAction {
             Self::MoveFirst { id } => Some(format!("run next {id}")),
             Self::Cancel { id } => Some(format!("cancel {id}")),
             Self::Pause { paused } => Some(if *paused { "pause" } else { "resume" }.into()),
+            Self::RunNow { id } => Some(format!("run now {id}")),
         }
     }
 }
@@ -142,6 +156,10 @@ pub struct TurnStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
     pub queued_ms: i64,
+    /// Quiet hours on this Mac, until this time ("08:00"): the command was not
+    /// queued and must not run now; run it again then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_until: Option<String>,
 }
 
 /// Set (to the turn id, or `1`) in the environment of a command that runs inside a

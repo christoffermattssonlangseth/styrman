@@ -121,6 +121,13 @@ fn wait_for_place(label: &str, command: &str) -> std::result::Result<Option<Stri
                     }
                     return Ok(Some(status.id));
                 }
+                TurnState::Queued if status.quiet_until.is_some() => {
+                    // Nothing is queued: exit now rather than wait out the night.
+                    let until = status.quiet_until.as_deref().unwrap_or_default();
+                    return Err(Refusal::Denied(anyhow::anyhow!(
+                        "held until {until} (quiet hours), run it again then; the command did not run"
+                    )));
+                }
                 TurnState::Queued => {
                     // Say it at once and again when it changes, so an agent's own
                     // command time limit never sees a silent wait.

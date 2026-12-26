@@ -44,10 +44,31 @@ struct WorkloadSnapshot: Decodable, Equatable {
     let autoHold: String?
     let otherHeavy: UInt32
     let buildBytes: UInt64?
+    /// When this Mac's quiet hours end ("08:00"), while they are on. Old Macs: nil.
+    let quietUntil: String?
+    /// Waiting items held only for quiet hours.
+    let quietHeld: UInt32
 
     private enum CodingKeys: String, CodingKey {
         case items, paused
         case autoHold = "auto_hold", otherHeavy = "other_heavy", buildBytes = "build_bytes"
+        case quietUntil = "quiet_until", quietHeld = "quiet_held"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decode([WorkloadItem].self, forKey: .items)
+        paused = try c.decode(Bool.self, forKey: .paused)
+        autoHold = try c.decodeIfPresent(String.self, forKey: .autoHold)
+        otherHeavy = try c.decode(UInt32.self, forKey: .otherHeavy)
+        buildBytes = try c.decodeIfPresent(UInt64.self, forKey: .buildBytes)
+        quietUntil = try c.decodeIfPresent(String.self, forKey: .quietUntil)
+        quietHeld = try c.decodeIfPresent(UInt32.self, forKey: .quietHeld) ?? 0
+    }
+
+    /// "3 held for quiet hours", or nil when nothing is.
+    var quietHeldText: String? {
+        quietHeld > 0 ? "\(quietHeld) held for quiet hours" : nil
     }
 
     var running: [WorkloadItem] { items.filter { $0.state == .running } }

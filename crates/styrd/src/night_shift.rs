@@ -302,6 +302,11 @@ impl Daemon {
         if !book.settings.enabled {
             return Ok(Err("the night shift is off".into()));
         }
+        if let Some(until) = self.workload.quiet_until_at(now) {
+            return Ok(Err(format!(
+                "quiet hours on this Mac until {until}: night goals belong on the work Mac"
+            )));
+        }
         if let Some(run) = &book.run {
             let running = book
                 .goals

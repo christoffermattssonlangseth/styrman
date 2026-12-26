@@ -1831,6 +1831,8 @@ enum ClientMsg: Encodable, Sendable {
     case workloadMoveFirst(id: String)
     case workloadCancel(id: String)
     case workloadPause(paused: Bool)
+    /// Start a waiting item now, even in quiet hours.
+    case workloadRunNow(id: String)
     case runJobNow(repo: String, job: String)
     case pauseJob(repo: String, job: String, paused: Bool)
     case approveJobRun(run: String)
@@ -2272,6 +2274,9 @@ enum ClientMsg: Encodable, Sendable {
         case .workloadPause(let paused):
             try c.encode("workload_pause", forKey: .type)
             try c.encode(paused, forKey: .paused)
+        case .workloadRunNow(let id):
+            try c.encode("workload_run_now", forKey: .type)
+            try c.encode(id, forKey: .id)
         case .getJobs(let repo):
             try c.encode("get_jobs", forKey: .type)
             try c.encodeIfPresent(repo, forKey: .repo)

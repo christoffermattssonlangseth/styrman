@@ -136,6 +136,11 @@ pub enum Request {
         #[serde(default)]
         set: Option<(String, String)>,
     },
+    /// This Mac's quiet hours: read them, or set `22:00-08:00` / `off` (owner only).
+    QuietHours {
+        #[serde(default)]
+        set: Option<String>,
+    },
     HandoffNote {
         session: SessionId,
     },
@@ -992,6 +997,9 @@ pub enum Response {
         replacement: SessionId,
     },
     LongSessionConfig {
+        text: String,
+    },
+    QuietHours {
         text: String,
     },
     ContextText {

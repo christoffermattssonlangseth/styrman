@@ -497,6 +497,10 @@ pub enum ClientMsg {
     WorkloadPause {
         paused: bool,
     },
+    /// Start a waiting item now, even in quiet hours.
+    WorkloadRunNow {
+        id: String,
+    },
     RecallPrompt {
         session: SessionId,
         id: String,

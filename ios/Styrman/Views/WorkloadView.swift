@@ -51,13 +51,18 @@ private struct WorkloadView: View {
             } else if connection.state != .connected {
                 Text("Not connected").foregroundStyle(Theme.textSecondary)
             } else if let snapshot = connection.workload.snapshot {
-                if snapshot.paused || snapshot.autoHold != nil {
+                if snapshot.paused || snapshot.autoHold != nil || snapshot.quietUntil != nil {
                     Section {
                         if snapshot.paused {
                             Label("Workload paused", systemImage: "pause.circle")
                         }
                         if let reason = snapshot.autoHold {
                             Label(reason, systemImage: "exclamationmark.triangle")
+                        } else if let until = snapshot.quietUntil {
+                            Label("Quiet hours until \(until)", systemImage: "moon.zzz")
+                        }
+                        if let held = snapshot.quietHeldText {
+                            Text(held)
                         }
                     }
                     .foregroundStyle(Theme.attention)
@@ -74,6 +79,11 @@ private struct WorkloadView: View {
                                 .contextMenu {
                                     Button("Run next", systemImage: "arrow.up.to.line") {
                                         connection.sendWorkloadAction(.workloadMoveFirst(id: item.id))
+                                    }
+                                    if snapshot.quietUntil != nil {
+                                        Button("Run now", systemImage: "play") {
+                                            connection.sendWorkloadAction(.workloadRunNow(id: item.id))
+                                        }
                                     }
                                     Button("Cancel", systemImage: "xmark", role: .destructive) {
                                         connection.sendWorkloadAction(.workloadCancel(id: item.id))

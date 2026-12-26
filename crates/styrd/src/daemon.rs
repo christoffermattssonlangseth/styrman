@@ -1155,6 +1155,12 @@ impl Daemon {
             let next = (shared_now || self.summary(&view.id)?.is_some_and(|s| s.shared))
                 // ... and how to leave a note for later agents (shared sessions can).
                 .then(|| format!("{}\n\n{}", notes::PROPOSE_HINT, pipeline::NEXT_STEPS));
+            // Quiet hours on this Mac: say so before the agent writes a lot of code.
+            let next = match (self.workload.quiet_until(), next) {
+                (Some(until), Some(next)) => Some(format!("{}\n\n{next}", quiet_hint(&until))),
+                (Some(until), None) => Some(quiet_hint(&until)),
+                (None, next) => next,
+            };
             let text = match (self.applicable_context(update.cwd.as_deref())?, next) {
                 (Some(context), Some(next)) => Some(format!("{context}\n\n{next}")),
                 (context, next) => context.or(next),
@@ -1188,6 +1194,12 @@ impl Daemon {
                 && self.workload.manages_agent(&view.id, update.cwd.as_deref())
             {
                 return Ok(HookDecision::PassThrough);
+            }
+            // Quiet hours: `styr turn` would not run it, so don't suggest it.
+            if matches!(reply, HookDecision::ToolHint(_))
+                && let Some(until) = self.workload.quiet_until()
+            {
+                return Ok(HookDecision::ToolHint(quiet_hint(&until)));
             }
             return Ok(reply);
         }
@@ -6231,6 +6243,23 @@ impl Daemon {
                 self.confirm_fresh(&session, &replacement)
                     .map(|_| Response::Ok)
             }
+            Request::QuietHours { set } => {
+                anyhow::ensure!(
+                    set.is_none() || self.caller_is_owner(peer_pid),
+                    "only the machine owner may change quiet hours. Run this from your own terminal."
+                );
+                let text = self.workload.quiet_config(set.as_deref())?;
+                if let Some(set) = set {
+                    self.audit(
+                        styr_core::audit::AuditEntry::new(
+                            styr_core::audit::AuditKind::Workload,
+                            format!("quiet hours {set}"),
+                        )
+                        .device("cli"),
+                    );
+                }
+                Ok(Response::QuietHours { text })
+            }
             Request::LongSessionConfig { set } => self
                 .long_session_config(set)
                 .map(|text| Response::LongSessionConfig { text }),
@@ -6908,6 +6937,7 @@ impl Daemon {
                             waiting_on: None,
                             held: None,
                             queued_ms: 0,
+                            quiet_until: None,
                         }
                     }
                 };
@@ -8828,4 +8858,11 @@ mod tests {
         };
         assert_eq!(d.person_for_device(&paired.device_id).unwrap().id, owner.id);
     }
+}
+
+/// What agents are told while this Mac's quiet hours are on.
+fn quiet_hint(until: &str) -> String {
+    format!(
+        "Quiet hours on this Mac until {until}: edit, read and commit only. Builds, tests, `styr turn` and `styr check` are held until then (they exit at once and say so); don't start them."
+    )
 }
