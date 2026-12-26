@@ -8580,10 +8580,75 @@ async fn a_revoked_phone_cannot_claim_a_route_probe() {
             .await,
         Response::Ok
     ));
-    // Revoked while it waited: closed, never served.
+    // Revoked while it waited: told so (the app stops as on a 401), then closed.
+    let refused = next_text(&mut probe.0).await.expect("route_refused");
+    assert_eq!(
+        serde_json::from_str::<styr_core::phone::RouteProbeMsg>(&refused).unwrap(),
+        styr_core::phone::RouteProbeMsg::RouteRefused
+    );
     assert_eq!(next_text(&mut probe.0).await, None);
     assert!(!server.daemon.is_device_live(DEVICE));
     // And a new probe is refused at the door, which the app reads as "pair again".
     assert!(server.try_route_probe().await.is_err());
+    server.stop().await;
+}
+
+/// Reads until the Mac closes the socket.
+async fn closed_by_mac(socket: &mut WebSocketStream<DuplexStream>) {
+    while next_text(socket).await.is_some() {}
+}
+
+#[tokio::test]
+async fn a_claimed_route_replaces_the_apps_earlier_claimed_route() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    let mut left = server.route_probe().await;
+    left.send(json!({"type": "claim_route"})).await;
+    left.hello().await;
+    // The phone left that network, so its close never arrives; it claims another route.
+    let mut joined = server.route_probe().await;
+    joined.send(json!({"type": "claim_route"})).await;
+    joined.hello().await;
+    // The Mac closes the stale one itself.
+    closed_by_mac(&mut left.0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(server.daemon.is_device_live(DEVICE));
+    // Once the app goes, nothing left behind counts as the phone being there
+    // (that would hold back a finish push until the stale socket went idle).
+    joined.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!server.daemon.is_device_live(DEVICE));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_claimed_route_leaves_connections_that_never_were_probes() {
+    let home = tempfile::tempdir().unwrap();
+    let server = Server::open(&Paths::in_dir(home.path()).db);
+    // An older app, or the safe screen: a plain connection.
+    let mut plain = server.connect().await;
+    plain.hello().await;
+    let mut probe = server.route_probe().await;
+    probe.send(json!({"type": "claim_route"})).await;
+    probe.hello().await;
+    // A second claimed route doesn't close a losing probe still being tried either.
+    let mut trying = server.route_probe().await;
+    let mut other = server.route_probe().await;
+    other.send(json!({"type": "claim_route"})).await;
+    other.hello().await;
+    plain.send(json!({"type": "list_sessions"})).await;
+    loop {
+        if matches!(plain.recv().await, ServerMsg::Sessions { .. }) {
+            break;
+        }
+    }
+    trying.send(json!({"type": "claim_route"})).await;
+    trying.hello().await;
+    plain.disconnect().await;
+    trying.disconnect().await;
+    closed_by_mac(&mut probe.0).await;
+    closed_by_mac(&mut other.0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!server.daemon.is_device_live(DEVICE));
     server.stop().await;
 }

@@ -33,7 +33,8 @@ pub const REQUEST_SHOWN_HEADER: &str = "styr-request-shown";
 /// nothing else on it (no hello, no presence, no subscriptions) until the app
 /// sends `RouteProbeMsg::ClaimRoute`; then it is a normal connection and hello
 /// follows. An unclaimed probe is closed after a few seconds. A Mac that
-/// doesn't know the header sends hello at once, as it always has.
+/// doesn't know the header sends hello at once, as it always has; the app only
+/// races routes to a Mac whose hello said `route_probes_supported`.
 pub const ROUTE_PROBE_HEADER: &str = "styr-route-probe";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
@@ -461,6 +462,9 @@ pub enum RouteProbeMsg {
     RouteReady,
     /// Phone → Mac: this route won; serve it as the phone's connection.
     ClaimRoute,
+    /// Mac → phone, then the probe closes: the device is no longer paired
+    /// (revoked while the probe waited). The app stops, as on a 401.
+    RouteRefused,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1514,6 +1518,9 @@ pub enum ServerMsg {
         /// `ship_subscribe` is understood, and this device may ship.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ship_supported: bool,
+        /// `ROUTE_PROBE_HEADER` is understood: the app may race routes to this Mac.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        route_probes_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,

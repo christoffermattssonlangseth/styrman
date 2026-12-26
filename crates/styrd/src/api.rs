@@ -1974,19 +1974,26 @@ async fn ws(
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
             let mut disconnect = disconnect;
-            let socket = if probe {
+            let (socket, claimed_route) = if probe {
                 let mut stop = st.stop.clone();
                 match hold_route_probe(&st.daemon, &device, &token, socket, &mut disconnect, &mut stop)
                     .await
                 {
-                    Some(socket) => socket,
+                    Some(socket) => {
+                        let keep = ROUTE_CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = st.daemon.phone_disconnect.send(PhoneDisconnect::Replaced {
+                            device: device.clone(),
+                            keep,
+                        });
+                        (socket, Some(keep))
+                    }
                     None => {
                         tracing::debug!(%device, "route probe closed unclaimed");
                         return;
                     }
                 }
             } else {
-                socket
+                (socket, None)
             };
             tracing::info!(%device, "phone connected");
             if let Err(e) = Connection::new(
@@ -1999,7 +2006,7 @@ async fn ws(
                 reports_shown,
                 catch_up_gap,
             )
-            .run(socket, disconnect)
+            .run(socket, disconnect, claimed_route)
             .await
             {
                 tracing::debug!(%device, "phone connection ended: {e:#}");
@@ -2011,11 +2018,15 @@ async fn ws(
 /// How long a route probe may wait for the app to claim it.
 const ROUTE_PROBE_CLAIM: Duration = Duration::from_secs(10);
 
+/// Numbers the claimed route probes, for `PhoneDisconnect::Replaced`.
+static ROUTE_CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A socket the app opened only to try a route (`ROUTE_PROBE_HEADER`): say the
 /// token was accepted, then wait for the app to claim it. Until then it is not
 /// the phone's connection: it isn't counted as present (so it can't hold back a
 /// push), gets no hello and can't subscribe or send anything. `None`: closed,
-/// timed out, revoked or the daemon is stopping; the socket is dropped.
+/// timed out, revoked or the daemon is stopping; the socket is dropped. A device
+/// revoked while its probe waited is told so (`RouteRefused`) before the close.
 async fn hold_route_probe(
     daemon: &Daemon,
     device: &str,
@@ -2025,6 +2036,11 @@ async fn hold_route_probe(
     stop: &mut watch::Receiver<bool>,
 ) -> Option<WebSocket> {
     use styr_core::phone::RouteProbeMsg;
+    enum Outcome {
+        Claimed,
+        Invalidated,
+        Gone,
+    }
     let ready = serde_json::to_string(&RouteProbeMsg::RouteReady).ok()?;
     tokio::time::timeout(ROUTE_PROBE_CLAIM, socket.send(Message::Text(ready.into())))
         .await
@@ -2034,11 +2050,13 @@ async fn hold_route_probe(
         loop {
             match disconnect.recv().await {
                 Ok(PhoneDisconnect::Device(id)) if id != device => {}
+                // Another claimed route closes connections, not routes still being tried.
+                Ok(PhoneDisconnect::Replaced { .. }) => {}
                 _ => return,
             }
         }
     };
-    let claimed = {
+    let outcome = {
         let claim = async {
             loop {
                 match socket.recv().await? {
@@ -2055,17 +2073,34 @@ async fn hold_route_probe(
         };
         tokio::select! {
             biased;
-            _ = until_stopped(stop) => false,
-            _ = revoked => false,
+            _ = until_stopped(stop) => Outcome::Gone,
+            _ = revoked => Outcome::Invalidated,
             claimed = tokio::time::timeout(ROUTE_PROBE_CLAIM, claim) => {
-                matches!(claimed, Ok(Some(true)))
+                if matches!(claimed, Ok(Some(true))) { Outcome::Claimed } else { Outcome::Gone }
             }
         }
     };
-    // Revoked between the upgrade and the claim: never serve it.
-    let still_paired = daemon.authenticate_websocket(token).as_deref() == Some(device);
-    if !claimed || !still_paired {
+    let close = |mut socket: WebSocket, refused: bool| async move {
+        if refused
+            && let Ok(text) = serde_json::to_string(&RouteProbeMsg::RouteRefused)
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Text(text.into())))
+                .await;
+        }
         let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+    };
+    // Closed, timed out or stopping: nothing to look up (losing routes end here).
+    if matches!(outcome, Outcome::Gone) {
+        close(socket, false).await;
+        return None;
+    }
+    // Revoked between the upgrade and the claim: never serve it.
+    if daemon.authenticate_websocket(token).as_deref() != Some(device) {
+        close(socket, true).await;
+        return None;
+    }
+    if matches!(outcome, Outcome::Invalidated) {
+        close(socket, false).await;
         return None;
     }
     Some(socket)
@@ -2525,10 +2560,13 @@ impl Connection {
         });
     }
 
+    /// `claimed_route`: this connection came through a route probe the app
+    /// claimed; a later claim by the same device replaces it.
     async fn run(
         self,
         socket: WebSocket,
         mut disconnect: broadcast::Receiver<PhoneDisconnect>,
+        claimed_route: Option<u64>,
     ) -> anyhow::Result<()> {
         let (sink, rx) = socket.split();
         let mut tx = Tx {
@@ -2540,11 +2578,11 @@ impl Connection {
         let daemon = self.daemon.clone();
         let invalidated = async {
             loop {
-                if !matches!(
-                    disconnect.recv().await,
-                    Ok(PhoneDisconnect::Device(id)) if id != device
-                ) {
-                    return;
+                match disconnect.recv().await {
+                    Ok(PhoneDisconnect::Device(id)) if id != device => {}
+                    Ok(PhoneDisconnect::Replaced { device: id, keep })
+                        if id != device || claimed_route.is_none_or(|mine| mine == keep) => {}
+                    _ => return,
                 }
             }
         };
@@ -2637,6 +2675,7 @@ impl Connection {
                 live_check_supported: true,
                 push_levels_supported: true,
                 ship_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
+                route_probes_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },

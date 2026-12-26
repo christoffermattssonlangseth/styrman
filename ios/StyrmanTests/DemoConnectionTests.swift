@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 @testable import Styrman
 
@@ -1156,22 +1157,31 @@ struct RequestShownTests {
     }
 }
 
-/// Racing routes to the Mac: the first accepted socket is the connection, the
-/// others never send or count as the phone being there.
+/// Racing routes to the Mac: the first claimed route to send hello is the
+/// connection; the others never send or count as the phone being there.
 @MainActor
 struct RouteRaceTests {
-    private static let fingerprint = String(repeating: "ab", count: 32)
-    private static let address = "ws://100.101.102.103:4719/v1/ws"
-    private static let local = "wss://192.168.1.20:4720/v1/ws"
+    private nonisolated static let fingerprint = String(repeating: "ab", count: 32)
+    private nonisolated static let address = "ws://100.101.102.103:4719/v1/ws"
+    private nonisolated static let local = "wss://192.168.1.20:4720/v1/ws"
 
-    private static func twoRoutes(_ c: inout Credentials) {
+    private nonisolated static func twoRoutes(_ c: inout Credentials) {
         c.tailscaleURLs = [URL(string: Self.address)!]
     }
 
-    private static func threeRoutes(_ c: inout Credentials) {
+    private nonisolated static func threeRoutes(_ c: inout Credentials) {
         twoRoutes(&c)
         c.lanURLs = [URL(string: Self.local)!]
         c.lanCert = Self.fingerprint
+    }
+
+    /// A connection to a Mac whose last hello said it knows route probes.
+    private func racing(_ routes: (inout Credentials) -> Void = Self.twoRoutes,
+                        headStart: Duration = .milliseconds(20)) throws -> TestConnection {
+        let test = try TestConnection(routes: routes)
+        test.connection.routeProbesSupported = true
+        test.connection.routeHeadStart = headStart
+        return test
     }
 
     private func wait(timeout: Duration = .seconds(2), until condition: () -> Bool) async throws {
@@ -1202,21 +1212,54 @@ struct RouteRaceTests {
     }
 
     @Test func aLoneRouteIsAPlainConnection() async throws {
-        let test = try TestConnection()
+        let test = try racing { _ in }
         defer { test.cleanUp() }
         test.connection.appResumed()
         try await wait { test.sockets.count == 1 }
         #expect(test.sockets[0].probeHeader == nil)
-        test.sockets[0].hello()
+        test.sockets[0].hello(routeProbes: true)
         try await wait { test.connection.state == .connected }
         #expect(!test.sockets[0].claimed)
     }
 
-    @Test func theAlternativeStartsAfterTheHeadStartAndTheFirstAcceptedWins() async throws {
+    @Test func aMacWithoutProbesGetsOneRouteAtATimeAsBefore() async throws {
         let test = try TestConnection(routes: Self.twoRoutes)
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .milliseconds(80)
+        connection.routeHeadStart = .milliseconds(10)
+        connection.routeAnswerDeadline = .milliseconds(10)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        // An older Mac would count every socket that reached it as the phone
+        // being there: no second socket, no probe header, no deadline.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(test.sockets.count == 1)
+        #expect(test.sockets[0].probeHeader == nil)
+        test.sockets[0].fail()
+        try await wait { test.sockets.count == 2 }
+        #expect(test.sockets[1].url?.absoluteString == Self.address)
+        #expect(test.sockets[1].probeHeader == nil)
+        // Its hello says it knows probes now (it was updated): the next time, routes race.
+        test.sockets[1].hello(routeProbes: true)
+        try await wait { connection.state == .connected }
+        #expect(connection.routeProbesSupported)
+        connection.routeAnswerDeadline = .seconds(6)
+        test.sockets[1].fail()
+        try await wait(timeout: .seconds(3)) { test.sockets.count == 4 }
+        #expect(test.sockets[2].url?.absoluteString == Self.address)
+        #expect(test.sockets[2].probeHeader == "1" && test.sockets[3].probeHeader == "1")
+        // And a hello without it (the Mac went back to an older build) stops that.
+        test.sockets[3].routeReady()
+        try await wait { test.sockets[3].claimed }
+        test.sockets[3].hello()
+        try await wait { connection.state == .connected }
+        #expect(!connection.routeProbesSupported)
+    }
+
+    @Test func theAlternativeStartsAfterTheHeadStartAndTheFirstGreetedWins() async throws {
+        let test = try racing(headStart: .milliseconds(80))
+        defer { test.cleanUp() }
+        let connection = test.connection
         connection.appResumed()
         try await wait { test.sockets.count == 1 }
         let name = test.sockets[0]
@@ -1231,12 +1274,14 @@ struct RouteRaceTests {
         #expect(address.probeHeader == "1")
 
         address.routeReady()
-        try await wait { name.closed }
-        #expect(address.claimed)
+        try await wait { address.claimed }
+        // The other is kept until the claimed one says hello: it may yet be needed.
+        #expect(!name.closed)
         #expect(!name.wrote)
         #expect(connection.state != .connected)
-        address.hello()
+        address.hello(routeProbes: true)
         try await wait { connection.state == .connected }
+        #expect(name.closed)
         // Only the winner is the connection: it alone sends.
         connection.retryNow()
         try await wait { !address.messages(of: "list_sessions").isEmpty }
@@ -1246,49 +1291,70 @@ struct RouteRaceTests {
     }
 
     @Test func aLateAnswerFromTheLoserIsClosedAndNeverClaimed() async throws {
-        let test = try TestConnection(routes: Self.twoRoutes)
+        let test = try racing()
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .milliseconds(20)
         connection.appResumed()
         try await wait { test.sockets.count == 2 }
         let (name, address) = (test.sockets[0], test.sockets[1])
         name.routeReady()
-        try await wait { address.closed }
+        try await wait { name.claimed }
+        // Accepted too, but one claim at a time.
         address.routeReady()
-        name.hello()
-        try await wait { connection.state == .connected }
-        try await Task.sleep(for: .milliseconds(50))
-        #expect(name.claimed)
+        try await Task.sleep(for: .milliseconds(30))
         #expect(!address.claimed)
+        name.hello(routeProbes: true)
+        try await wait { connection.state == .connected }
+        #expect(address.closed)
         #expect(!address.wrote)
-        #expect(connection.state == .connected)
     }
 
-    @Test func aRevokedTokenOnEitherRouteStopsTheRace() async throws {
-        let test = try TestConnection(routes: Self.twoRoutes)
+    @Test func aClaimedRouteWithoutHelloMakesWayForTheOtherAcceptedOne() async throws {
+        let test = try racing()
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .milliseconds(20)
+        connection.routeHelloDeadline = .milliseconds(60)
         connection.appResumed()
         try await wait { test.sockets.count == 2 }
         let (name, address) = (test.sockets[0], test.sockets[1])
-        address.fail(status: 401)
-        try await wait { connection.state == .unauthorized }
-        #expect(name.closed)
-        // A late answer on the other route doesn't connect a revoked phone.
+        // Accepted, then the network went: the claim gets no hello.
         name.routeReady()
-        try await Task.sleep(for: .milliseconds(1300))
-        #expect(connection.state == .unauthorized)
-        #expect(test.sockets.count == 2)
-        #expect(!name.claimed && !address.claimed)
+        try await wait { name.claimed }
+        address.routeReady()
+        try await wait { name.closed }
+        #expect(address.claimed)
+        address.hello(routeProbes: true)
+        try await wait { connection.state == .connected }
+        #expect(connection.activeURL?.absoluteString == Self.address)
+        // And the address goes first next time, not the route that stalled.
+        address.fail()
+        try await wait(timeout: .seconds(3)) { test.sockets.count == 3 }
+        #expect(test.sockets[2].url?.absoluteString == Self.address)
+    }
+
+    @Test func aClaimThatCannotBeSentMakesWayAtOnce() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.routeHelloDeadline = .seconds(30)
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        let (name, address) = (test.sockets[0], test.sockets[1])
+        // Accepted, but the claim doesn't leave: no waiting out the hello deadline.
+        name.refusesWrites = true
+        name.routeReady()
+        try await wait { name.closed }
+        address.routeReady()
+        try await wait { address.claimed }
+        address.hello(routeProbes: true)
+        try await wait { connection.state == .connected }
+        #expect(connection.activeURL?.absoluteString == Self.address)
     }
 
     @Test func aFailedRouteMakesRoomForTheNextAtOnce() async throws {
-        let test = try TestConnection(routes: Self.threeRoutes)
+        let test = try racing(Self.threeRoutes, headStart: .seconds(30))
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .seconds(30)
         connection.appResumed()
         try await wait { test.sockets.count == 1 }
         test.sockets[0].fail()
@@ -1306,14 +1372,195 @@ struct RouteRaceTests {
         #expect(test.sockets[3].url?.host() == "test.invalid")
     }
 
+    @Test func twoSilentRoutesMakeRoomForAThird() async throws {
+        let test = try racing(Self.threeRoutes)
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.routeAnswerDeadline = .milliseconds(100)
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        // Both upgraded, neither says a word: the first gives way to the local network.
+        try await wait { test.sockets.count == 3 }
+        #expect(test.sockets[0].closed)
+        #expect(!test.sockets[1].closed)
+        let lan = test.sockets[2]
+        #expect(lan.url?.absoluteString == Self.local)
+        lan.routeReady()
+        try await wait { lan.claimed }
+        lan.hello(routeProbes: true)
+        try await wait { connection.state == .connected }
+        #expect(connection.route == .localNetwork)
+        #expect(test.sockets[1].closed)
+    }
+
+    @Test func theLastRoutesAreKeptWhenNothingElseIsLeftToTry() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.routeAnswerDeadline = .milliseconds(30)
+        connection.routeHelloDeadline = .milliseconds(30)
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        try await Task.sleep(for: .milliseconds(120))
+        // Silent, but nothing untried: giving up would only mean starting over.
+        #expect(!test.sockets[0].closed && !test.sockets[1].closed)
+        test.sockets[1].fail()
+        test.sockets[0].routeReady()
+        try await wait { test.sockets[0].claimed }
+        // A slow hello on the only route left is waited for, as before routes raced.
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(!test.sockets[0].closed)
+        test.sockets[0].hello(routeProbes: true)
+        try await wait { connection.state == .connected }
+    }
+
+    @Test func aRevokedTokenOnEitherRouteStopsTheRace() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        let (name, address) = (test.sockets[0], test.sockets[1])
+        address.fail(status: 401)
+        try await wait { connection.state == .unauthorized }
+        #expect(name.closed)
+        // A late answer on the other route doesn't connect a revoked phone.
+        name.routeReady()
+        try await Task.sleep(for: .milliseconds(1300))
+        #expect(connection.state == .unauthorized)
+        #expect(test.sockets.count == 2)
+        #expect(!name.claimed && !address.claimed)
+    }
+
+    @Test func aRevocationAfterTheOtherRouteWasAcceptedStillStops() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        let (name, address) = (test.sockets[0], test.sockets[1])
+        // Accepted and claimed first; the 401 on the other route comes after.
+        name.routeReady()
+        try await wait { name.claimed }
+        address.fail(status: 401)
+        try await wait { connection.state == .unauthorized }
+        #expect(name.closed)
+        // The claimed one's hello, had it come, changes nothing.
+        name.hello(routeProbes: true)
+        try await Task.sleep(for: .milliseconds(1300))
+        #expect(connection.state == .unauthorized)
+        #expect(test.sockets.count == 2)
+    }
+
+    @Test func aRefusedClaimStopsTheRaceAsA401Does() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        let (name, address) = (test.sockets[0], test.sockets[1])
+        name.routeReady()
+        try await wait { name.claimed }
+        // Revoked while the probe waited: the Mac says so and closes it.
+        name.refuseRoute()
+        try await wait { connection.state == .unauthorized }
+        #expect(address.closed)
+        try await Task.sleep(for: .milliseconds(1300))
+        #expect(connection.state == .unauthorized)
+        #expect(test.sockets.count == 2)
+    }
+
+    @Test func onlyHelloMakesARouteTheConnection() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        let (name, address) = (test.sockets[0], test.sockets[1])
+        // A message this app doesn't know, and an error, on an unclaimed route.
+        address.push(#"{"type":"something_new"}"#)
+        address.push(#"{"type":"error","message":"busy"}"#)
+        name.routeReady()
+        try await wait { name.claimed }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(connection.state != .connected)
+        #expect(!address.closed && !name.closed)
+        name.hello(routeProbes: true)
+        name.sessions([TestSocket.sessionRow("a")])
+        try await wait { connection.sessions.map(\.id) == ["a"] }
+        #expect(address.closed)
+        #expect(connection.activeURL?.host() == "test.invalid")
+    }
+
+    @Test func aMacThatServesARouteWithoutAClaimIsTheConnection() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        let (name, address) = (test.sockets[0], test.sockets[1])
+        // An older build again, since the last hello: hello at once.
+        address.hello()
+        try await wait { connection.state == .connected }
+        #expect(name.closed)
+        #expect(!address.claimed)
+        // A frame on it after the hello is handled as the connection's.
+        address.sessions([TestSocket.sessionRow("a")])
+        try await wait { connection.sessions.map(\.id) == ["a"] }
+    }
+
+    @Test func aDraftLeavesOnceOnTheWinnerOnly() async throws {
+        let test = try racing()
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.watch("a")
+        connection.appResumed()
+        try await wait { test.sockets.count == 2 }
+        let first = test.sockets[0]
+        first.routeReady()
+        try await wait { first.claimed }
+        first.hello(routeProbes: true)
+        try await wait { test.sockets[1].closed }
+        first.sessions([TestSocket.sessionRow("a", seq: 1)])
+        try await wait { !first.messages(of: "subscribe").isEmpty }
+        first.push(Self.replay("a", events: [Self.event("a", 1, "a1")]))
+        first.subscribed("a", at: 1)
+        let a = connection.timeline(for: "a")
+        try await wait { a.isLive }
+        // Wi-Fi goes: the ping fails, and a draft is written while routes race.
+        connection.networkPathChanged()
+        try #require(first.pings.count == 1)
+        first.pings[0](false)
+        try await wait { !a.isLive && test.sockets.count >= 3 }
+        #expect(connection.sendPrompt(session: "a", text: "Written offline"))
+        let offline = try #require(a.pending.last?.wireId)
+        try await wait { test.sockets.count == 4 }
+        let (name, address) = (test.sockets[2], test.sockets[3])
+        name.routeReady()
+        try await wait { name.claimed }
+        address.routeReady()
+        name.hello(routeProbes: true)
+        name.sessions([TestSocket.sessionRow("a", seq: 1)])
+        try await wait { !name.messages(of: "subscribe").isEmpty }
+        name.push(Self.replay("a", events: []))
+        name.subscribed("a", at: 1)
+        try await wait { a.isLive && !name.commands(of: "send_prompt").isEmpty }
+        // Another snapshot doesn't send it again; the loser never sent a thing.
+        name.sessions([TestSocket.sessionRow("a", seq: 1)])
+        try await Task.sleep(for: .milliseconds(50))
+        let sent = name.commands(of: "send_prompt")
+        #expect(sent.count == 1)
+        #expect(sent.first?["id"] as? String == offline)
+        #expect(address.closed && !address.wrote)
+    }
+
     @Test func theLocalRouteIsPinnedBeforeItsSocketOpensAndPreferredOnceItWins() async throws {
-        let test = try TestConnection {
+        let test = try racing {
             $0.lanURLs = [URL(string: Self.local)!]
             $0.lanCert = Self.fingerprint
         }
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .milliseconds(20)
         connection.appResumed()
         try await wait { test.sockets.count == 2 }
         let lan = test.sockets[1]
@@ -1322,7 +1569,7 @@ struct RouteRaceTests {
         #expect(lan.timeout == 4)
         lan.routeReady()
         try await wait { lan.claimed }
-        lan.hello()
+        lan.hello(routeProbes: true)
         try await wait { connection.state == .connected }
         #expect(connection.route == .localNetwork)
         #expect(test.sockets[0].closed)
@@ -1333,28 +1580,28 @@ struct RouteRaceTests {
         #expect(test.sockets[2].pinnedWhenOpened == ["192.168.1.20"])
     }
 
-    @Test func aMacWithoutProbesAnswersWithHelloAndThatIsTheConnection() async throws {
-        let test = try TestConnection(routes: Self.twoRoutes)
+    @Test func duringARaceOnlyTheMacsCertificateIsTrustedOnTheLocalNetwork() async throws {
+        let test = try racing {
+            $0.lanURLs = [URL(string: Self.local)!]
+            $0.lanCert = TestCertificate.macFingerprint
+        }
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .milliseconds(20)
         connection.appResumed()
         try await wait { test.sockets.count == 2 }
-        let (name, address) = (test.sockets[0], test.sockets[1])
-        address.hello()
-        try await wait { connection.state == .connected }
-        #expect(name.closed)
-        #expect(!address.claimed)
-        // A frame on it after the hello is handled as the connection's.
-        address.sessions([TestSocket.sessionRow("a")])
-        try await wait { connection.sessions.map(\.id) == ["a"] }
+        // Both routes in flight; the TLS handshakes are decided by the pinner.
+        let pinner = connection.lanPinner
+        #expect(try TestCertificate.decision(pinner, host: "192.168.1.20", der: TestCertificate.mac) == .useCredential)
+        // Another certificate on the Mac's address (someone else on the network) is refused.
+        #expect(try TestCertificate.decision(pinner, host: "192.168.1.20", der: TestCertificate.other) == .cancelAuthenticationChallenge)
+        // Hosts off the local route keep the system's checks.
+        #expect(try TestCertificate.decision(pinner, host: "test.invalid", der: TestCertificate.other) == .performDefaultHandling)
     }
 
     @Test func stoppingDuringARaceClosesEverySocket() async throws {
-        let test = try TestConnection(routes: Self.twoRoutes)
+        let test = try racing()
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .milliseconds(20)
         connection.appResumed()
         try await wait { test.sockets.count == 2 }
         connection.disconnect()
@@ -1368,10 +1615,9 @@ struct RouteRaceTests {
     }
 
     @Test func comingBackToTheAppStartsARaceInFlightOver() async throws {
-        let test = try TestConnection(routes: Self.twoRoutes)
+        let test = try racing(headStart: .seconds(30))
         defer { test.cleanUp() }
         let connection = test.connection
-        connection.routeHeadStart = .seconds(30)
         connection.appResumed()
         try await wait { test.sockets.count == 1 }
         connection.appEnteredBackground()
@@ -1385,11 +1631,58 @@ struct RouteRaceTests {
         #expect(test.sockets.count == 2)
     }
 
-    @Test func onlyAShortRouteReadyFrameIsAProbeAnswer() {
+    @Test func onlyShortProbeFramesAreProbeAnswers() {
         #expect(DaemonConnection.isRouteReady(#"{"type":"route_ready"}"#))
         #expect(!DaemonConnection.isRouteReady(#"{"type":"hello","protocol":1}"#))
         #expect(!DaemonConnection.isRouteReady("route_ready"))
+        #expect(DaemonConnection.routeProbeFrame(#"{"type":"route_refused"}"#) == "route_refused")
+        #expect(DaemonConnection.routeProbeFrame(#"{"type":"error","message":"x"}"#) == nil)
         #expect(DaemonConnection.claimRouteFrame == #"{"type":"claim_route"}"#)
+    }
+
+    private static func event(_ session: String, _ seq: Int, _ text: String) -> String {
+        #"{"session":"\#(session)","seq":\#(seq),"at_ms":\#(seq),"source":"hook","kind":{"type":"user_message","text":"\#(text)","origin":{"from":"terminal"}}}"#
+    }
+
+    private static func replay(_ session: String, events: [String]) -> String {
+        #"{"type":"events","session":"\#(session)","events":[\#(events.joined(separator: ","))]}"#
+    }
+}
+
+/// Two self-signed certificates (made for these tests), and what the pinner
+/// decides when a TLS handshake presents one.
+private enum TestCertificate {
+    static let mac = Data(base64Encoded: "MIIBHTCBxAIJAI+xdpElpz7eMAoGCCqGSM49BAMCMBYxFDASBgNVBAMMC3N0eXItdGVzdC1hMCAXDTI2MTIyNjE1MDQ1NFoYDzIxMjYxMjAyMTUwNDU0WjAWMRQwEgYDVQQDDAtzdHlyLXRlc3QtYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCLpR+1UOPz8Y24dEHOTGn6dZ7VKx/l+exOdwB7B1kP9E8+/IIjOJvLIpxrnbNI6PFkk4JwPEaAi9t07tRr5V9AwCgYIKoZIzj0EAwIDSAAwRQIgRD45ENApy3w5tSWn6LNlB9Qj5UyIjX1R0EAVAxeFjbQCIQC3A+J4cnycjO/hn+I2OKVpz10cfQlv8nP2jX6olakIVQ==")!
+    static let macFingerprint = "f09962e5180f62bd13421905b7616e1da8e8b8192eef5b61d636e76fa953beea"
+    static let other = Data(base64Encoded: "MIIBHTCBxAIJALAOkr0qWlUdMAoGCCqGSM49BAMCMBYxFDASBgNVBAMMC3N0eXItdGVzdC1iMCAXDTI2MTIyNjE1MDQ1NFoYDzIxMjYxMjAyMTUwNDU0WjAWMRQwEgYDVQQDDAtzdHlyLXRlc3QtYjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABAaQj7ulbZGgruziGGSaDQ03miU8xVWmZlHdwneuE+OuOq/R30kCDGCNUgPMYwGW1ndCV+VMvkdhq4wTnVTeZx0wCgYIKoZIzj0EAwIDSAAwRQIhAMtNj2nMX++2YCfPYtMqd7dDKWGDJbawo3Br2TvxAoCiAiBR9qRWHxkmZAs2yVS88yjY/XEAVNM9bWCj77JMfjhRSg==")!
+
+    private final class Space: URLProtectionSpace {
+        let trust: SecTrust
+        init(host: String, trust: SecTrust) {
+            self.trust = trust
+            super.init(host: host, port: 4720, protocol: NSURLProtectionSpaceHTTPS, realm: nil,
+                       authenticationMethod: NSURLAuthenticationMethodServerTrust)
+        }
+        required init?(coder: NSCoder) { nil }
+        override var serverTrust: SecTrust? { trust }
+    }
+
+    private final class Sender: NSObject, URLAuthenticationChallengeSender {
+        func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
+        func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
+        func cancel(_ challenge: URLAuthenticationChallenge) {}
+    }
+
+    static func decision(_ pinner: LanPinner, host: String, der: Data) throws -> URLSession.AuthChallengeDisposition {
+        let certificate = try #require(SecCertificateCreateWithData(nil, der as CFData))
+        var trust: SecTrust?
+        SecTrustCreateWithCertificates(certificate, SecPolicyCreateSSL(true, host as CFString), &trust)
+        let challenge = URLAuthenticationChallenge(
+            protectionSpace: Space(host: host, trust: try #require(trust)), proposedCredential: nil,
+            previousFailureCount: 0, failureResponse: nil, error: nil, sender: Sender())
+        var disposition: URLSession.AuthChallengeDisposition?
+        pinner.urlSession(URLSession.shared, didReceive: challenge) { d, _ in disposition = d }
+        return try #require(disposition)
     }
 }
 
@@ -1436,6 +1729,8 @@ private final class TestSocket: DaemonSocket {
     var probeHeader: String?
     var timeout: TimeInterval?
     var pinnedWhenOpened: Set<String> = []
+    /// Writes don't leave (a network that just went).
+    var refusesWrites = false
     private(set) var closed = false
     private(set) var pings: [@Sendable (Bool) -> Void] = []
     private var writes: [[String: Any]] = []
@@ -1457,6 +1752,7 @@ private final class TestSocket: DaemonSocket {
     }
 
     func write(_ text: String, completion: @escaping @Sendable (Bool) -> Void) {
+        guard !refusesWrites else { return completion(false) }
         if let message = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] {
             writes.append(message)
         }
@@ -1493,15 +1789,21 @@ private final class TestSocket: DaemonSocket {
         }
     }
 
-    func hello(historyWindows: Bool = false, catchUpSinceMs: Int64? = nil) {
+    func hello(historyWindows: Bool = false, catchUpSinceMs: Int64? = nil, routeProbes: Bool = false) {
         let capability = historyWindows ? #","history_windows_supported":true"# : ""
         let gap = catchUpSinceMs.map { #","catch_up_since_ms":\#($0)"# } ?? ""
-        push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"\#(capability)\#(gap)}"#)
+        let probes = routeProbes ? #","route_probes_supported":true"# : ""
+        push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac"\#(capability)\#(gap)\#(probes)}"#)
     }
 
     /// A Mac that knows route probes: the token was accepted on this route.
     func routeReady() {
         push(#"{"type":"route_ready"}"#)
+    }
+
+    /// The Mac refused the claim (the device was revoked while the probe waited), then closed it.
+    func refuseRoute() {
+        push(#"{"type":"route_refused"}"#)
     }
 
     /// The socket ends, as a refused or dead route does (`status` 401: revoked).

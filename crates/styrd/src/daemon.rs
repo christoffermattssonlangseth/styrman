@@ -137,6 +137,10 @@ pub use crate::policy;
 pub(crate) enum PhoneDisconnect {
     Device(String),
     All,
+    /// This device's app claimed a new route (`keep`): its earlier claimed
+    /// routes close, so a socket on a network the phone left can't count as
+    /// present. Connections that never came through a route probe stay.
+    Replaced { device: String, keep: u64 },
 }
 
 #[path = "coverage.rs"]
@@ -637,7 +641,7 @@ impl Daemon {
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
             auth_throttle: Default::default(),
             preview: Default::default(),
-            phone_disconnect: broadcast::channel(16).0,
+            phone_disconnect: broadcast::channel(64).0,
             phone_presence,
             shown_requests: Mutex::default(),
             api_urls: Mutex::new(Vec::new()),
