@@ -93,6 +93,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         Diagnostics.shared.start()
+        #if DEBUG
+        HangWatch.startIfAsked()
+        #endif
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         // Approvals the extension could look up get Allow / Deny right on the notification.

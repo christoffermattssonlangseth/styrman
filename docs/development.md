@@ -35,6 +35,32 @@ Environment variables:
 
 Logs go to `~/Library/Logs/styrd.log`.
 
+### Crash rehearsal and crash cards in the installer
+
+`ios/scripts/crash-rehearsal.sh <checkout>` runs the app in the simulator against
+`styr-chaos-daemon` (the fake daemon in chaos mode, `crates/styr-testkit/src/chaos.rs`)
+with `ios/StyrmanUITests/CrashRehearsalTests.swift` tapping at random; its last line
+is `REHEARSAL OK`, `REHEARSAL CRASH`, `REHEARSAL BROKEN` or `NOT REHEARSED`. Replay a
+run with `REHEARSAL_SEED=<seed>`. Run the chaos daemon alone with
+`cargo run -p styr-testkit --bin styr-chaos-daemon -- --control /tmp/chaos --seed 7`
+(`touch /tmp/chaos/pair-x` makes `/tmp/chaos/link-x`, a link for `STYR_AUTOPAIR`).
+
+The installer (`install-ios.sh`, kept outside the repository) uses it like this:
+
+```sh
+# Before the device build, in a throwaway checkout of the commit:
+git worktree add -q --detach $R $C
+zsh $R/ios/scripts/crash-rehearsal.sh $R | tee /dev/stderr | tail -1 | grep -q '^REHEARSAL OK' \
+  || { git worktree remove --force $R; echo "NOT INSTALLED: crash rehearsal failed for $SHA"; exit 1; }
+git worktree remove --force $R
+# Build with a dSYM, and keep the symbols for the crash cards (last 10 builds):
+xcodebuild … DEBUG_INFORMATION_FORMAT=dwarf-with-dsym
+styr crashes keep-symbols $SHA $DD/Build/Products/Debug-iphoneos
+# After the install, and when the watchdog puts the known-good build back:
+styr crashes installed $SHA
+styr crashes rolled-back $SHA --to $(cat $L/known-good/COMMIT)
+```
+
 ## Repository layout
 
 ```

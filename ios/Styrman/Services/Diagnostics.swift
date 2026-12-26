@@ -59,3 +59,47 @@ final class Diagnostics: NSObject, MXMetricManagerSubscriber, @unchecked Sendabl
         return Array(sorted.suffix(30))
     }
 }
+
+#if DEBUG
+/// The crash rehearsal's hang check (`ios/scripts/crash-rehearsal.sh`), debug builds
+/// only and only when asked: `STYR_HANG_WATCH=<seconds>` (2 in the rehearsal). A
+/// background thread checks that the main thread still answers. One that doesn't
+/// answer for that long ends the app on purpose, so the crash report holds the
+/// main thread's stack where it hung, and the rehearsal refuses the install.
+enum HangWatch {
+    /// Launch takes longer in the simulator; hangs count from this many seconds on.
+    static let grace: TimeInterval = 10
+
+    static func startIfAsked(_ environment: [String: String] = ProcessInfo.processInfo.environment) {
+        guard let limit = environment["STYR_HANG_WATCH"].flatMap(TimeInterval.init), limit > 0 else { return }
+        let thread = Thread { watch(limit: limit) }
+        thread.name = "styrman.hang-watch"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    /// When the main thread last answered (seconds since boot), written on main.
+    nonisolated(unsafe) private static var lastBeat: TimeInterval = 0
+    private static let lock = NSLock()
+
+    private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private static func watch(limit: TimeInterval) {
+        Thread.sleep(forTimeInterval: grace)
+        lock.withLock { lastBeat = now() }
+        while true {
+            DispatchQueue.main.async { lock.withLock { lastBeat = now() } }
+            Thread.sleep(forTimeInterval: 0.25)
+            let silent = now() - lock.withLock { lastBeat }
+            if silent > limit {
+                let line = String(format: "HANG main thread silent for %.1f s (limit %.1f s)\n", silent, limit)
+                FileHandle.standardError.write(Data(line.utf8))
+                if let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+                    try? Data(line.utf8).write(to: dir.appending(path: "styrman-hang.txt"))
+                }
+                fatalError("Hang over \(limit) s (crash rehearsal): see the main thread's stack")
+            }
+        }
+    }
+}
+#endif

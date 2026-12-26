@@ -36,7 +36,7 @@ const BRIEF_EVENTS: usize = 15;
 const STARTING: &str = "starting";
 
 /// One "Fix it" at a time, so a double tap starts one helper. Cleanup takes it too.
-static FIXING: Mutex<()> = Mutex::new(());
+pub(super) static FIXING: Mutex<()> = Mutex::new(());
 
 fn folder(data_dir: &Path) -> PathBuf {
     data_dir.join("looks-wrong")
@@ -159,7 +159,7 @@ impl Daemon {
     }
 
     /// The Styrman checkout the sessions have worked in most recently.
-    fn styrman_source(&self) -> Result<PathBuf> {
+    pub(super) fn styrman_source(&self) -> Result<PathBuf> {
         let mut sessions = self.summaries(true)?;
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
         let mut seen = std::collections::HashSet::new();
@@ -255,6 +255,20 @@ impl Daemon {
         device: &str,
         owner: Option<&str>,
     ) -> Result<SessionId> {
+        self.launch_fix_helper(branch_stem(id), agent, repo, prompt, device, owner)
+    }
+
+    /// A small helper with `prompt` as its brief, in its own worktree on a branch
+    /// named from `stem` (also Fix it on a crash card).
+    pub(super) fn launch_fix_helper(
+        self: &Arc<Self>,
+        stem: String,
+        agent: AgentKind,
+        repo: &Path,
+        prompt: String,
+        device: &str,
+        owner: Option<&str>,
+    ) -> Result<SessionId> {
         let launch = SessionLaunch {
             agent,
             cwd: repo.to_string_lossy().into_owned(),
@@ -309,7 +323,7 @@ impl Daemon {
                 None,
                 launch.owner.as_deref(),
                 size,
-                Some(branch_stem(id)),
+                Some(stem.clone()),
                 None,
                 false,
                 self.worktree_opener(),

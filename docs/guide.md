@@ -998,6 +998,26 @@ The picture and the sessions are those of the window you're in, and the report g
 
 While you're typing, a shake stays iOS's undo, and in a card deck it undoes the last card.
 
+## Crash cards
+
+When the app crashes, the Inbox shows one card for it: **iPhone app crashed · SessionListView.apply · build 99f365e1 · 2× today**. Crashes at the same place (the same top frames in the app's own code) share a card. The card says when the crashes happened, not when their reports arrived: the phone sends its crash reports (MetricKit) on the next launch, sometimes a day later, and the card then says so. It also shows the system's reason, including Swift's own message when there is one ("No Observable object of type Machines found"), whether the install watchdog put the last good build back, and, under **Stack**, the crashed thread's frames, the app's own in bold.
+
+The Mac reads the phone's reports (`diagnostics/`, see `styr diagnostics`) and the Mac app's own (`~/Library/Logs/DiagnosticReports/Styrman-*.ips`). Crashes in the simulator, from the crash rehearsal or the launch check, are left out.
+
+**Symbols.** The frames are named and given file and line from the build's symbols, which also say which commit the build was. `install-ios.sh` keeps them for each build it installs (`styr crashes keep-symbols <commit> <build folder>`, the last 10 builds, in `crashes/symbols/` in Styrman's data folder), and notes installs and rollbacks (`styr crashes installed <commit>`, `styr crashes rolled-back <commit> --to <commit>`). Without symbols the app's frames are raw addresses, and the card says why.
+
+**Fix it** starts a small helper in its own worktree of Styrman's source, as [This looks wrong](#this-looks-wrong) does. Its brief is the card: the stack, the build's commit, when it crashed, and the phone connection changes the Mac saw in the 15 minutes before (since the daemon last started). That text goes to the agent's provider like any prompt. **Open helper** goes to it afterwards. **Done** hides the card until that place crashes again.
+
+A stack can name file paths, so only the Mac's owner sees the cards. `styr crashes` lists the same cards in the terminal.
+
+### Crash rehearsal before an install
+
+Before any install on the phone, `install-ios.sh` (and so [Ship it](#ship-it)) runs `ios/scripts/crash-rehearsal.sh` on the commit to install. In the simulator, the app pairs with a fake Mac in chaos mode (`styr-chaos-daemon`, its own throwaway data folder): a recorded session streams in fast, turn after turn with its permission request, side sessions end or are deleted mid-stream, and every connection drops now and then, so the app reconnects and catches up. Meanwhile the rehearsal taps at random for a few minutes, from every root (Inbox, Work list, a Work item, a session, Settings, the Lead row), opening the sheets, popovers and menus there: three minutes on an iPhone, two on an iPad (the Mac's wide layout).
+
+Any crash, or the main thread stuck for over 2 seconds (the app's hang watch, on only in the rehearsal, turns that into a crash with the stack where it hung), refuses the install. The crash reports, the test log and the run's seed are kept in `crash-rehearsals/` in Styrman's data folder. Every run prints its seed; `REHEARSAL_SEED=<seed>` replays the same taps and the same chaos.
+
+It is a heavy build, so it waits for its turn in the [workload queue](#mac-workload), and it doesn't run during quiet hours (22:00 to 08:00), which refuses the install then too (`REHEARSAL_QUIET_OK=1` runs it anyway). A Ship it recipe that calls `install-ios.sh` needs `timeout = "45m"` or more in `[install]`. The Mac app's own pass is off by default (`REHEARSAL_MAC=1`), because it moves the pointer and stands in for your running Mac app while it runs.
+
 ## Continue on another Mac
 
 Open a shared session's menu and choose **Continue on another Mac…**. Pick a connected Mac and an agent, then review the goal, findings, next step, changed files, and unpushed commits. You can edit the handoff notes before sending. The target checks known repository folders for a matching Git remote. Enter a repository path on the target Mac if it cannot find one automatically.

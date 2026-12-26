@@ -4,6 +4,11 @@
 //! would skip all that and could leave the owner without the app that ships and
 //! undoes things, so Styrman's repository refuses it. Commands are read together
 //! with the scripts they name; a program that hides what it does isn't seen.
+//!
+//! Before it builds for the phone, `install-ios.sh` runs the crash rehearsal
+//! (`ios/scripts/crash-rehearsal.sh`: the app against the fake daemon in chaos
+//! mode, random taps on every root), which refuses the install on any crash or
+//! hang. That takes a while, so the install step must allow for it.
 
 use super::config::Recipe;
 use std::collections::HashSet;
@@ -20,6 +25,9 @@ const DIRECT: &[&str] = &[
     "platform=iOS,",
 ];
 const SCRIPTS_MAX: usize = 50;
+/// The install step's time when it calls the installer: the rehearsal's builds
+/// and taps, then the phone's build and three minutes of watching.
+pub(super) const INSTALLER_MIN_SECS: u64 = 45 * 60;
 const SCRIPT_BYTES_MAX: u64 = 512 * 1024;
 
 /// Why `recipe` may not ship the Styrman checked out at `repo`, with the work as
@@ -38,6 +46,13 @@ pub(super) fn problem(repo: &Path, tree: &Path, recipe: &Recipe) -> Option<Strin
                 return Some(format!(
                     "Call {INSTALLER} as a command of its own in [install], by its full path \
                      outside the shipped work and with \"$SHIP_COMMIT\"."
+                ));
+            }
+            if recipe.install.timeout_secs < INSTALLER_MIN_SECS {
+                return Some(format!(
+                    "{INSTALLER} runs the crash rehearsal before it installs: give [install] \
+                     timeout = \"{}m\" or more.",
+                    INSTALLER_MIN_SECS / 60
                 ));
             }
         } else if let Some(how) = installs_directly(repo, tree, command) {
@@ -168,13 +183,21 @@ mod tests {
             "# not with devicectl\ncargo build\n",
         );
         write(repo.join("Makefile"), "phone:\n\tios-deploy -b App.app\n");
-        let problem_at = |repo: &Path, install: &str| {
+        let problem_in = |repo: &Path, install: &str, timeout: &str| {
             let text = format!(
-                "[backup]\nneeded = false\n[install]\nrun = '''{install}'''\n\
+                "[backup]\nneeded = false\n[install]\nrun = '''{install}'''\ntimeout = '{timeout}'\n\
                  [health]\nrun = 'styr status'\n[undo]\nrun = 'true'\n"
             );
             problem(repo, repo, &parse(&text).unwrap())
         };
+        let problem_at = |repo: &Path, install: &str| problem_in(repo, install, "1h");
+        // The crash rehearsal needs time before the install itself.
+        let hurried = problem_in(
+            &repo,
+            "zsh \"$SHIP_REPO/.git/lead/install-ios.sh\" \"$SHIP_COMMIT\"",
+            "30m",
+        );
+        assert!(hurried.is_some_and(|w| w.contains("crash rehearsal") && w.contains("45m")));
         for refused in [
             "xcrun devicectl device install app --device X App.app",
             "xcodebuild test -destination 'platform=iOS,id=X'",
