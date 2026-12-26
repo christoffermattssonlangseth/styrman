@@ -31,6 +31,11 @@ struct AppLinkSheet: View {
             LinkedFormScreen(slug: slug, prefill: AppLinkPrefill(checkout: checkout, values: values),
                              connection: connection) { openSession($0, connection) }
                 .macRunSheetSize()
+        case .pairApp(let pair):
+            AppPairSheet(flow: AppPairFlow(link: pair, approve: { try await connection.approveAppPairing($0) },
+                                           open: { AppPairFlow.systemOpen($0) }),
+                         mac: connection.host)
+                .macSheet(width: 460, height: 560)
         case .newSession(let agent, let dir, let prompt):
             NewSessionView(link: NewSessionLink(agent: agent, dir: dir, prompt: prompt), linkMachine: connection)
                 .macSheet(width: 520, height: 580)
@@ -152,6 +157,43 @@ private struct LinkedFormScreen: View {
             } catch is CancellationError {
             } catch {
                 problem = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// "Let Lunta run Claude and Codex in ~/Lunta Agent on <Mac>?" with what it can and can't do.
+/// Allow asks the Mac for a one-time code and opens the app's callback; Cancel does nothing.
+struct AppPairSheet: View {
+    @State var flow: AppPairFlow
+    let mac: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(AppPairing.question(for: flow.link, mac: mac)).font(.headline)
+                }
+                Section("It can") { ForEach(AppPairing.canDo, id: \.self) { Label($0, systemImage: "checkmark") } }
+                Section("It can't") { ForEach(AppPairing.cannotDo, id: \.self) { Label($0, systemImage: "xmark") } }
+                Section {
+                    switch flow.state {
+                    case .failed(let message): Text(message).foregroundStyle(.red)
+                    case .done: Text("Allowed. Opening \(flow.link.appName).")
+                    default: Text(AppPairing.footnote)
+                    }
+                }
+                .font(.footnote)
+            }
+            .navigationTitle("Allow \(flow.link.appName)?")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Allow") { Task { await flow.allow(); if flow.state == .done { dismiss() } } }
+                        .disabled(!flow.canAllow)
+                }
             }
         }
     }

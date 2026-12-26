@@ -20,6 +20,9 @@ enum AppLink: Equatable {
     case form(slug: String, checkout: String, values: [String: String])
     /// The New Session sheet. Every part is optional except that a given `agent` must be known.
     case newSession(agent: AgentKind?, dir: String?, prompt: String?)
+    /// `styrman://pair-app?…`: another app asks to be allowed to run agents in one folder.
+    /// Nothing happens until the owner presses Allow.
+    case pairApp(PairAppLink)
 
     static let promptLimit = 4000
     static let fieldLimit = 1000
@@ -39,6 +42,7 @@ enum AppLink: Equatable {
         switch host {
         case "form": return parseForm(path: c.path, params: params, order: order)
         case "new": return parseNew(path: c.path, params: params)
+        case "pair-app": return parsePairApp(path: c.path, params: params)
         default: return nil
         }
     }
@@ -123,7 +127,30 @@ enum AppLink: Equatable {
         return .success(.newSession(agent: agent, dir: dir, prompt: prompt))
     }
 
-    private static func pathProblem(_ path: String, name: String) -> AppLinkError? {
+    private static func parsePairApp(path: String, params: [String: String]) -> Result<AppLink, AppLinkError>? {
+        guard path.isEmpty || path == "/" else { return nil }
+        let refused = "This link was not opened."
+        guard let app = params["app"], isPlainName(app), app == app.lowercased(),
+              let rule = AppPairing.rules[app] else {
+            return .failure(.init(message: "Styrman doesn't know this app, so the link was not opened."))
+        }
+        guard let dir = params["dir"], !dir.isEmpty else {
+            return .failure(.init(message: "This link doesn't say which folder (dir). \(refused)"))
+        }
+        if let problem = pathProblem(dir, name: "dir", allowHome: true) { return .failure(problem) }
+        guard let challenge = params["challenge"], AppPairing.isChallenge(challenge) else {
+            return .failure(.init(message: "This link's challenge is not valid. \(refused)"))
+        }
+        guard let raw = params["callback"], length(raw) <= 200, !hasHiddenCharacters(raw),
+              let callback = URL(string: raw), rule.allows(callback) else {
+            return .failure(.init(message: "This link's callback is not one \(rule.name) may use. \(refused)"))
+        }
+        return .success(.pairApp(PairAppLink(app: app, dir: dir, challenge: challenge, callback: callback)))
+    }
+
+    /// `allowHome`: a path starting with exactly `~/` is also fine (the Mac expands it, never
+    /// this app); a bare `~` or `~user` is not.
+    private static func pathProblem(_ path: String, name: String, allowHome: Bool = false) -> AppLinkError? {
         if length(path) > fieldLimit {
             return .init(message: "“\(name)” is longer than \(fieldLimit) characters, so this link was not opened.")
         }
@@ -131,11 +158,148 @@ enum AppLink: Equatable {
             return .init(message: "“\(name)” \(hiddenMessage)")
         }
         // Absolute and plain: no `.` or `..` segments, which could alias another folder.
-        let segments = path.split(separator: "/", omittingEmptySubsequences: true)
-        if !path.hasPrefix("/") || segments.contains(".") || segments.contains("..") {
+        let home = allowHome && path.hasPrefix("~/")
+        let segments = (home ? String(path.dropFirst(2)) : path).split(separator: "/", omittingEmptySubsequences: true)
+        if (!path.hasPrefix("/") && !home) || (home && segments.isEmpty) || segments.contains(".") || segments.contains("..") {
             return .init(message: "“\(name)” must be an absolute folder path without . or .. parts.")
         }
         return nil
+    }
+}
+
+/// A validated `styrman://pair-app` link.
+struct PairAppLink: Equatable {
+    let app: String
+    let dir: String
+    /// base64url(S256(verifier)), 43 characters.
+    let challenge: String
+    /// Where the code goes after Allow; already checked against the app's allowlist.
+    let callback: URL
+
+    var appName: String { AppPairing.rules[app]?.name ?? app }
+}
+
+/// What a code from the Mac becomes: the callback URL with `code`, `mac` and `pin`.
+struct AppPairingCode: Equatable, Sendable {
+    let code: String
+    let macURL: String
+    let pin: String
+    /// The folder as the Mac resolved it (absolute); nil from a daemon that doesn't say.
+    var dir: String? = nil
+}
+
+enum AppPairing {
+    struct Rule {
+        let name: String
+        /// The only callback shape this app may use: its scheme and host, no query or fragment.
+        let scheme: String
+        let host: String
+
+        func allows(_ url: URL) -> Bool {
+            guard url.scheme?.lowercased() == scheme,
+                  let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  c.host?.lowercased() == host, c.path.isEmpty || c.path == "/",
+                  c.user == nil, c.password == nil, c.port == nil,
+                  c.query == nil, c.fragment == nil else { return false }
+            return true
+        }
+    }
+
+    /// App name → what it may do. Lunta only, for now.
+    static let rules: [String: Rule] = [
+        "lunta": Rule(name: "Lunta", scheme: "lunta", host: "styrman-paired"),
+    ]
+
+    /// base64url of a SHA-256: 43 characters of A–Z a–z 0–9 - _ (no padding).
+    static func isChallenge(_ text: String) -> Bool {
+        text.utf8.count == 43 && text.utf8.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 45 || $0 == 95
+        }
+    }
+
+    /// `<callback>?code=…&mac=…&pin=…`, or nil if the callback isn't allowed for the app.
+    static func callbackURL(for link: PairAppLink, code: AppPairingCode) -> URL? {
+        guard let rule = rules[link.app], rule.allows(link.callback),
+              var c = URLComponents(url: link.callback, resolvingAgainstBaseURL: false) else { return nil }
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: allowed) ?? "" }
+        c.percentEncodedQuery = "code=\(enc(code.code))&mac=\(enc(code.macURL))&pin=\(enc(code.pin))" + (code.dir.map { "&dir=\(enc($0))" } ?? "")
+        return c.url
+    }
+
+    /// `/Users/<name>/x` shown as `~/x` (the link's folder is on the Mac, so only the usual home shape).
+    static func displayDir(_ dir: String) -> String {
+        let parts = dir.split(separator: "/", omittingEmptySubsequences: true)
+        guard !dir.hasPrefix("~"), parts.count >= 2, parts[0] == "Users" else { return dir }
+        return parts.count == 2 ? "~" : "~/" + parts.dropFirst(2).joined(separator: "/")
+    }
+
+    static func question(for link: PairAppLink, mac: String) -> String {
+        "Let \(link.appName) run Claude and Codex in \(displayDir(link.dir)) on \(mac)?"
+    }
+
+    static let canDo = [
+        "See, start and stop sessions that work in this folder, including ones you started there",
+        "Send them messages and files, and answer their questions and approvals",
+        "See images they show you",
+    ]
+    static let cannotDo = [
+        "See or touch any other session, project, job or setting",
+        "Read files outside those sessions, or register for notifications",
+        "Make other tokens or devices",
+    ]
+    static let footnote = "Approvals also still come to Styrman. You can revoke this any time with `styr devices revoke`."
+}
+
+/// The Allow sheet's decision logic, with the Mac call and the opening of the callback
+/// injected so it is unit-tested without a connection.
+@MainActor @Observable
+final class AppPairFlow {
+    enum State: Equatable { case asking, working, done, failed(String) }
+    private(set) var state: State = .asking
+    let link: PairAppLink
+    private let approve: (PairAppLink) async throws -> AppPairingCode
+    private let open: (URL) -> Void
+
+    init(link: PairAppLink,
+         approve: @escaping (PairAppLink) async throws -> AppPairingCode,
+         open: @escaping (URL) -> Void) {
+        self.link = link
+        self.approve = approve
+        self.open = open
+    }
+
+    /// Allow: ask the Mac for the one-time code, then hand it to the app's callback.
+    /// Only the first press does anything.
+    func allow() async {
+        guard state == .asking || { if case .failed = state { return true } else { return false } }() else { return }
+        state = .working
+        do {
+            let code = try await approve(link)
+            guard let url = AppPairing.callbackURL(for: link, code: code) else {
+                state = .failed("\(link.appName)'s callback is not allowed.")
+                return
+            }
+            state = .done
+            open(url)
+        } catch is CancellationError {
+            state = .asking
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Cancel sends nothing to the Mac or the app.
+    var canAllow: Bool { state == .asking || { if case .failed = state { return true } else { return false } }() }
+
+    /// Opens `url` through the system (the app that registered the scheme).
+    @MainActor static func systemOpen(_ url: URL) {
+        #if canImport(UIKit)
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        #elseif canImport(AppKit)
+        NSWorkspace.shared.open(url)
+        #endif
     }
 }
 

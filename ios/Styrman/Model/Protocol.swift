@@ -1470,9 +1470,12 @@ enum ServerMsg: Decodable, Sendable {
     case revertPreview(RevertPreviewInfo)
     /// Confirmed revert to `seq`, with optional `undoSeq` ("before revert" checkpoint).
     case reverted(session: String, seq: UInt64, undoSeq: UInt64?)
+    /// The one-time code for an app pairing the owner allowed (answers `approve_app_pairing`).
+    case appPairingCode(AppPairingCode)
     case unknown(type: String)
 
     private enum K: String, CodingKey {
+        case macURL = "mac_url", pin, dir
         case projects, projectsSupported = "projects_supported"
         case checkoutPeersSupported = "checkout_peers_supported", peers, checkout
         case notifyRepliesSupported = "notify_replies_supported"
@@ -1672,6 +1675,12 @@ enum ServerMsg: Decodable, Sendable {
             self = .autoFreshDefault(enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false,
                                      contextPercent: (try? c.decodeIfPresent(Double.self, forKey: .contextPercent)) ?? 60,
                                      canEdit: (try? c.decodeIfPresent(Bool.self, forKey: .canEdit)) ?? false)
+        case "app_pairing_code":
+            self = .appPairingCode(AppPairingCode(
+                code: try c.decode(String.self, forKey: .code),
+                macURL: try c.decode(String.self, forKey: .macURL),
+                pin: try c.decode(String.self, forKey: .pin),
+                dir: (try? c.decodeIfPresent(String.self, forKey: .dir)) ?? nil))
         case "screen_glance":
             self = .screenGlance(requestId: try c.decode(String.self, forKey: .requestId),
                                  ok: (try? c.decodeIfPresent(Bool.self, forKey: .ok)) ?? false,
@@ -1889,6 +1898,9 @@ enum ClientMsg: Encodable, Sendable {
     case bundleFinishes(minutes: Int)
     /// One still picture of the Mac's screen (owner only).
     case requestScreenGlance(requestId: String)
+    /// Owner only: let another app run agents in `dir` (`~/…` or absolute, as the link gave
+    /// it); answered with `app_pairing_code`.
+    case approveAppPairing(app: String, dir: String, challenge: String)
     case dismissLongSession(session: String)
     case confirmFresh(session: String, replacement: String)
     case decideCache(session: String, offer: String, fresh: Bool)
@@ -1931,6 +1943,7 @@ enum ClientMsg: Encodable, Sendable {
         case requestId = "request_id"
         case permit, allow
         case shift
+        case app, dir, challenge
     }
 
     func encode(to encoder: Encoder) throws {
@@ -2030,6 +2043,9 @@ enum ClientMsg: Encodable, Sendable {
         case .bundleFinishes(let minutes):
             try c.encode("bundle_finishes", forKey: .type)
             try c.encode(minutes, forKey: .minutes)
+        case .approveAppPairing(let app, let dir, let challenge):
+            try c.encode("approve_app_pairing", forKey: .type)
+            try c.encode(app, forKey: .app); try c.encode(dir, forKey: .dir); try c.encode(challenge, forKey: .challenge)
         case .requestScreenGlance(let requestId):
             try c.encode("request_screen_glance", forKey: .type); try c.encode(requestId, forKey: .requestId)
         case .freshSession(let s):
