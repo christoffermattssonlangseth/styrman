@@ -164,6 +164,14 @@ enum AppLinkFolder {
         return known.first { key($0) == wanted }
     }
 
+    /// The folder to select once the Mac answered a check of `pending` with `resolved`:
+    /// the Mac's resolved path when it is `pending` itself or another folder the Mac
+    /// already knows (a symlink to a known folder); nil to refuse (it points elsewhere).
+    static func accepted(resolved: String, pending: String, known: [String]) -> String? {
+        if key(resolved) == key(pending) || isKnown(resolved, among: known) { return resolved }
+        return nil
+    }
+
     static func isKnown(_ path: String, among known: [String]) -> Bool {
         match(path, among: known) != nil
     }

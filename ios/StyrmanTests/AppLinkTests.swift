@@ -121,6 +121,17 @@ struct AppLinkTests {
         #expect(AppLinkFolder.match("/Users//me/lab/", among: ["/Users/me/lab"]) == "/Users/me/lab")
     }
 
+    @Test func aSymlinkToAKnownFolderIsAcceptedAndOneToElsewhereRefused() {
+        let known = ["/Users/me/work/app", "/Users/me/lab"]
+        // Resolves to itself.
+        #expect(AppLinkFolder.accepted(resolved: "/Users/me/lab", pending: "/Users/me/lab/", known: known) == "/Users/me/lab")
+        // A link to the folder already shown, which the Mac knows.
+        #expect(AppLinkFolder.accepted(resolved: "/Users/me/work/app", pending: "/Users/me/shortcut", known: known) == "/Users/me/work/app")
+        // A link that points somewhere the Mac doesn't know is refused.
+        #expect(AppLinkFolder.accepted(resolved: "/etc", pending: "/Users/me/shortcut", known: known) == nil)
+        #expect(AppLinkFolder.accepted(resolved: "/Users/me/work/app/sub", pending: "/Users/me/shortcut", known: known) == nil)
+    }
+
     @Test func knownFolderIsAnExactMatch() {
         let known = ["/Users/me/work/app", "/Users/me/lab/"]
         #expect(AppLinkFolder.isKnown("/Users/me/work/app", among: known))

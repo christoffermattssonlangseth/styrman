@@ -328,6 +328,11 @@ struct NewSessionView: View {
             .onChange(of: agent) { _, newAgent in
                 if compare == newAgent { compare = nil }
             }
+            // A listing equal to the one shown (a symlink to the folder on screen) doesn't
+            // change its path: the counter still tells the link check an answer came.
+            .onChange(of: connection.foldersReceived) { _, _ in
+                linkListingArrived(connection.folders)
+            }
             // The pinned projects can arrive after the folder list: look again.
             .onChange(of: connection.projects) { _, _ in
                 if linkFolderUnknown { checkLinkFolder(connection.folders) }
@@ -406,8 +411,9 @@ struct NewSessionView: View {
     /// The Mac's answer for the folder we asked it to resolve.
     private func linkListingArrived(_ listing: FolderListing?) {
         guard let pending = linkPendingDir, let listing else { return }
+        let known = listing.recent + connection.projects.map(\.root) + connection.sessions.compactMap(\.cwd)
         linkPendingDir = nil
-        if AppLinkFolder.key(listing.path) == AppLinkFolder.key(pending) {
+        if AppLinkFolder.accepted(resolved: listing.path, pending: pending, known: known) != nil {
             folder = listing.path
             browsing = listing.path
         } else {
