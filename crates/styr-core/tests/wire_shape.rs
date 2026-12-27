@@ -52,6 +52,7 @@ fn route_probe_wire_shape() {
         hello,
         ServerMsg::Hello {
             route_probes_supported: false,
+            route_handoff_supported: false,
             ..
         }
     ));

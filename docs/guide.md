@@ -563,8 +563,8 @@ queue the same way. In Workload, a waiting or running turn shows its command.
   it while it waits (the call then stops with "place is gone"; run it again).
 - Builds started inside a job, a night run or a daemon check pass straight
   through, so they never wait on the slot their own run holds.
-- If the daemon is not running or is older than this feature, the command runs
-  at once and says so.
+- If the daemon is stopped, the command runs at once and says it is running
+  without the queue. A slow or starting daemon keeps the command waiting.
 - Claude sessions get a hint when a Bash command is a bare `cargo build|test|
   check|clippy|bench|nextest|install|doc`, `swift build|test` or `xcodebuild`:
   "run it as `styr turn -- ...`". It is a suggestion only; the command is never

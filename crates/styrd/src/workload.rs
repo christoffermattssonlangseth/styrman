@@ -528,18 +528,26 @@ impl Gate {
         pid: Option<u32>,
         token: Option<String>,
     ) -> TurnStatus {
-        // Joining again with the same token (a reply was lost) is the same place.
-        if let Some(token) = &token {
-            let existing = self
-                .turns
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .find(|(_, l)| l.token.as_ref() == Some(token) && l.pid == pid)
-                .map(|(id, _)| id.clone());
-            if let Some(status) = existing.and_then(|id| self.turn_status(&id)) {
-                return status;
-            }
+        // Check and insert under the same lock: a retry can reach IPC while the
+        // original join is still running.
+        let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(token) = &token
+            && let Some(id) = turns.iter_mut().find_map(|(id, lease)| {
+                (lease.token.as_ref() == Some(token) && lease.pid == pid).then(|| {
+                    lease.seen = std::time::Instant::now();
+                    id.clone()
+                })
+            })
+        {
+            drop(turns);
+            return self.turn_status(&id).unwrap_or(TurnStatus {
+                id,
+                state: TurnState::Canceled,
+                ahead: 0,
+                waiting_on: None,
+                held: None,
+                queued_ms: 0,
+            });
         }
         let label: String = label.chars().take(80).collect();
         let command = styr_core::workload::safe_command_label(&command);
@@ -562,7 +570,6 @@ impl Gate {
             None,
             Some(command),
         );
-        let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
         turns.insert(
             id.clone(),
             Lease {

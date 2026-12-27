@@ -35,7 +35,11 @@ pub const REQUEST_SHOWN_HEADER: &str = "styr-request-shown";
 /// follows. An unclaimed probe is closed after a few seconds. A Mac that
 /// doesn't know the header sends hello at once, as it always has; the app only
 /// races routes to a Mac whose hello said `route_probes_supported`.
+/// "handoff": probe without closing the previous route on the Mac. The app
+/// closes it once it receives hello. Requires `route_handoff_supported`.
 pub const ROUTE_PROBE_HEADER: &str = "styr-route-probe";
+/// The client can finish connecting before the session and approval snapshot.
+pub const FAST_HELLO_HEADER: &str = "styr-fast-hello";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).
@@ -1549,6 +1553,8 @@ pub enum ServerMsg {
         /// `ROUTE_PROBE_HEADER` is understood: the app may race routes to this Mac.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         route_probes_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        route_handoff_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,
