@@ -1370,6 +1370,8 @@ enum ServerMsg: Decodable, Sendable {
     case sessionRemoved(id: String)
     /// The card for a Mac that stopped answering; nil takes it away.
     case quietReport(QuietReport?)
+    /// What a crash interrupted (owner only); nil takes the card away.
+    case recovery(RecoveryReport?)
     case macWatch(MacWatchInfo)
     case macWatchGrant(MacWatchGrant)
     case events(session: String, events: [Event])
@@ -1698,6 +1700,7 @@ enum ServerMsg: Decodable, Sendable {
                 watchers: (try? c.decodeIfPresent([String].self, forKey: .watchers)) ?? []))
         case "mac_watch_grant": self = .macWatchGrant(try c.decode(MacWatchGrant.self, forKey: .grant))
         case "quiet_report": self = .quietReport(try c.decodeIfPresent(QuietReport.self, forKey: .report))
+        case "recovery": self = .recovery(try c.decodeIfPresent(RecoveryReport.self, forKey: .report))
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)
         case "briefs": self = .briefs(try c.decode(Lossy<Brief>.self, forKey: .briefs).values)
         case "brief_resent":
@@ -1749,6 +1752,8 @@ enum ClientMsg: Encodable, Sendable {
     case getUsage
     case getUsageQueue
     case dismissQuietReport(id: String)
+    case dismissRecovery(id: String)
+    case resumeRecovered(session: String)
     case createMacWatch(id: String, host: String)
     case addMacWatcher(MacWatchGrant)
     case forgetMacWatch(id: String)
@@ -1988,6 +1993,10 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("list_sessions", forKey: .type)
         case .dismissQuietReport(let id):
             try c.encode("dismiss_quiet_report", forKey: .type); try c.encode(id, forKey: .id)
+        case .dismissRecovery(let id):
+            try c.encode("dismiss_recovery", forKey: .type); try c.encode(id, forKey: .id)
+        case .resumeRecovered(let s):
+            try c.encode("resume_recovered", forKey: .type); try c.encode(s, forKey: .session)
         case .createMacWatch(let id, let host):
             try c.encode("create_mac_watch", forKey: .type); try c.encode(id, forKey: .id)
             try c.encode(host, forKey: .host)

@@ -213,6 +213,8 @@ final class DaemonConnection {
     private(set) var catchUp: CatchUpSummary?
     /// Set after this Mac was quiet, until dismissed.
     private(set) var quietReport: QuietReport?
+    /// What a crash interrupted (owner only): the Recovery card.
+    private(set) var recoveryReport: RecoveryReport?
     /// Which Macs this one watches and reports to (owners only).
     @ObservationIgnored private(set) var macWatch: MacWatchInfo?
     /// This Mac's morning brief, once asked for (`requestMorningBrief`).
@@ -1544,6 +1546,7 @@ final class DaemonConnection {
             // Asked on every connection: the Mac may have been upgraded since the last one.
             // The Mac sends it again after hello while it still stands.
             quietReport = nil
+            recoveryReport = nil
             machines?.forgetMacLinkRequests(self)
             macWatch = nil
             autoFreshConfirmed = false
@@ -1876,6 +1879,8 @@ final class DaemonConnection {
                 && summary.sessionIDs.allSatisfy { session($0)?.shared == true } ? summary : nil
         case .quietReport(let report):
             quietReport = report
+        case .recovery(let report):
+            recoveryReport = report
         case .macWatch(let info):
             macWatch = info
             machines?.linkMacs()
@@ -2203,6 +2208,18 @@ final class DaemonConnection {
         guard let report = quietReport else { return }
         quietReport = nil
         send(.dismissQuietReport(id: report.id))
+    }
+
+    func dismissRecovery() {
+        guard let report = recoveryReport else { return }
+        recoveryReport = nil
+        send(.dismissRecovery(id: report.id))
+    }
+
+    /// Resume a session a crash interrupted: the same conversation in a new terminal.
+    func resumeRecovered(_ session: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.resumeRecovered(session: session))
     }
 
     func clearCatchUp() {

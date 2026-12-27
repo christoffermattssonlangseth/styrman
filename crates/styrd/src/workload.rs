@@ -396,6 +396,11 @@ impl Gate {
         self.revision.send_replace(());
     }
 
+    /// Woken on every change of the queue (the recovery file follows it).
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.revision.subscribe()
+    }
+
     pub(crate) fn configure(&self, dir: &Path) {
         let file = dir.join("workload.toml");
         let settings = Settings::read(&file).unwrap_or_else(|error| {

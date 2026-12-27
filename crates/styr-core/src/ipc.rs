@@ -74,6 +74,8 @@ pub enum Request {
     Workload {
         action: crate::workload::WorkloadAction,
     },
+    /// `styr recover`: the latest recovery report (after an unclean stop).
+    Recovery,
     /// `styr turn`: a place in the workload queue for one command run outside the daemon.
     Turn {
         action: crate::workload::TurnAction,
@@ -942,6 +944,10 @@ fn default_limit() -> u32 {
 pub enum Response {
     Workload {
         workload: crate::workload::Workload,
+    },
+    Recovery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<crate::recovery::RecoveryReport>,
     },
     Turn {
         turn: crate::workload::TurnStatus,

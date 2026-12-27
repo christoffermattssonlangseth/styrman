@@ -482,6 +482,15 @@ pub enum ClientMsg {
     DismissQuietReport {
         id: String,
     },
+    /// Put away the Recovery card (`ServerMsg::Recovery`). Owner only.
+    DismissRecovery {
+        id: String,
+    },
+    /// Resume an interrupted session from the Recovery card in a new terminal (the
+    /// same conversation). Owner only; answered with `SessionStarting` or `Error`.
+    ResumeRecovered {
+        session: SessionId,
+    },
     /// Let the Mac `id` report to this one (`ServerMsg::MacWatchGrant`).
     CreateMacWatch {
         id: String,
@@ -1333,6 +1342,12 @@ pub enum ServerMsg {
     QuietReport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<crate::quiet::QuietReport>,
+    },
+    /// What was interrupted when this Mac (or Styrman) stopped without shutting
+    /// down. Sent to the owner's phones; `None` takes the card away.
+    Recovery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<crate::recovery::RecoveryReport>,
     },
     Workload {
         #[serde(flatten)]

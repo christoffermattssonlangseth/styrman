@@ -39,6 +39,8 @@ pub enum BusMsg {
     ProjectsChanged,
     /// The "went quiet" card appeared, changed or was put away.
     QuietChanged,
+    /// The recovery report after an unclean stop changed (`ServerMsg::Recovery`).
+    RecoveryChanged,
     UsageQueueChanged,
     BriefsChanged,
     PipelineWake,
@@ -125,6 +127,8 @@ pub(crate) mod phone_presence;
 pub(crate) mod pipeline;
 #[path = "quiet.rs"]
 pub mod quiet;
+#[path = "recovery.rs"]
+pub mod recovery;
 #[path = "projects.rs"]
 mod projects;
 #[path = "reviews.rs"]
@@ -267,6 +271,8 @@ pub struct Daemon {
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
     pub(crate) checks: checks::Checks,
     pub(crate) workload: Arc<crate::workload::Gate>,
+    /// What an unclean stop interrupted (recovery.rs).
+    recovery: recovery::Recovery,
     pub(crate) builds: build_folders::BuildFolders,
     /// Landing ready work by the repository's own steps (`daemon/ship.rs`).
     ship: ship::Ship,
@@ -684,6 +690,7 @@ impl Daemon {
             budget: Default::default(),
             checks: Default::default(),
             workload: Default::default(),
+            recovery: Default::default(),
             builds: Default::default(),
             ship: Default::default(),
             checkpoint_revert: Default::default(),
@@ -6940,6 +6947,9 @@ impl Daemon {
                 action: styr_core::workload::WorkloadAction::Show,
             } => Ok(Response::Workload {
                 workload: self.workload_snapshot(),
+            }),
+            Request::Recovery => Ok(Response::Recovery {
+                report: self.recovery_report(),
             }),
             Request::Turn { action } => {
                 use styr_core::workload::TurnAction;

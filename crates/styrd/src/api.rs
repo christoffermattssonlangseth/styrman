@@ -2803,6 +2803,11 @@ impl Connection {
         {
             send(tx, &ServerMsg::QuietReport { report: Some(report) }).await?;
         }
+        if self.daemon.sees_recovery(&self.device)
+            && let Some(report) = self.daemon.recovery_card()
+        {
+            send(tx, &ServerMsg::Recovery { report: Some(report) }).await?;
+        }
         let with_projects = self.daemon.has_projects();
         let (mut metadata, mut checkout) = if self.session_enrichment {
             self.checkout_inputs = self.daemon.checkout_inputs(&sessions).unwrap_or_default();
@@ -2910,6 +2915,11 @@ impl Connection {
                     Ok(BusMsg::QuietChanged) => {
                         if self.daemon.sees_quiet_report(&self.device) {
                             send(tx, &ServerMsg::QuietReport { report: self.daemon.quiet_report() }).await?;
+                        }
+                    }
+                    Ok(BusMsg::RecoveryChanged) => {
+                        if self.daemon.sees_recovery(&self.device) {
+                            send(tx, &ServerMsg::Recovery { report: self.daemon.recovery_card() }).await?;
                         }
                     }
                     Ok(BusMsg::LiveTokens | BusMsg::PipelineWake) => {}
@@ -4718,6 +4728,33 @@ impl Connection {
                 }
                 Ok(())
             }
+            ClientMsg::DismissRecovery { id } => {
+                if self.daemon.sees_recovery(&self.device) {
+                    self.daemon.dismiss_recovery(&id)?;
+                }
+                Ok(())
+            }
+            ClientMsg::ResumeRecovered { session } => {
+                if !self.daemon.sees_recovery(&self.device) {
+                    return send(tx, &ServerMsg::Error {
+                        message: "Only the owner can resume sessions after a crash.".into(),
+                        id: None,
+                    })
+                    .await;
+                }
+                let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    let reply = match daemon.resume_recovered(&session).await {
+                        Ok(session) => ServerMsg::SessionStarting { session },
+                        Err(e) => ServerMsg::Error {
+                            message: format!("{e:#}"),
+                            id: None,
+                        },
+                    };
+                    let _ = jobs.send(vec![reply]);
+                });
+                Ok(())
+            }
             ClientMsg::CreateMacWatch { id, host } => {
                 if self.daemon.sees_quiet_report(&self.device) {
                     let grant = self.daemon.create_mac_watch(&id, &host)?;
@@ -6009,6 +6046,9 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::WorkloadStop { .. } | ClientMsg::WorkloadKeepWaiting { .. }
         | ClientMsg::DismissQuietReport { .. } | ClientMsg::CreateMacWatch { .. }
         | ClientMsg::AddMacWatcher { .. } | ClientMsg::ForgetMacWatch { .. } => (Need::Manage, None, ""),
+        // And the owner only, checked again where they are handled.
+        ClientMsg::DismissRecovery { .. } => (Need::Manage, None, ""),
+        ClientMsg::ResumeRecovered { session } => (Need::Manage, Some(session), ""),
         // Shipping installs on this Mac and the owner's devices: owner only.
         ClientMsg::ShipSubscribe
         | ClientMsg::AcceptShip { .. }
@@ -6338,6 +6378,11 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
         ClientMsg::ReopenSession { session } => {
             (AuditKind::StartSession, "reopened".into(), Some(session))
         }
+        ClientMsg::ResumeRecovered { session } => (
+            AuditKind::StartSession,
+            "resumed after a crash".into(),
+            Some(session),
+        ),
         ClientMsg::StartLead { agent, .. } => (
             AuditKind::StartSession,
             format!("Lead ({})", agent.as_deref().unwrap_or("claude")),

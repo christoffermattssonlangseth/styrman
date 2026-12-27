@@ -133,6 +133,27 @@ If a Mac stops answering while agents are working (asleep, frozen, offline or wi
 - A push relay, if you registered one with `styr push relay <url>`, can hold the same timer for a Mac. It is not needed.
 - Stopping or restarting Styrman on purpose (`styr service restart`, shutting the Mac down) sends no alert. Closing the lid while agents work does.
 
+## After a crash
+
+If Styrman, or the whole Mac, stops without shutting down (a crash, a forced power-off, a restart under running work), the next start lists what was under way, so you don't have to check every terminal and branch:
+
+- **Sessions** that were working or waiting on an answer. Each shows its repo, worktree, branch, uncommitted files, last commit, goal (or last message), whether its agent is gone, and a suggestion: **resume** the same conversation, start fresh with a **handoff** (`styr handoff <session>`), or **nothing** (its agent still runs, or its folder is gone).
+- **Build-queue items** (`styr turn`, checks) that were running or waiting. They are marked interrupted and never run again by themselves.
+
+Where the list goes:
+
+- **The Lead.** The live Lead gets the list once, as a message. If no Lead is running, the next `styr lead` gets it in its first prompt. The Lead decides what to pick up.
+- **Your phone.** You get one push, for example "Mac restarted after a crash: 3 sessions were interrupted", and a Recovery card at the top of the session list. The card has a **Resume** button for each session that can be resumed, and it goes away when you close it.
+- **`styr recover`** prints the list; `styr recover --json` prints it as JSON.
+
+Styrman only reports. It never starts an agent by itself, deletes files, resets branches or commits. Resume, the card and the push are for the owner's phones only.
+
+How Styrman tells a crash from a normal stop:
+
+- While it runs, it writes a heartbeat to `recovery/daemon.json` in its data folder, and it marks a normal stop there.
+- If the next start finds no clean stop, or finds that the Mac booted after the last heartbeat, it makes a report.
+- `styr service restart` makes no report.
+
 ## Antigravity (agy)
 
 `styr setup` also installs a `styrman` plugin for agy and a user-level `/styr` skill. With `alias agy='styr agy'`, agy works just like Claude Code:
