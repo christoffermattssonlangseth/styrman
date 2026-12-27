@@ -28,6 +28,14 @@ fn terminal_control(c: char, next: Option<&char>, multiline: bool) -> bool {
         }
 }
 
+/// What the agent gets in place of a message longer than `MAX_PROMPT_CHARS`.
+pub(crate) fn long_prompt_pointer(path: &std::path::Path) -> String {
+    format!(
+        "My message was too long to type here, so it's saved in a file. Read all of it and treat it as my message: {}",
+        path.display()
+    )
+}
+
 pub(crate) fn has_terminal_controls(text: &str) -> bool {
     let multiline = text.contains('\n');
     let mut chars = text.chars().peekable();

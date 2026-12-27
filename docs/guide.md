@@ -979,6 +979,17 @@ styrman://new?agent=claude|codex&dir=<absolute folder>&prompt=<text>
 
 In an agent's reply, `lunta://open?id=<paper>` (optionally `&highlight=<id>`) is tappable and opens Lunta. If Lunta isn't installed the app says so. Only that shape is linked, no other `lunta://` address and no other custom scheme. Links written in Markdown in a reply keep working only for `http`, `https` and `mailto`; `file:`, `javascript:` and other schemes are shown as plain text.
 
+## Apps that run agents through Styrman
+
+An app such as Lunta can run Claude and Codex through Styrman, in one folder you choose. When the app asks, Styrman shows **Let Lunta run Claude/Codex in ~/Lunta Agent on <Mac>?** and lists what it can and can't do. If you tap Allow, the app gets its own token.
+
+That token only works for that folder, which must be a git checkout inside your home folder. With it the app can list, read, start, message, answer and stop sessions there, including ones you started there yourself. If a session's agent moves to another folder, even a subfolder, the app loses it until it comes back. In team mode the app can do no more than the person who allowed it. It can't reach other sessions, projects, jobs, settings or files, and it can't make tokens. Everything it does is in `styr audit` as "via Lunta". Its approvals still reach your phone as usual, and approvals to read your mail or spend a goal's review reserve can only be answered there.
+
+- **Pairing from the Mac:** `styr pair --app lunta --dir "~/Lunta Agent"` prints a code to type into the app. The code works once and expires in 2 minutes.
+- **Revoking:** the app shows up in `styr devices` as **Lunta (app) · ~/Lunta Agent**. `styr devices revoke <id>` cuts it off at once.
+
+The API and the pairing flow are in [apps.md](apps.md).
+
 ## Shared notes
 
 Each repo has a notebook every agent shares: short notes that Claude, Codex and agy are all given when they start in that repo, after the notes for everywhere. Use them for what every agent should know: a decision ("we use rustls, not openssl"), a gotcha ("the API tests need `STYR_TEST_PORT`"), a command that must not be run ("never run hook_e2e: it hangs").

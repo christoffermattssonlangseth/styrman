@@ -500,6 +500,10 @@ impl Daemon {
         })) else {
             return Ok(None);
         };
+        let app = match &target {
+            Target::Session(launch) => self.app_of_launch(launch)?,
+            _ => None,
+        };
         let settings = self.usage_settings();
         let wait_now = held
             || wait_ok
@@ -511,6 +515,11 @@ impl Daemon {
                 if matches!(&target, Target::Session(launch) if launch.read_only) {
                     self.pick_for_start_for(requested, unattended, true, budget, |agent| {
                         matches!(agent, AgentKind::Claude | AgentKind::Codex)
+                    })
+                } else if let Some(app) = &app {
+                    // Never offer an agent the app's token may not run.
+                    self.pick_for_start_for(requested, unattended, true, budget, |agent| {
+                        app.agents.contains(&agent)
                     })
                 } else {
                     self.pick_for_start(requested, unattended, true, budget)
@@ -772,7 +781,13 @@ impl Daemon {
                 let cwd = if is_lead {
                     self.lead_start_folder(Path::new(&launch.cwd))?
                 } else {
-                    crate::launcher::inside_home(Path::new(&launch.cwd))?
+                    let real = crate::launcher::inside_home(Path::new(&launch.cwd))?;
+                    ensure!(
+                        !launch.device.as_str().starts_with(super::apps::APP_DEVICE_PREFIX)
+                            || real == Path::new(&launch.cwd),
+                        "the app's folder now leads somewhere else"
+                    );
+                    real
                 };
                 self.launch_at_with_role(
                     agent,
@@ -830,6 +845,7 @@ impl Daemon {
             bool,
         ) -> Result<SessionId>,
     ) -> Result<SessionId> {
+        let app = self.app_of_launch(&launch)?;
         let (picked, mut choice) = match launch.routed.take() {
             Some(routed) => routed,
             None => self.route_start(launch.agent, &launch.size, launch.task_prompt())?,
@@ -854,9 +870,15 @@ impl Daemon {
             )
         } else {
             self.balance_route_for(picked, choice, named_model, launch.is_helper(), |agent| {
-                !launch.read_only || matches!(agent, AgentKind::Claude | AgentKind::Codex)
+                (!launch.read_only || matches!(agent, AgentKind::Claude | AgentKind::Codex))
+                    && app.as_ref().is_none_or(|app| app.agents.contains(&agent))
             })?
         };
+        // Every start of another app passes here, at once or from the queue: its token,
+        // its person's rights, its folder and the agent that will really run.
+        if let Some(app) = &app {
+            self.admit_app_launch(app, &launch, agent)?;
+        }
         if goal_helper && let Some(choice) = &mut size {
             sizes::cap_goal_helper(&self.size_table(), agent, choice);
         }
@@ -964,6 +986,8 @@ impl Daemon {
             || launch.read_only
             || launch.area.is_some()
             || launch.role.is_some()
+            // Queued or not, `open` checks that the app's folder still is that folder.
+            || app.is_some()
         {
             let prompt = if include_handoffs {
                 match launch.background.as_deref() {
@@ -1383,6 +1407,8 @@ impl Daemon {
         match &e.target {
             Target::Session(launch) => {
                 let device = launch.device.as_str();
+                // Another app's start (docs/apps.md) is checked like a phone's here, and
+                // against its token's scope in `launch_usage_session_scoped`.
                 if device != "cli" && !device.starts_with(crate::peers::AGENT_DEVICE_PREFIX) {
                     let (person, _) = self
                         .check_phone_targets(device, [(crate::api::Need::Start, None)], &launch.cwd)

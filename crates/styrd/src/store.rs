@@ -296,6 +296,8 @@ impl Store {
         conn.execute_batch(usage_store::SCHEMA)?;
         conn.execute_batch(roundup_store::SCHEMA)?;
         conn.execute_batch(task_token_store::SCHEMA)?;
+        // Other apps' tokens (app_store.rs): a new table, created if missing.
+        conn.execute_batch(app_store::SCHEMA)?;
         // v3: APNs device tokens.
         let has_push: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'push_token'")?
@@ -3682,7 +3684,11 @@ impl Store {
     }
 
     /// The outer option indicates an active device, the inner an active linked person.
+    /// An app's device id (`app:<token id>`) answers for its token the same way.
     pub(crate) fn active_phone_person(&self, device_id: &str) -> Result<Option<Option<Person>>> {
+        if let Some(app) = device_id.strip_prefix(crate::daemon::apps::APP_DEVICE_PREFIX) {
+            return self.active_app_person(app);
+        }
         Ok(self
             .conn
             .query_row(
@@ -3828,6 +3834,8 @@ mod branch_store;
 pub(crate) mod size_store;
 #[path = "task_token_store.rs"]
 mod task_token_store;
+#[path = "app_store.rs"]
+pub(crate) mod app_store;
 #[path = "usage_store.rs"]
 mod usage_store;
 #[path = "roundup_store.rs"]

@@ -386,6 +386,8 @@ mod night_api;
 pub(crate) mod preview;
 #[path = "results_api.rs"]
 mod results_api;
+#[path = "app_routes.rs"]
+mod app_routes;
 
 #[derive(Clone)]
 struct AppState {
@@ -421,9 +423,17 @@ pub fn router_with_catch_up_gap(
             .route(
                 "/v1/pair/challenge",
                 post(pair_challenge).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            // Other apps (docs/apps.md).
+            .route(
+                "/v1/app/pair",
+                post(app_routes::pair).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
             );
     }
     r.route("/v1/ws", get(ws).layer(Extension(catch_up_gap)))
+        .route("/v1/app/ws", get(app_routes::ws))
+        .route("/v1/app/file/{session}/{file}", get(app_routes::file))
+        .route("/v1/app/upload", post(app_routes::upload))
         .route(
             "/v1/mac-watch",
             post(mac_beat).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -2626,6 +2636,28 @@ impl Connection {
         });
     }
 
+    /// The apps paired with this Mac, or why they couldn't be read.
+    fn paired_apps(&self) -> ServerMsg {
+        match self.daemon.app_devices() {
+            Ok(apps) => ServerMsg::Apps {
+                apps: apps
+                    .into_iter()
+                    .filter(|a| !a.revoked)
+                    .map(|a| styr_core::phone::PairedApp {
+                        id: a.id,
+                        name: a.name,
+                        created_ms: a.created_ms,
+                        last_seen_ms: a.last_seen_ms,
+                    })
+                    .collect(),
+            },
+            Err(e) => ServerMsg::Error {
+                message: format!("{e:#}"),
+                id: Some(APPS_ERROR.into()),
+            },
+        }
+    }
+
     /// Run `job` on a blocking thread; its messages go out when it's done.
     fn spawn_job(&self, job: impl FnOnce() -> Vec<ServerMsg> + Send + 'static) {
         let jobs = self.jobs.clone();
@@ -3967,6 +3999,16 @@ impl Connection {
                     && let ServerMsg::Error { id, .. } = &mut reply
                 {
                     *id = Some(format!("branch-{session}"));
+                }
+                if matches!(msg, ClientMsg::ApproveAppPairing { .. })
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(APP_PAIRING_ERROR.into());
+                }
+                if matches!(msg, ClientMsg::ListApps | ClientMsg::RevokeApp { .. })
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(APPS_ERROR.into());
                 }
                 if let ClientMsg::Forms { id: request, .. } = &msg
                     && let ServerMsg::Error { id, .. } = &mut reply
@@ -5450,6 +5492,61 @@ impl Connection {
                 });
                 Ok(())
             }
+            ClientMsg::ApproveAppPairing {
+                app,
+                dir,
+                challenge,
+                callback,
+            } => {
+                // Audited by `create_app_pairing`.
+                let reply = match self.daemon.create_app_pairing(
+                    &app,
+                    &dir,
+                    Some(&challenge),
+                    callback.as_deref(),
+                    actor.map(|p| p.id.clone()),
+                ) {
+                    Ok(issued) => ServerMsg::AppPairingCode {
+                        app: issued.app.name.into(),
+                        callback_url: styr_core::app_api::callback_url(
+                            issued.app.callback,
+                            &issued.code,
+                            &issued.mac_url,
+                            issued.pin.as_deref(),
+                            &issued.dir.to_string_lossy(),
+                        ),
+                        code: issued.code,
+                        mac_url: issued.mac_url,
+                        pin: issued.pin,
+                        dir: issued.dir.to_string_lossy().into_owned(),
+                        dir_display: issued.dir_display,
+                        expires_ms: issued.expires_ms,
+                        host: issued.host,
+                    },
+                    Err(e) => ServerMsg::Error {
+                        message: format!("{e:#}"),
+                        id: Some(APP_PAIRING_ERROR.into()),
+                    },
+                };
+                send(tx, &reply).await
+            }
+            ClientMsg::ListApps => send(tx, &self.paired_apps()).await,
+            // Audited by `revoke_app`.
+            ClientMsg::RevokeApp { id } => {
+                let revoked = self.daemon.revoke_app(&id, actor.map(|p| p.id.clone()));
+                let reply = match revoked {
+                    Ok(true) => self.paired_apps(),
+                    Ok(false) => ServerMsg::Error {
+                        message: "That app isn't paired any more.".into(),
+                        id: Some(APPS_ERROR.into()),
+                    },
+                    Err(e) => ServerMsg::Error {
+                        message: format!("{e:#}"),
+                        id: Some(APPS_ERROR.into()),
+                    },
+                };
+                send(tx, &reply).await
+            }
             ClientMsg::RevertTurn {
                 session,
                 seq,
@@ -5869,6 +5966,11 @@ fn changes_msg(
     })
 }
 
+/// The `error` id of a refused or failed `approve_app_pairing`.
+pub const APP_PAIRING_ERROR: &str = "app-pairing";
+/// The `error` id of a refused or failed `list_apps` or `revoke_app`.
+pub const APPS_ERROR: &str = "apps";
+
 /// What a phone message asks of the policy: read, start work, steer a session
 /// (message it), answer its question, or approve on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5999,6 +6101,10 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),
         // The screen shows everything on the Mac: owner only.
         ClientMsg::RequestScreenGlance { .. } => (Need::Manage, None, ""),
+        // Lets another app run agents in a folder: owner only.
+        ClientMsg::ApproveAppPairing { .. }
+        | ClientMsg::ListApps
+        | ClientMsg::RevokeApp { .. } => (Need::Manage, None, ""),
         // Notes too (they are rules now); members may only propose one.
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }

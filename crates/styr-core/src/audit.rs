@@ -31,6 +31,8 @@ pub enum AuditKind {
     ScreenGlance,
     /// A ship recipe was accepted, or ready work was shipped.
     Ship,
+    /// Another app (docs/apps.md) listed or read sessions, or sent a file for one.
+    AppRead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

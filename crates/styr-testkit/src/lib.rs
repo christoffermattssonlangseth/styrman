@@ -10,6 +10,7 @@
 //! - [`load_fixture`]: reads recorded `{"event", "payload"}` JSONL fixtures.
 //! - [`chaos`]: the fake daemon's chaos mode, for the app's crash rehearsal
 //!   (`styr-chaos-daemon`).
+//! - [`app::FakeApp`]: another app (docs/apps.md) on `/v1/app/ws` with its token.
 
 pub mod chaos;
 
@@ -23,6 +24,8 @@ use styr_core::adapter::AgentAdapter;
 use styr_core::ids::AgentKind;
 use styr_core::ipc::{Client, Request, Response, SessionSummary};
 use styr_core::paths::Paths;
+
+pub mod app;
 
 pub struct TestDaemon {
     pub paths: Paths,
