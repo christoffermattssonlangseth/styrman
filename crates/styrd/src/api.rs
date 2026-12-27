@@ -3967,7 +3967,9 @@ impl Connection {
             }
             ClientMsg::WorkloadMoveFirst { .. }
             | ClientMsg::WorkloadCancel { .. }
-            | ClientMsg::WorkloadPause { .. } => unreachable!("handled as a workload action"),
+            | ClientMsg::WorkloadPause { .. }
+            | ClientMsg::WorkloadStop { .. }
+            | ClientMsg::WorkloadKeepWaiting { .. } => unreachable!("handled as a workload action"),
             ClientMsg::GetRules => {
                 let reply = self.daemon.rules_snapshot().map(|rules| {
                     self.last_rules = Some(rules.clone());
@@ -5590,6 +5592,10 @@ fn workload_action(msg: &ClientMsg) -> Option<WorkloadAction> {
         ClientMsg::WorkloadMoveFirst { id } => WorkloadAction::MoveFirst { id: id.clone() },
         ClientMsg::WorkloadCancel { id } => WorkloadAction::Cancel { id: id.clone() },
         ClientMsg::WorkloadPause { paused } => WorkloadAction::Pause { paused: *paused },
+        ClientMsg::WorkloadStop { id } => WorkloadAction::Stop { id: id.clone() },
+        ClientMsg::WorkloadKeepWaiting { id } => {
+            WorkloadAction::KeepWaiting { id: id.clone() }
+        }
         _ => return None,
     })
 }
@@ -5693,6 +5699,7 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::WorkConfirm { session, .. } => (Need::Manage, Some(session), ""),
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. }
+        | ClientMsg::WorkloadStop { .. } | ClientMsg::WorkloadKeepWaiting { .. }
         | ClientMsg::DismissQuietReport { .. } | ClientMsg::CreateMacWatch { .. }
         | ClientMsg::AddMacWatcher { .. } | ClientMsg::ForgetMacWatch { .. } => (Need::Manage, None, ""),
         // Shipping installs on this Mac and the owner's devices: owner only.

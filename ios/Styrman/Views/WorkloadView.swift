@@ -119,6 +119,21 @@ private struct WorkloadView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text(item.label).foregroundStyle(Theme.textPrimary)
                 Text(item.command ?? item.kind.label).font(.caption).foregroundStyle(Theme.textSecondary)
+                if item.looksStuck, let idle = item.stuckMs {
+                    Text("Looks stuck: no CPU for \(max(idle / 60_000, 1)) min")
+                        .font(.caption)
+                        .foregroundStyle(Theme.attention)
+                    HStack {
+                        Button("Stop it", role: .destructive) {
+                            connection.sendWorkloadAction(.workloadStop(id: item.id))
+                        }
+                        Button("Keep waiting") {
+                            connection.sendWorkloadAction(.workloadKeepWaiting(id: item.id))
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
             Spacer()
             Text(min(item.timeOrigin, .now), style: .timer)

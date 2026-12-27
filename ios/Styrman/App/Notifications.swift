@@ -121,7 +121,16 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         let taskClaim = UNNotificationAction(identifier: "TASK_CLAIM", title: "Claim",
                                              options: [.foreground, .authenticationRequired],
                                              icon: .init(systemImageName: "hand.raised"))
+        // Both open the app on Workload and then act there, so the run is still
+        // checked by the Mac (it refuses a stop for a run that isn't flagged).
+        let stuckStop = UNNotificationAction(identifier: "STUCK_STOP", title: "Stop it",
+                                             options: [.foreground, .authenticationRequired, .destructive],
+                                             icon: .init(systemImageName: "stop.circle"))
+        let stuckKeep = UNNotificationAction(identifier: "STUCK_KEEP", title: "Keep waiting",
+                                             options: [.foreground], icon: .init(systemImageName: "clock"))
         center.setNotificationCategories([
+            UNNotificationCategory(identifier: "STUCK_RUN", actions: [stuckStop, stuckKeep], intentIdentifiers: [],
+                                   hiddenPreviewsBodyPlaceholder: "A run looks stuck", options: []),
             UNNotificationCategory(identifier: "TURN_REPLY", actions: [reply], intentIdentifiers: [],
                                    hiddenPreviewsBodyPlaceholder: "Finished", options: []),
             UNNotificationCategory(identifier: "PERMISSION_ACT", actions: [allow, deny], intentIdentifiers: [],
@@ -260,6 +269,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             }
             return
         }
+        if content.categoryIdentifier == "STUCK_RUN" {
+            // Sessionless or not, it is about the Mac's workload.
+            let run = info["request"] as? String
+            await self.openStuckRun(machine: machine, run: run,
+                                    choice: action == "STUCK_STOP" ? .stop : action == "STUCK_KEEP" ? .keep : nil)
+            return
+        }
         // Reply, or one of the options its answer ended with (see NextStepCategories).
         let typed = action == "REPLY" ? (response as? UNTextInputNotificationResponse)?.userText : nil
         let picked = action.hasPrefix("STEP_")
@@ -380,6 +396,28 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             self.pendingSession = (session, machine?.isEmpty == false ? machine : nil)
             self.openPendingSession()
         }
+    }
+}
+
+extension AppDelegate {
+    enum StuckChoice { case stop, keep }
+
+    /// Open Workload on the machine a stuck-run push came from, and act on the run
+    /// once connected: **Stop it** or **Keep waiting** (a plain tap only opens).
+    @MainActor
+    func openStuckRun(machine: String?, run: String?, choice: StuckChoice?) async {
+        guard let machines else { return }
+        let named = machine.flatMap { $0.isEmpty ? nil : $0 }
+        guard let connection = machines.all.first(where: {
+            named == nil ? ($0.workloadSupported && $0.credentials != nil) : $0.credentials?.deviceId == named
+        }), let id = connection.credentials?.deviceId else { return }
+        machines.perform(.showWorkload(id))
+        guard let run, let choice else { return }
+        for _ in 0..<40 where !(connection.state == .connected && connection.workload.isOpen) {
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        guard connection.state == .connected, connection.workload.isOpen else { return }
+        connection.sendWorkloadAction(choice == .stop ? .workloadStop(id: run) : .workloadKeepWaiting(id: run))
     }
 }
 

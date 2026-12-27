@@ -130,6 +130,16 @@ fn hold_path(dir: &Path, kind: ShipStepKind) -> PathBuf {
     dir.join(format!("running-{}", kind.as_str()))
 }
 
+/// The command a running `kind` step started, if it is still the process noted
+/// (same number and start time).
+pub(super) fn running_process(dir: &Path, kind: ShipStepKind) -> Option<u32> {
+    let text = std::fs::read_to_string(hold_path(dir, kind)).ok()?;
+    let mut words = text.split(' ').map(|w| w.parse::<u64>().ok());
+    let pid = u32::try_from(words.next()??).ok().filter(|pid| *pid > 1)?;
+    let started = (words.next()??, words.next()??);
+    (started != (0, 0) && crate::daemon::caller::started(pid) == Some(started)).then_some(pid)
+}
+
 /// Whether the process group a dead runner's command had is still there.
 #[derive(PartialEq)]
 enum Leftover {

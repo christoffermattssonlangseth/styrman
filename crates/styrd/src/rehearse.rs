@@ -951,12 +951,15 @@ impl Daemon {
         }
         rehearsal.confined = Some(jail.how.describe().to_owned());
         let wrap = jail.wrap();
-        let shell = checks::Shell {
-            prefix: wrap.prefix,
-            env: wrap.env,
-            preamble: wrap.preamble,
-            ..self.checks.shell()
-        };
+        let shell = self.watched_shell(
+            checks::Shell {
+                prefix: wrap.prefix,
+                env: wrap.env,
+                preamble: wrap.preamble,
+                ..self.checks.shell()
+            },
+            &run.brief.run,
+        );
         let mut out = checks::execute(
             tree,
             &plan.commands,

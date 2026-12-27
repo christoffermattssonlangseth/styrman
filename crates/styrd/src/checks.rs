@@ -797,6 +797,30 @@ pub struct Shell {
     /// process id and start time: whoever finds its lock taken after this process
     /// died knows that something is still running, and what (ship/runner.rs).
     pub hold: Option<std::sync::Arc<File>>,
+    /// Told each command's process id as it starts (the stuck-run watchdog).
+    pub on_start: ProcessSink,
+}
+
+/// Where a started command's process id and script go.
+#[derive(Clone, Default)]
+pub struct ProcessSink(Option<std::sync::Arc<dyn Fn(u32, &str) + Send + Sync>>);
+
+impl ProcessSink {
+    pub fn new(sink: impl Fn(u32, &str) + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(sink)))
+    }
+
+    fn started(&self, pid: u32, script: &str) {
+        if let Some(sink) = &self.0 {
+            sink(pid, script);
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcessSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProcessSink")
+    }
 }
 
 impl Shell {
@@ -986,6 +1010,7 @@ fn run_one(
         },
         Err(e) => return Step::Error(format!("couldn't start: {e}")),
     };
+    shell.on_start.started(process.child.id(), script);
     if let Some(hold) = &shell.hold {
         use std::os::unix::fs::FileExt;
         let pid = process.child.id();
@@ -1795,6 +1820,18 @@ impl Daemon {
         }))
     }
 
+    /// `shell`, telling the workload's stuck-run watchdog which process runs for `id`.
+    pub(crate) fn watched_shell(&self, shell: Shell, id: &str) -> Shell {
+        let gate = self.workload.clone();
+        let id = id.to_owned();
+        Shell {
+            on_start: ProcessSink::new(move |pid, script| {
+                gate.track_process(&id, pid, Some(script));
+            }),
+            ..shell
+        }
+    }
+
     fn checks_run_once(
         self: &Arc<Self>,
         root: &Path,
@@ -1837,7 +1874,7 @@ impl Daemon {
                 duration: Duration::ZERO,
             }
         } else {
-            let shell = self.checks.shell();
+            let shell = self.watched_shell(self.checks.shell(), &run.brief.run);
             let before = checkout_fingerprint(root);
             let out = execute(
                 root,

@@ -513,6 +513,25 @@ heavy processes** counts builds observed outside the daemon's work.
 From the Mac's terminal, use `styr workload`, `styr workload pause`,
 `styr workload resume`, `styr workload first <id>` or `styr workload cancel <id>`.
 
+### Runs that look stuck
+
+Once a minute Styrman samples the processes of each running item (a `styr turn`
+command, checks, a rehearsal, or a job's or night's agent). If its process tree
+has used no CPU time for 20 minutes (so it has printed nothing either), the run is
+marked **Looks stuck** in Workload and one push goes out ("cargo test looks stuck
+in nightshift, 0% CPU for 40 min"). The push is about the Lead of the session the
+run is for, or the run's own session when it has no Lead, and it goes to your
+phones. Workload then offers **Stop it** (the run's processes get SIGTERM, and
+SIGKILL ten seconds later if they are still there) and **Keep waiting**, which
+silences that run for good. From the terminal: `styr workload stop <id>` and
+`styr workload keep-waiting <id>`.
+
+Styrman never stops anything by itself. Quiet steps are legitimate (a big link, a
+network wait, a test that sleeps on purpose), which is why the threshold is long
+and **Keep waiting** exists. A [Lead's wait](#let-the-lead-wait-for-results) counts a run flagged as stuck
+as a result (as failed, with the line above), so the Lead isn't left waiting on
+it. Detached ship runs aren't watched.
+
 When the Mac is under pressure, new work waits and Styrman checks again every
 15 seconds. To override the defaults below, create `workload.toml` in the
 daemon's data directory and restart the daemon.
