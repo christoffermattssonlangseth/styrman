@@ -589,6 +589,9 @@ pub fn router_with_catch_up_gap(
             ),
         )
         .route("/v1/looks-wrong/{id}/fix", post(looks_wrong_fix))
+        .route("/v1/crashes", get(crash_list))
+        .route("/v1/crashes/{key}/fix", post(crash_fix))
+        .route("/v1/crashes/{key}/done", post(crash_done))
         .route(
             "/v1/prompt/{session}",
             post(prompt_from_notification).layer(axum::extract::DefaultBodyLimit::max(
@@ -1467,6 +1470,82 @@ async fn diagnostics(
 /// fixing one starts an agent: the owner only.
 const LOOKS_WRONG_OWNER: &str = "Only the owner can report and fix screen problems.";
 
+/// Crash cards: a stack can name file paths, and Fix it starts an agent.
+const CRASHES_OWNER: &str = "Only the owner can see and fix the app's crashes.";
+
+async fn crash_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authed_owner(&st, &headers, CRASHES_OWNER) {
+        return r;
+    }
+    let daemon = st.daemon.clone();
+    match tokio::task::spawn_blocking(move || daemon.crash_cards()).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => {
+            tracing::error!("crash cards: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read the crashes")
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CrashDoneQuery {
+    /// The newest crash time the card showed (ms); later crashes stay.
+    #[serde(default)]
+    seen: Option<i64>,
+}
+
+async fn crash_done(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(key): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CrashDoneQuery>,
+) -> Response {
+    if let Err(r) = authed_owner(&st, &headers, CRASHES_OWNER) {
+        return r;
+    }
+    let daemon = st.daemon.clone();
+    match tokio::task::spawn_blocking(move || daemon.crash_done(&key, query.seen)).await {
+        Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => {
+            tracing::error!("crash done: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't mark it done")
+        }
+    }
+}
+
+async fn crash_fix(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Response {
+    let (device, person) = match authed_owner(&st, &headers, CRASHES_OWNER) {
+        Ok(auth) => auth,
+        Err(r) => return r,
+    };
+    let daemon = st.daemon.clone();
+    let (from, owner) = (device.clone(), person.as_ref().map(|p| p.id.clone()));
+    let result =
+        tokio::task::spawn_blocking(move || daemon.fix_crash(&key, &from, owner.as_deref())).await;
+    match result {
+        Ok(Ok(fix)) => {
+            audit_as(
+                &st.daemon,
+                &device,
+                person.as_ref(),
+                AuditEntry::new(AuditKind::StartSession, "started a fix for an app crash"),
+            );
+            Json(fix).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => {
+            tracing::error!("crash fix: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't start the fix")
+        }
+    }
+}
+
 async fn looks_wrong_save(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1996,6 +2075,7 @@ async fn ws(
                 (socket, None)
             };
             tracing::info!(%device, "phone connected");
+            crate::daemon::crashes::note_connection(&device, "phone connected");
             if let Err(e) = Connection::new(
                 st,
                 device.clone(),
@@ -2012,6 +2092,7 @@ async fn ws(
                 tracing::debug!(%device, "phone connection ended: {e:#}");
             }
             tracing::info!(%device, "phone disconnected");
+            crate::daemon::crashes::note_connection(&device, "phone disconnected");
         })
 }
 

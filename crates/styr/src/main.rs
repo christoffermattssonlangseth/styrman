@@ -51,6 +51,7 @@ mod usage_cli;
 mod voice;
 mod turn;
 mod workload;
+mod crashes;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -625,6 +626,12 @@ enum Cmd {
         /// Show an earlier rehearsal and whether its verdict still holds.
         #[arg(long, value_name = "RUN", conflicts_with_all = ["items", "base", "dir"])]
         status: Option<String>,
+    },
+    /// The app's crashes, one card per place (as in the app's Inbox), and the
+    /// install scripts' notes for them (symbols, installs, rollbacks).
+    Crashes {
+        #[command(subcommand)]
+        action: Option<crashes::CrashesCmd>,
     },
     /// Crash, hang and memory reports the phone app sent (newest first).
     Diagnostics {
@@ -2134,6 +2141,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Crashes { action } => crashes::run(action)?,
         Cmd::Diagnostics { full } => {
             let dir = styr_core::paths::Paths::resolve()
                 .data_dir

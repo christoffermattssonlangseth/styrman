@@ -8,6 +8,10 @@
 //!   `styr hook <agent> <event>` binary with the payload on stdin, and reports exit
 //!   code and stdout.
 //! - [`load_fixture`]: reads recorded `{"event", "payload"}` JSONL fixtures.
+//! - [`chaos`]: the fake daemon's chaos mode, for the app's crash rehearsal
+//!   (`styr-chaos-daemon`).
+
+pub mod chaos;
 
 use serde_json::{Value, json};
 use std::io::Write;
@@ -25,6 +29,8 @@ pub struct TestDaemon {
     _dir: tempfile::TempDir,
     adapters: Option<Vec<Arc<dyn AgentAdapter>>>,
     owner_ipc: bool,
+    /// The phone API's port; 0 picks a free one.
+    port: u16,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
 }
@@ -60,6 +66,16 @@ impl TestDaemon {
         daemon
     }
 
+    /// The test process is the owner over IPC, and the phone API keeps `port`
+    /// across restarts, so a paired app reconnects (and catches up) after one.
+    pub fn start_as_owner_on_port(port: u16) -> Self {
+        let mut daemon = Self::stopped();
+        daemon.owner_ipc = true;
+        daemon.port = port;
+        daemon.spawn();
+        daemon
+    }
+
     /// A home directory for a daemon that is not running (for fail-open tests).
     pub fn stopped() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -68,6 +84,7 @@ impl TestDaemon {
             _dir: dir,
             adapters: None,
             owner_ipc: false,
+            port: 0,
             stop: None,
             thread: None,
         }
@@ -78,6 +95,7 @@ impl TestDaemon {
         let paths = self.paths.clone();
         let adapters = self.adapters.clone();
         let owner_ipc = self.owner_ipc;
+        let port = self.port;
         let thread = std::thread::spawn(move || {
             let adapters = adapters.unwrap_or_else(styrd::default_adapters);
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -85,7 +103,10 @@ impl TestDaemon {
                 .enable_all()
                 .build()?;
             rt.block_on(async {
-                let config = styrd::api::ApiConfig::loopback_ephemeral();
+                let config = styrd::api::ApiConfig {
+                    port,
+                    ..styrd::api::ApiConfig::loopback_ephemeral()
+                };
                 let shutdown = async { let _ = rx.await; };
                 if owner_ipc {
                     styrd::run_with_test_owner(paths, config, adapters, shutdown).await
@@ -115,6 +136,13 @@ impl TestDaemon {
     /// Stop and start again on the same database.
     pub fn restart(&mut self) {
         self.shutdown();
+        self.spawn();
+    }
+
+    /// Stop, run `f` on the stopped daemon's files, and start again.
+    pub fn while_stopped(&mut self, f: impl FnOnce(&Paths)) {
+        self.shutdown();
+        f(&self.paths);
         self.spawn();
     }
 

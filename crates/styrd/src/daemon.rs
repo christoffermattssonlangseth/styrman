@@ -102,6 +102,8 @@ pub(crate) mod digest;
 pub(crate) mod handoff;
 #[path = "ideas.rs"]
 mod ideas;
+#[path = "crashes.rs"]
+pub mod crashes;
 #[path = "looks_wrong.rs"]
 pub(crate) mod looks_wrong;
 #[path = "work_items.rs"]

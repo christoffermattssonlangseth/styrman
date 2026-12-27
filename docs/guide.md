@@ -1021,6 +1021,26 @@ The picture and the sessions are those of the window you're in, and the report g
 
 While you're typing, a shake stays iOS's undo, and in a card deck it undoes the last card.
 
+## Crash cards
+
+When the app crashes, the Inbox shows one card for it: **iPhone app crashed · SessionListView.apply · build 99f365e1 · 2× today**. Crashes at the same place (the same top frames in the app's own code) share a card. The card says when the crashes happened, not when their reports arrived: the phone sends its crash reports (MetricKit) on the next launch, sometimes a day later, and the card then says so. It also shows the system's reason, including Swift's own message when there is one ("No Observable object of type Machines found"), whether the install watchdog put the last good build back, and, under **Stack**, the crashed thread's frames, the app's own in bold.
+
+The Mac reads the phone's reports (`diagnostics/`, see `styr diagnostics`) and the Mac app's own (`~/Library/Logs/DiagnosticReports/Styrman-*.ips`). Crashes in the simulator, from the crash rehearsal or the launch check, are left out.
+
+**Symbols.** The frames are named and given file and line from the build's symbols, which also say which commit the build was. `install-ios.sh` keeps them for each build it installs (`styr crashes keep-symbols <commit> <build folder>`, the last 10 builds, in `crashes/symbols/` in Styrman's data folder), and notes installs and rollbacks (`styr crashes installed <commit>`, `styr crashes rolled-back <commit> --to <commit>`). Without symbols the app's frames are raw addresses, and the card says why.
+
+**Fix it** starts a small helper in its own worktree of Styrman's source, as [This looks wrong](#this-looks-wrong) does. Its brief is the card: the stack, the build's commit, when it crashed, and the phone connection changes the Mac saw in the 15 minutes before (since the daemon last started). The brief is a file only you can read (`crashes/briefs/` in Styrman's data folder); the helper's opening prompt only names it, so people the session is shared with don't get the stack from the prompt. The helper reads the file (which may ask you first, as reading outside its folder does), and what it reads goes to the agent's provider like any prompt. **Open helper** goes to it afterwards. **Done** hides the card until that place crashes again; a crash that came in after the card was loaded keeps it.
+
+A stack can name file paths, so only the Mac's owner sees the cards. `styr crashes` lists the same cards in the terminal.
+
+### Crash rehearsal before an install
+
+Before any install on the phone, `install-ios.sh` (and so [Ship it](#ship-it)) runs `ios/scripts/crash-rehearsal.sh` on the commit to install. The app is built as a separate app for it (its own bundle id), on simulators of its own ("Styrman Rehearsal iPhone" and "Styrman Rehearsal iPad"), so your installed apps and your simulators are left as they are. The app pairs with a fake Mac in chaos mode (`styr-chaos-daemon`, its own throwaway data folder): a recorded session streams in fast, turn after turn with its permission request, side sessions end or are deleted mid-stream, and every connection drops now and then, so the app reconnects and catches up. The fake Mac starts nothing on your Mac: taps on Start session, Fix it or a shell are refused there. Meanwhile the rehearsal taps at random for a few minutes, from every root (Inbox, Work list, a Work item, a session, Settings, the Lead row), opening the sheets, popovers and menus there: three minutes on an iPhone, two on an iPad, then two minutes of the Mac app (Mac Catalyst) on this Mac, which moves the pointer while it runs. If the app didn't pair, a root was never reached or the test didn't finish its taps, the rehearsal is **broken**, which refuses the install too.
+
+Any crash, or the main thread stuck for over 2 seconds (the app's hang watch, on only in the rehearsal, turns that into a crash with the stack where it hung), refuses the install. The crash reports, the test log and the run's seed are kept in `crash-rehearsals/` in Styrman's data folder. Every run prints its seed; `REHEARSAL_SEED=<seed>` replays the same taps and the same chaos.
+
+It is a heavy build, so it waits for its turn in the [workload queue](#mac-workload), and it doesn't run during quiet hours (22:00 to 08:00), which refuses the install then too (`REHEARSAL_QUIET_OK=1` runs it anyway). A Ship it recipe that calls `install-ios.sh` needs `timeout = "45m"` or more in `[install]`, and Ship it refuses an `install-ios.sh` that doesn't yet run the rehearsal and the `styr crashes` notes (see docs/development.md). `REHEARSAL_PASSES="iphone ipad"` leaves out the Mac pass; the Mac installer can run `REHEARSAL_PASSES=mac` alone.
+
 ## Continue on another Mac
 
 Open a shared session's menu and choose **Continue on another Mac…**. Pick a connected Mac and an agent, then review the goal, findings, next step, changed files, and unpushed commits. You can edit the handoff notes before sending. The target checks known repository folders for a matching Git remote. Enter a repository path on the target Mac if it cannot find one automatically.

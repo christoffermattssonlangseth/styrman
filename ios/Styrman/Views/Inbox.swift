@@ -366,6 +366,15 @@ struct InboxView: View {
     @State private var savedViews: [SavedInboxView] = []
     @State private var selectedViewId: String?
     @State private var editingView: SavedInboxView?
+    /// The app's crashes, from each Mac where this device is the owner.
+    @State private var crashCards: [CrashEntry] = []
+
+    struct CrashEntry: Identifiable, Equatable {
+        let connection: DaemonConnection
+        let card: CrashCard
+        var id: String { "\(ObjectIdentifier(connection).hashValue)-\(card.key)" }
+        static func == (a: Self, b: Self) -> Bool { a.connection === b.connection && a.card == b.card }
+    }
 
     private func pendingAdminEntries(anyTeamMode: Bool) -> [(request: AdminRequest, connection: DaemonConnection)] {
         machines.all
@@ -418,6 +427,7 @@ struct InboxView: View {
         let jobInbox = machines.jobInbox
         let jobFileInbox = machines.jobFileInbox
         let shipInbox = machines.shipInbox
+        let crashEntries = crashCards
         let allowSuggestionEntries = self.allowSuggestionEntries
         let noteProposalEntries = self.noteProposalEntries
         let digestEntries = machines.digestItems
@@ -431,7 +441,7 @@ struct InboxView: View {
         let noTaskEntries = openTaskEntries.isEmpty && closedTaskEntries.isEmpty
 
         return Group {
-            if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && shipInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+            if !anyTeamMode && items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && shipInbox.isEmpty && crashEntries.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                 && doneDeckEntries.isEmpty && hiddenDeckEntries.isEmpty && noTaskEntries && hiddenTaskEntries.isEmpty {
                 // The walk-mode switch stays here: walking with nothing left is still on.
                 VStack(spacing: Theme.Spacing.md) {
@@ -470,7 +480,7 @@ struct InboxView: View {
                             NoteProposalCard(connection: entry.connection, note: entry.note,
                                              machine: machines.several ? entry.connection.host : nil, inboxCard: true)
                         }
-                        if items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && shipInbox.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
+                        if items.isEmpty && catchUpInbox.isEmpty && branchInbox.isEmpty && jobInbox.isEmpty && jobFileInbox.isEmpty && shipInbox.isEmpty && crashEntries.isEmpty && allowSuggestionEntries.isEmpty && noteProposalEntries.isEmpty && digestEntries.isEmpty && pendingAdminEntries.isEmpty && openDeckEntries.isEmpty
                             && doneDeckEntries.isEmpty && openTaskEntries.isEmpty {
                             ContentUnavailableView(
                                 claimFilter == .mine ? "Nothing claimed by you"
@@ -480,6 +490,12 @@ struct InboxView: View {
                                 description: Text("Switch filter to see other team items.")
                             )
                             .padding(.top, 48)
+                        }
+                        ForEach(crashEntries) { entry in
+                            CrashCardView(card: entry.card, connection: entry.connection,
+                                          machine: machines.several ? entry.connection.host : nil,
+                                          open: open,
+                                          onDone: { crashCards.removeAll { $0.id == entry.id } })
                         }
                         ForEach(shipInbox, id: \.key) { entry in
                             ShipCard(card: entry.card, connection: entry.connection,
@@ -754,6 +770,13 @@ struct InboxView: View {
             }
         }
         .modifier(ShipFeed())
+        // Crash cards: read again every minute while the Inbox is open.
+        .task(id: machines.all.map(ObjectIdentifier.init)) {
+            while !Task.isCancelled {
+                await loadCrashes()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
         .navigationTitle(activeView?.name ?? "Inbox")
         .toolbar {
             ToolbarItem(placement: .primaryAction) { viewsMenu(active: activeView) }
@@ -843,6 +866,18 @@ struct InboxView: View {
                 .environment(active.connection)
                 .macSheet(width: 460, height: 520)
         }
+    }
+
+    private func loadCrashes() async {
+        guard !machines.isDemo else { return }
+        var found: [CrashEntry] = []
+        for connection in machines.all where connection.state == .connected {
+            // Not the owner, or an older Mac: no cards, no error.
+            if let cards = try? await connection.crashCards() {
+                found += cards.map { CrashEntry(connection: connection, card: $0) }
+            }
+        }
+        if found != crashCards { crashCards = found }
     }
 
     private var repoOptions: [InboxViewOption] {
