@@ -1003,6 +1003,13 @@ impl Daemon {
         Ok(())
     }
 
+    /// A prompt to this session would wait behind a context choice or a note collection.
+    pub(super) fn lead_prompt_would_be_held(&self, id: &SessionId) -> bool {
+        self.entries()
+            .get(id)
+            .is_some_and(|e| e.state.preparing || e.state.cache.is_some() || e.restored)
+    }
+
     pub(super) fn queue_lead_fresh(self: &Arc<Self>, id: SessionId) -> Result<()> {
         {
             let mut entries = self.entries();

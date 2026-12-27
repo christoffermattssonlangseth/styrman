@@ -7,11 +7,11 @@ struct LeadRowTests {
     private func make(
         _ id: String, cwd: String = "/w/harbor", status: String = "working", role: String? = nil,
         helperOf: String? = nil, updated: Int64 = 2_000, ownRepo: String? = nil, name: String? = nil,
-        terminalMenuOpen: Bool = false
+        terminalMenuOpen: Bool = false, created: Int64 = 1_000
     ) -> SessionSummary {
         var obj: [String: Any] = [
             "id": id, "agent": "claude", "native_id": "n-\(id)", "cwd": cwd, "shared": true,
-            "status": status, "created_ms": 1_000, "updated_ms": updated, "last_seq": 1,
+            "status": status, "created_ms": created, "updated_ms": updated, "last_seq": 1,
             "terminal_menu_open": terminalMenuOpen,
         ]
         if let role { obj["role"] = role }
@@ -28,6 +28,50 @@ struct LeadRowTests {
         #expect(LeadIndex.build(from: [make("l", status: "done", role: "lead"), make("a")]).row == nil)
         #expect(!LeadIndex.hasLead(in: [make("a")]))
         #expect(LeadIndex.none.row == nil)
+    }
+
+    @Test func theNewestLeadIsPinnedAndOlderOnesFoldIntoItsRow() throws {
+        // The old Lead is still the busiest (updated last), but the new one was started later.
+        let old = make("old", cwd: "/home/me", status: "working", role: "lead", updated: 9_000, name: "Kapten", created: 1_000)
+        let new = make("new", cwd: "/home/me", status: "working", role: "lead", updated: 3_000, name: "Kapten", created: 5_000)
+        let other = make("a", cwd: "/w/harbor", status: "working")
+        let done = make("gone", status: "done", role: "lead", created: 100)
+        let index = LeadIndex.build(from: [old, other, new, done])
+        let row = try #require(index.row)
+        #expect(row.session.id == "new")
+        #expect(row.earlier.map(\.id) == ["old"])
+        #expect(row.earlierTitle(old) == "Earlier Kapten")
+        // Neither Lead is a normal list row; ordinary sessions and finished Leads stay.
+        #expect(index.filter([old, other, new, done], repo: nil).map(\.id) == ["a", "gone"])
+        #expect(index.filter([old, other, new, done], repo: nil, includePinnedLead: true).map(\.id) == ["a", "new", "gone"])
+        #expect(index.filter([old, other, new, done], repo: "/w/harbor").map(\.id) == ["a", "gone"])
+        // Leads are not counted as repo work.
+        #expect(row.repos.map(\.repo) == ["/w/harbor"])
+    }
+
+    @Test func aSingleLeadHasNoEarlierRows() throws {
+        let only = make("l", role: "lead")
+        let row = try #require(LeadIndex.build(from: [only]).row)
+        #expect(row.earlier.isEmpty)
+    }
+
+    @Test func liveLeadFindsTheRunningLeadAndItsId() {
+        #expect(LeadIndex.liveLead(in: [make("a")]) == nil)
+        #expect(LeadIndex.liveLead(in: [make("l", status: "done", role: "lead", name: "Kapten")]) == nil)
+        #expect(LeadIndex.liveLead(in: [make("l", role: "lead", name: "Kapten")])?.name == "Kapten")
+        #expect(LeadIndex.liveLead(in: [make("l", role: "lead")])?.name == "Lead")
+        #expect(LeadIndex.liveLead(in: [make("old", role: "lead", created: 1), make("new", role: "lead", created: 9)])?.id == "new")
+    }
+
+    @Test func aReplacedLeadThatEndedStaysInTheRowNotInTheList() throws {
+        let ended = make("old", status: "done", role: "lead", updated: 6_000, name: "Kapten", created: 1_000)
+        let older = make("ancient", status: "done", role: "lead", updated: 900, created: 100)
+        let new = make("new", status: "working", role: "lead", updated: 6_500, name: "Kapten", created: 5_000)
+        let sessions = [ended, older, new]
+        let index = LeadIndex.build(from: sessions)
+        #expect(index.row?.earlier.map(\.id) == ["old"])
+        // An older, long-finished Lead is an ordinary session, as before.
+        #expect(index.filter(sessions, repo: nil).map(\.id) == ["ancient"])
     }
 
     @Test func roleDecodesAndIsOptional() {
@@ -160,7 +204,7 @@ struct LeadRowTests {
         #expect(row.session.id == "new")
     }
 
-    @Test func filterHidesOnlyThePinnedLead() {
+    @Test func filterHidesThePinnedLeadAndFoldsOtherLiveLeads() {
         let otherSessions = [
             make("helper", helperOf: "lead"),
             make("other-lead", role: "lead", updated: 1_500),
@@ -168,9 +212,11 @@ struct LeadRowTests {
         ]
         let sessions = [make("lead", role: "lead")] + otherSessions
         let index = LeadIndex.build(from: sessions)
-        #expect(index.filter(sessions, repo: nil).map(\.id) == otherSessions.map(\.id))
-        #expect(index.filter(sessions, repo: "/w/harbor").map(\.id) == ["helper", "other-lead"])
-        #expect(index.filter(sessions, repo: nil, includePinnedLead: true).map(\.id) == sessions.map(\.id))
+        // A second live Lead is folded into the Lead row (`earlier`), not a list row.
+        #expect(index.row?.earlier.map(\.id) == ["other-lead"])
+        #expect(index.filter(sessions, repo: nil).map(\.id) == ["helper", "other-repo"])
+        #expect(index.filter(sessions, repo: "/w/harbor").map(\.id) == ["helper"])
+        #expect(index.filter(sessions, repo: nil, includePinnedLead: true).map(\.id) == ["lead", "helper", "other-repo"])
 
         let finishedSessions = [make("lead", status: "done", role: "lead"), make("helper", helperOf: "lead")]
         let finishedIndex = LeadIndex.build(from: finishedSessions)

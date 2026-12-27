@@ -1087,6 +1087,12 @@ pub enum ClientMsg {
         agent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Replace the live Lead (it writes a handoff note and is stopped) instead of returning it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
+        /// With `replace`: the Lead the owner agreed to replace (see the IPC request).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
     },
     /// Advisory launch preview for a folder, correlated by the client's id.
     GetCheckoutPeers {

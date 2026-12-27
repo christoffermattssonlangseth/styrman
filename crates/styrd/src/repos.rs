@@ -27,6 +27,7 @@ static FORMAT_CHARACTERS: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\p{Cf}").expect("Unicode format category"));
 
 impl Daemon {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_lead_request(
         self: &Arc<Self>,
         agent: AgentKind,
@@ -34,22 +35,26 @@ impl Daemon {
         peer_pid: Option<u32>,
         workspace: Option<String>,
         force: bool,
+        replace: Option<Option<SessionId>>,
         name: Option<String>,
     ) -> Result<Response> {
         ensure!(
             self.caller_is_owner(peer_pid),
             "only the machine owner may start a Lead; run styr lead from your own terminal"
         );
-        self.start_lead(agent, cwd, workspace, force, "cli".into(), name)
+        self.start_lead(agent, cwd, workspace, force, replace, "cli".into(), name)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start_lead(
         self: &Arc<Self>,
         agent: AgentKind,
         cwd: PathBuf,
         workspace: Option<String>,
         force: bool,
+        // `Some(None)`: replace whichever Lead is live; `Some(Some(id))`: only `id`.
+        replace: Option<Option<SessionId>>,
         device: DeviceId,
         name: Option<String>,
     ) -> Result<Response> {
@@ -68,10 +73,42 @@ impl Daemon {
             .as_deref()
             .map(normalize_lead_name)
             .filter(|name| !name.is_empty());
+        if let Some(expected) = replace {
+            // One replacement at a time: the second sees the first one's successor.
+            let _one = self.lead_replace.lock().await;
+            if let Some(old) = self.live_lead()? {
+                ensure!(
+                    expected.as_ref().is_none_or(|expected| expected == &old),
+                    "The Lead changed while you were deciding. Look at the Lead again before replacing it."
+                );
+                return self
+                    .replace_lead(old, agent, cwd, workspace, device, name)
+                    .await;
+            }
+            ensure!(
+                expected.is_none(),
+                "The Lead you meant to replace is no longer running."
+            );
+        }
+        self.launch_lead(agent, cwd, workspace, force, device, name, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_lead(
+        self: &Arc<Self>,
+        agent: AgentKind,
+        cwd: PathBuf,
+        workspace: Option<String>,
+        force: bool,
+        device: DeviceId,
+        name: Option<String>,
+        continuation: Option<String>,
+    ) -> Result<Response> {
         self.start_cli_request(
             agent,
             cwd,
-            None,
+            continuation,
             None,
             workspace,
             false,
@@ -87,6 +124,102 @@ impl Daemon {
             false,
         )
         .await
+    }
+
+    /// Start a fresh Lead while `old` runs: `old` is asked for a handoff note, the new
+    /// Lead is told where the note will be, and `old` is stopped (not ended: it stays
+    /// shared and readable) once it has written the note and ended its turn.
+    async fn replace_lead(
+        self: &Arc<Self>,
+        old: SessionId,
+        agent: AgentKind,
+        cwd: PathBuf,
+        workspace: Option<String>,
+        device: DeviceId,
+        name: Option<String>,
+    ) -> Result<Response> {
+        let dir = self
+            .data_dir()
+            .context("no Styrman data folder")?
+            .join("lead");
+        std::fs::create_dir_all(&dir)?;
+        let note = dir.join(format!("handoff-{old}.md"));
+        // A stale note must not pass for the new one.
+        match std::fs::remove_file(&note) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("couldn't clear the old handoff note"),
+        }
+        ensure!(
+            !self.lead_prompt_would_be_held(&old),
+            "The Lead has a context choice waiting (or is collecting a note). Answer it first, then replace the Lead."
+        );
+        let name = name.or_else(|| {
+            self.summary(&old)
+                .ok()
+                .flatten()
+                .and_then(|s| s.name)
+                .map(|n| normalize_lead_name(&n))
+                .filter(|n| !n.is_empty())
+        });
+        // Start the successor first: when that fails the old Lead was never told
+        // anything. Only then ask the old Lead for its note.
+        let reply = self
+            .launch_lead(
+                agent,
+                cwd,
+                workspace,
+                true,
+                device.clone(),
+                name,
+                Some(lead_successor_brief(&old, &note)),
+            )
+            .await?;
+        let Response::SessionStarting { session: new, .. } = &reply else {
+            return Ok(reply); // queued: the old Lead goes on until the owner starts it again
+        };
+        if let Err(error) = self.move_fresh_crew(&old, new, agent, None) {
+            tracing::warn!(%old, %error, "couldn't move the old Lead's helpers to its successor");
+        }
+        if let Err(error) = self.send_prompt(&old, &lead_handoff_ask(&note), device, None) {
+            tracing::warn!(%old, %error, "couldn't ask the replaced Lead for its handoff note");
+            return Ok(reply);
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move { daemon.stop_lead_after_note(old, note).await });
+        Ok(reply)
+    }
+
+    async fn stop_lead_after_note(self: Arc<Self>, old: SessionId, note: PathBuf) {
+        let deadline = tokio::time::Instant::now() + LEAD_REPLACE_WAIT;
+        loop {
+            let Ok(Some(summary)) = self.summary(&old) else {
+                return;
+            };
+            if summary.status == SessionStatus::Done {
+                return;
+            }
+            let written = std::fs::metadata(&note).is_ok_and(|m| m.len() > 0);
+            if lead_stop_ready(written, summary.status) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::warn!(%old, "the replaced Lead wrote no handoff note in time; left running");
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        match self
+            .terminals
+            .launch_of(&old)
+            .filter(|_| self.terminals.is_live(&old))
+        {
+            Some(launch) => {
+                self.terminals.end(&launch);
+                tracing::info!(%old, "replaced Lead stopped after its handoff note");
+            }
+            None => tracing::warn!(%old, "the replaced Lead isn't running in `styr`; couldn't stop it"),
+        }
     }
 
     pub(super) fn require_lead_owner(&self, id: &SessionId, peer_pid: Option<u32>) -> Result<()> {
@@ -393,6 +526,28 @@ impl Daemon {
     }
 }
 
+/// How long a replaced Lead has to write its note and end its turn.
+const LEAD_REPLACE_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// The old Lead may be stopped once its note exists and it is idle again.
+pub(crate) fn lead_stop_ready(note_written: bool, status: SessionStatus) -> bool {
+    note_written && status == SessionStatus::Waiting
+}
+
+pub(crate) fn lead_handoff_ask(note: &Path) -> String {
+    format!(
+        "Styrman: the owner is replacing you with a fresh Lead. Write your handoff note to `{}`: what you are doing, helpers and waits still open, decisions pending and next steps; point to lead/notes.md for the rest. Do not start new work and do not run `styr fresh`. End your turn when the note is written; Styrman then stops this session (it stays readable).",
+        note.display()
+    )
+}
+
+pub(crate) fn lead_successor_brief(old: &SessionId, note: &Path) -> String {
+    format!(
+        "You replace the previous Lead (Styrman session {old}), which is writing its handoff note to `{}` and will then be stopped. Read that note as soon as it exists (check again every minute or two; it should appear within a few minutes), then lead/notes.md, and carry on its work. Do not start duplicate work before you have read the note.",
+        note.display()
+    )
+}
+
 pub(super) fn normalize_lead_name(name: &str) -> String {
     let clean: String = FORMAT_CHARACTERS
         .replace_all(name, "")
@@ -519,4 +674,26 @@ fn cap_digest(repos: &mut Vec<RepoDigest>) -> Result<bool> {
     }
     repos.truncate(kept);
     Ok(truncated)
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn the_old_lead_stops_only_after_its_note_and_an_idle_turn() {
+        assert!(!lead_stop_ready(false, SessionStatus::Waiting));
+        assert!(!lead_stop_ready(true, SessionStatus::Working));
+        assert!(!lead_stop_ready(true, SessionStatus::NeedsApproval));
+        assert!(lead_stop_ready(true, SessionStatus::Waiting));
+    }
+
+    #[test]
+    fn the_prompts_name_the_note() {
+        let note = Path::new("/data/lead/handoff-abc.md");
+        let ask = lead_handoff_ask(note);
+        assert!(ask.contains("/data/lead/handoff-abc.md") && ask.contains("replacing you"));
+        let brief = lead_successor_brief(&SessionId::from("abc"), note);
+        assert!(brief.contains("/data/lead/handoff-abc.md") && brief.contains("abc"));
+    }
 }

@@ -580,6 +580,8 @@ pub static RESTART: Mutex<Option<crate::restart::Restart>> = Mutex::new(None);
 static CHILD: AtomicI32 = AtomicI32::new(0);
 const WATCH_DURATION: Duration = Duration::from_secs(20);
 const FULL_FRAME_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the wrapper remembers an answer it wrote (the daemon asks again after 5 s).
+const SENT_ANSWER_MEMORY: Duration = Duration::from_secs(3);
 
 struct LiveTerminal {
     master: std::fs::File,
@@ -2601,7 +2603,7 @@ fn inject_loop(
             let _ = retry_outcome.send(report);
         }
     };
-    let mut last_sent: Option<(RequestId, RequestId)> = None;
+    let mut last_sent: Option<(RequestId, RequestId, Instant)> = None;
     let cwd = std::env::current_dir().ok();
     let (prompts, queued) = std::sync::mpsc::channel::<String>();
     {
@@ -2631,7 +2633,11 @@ fn inject_loop(
             }) => {
                 let _report = lock(&ctx.menu_reports);
                 let outcome =
-                    if let Some((_, sent)) = last_sent.as_ref().filter(|(id, _)| id == &menu_id) {
+                    // Only while the phone could still be retrying a lost reply: when the
+                    // same menu is asked again later, its Enter did not take, so try again.
+                    if let Some((_, sent, _)) = last_sent.as_ref().filter(|(id, _, at)| {
+                        id == &menu_id && at.elapsed() < SENT_ANSWER_MEMORY
+                    }) {
                         // Reconcile the original write if the phone retried after losing its reply.
                         report_outcome(sent.clone(), TerminalMenuOutcome::Sent);
                         if sent == &attempt {
@@ -2642,7 +2648,7 @@ fn inject_loop(
                         ctx.answer_menu(Some(&menu_id), answer, expires_at_ms)
                     };
                 if outcome == TerminalMenuOutcome::Sent {
-                    last_sent = Some((menu_id, attempt.clone()));
+                    last_sent = Some((menu_id, attempt.clone(), Instant::now()));
                 }
                 report_outcome(attempt, outcome);
             }

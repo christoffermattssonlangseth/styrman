@@ -5158,7 +5158,7 @@ impl Connection {
                 });
                 Ok(())
             }
-            ClientMsg::StartLead { agent, name } => {
+            ClientMsg::StartLead { agent, name, replace, replaces } => {
                 let (daemon, jobs, device) =
                     (self.daemon.clone(), self.jobs.clone(), self.device.clone());
                 tokio::spawn(async move {
@@ -5171,7 +5171,7 @@ impl Connection {
                         };
                         let cwd = crate::launcher::home()?;
                         match daemon
-                            .start_lead(agent, cwd, None, false, device.into(), name)
+                            .start_lead(agent, cwd, None, false, replace.then(|| replaces.map(SessionId::from)), device.into(), name)
                             .await?
                         {
                             IpcResponse::SessionStarting { session, .. }
@@ -6073,7 +6073,9 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         }
         ClientMsg::StartSession { cwd, .. } => (Need::Start, None, cwd),
         // The home launch has no workspace scope.
-        ClientMsg::StartLead { .. } => (Need::Start, None, ""),
+        // Replacing or starting the Lead is the owner's: a member linked before the
+        // machine went personal doesn't get it from `Start`.
+        ClientMsg::StartLead { .. } => (Need::Manage, None, ""),
         ClientMsg::OpenShell { .. }
         | ClientMsg::ListShells
         | ClientMsg::AttachShell { .. }

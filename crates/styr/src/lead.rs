@@ -159,6 +159,8 @@ fn launch_request(
     agent: AgentKind,
     name: Option<String>,
     force: bool,
+    replace: bool,
+    replaces: Option<SessionId>,
     cmux_workspace: Option<String>,
     data_dir: &Path,
 ) -> Request {
@@ -174,7 +176,25 @@ fn launch_request(
         ),
         cmux_workspace,
         force,
+        replace,
+        replaces,
     }
+}
+
+/// `y`/`yes` (any case) confirms; anything else, including nothing, declines.
+fn confirmed(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn ask_replace() -> bool {
+    use std::io::{IsTerminal, Write};
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return false;
+    }
+    print!("Start a fresh Lead? The current one writes a handoff note and stops. [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok() && confirmed(&answer)
 }
 
 pub(crate) fn run(
@@ -182,6 +202,7 @@ pub(crate) fn run(
     agent: AgentKind,
     name: Option<String>,
     force: bool,
+    replace: bool,
 ) -> Result<()> {
     let cwd = match dir {
         Some(dir) => std::path::absolute(dir)?,
@@ -190,20 +211,35 @@ pub(crate) fn run(
             .context("HOME is not set")?,
     };
     let paths = Paths::resolve();
-    let request = launch_request(
-        cwd,
-        agent,
-        name,
-        force,
-        std::env::var("CMUX_WORKSPACE_ID").ok(),
-        &paths.data_dir,
-    );
-    match Client::new(&paths.socket)
-        .with_timeout(Some(Duration::from_secs(150)))
-        .call(&request)?
+    let workspace = std::env::var("CMUX_WORKSPACE_ID").ok();
+    let send = |replace: bool, replaces: Option<SessionId>| {
+        let request = launch_request(
+            cwd.clone(),
+            agent,
+            name.clone(),
+            force,
+            replace,
+            replaces,
+            workspace.clone(),
+            &paths.data_dir,
+        );
+        Client::new(&paths.socket)
+            .with_timeout(Some(Duration::from_secs(150)))
+            .call(&request)
+    };
+    let mut response = send(replace, None)?;
+    // Replace exactly the Lead the owner was asked about.
+    if let Response::LeadAlreadyLive { session } = &response
+        && !replace
+        && ask_replace()
     {
+        response = send(true, Some(session.clone()))?;
+    }
+    match response {
         Response::LeadAlreadyLive { session } => {
-            println!("Lead is already live ({session}). Use `styr lead --new` to start another.");
+            println!(
+                "Lead is already live ({session}). `styr lead --replace` starts a fresh one (the current one writes a handoff note and stops); `styr lead --new` starts another beside it."
+            );
         }
         Response::SessionStarting { session, .. } => {
             println!("started Lead ({session}), shared with your phone");
@@ -219,10 +255,30 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn replace_flag_and_confirmation() {
+        let cli = crate::Cli::try_parse_from(["styr", "lead", "--replace"]).unwrap();
+        assert!(matches!(cli.cmd, crate::Cmd::Lead { replace: true, new: false, .. }));
+        assert!(crate::Cli::try_parse_from(["styr", "lead", "--replace", "--new"]).is_err());
+        let request = launch_request(
+            "/repo".into(),
+            AgentKind::Claude,
+            None,
+            false,
+            true,
+            Some(SessionId::from("L1")),
+            None,
+            Path::new("/data"),
+        );
+        assert!(matches!(request, Request::StartLead { replace: true, force: false, replaces: Some(_), .. }));
+        assert!(confirmed("y\n") && confirmed(" YES "));
+        assert!(!confirmed("") && !confirmed("n") && !confirmed("yep"));
+    }
+
+    #[test]
     fn lead_command_builds_the_first_prompt_and_launch_request() {
         let cli = crate::Cli::try_parse_from(["styr", "lead"]).unwrap();
         assert!(
-            matches!(cli.cmd, crate::Cmd::Lead { action: None, dir: None, agent, name: None, new: false } if agent == "claude")
+            matches!(cli.cmd, crate::Cmd::Lead { action: None, dir: None, agent, name: None, new: false, replace: false } if agent == "claude")
         );
         let cli = crate::Cli::try_parse_from([
             "styr", "lead", "-C", "/repo", "--agent", "codex", "--name", "Captain", "--new",
@@ -234,6 +290,7 @@ mod tests {
             agent,
             name,
             new,
+            replace: false,
         } = cli.cmd
         else {
             panic!("expected Lead options");
@@ -243,6 +300,8 @@ mod tests {
             agent.parse().unwrap(),
             name,
             new,
+            false,
+            None,
             Some("workspace".into()),
             Path::new("/data"),
         );
@@ -253,6 +312,8 @@ mod tests {
             prompt,
             cmux_workspace,
             force,
+            replace,
+            replaces,
         } = request
         else {
             panic!("expected a Lead launch request");
@@ -262,6 +323,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Captain"));
         assert_eq!(cmux_workspace.as_deref(), Some("workspace"));
         assert!(force);
+        assert!(!replace && replaces.is_none());
         assert!(prompt.starts_with(PLAYBOOK.trim_end()));
         assert!(prompt.contains("/data/lead/notes.md"));
         assert!(crate::Cli::try_parse_from(["styr", "lead", "--agent", "pty"]).is_err());

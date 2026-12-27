@@ -890,6 +890,12 @@ private final class RecallTestDaemon: LocalDaemon {
         #expect(agyLead["type"] as? String == "start_lead")
         #expect(agyLead["agent"] as? String == "agy")
         #expect(agyLead["name"] as? String == "Captain Nimbus")
+        #expect(defaultLead["replace"] == nil)
+        let replaceLead = try JSONSerialization.jsonObject(with: encoder.encode(ClientMsg.startLead(replace: true))) as! [String: Any]
+        #expect(replaceLead["replace"] as? Bool == true)
+        #expect(replaceLead["replaces"] == nil)
+        let pinned = try JSONSerialization.jsonObject(with: encoder.encode(ClientMsg.startLead(replace: true, replaces: "L1"))) as! [String: Any]
+        #expect(pinned["replaces"] as? String == "L1")
     }
 
     @Test func startSessionCarriesItsSize() throws {

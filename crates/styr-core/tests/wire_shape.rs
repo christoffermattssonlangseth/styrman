@@ -759,6 +759,8 @@ fn start_lead_shape() {
         let expected = ClientMsg::StartLead {
             agent: agent.map(str::to_owned),
             name: name.map(str::to_owned),
+            replace: false,
+            replaces: None,
         };
         assert_eq!(
             serde_json::from_value::<ClientMsg>(wire.clone()).unwrap(),
@@ -766,6 +768,34 @@ fn start_lead_shape() {
         );
         assert_eq!(serde_json::to_value(expected).unwrap(), wire);
     }
+    // Additive: `replace` is omitted when false, and old apps never send it.
+    let replace: ClientMsg =
+        serde_json::from_value(json!({"type": "start_lead", "replace": true})).unwrap();
+    assert_eq!(
+        replace,
+        ClientMsg::StartLead {
+            agent: None,
+            name: None,
+            replace: true,
+            replaces: None
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(replace).unwrap(),
+        json!({"type": "start_lead", "replace": true})
+    );
+    let pinned: ClientMsg =
+        serde_json::from_value(json!({"type": "start_lead", "replace": true, "replaces": "L1"}))
+            .unwrap();
+    assert_eq!(
+        pinned,
+        ClientMsg::StartLead {
+            agent: None,
+            name: None,
+            replace: true,
+            replaces: Some("L1".into())
+        }
+    );
 }
 
 #[test]
