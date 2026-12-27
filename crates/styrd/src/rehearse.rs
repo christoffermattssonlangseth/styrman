@@ -742,6 +742,10 @@ impl Daemon {
         session: Option<SessionRecord>,
     ) -> Result<ChecksRun> {
         let Batch { repo, base, items } = batch;
+        // The checkout and merges are heavy disk work that happens before the queue.
+        if let Some(until) = self.workload.quiet_until() {
+            bail!("quiet hours on this Mac until {until}: rehearsals are held; run it again then");
+        }
         let id = ulid::Ulid::generate().to_string().to_lowercase();
         let common = PathBuf::from(worktrees::git(
             &repo,

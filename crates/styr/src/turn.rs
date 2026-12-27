@@ -110,6 +110,13 @@ fn wait_for_place(label: &str, command: &str) -> std::result::Result<Option<Stri
         loop {
             match status.state {
                 TurnState::Passthrough => return Ok(None),
+                TurnState::Canceled if status.quiet_until.is_some() => {
+                    // Nothing is queued: exit now rather than wait out the night.
+                    let until = status.quiet_until.as_deref().unwrap_or_default();
+                    return Err(Refusal::Denied(anyhow::anyhow!(
+                        "held until {until} (quiet hours), run it again then; the command did not run"
+                    )));
+                }
                 TurnState::Canceled => {
                     return Err(Refusal::Denied(anyhow::anyhow!(
                         "canceled while queued; the command did not run"

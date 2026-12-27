@@ -970,6 +970,11 @@ impl Daemon {
         }
         let plan = Plan::parse(locked.plan_yaml.as_deref().unwrap_or(""))?;
         let start = at_ms.unwrap_or_else(now_ms);
+        if let Some(until) = self.workload.quiet_until_at(start) {
+            bail!(
+                "quiet hours on this Mac until {until}: night runs won't start here, use the work Mac"
+            );
+        }
         let stop = plan
             .stop_at_clock()
             .map(plan::clock)
@@ -1132,6 +1137,14 @@ impl Daemon {
                 return Ok(NightAdmission::Shutdown);
             }
             tokio::time::sleep(pause).await;
+        }
+        if !stopped()
+            && let Some(until) = self.workload.quiet_until()
+        {
+            // Planned before the hours were set: it still must not start here.
+            bail!(
+                "quiet hours on this Mac until {until}: night runs won't start here, use the work Mac"
+            );
         }
         if !stopped() {
             let wait = self

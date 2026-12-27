@@ -520,6 +520,10 @@ pub enum ClientMsg {
     WorkloadPause {
         paused: bool,
     },
+    /// Start a waiting item now, even in quiet hours.
+    WorkloadRunNow {
+        id: String,
+    },
     /// Stop a running item that looks stuck.
     WorkloadStop {
         id: String,

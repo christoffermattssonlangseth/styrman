@@ -49,6 +49,26 @@ struct WorkloadTests {
         #expect(fields["paused"] as? Bool == false)
     }
 
+    @Test func quietHoursAreAdditiveAndRunNowHasItsWireName() throws {
+        let old = #"{"type":"workload","items":[],"paused":false,"other_heavy":0}"#
+        let quiet = #"""
+        {"type":"workload","items":[
+          {"id":"a","kind":"checks","label":"Harbor","queued_at":1,"state":"held"}
+        ],"paused":false,"auto_hold":"Quiet hours until 08:00","other_heavy":0,"quiet_until":"08:00","quiet_held":3}
+        """#
+        guard case .workload(let before) = try JSONDecoder().decode(ServerMsg.self, from: Data(old.utf8)),
+              case .workload(let during) = try JSONDecoder().decode(ServerMsg.self, from: Data(quiet.utf8)) else {
+            Issue.record("Expected workload")
+            return
+        }
+        #expect(before.quietUntil == nil)
+        #expect(before.quietHeldText == nil)
+        #expect(during.quietUntil == "08:00")
+        #expect(during.quietHeldText == "3 held for quiet hours")
+        let frame = try JSONEncoder().encode(ClientMsg.workloadRunNow(id: "a"))
+        #expect(try JSONDecoder().decode([String: String].self, from: frame) == ["type": "workload_run_now", "id": "a"])
+    }
+
     @Test func stuckRunsDecodeAndOldOnesDecodeWithout() throws {
         let json = """
         {"items": [

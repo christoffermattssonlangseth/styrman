@@ -2276,7 +2276,7 @@ fn turn_wire_shape() {
         if turn.state == TurnState::Queued && turn.ahead == 2));
     assert_eq!(serde_json::to_value(decoded).unwrap(), reply);
     let bare = TurnStatus { id: "T".into(), state: TurnState::Running, ahead: 0,
-        waiting_on: None, held: None, queued_ms: 0 };
+        waiting_on: None, held: None, queued_ms: 0, quiet_until: None };
     assert_eq!(serde_json::to_value(bare).unwrap(),
         json!({"id":"T","state":"running","ahead":0,"queued_ms":0}));
     let _ = TurnAction::Poll { id: "T".into() };
@@ -2471,6 +2471,30 @@ fn status_line_wire_shape() {
     // Fields are additive: a shorter answer still parses.
     let bare: StatusLine = serde_json::from_value(json!({"text": "Nothing."})).unwrap();
     assert!(bare.lead.is_none() && bare.oldest.is_none());
+}
+
+#[test]
+fn quiet_hours_are_additive_on_the_workload_wire() {
+    use styr_core::workload::{TurnStatus, Workload, WorkloadAction};
+    // An older daemon sends neither field; neither is sent when quiet hours are off.
+    let old: Workload = serde_json::from_value(json!({"items":[],"paused":false,"other_heavy":0})).unwrap();
+    assert_eq!((old.quiet_until.clone(), old.quiet_held), (None, 0));
+    assert_eq!(serde_json::to_value(&old).unwrap(), json!({"items":[],"paused":false,"other_heavy":0}));
+    let quiet = json!({"items":[],"paused":false,"other_heavy":0,"quiet_until":"08:00","quiet_held":3});
+    let decoded: Workload = serde_json::from_value(quiet.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), quiet);
+    // A turn's reply while quiet, and the new commands.
+    let turn: TurnStatus = serde_json::from_value(
+        json!({"id":"T","state":"queued","ahead":0,"held":"held until 08:00","queued_ms":0,"quiet_until":"08:00"}),
+    )
+    .unwrap();
+    assert_eq!(turn.quiet_until.as_deref(), Some("08:00"));
+    let run: WorkloadAction = serde_json::from_value(json!({"action":"run_now","id":"a"})).unwrap();
+    assert_eq!(run, WorkloadAction::RunNow { id: "a".into() });
+    let msg: ClientMsg = serde_json::from_value(json!({"type":"workload_run_now","id":"a"})).unwrap();
+    assert!(matches!(msg, ClientMsg::WorkloadRunNow { id } if id == "a"));
+    let request: Request = serde_json::from_value(json!({"op":"quiet_hours","set":"22:00-08:00"})).unwrap();
+    assert!(matches!(request, Request::QuietHours { set: Some(s) } if s == "22:00-08:00"));
 }
 
 /// The app API (docs/apps.md) is its own contract with other apps: pin every shape.

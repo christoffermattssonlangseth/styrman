@@ -542,6 +542,30 @@ min_free_gb = 10.0           # hold below this much free space on the data volum
 critical_memory_pressure = 4 # hold at or above this macOS pressure level, when available
 ```
 
+### Quiet hours (a Mac by the bed)
+
+`styr config quiet-hours 22:00-08:00` keeps this Mac silent at night, without
+telling every helper by hand. It is per Mac and **off** until you set it
+(`styr config quiet-hours` shows it, `styr config quiet-hours off` clears it).
+Local time; a window may cross midnight.
+
+- **Held until the window ends:** everything that goes through the workload
+  queue, meaning Done-checked runs, jobs, rehearsals and ships. They wait, in
+  queue order, and start by themselves when the window ends. Workload shows
+  "Quiet hours until 08:00" and "3 held for quiet hours".
+- **Run now** (Workload, long-press a waiting item; or `styr workload run
+  <id>`) starts that one item whatever the hour. Only you can.
+- **`styr turn` and `styr check`** don't wait for hours: they exit at once with
+  "held until 08:00 (quiet hours), run it again then", and the command does not
+  run. Nothing is queued for them.
+- **Still fine:** editing, reading and committing. Work already running is not
+  stopped.
+- **Night shift and night runs** won't start on a Mac in quiet hours ("night
+  runs belong on the work Mac"); the night shift says why in its status.
+- **Agents are told:** a session that starts in quiet hours gets "Quiet hours on
+  this Mac until 08:00: edit, read and commit only", and a bare `cargo` or
+  `xcodebuild` hint says not to start it, instead of suggesting `styr turn`.
+
 ### One line for every heavy build
 
 Run a build or test through the same queue so agents stop freezing the Mac by

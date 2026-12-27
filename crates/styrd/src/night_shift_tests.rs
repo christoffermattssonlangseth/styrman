@@ -616,3 +616,22 @@ async fn goals_are_for_the_owner_and_the_assigned_lead() {
     assert_eq!(d.morning_brief(None, Some("owner")).unwrap().shift.len(), 1);
     assert!(d.morning_brief(None, Some("viewer")).unwrap().shift.is_empty());
 }
+
+#[tokio::test]
+async fn a_mac_in_quiet_hours_does_not_start_night_goals() {
+    let d = daemon();
+    let lead = lead(&d);
+    let wait = waiter(&d, &lead).await;
+    let now = night();
+    d.budget.lock().unwrap().fixture = Some(budget(now, 0.30));
+    add(&d, "first");
+    on(&d);
+    d.workload.quiet_config(Some("22:00-08:00")).unwrap();
+    d.set_quiet_clock(23 * 60);
+    d.night_shift_tick(now).unwrap();
+    assert_eq!(states(&d), [ShiftState::Queued]);
+    let book = d.shift_book().unwrap();
+    let why = d.shift_blocker(&book, now).unwrap().unwrap_err();
+    assert!(why.contains("quiet hours on this Mac until 08:00"), "{why}");
+    wait.abort();
+}

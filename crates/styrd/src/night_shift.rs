@@ -302,6 +302,11 @@ impl Daemon {
         if !book.settings.enabled {
             return Ok(Err("the night shift is off".into()));
         }
+        if let Some(until) = self.workload.quiet_until_at(now) {
+            return Ok(Err(format!(
+                "quiet hours on this Mac until {until}: night goals belong on the work Mac"
+            )));
+        }
         if let Some(run) = &book.run {
             let running = book
                 .goals
@@ -495,6 +500,10 @@ impl Daemon {
             } else if let Some(why) = self.shift_stop_reason(run, now)? {
                 return self.shift_stop(run, &why);
             } else if !run.sent {
+                // After a restart in quiet hours: no model work on this Mac until morning.
+                if self.workload.quiet_until_at(now).is_some() {
+                    return Ok(());
+                }
                 return self.shift_send(goal, now);
             }
         }
