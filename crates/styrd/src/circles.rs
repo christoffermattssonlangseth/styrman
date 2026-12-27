@@ -1,7 +1,8 @@
 //! Helpers going in circles: the ladder's stuck checks, applied to every helper.
 //!
 //! Reuses `ladder::problem` ("same error 3 times", "no progress for N minutes")
-//! and adds "spent $X with no file changed". A hit never interrupts a turn or
+//! and adds "spent $X with no file changed" (nothing written in the checkout
+//! since the helper started; model requests made after a wait are not counted). A hit never interrupts a turn or
 //! discards work: the helper is marked paused once its turn is over (nothing
 //! else is sent to it except by its Lead or the owner), its Lead is told what
 //! was seen, and the owner is only pushed when there is no Lead or the Lead's
@@ -14,15 +15,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use styr_core::SessionStatus;
 use styr_core::event::{
-    Event, EventKind, EventSource, Level, ToolKind, ToolStatus, now_ms,
+    Event, EventKind, EventSource, Level, ToolInfo, ToolKind, ToolStatus, now_ms,
 };
 use styr_core::ids::{DeviceId, NativeSessionRef, SessionId};
 use styr_core::ipc::{SessionRole, SessionUpdate};
 
 /// Dollars a helper may spend, since it started or was last resumed, without
-/// editing a file. Fixed in code, not a setting.
+/// changing a file in its whole run. Fixed in code, not a setting.
 pub(crate) const SPEND_NO_EDIT_USD: f64 = 3.0;
 const TICK: Duration = Duration::from_secs(30);
+/// Starts the spending reason, which is never kept for later: a file may change.
+const SPENT: &str = "spent $";
+/// A `sleep` at least this long is waiting (any sleep, in a `while`/`until` loop).
+const WAIT_SLEEP_SECS: u64 = 60;
 const STATE_PREFIX: &str = "circles.";
 /// Marks helpers started read-only (research, review): they change no files.
 const READ_ONLY_PREFIX: &str = "circles_ro.";
@@ -84,7 +89,7 @@ pub(crate) fn circle_reason(
     }
     found.or_else(|| {
         let spent = spent_usd.filter(|s| *s >= SPEND_NO_EDIT_USD)?;
-        (!read_only && !edited(events, since)).then(|| format!("spent ${spent:.2} with no file changed"))
+        (!read_only && !edited(events, since)).then(|| format!("{SPENT}{spent:.2} with no file changed"))
     })
 }
 
@@ -100,6 +105,124 @@ fn edited(events: &[Event], since: i64) -> bool {
         },
         _ => false,
     })
+}
+
+/// The parts of a shell command, split at `;`, `&`, `|` and newlines outside quotes.
+fn segments(command: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut quote, mut escaped) = (vec![], 0, None, false);
+    for (i, c) in command.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
+        match c {
+            '\\' if quote != Some('\'') => escaped = true,
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            c if quote == Some(c) => quote = None,
+            ';' | '&' | '|' | '\n' if quote.is_none() => {
+                parts.push(&command[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&command[start..]);
+    parts
+}
+
+/// True for a call that only waited: a wake-up, or a command that sleeps (or sat
+/// in the `styr turn` queue, as `queued` says) and otherwise only looks around.
+fn is_wait(tool: &ToolInfo, queued: bool) -> bool {
+    if tool.name == "ScheduleWakeup" {
+        return tool.input["stop"] != true;
+    }
+    // A command sent to the background returns at once: nothing was waited for.
+    if tool.kind != ToolKind::Execute || tool.input["run_in_background"] == true {
+        return false;
+    }
+    let command = &tool.input["command"];
+    // A string (Claude), or an argv whose last part is the script (Codex).
+    let Some(command) = command
+        .as_str()
+        .or_else(|| command.as_array()?.last()?.as_str())
+    else {
+        return false;
+    };
+    let parts = segments(command);
+    let looped = parts
+        .iter()
+        .any(|p| matches!(p.split_whitespace().next(), Some("while" | "until")));
+    let mut waited = false;
+    for part in parts {
+        let mut words = part.split_whitespace().skip_while(|w| {
+            matches!(*w, "nice" | "-n" | "env" | "do" | "then" | "if" | "while" | "until" | "!")
+                || w.contains('=')
+                || w.parse::<i32>().is_ok()
+        });
+        match words.next() {
+            Some("sleep") => {
+                let long = words
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n >= WAIT_SLEEP_SECS);
+                waited |= long || looped;
+            }
+            Some(w) if w == "styr" || w.ends_with("/styr") => match words.next() {
+                // With a free slot the command simply ran: that is work.
+                Some("turn") if queued => waited = true,
+                Some("workload") => {}
+                _ => return false,
+            },
+            None
+            | Some(
+                "cd" | "export" | "tail" | "head" | "cat" | "grep" | "rg" | "date" | "df" | "du"
+                | "ls" | "wc" | "echo" | "pgrep" | "uptime" | "test" | "[" | "true" | "done" | "fi",
+            ) => {}
+            _ => return false,
+        }
+    }
+    waited
+}
+
+/// Where a wait caused a model request: in each `(from, before)` range the first
+/// request is the cost of waiting, not work. Only that one: whatever else follows
+/// counts, however long ago the helper last used a tool.
+fn exempt_ranges(events: &[Event]) -> Vec<(i64, i64)> {
+    // Per call: its latest state, and whether any of its output shows a queue wait.
+    let mut calls = std::collections::HashMap::new();
+    let mut call_times = vec![];
+    let mut turns = vec![];
+    for e in events {
+        match &e.kind {
+            EventKind::ToolCall { call, tool, status, output } => {
+                call_times.push(e.at_ms);
+                let entry = calls.entry(call).or_insert((tool, *status, e.at_ms, false));
+                (entry.0, entry.1, entry.2) = (tool, *status, e.at_ms);
+                entry.3 |= serde_json::to_string(output)
+                    .is_ok_and(|o| o.contains("styr turn: queued"));
+            }
+            EventKind::TurnStarted { .. } => turns.push(e.at_ms),
+            _ => {}
+        }
+    }
+    call_times.sort_unstable();
+    turns.sort_unstable();
+    let next_after = |times: &[i64], at: i64| times.get(times.partition_point(|t| *t <= at)).copied();
+    let range = |from: i64| (from, next_after(&call_times, from).unwrap_or(i64::MAX));
+    let mut ranges = vec![];
+    for (tool, status, end, queued) in calls.into_values() {
+        // A failed or refused call waited for nothing.
+        if status != ToolStatus::Completed || !is_wait(tool, queued) {
+            continue;
+        }
+        ranges.push(range(end));
+        // A wake-up also costs the first request of the turn it starts.
+        if tool.name == "ScheduleWakeup"
+            && let Some(woken) = next_after(&turns, end)
+        {
+            ranges.push(range(woken));
+        }
+    }
+    ranges
 }
 
 /// True when the latest event of some tool call says it is still running.
@@ -129,6 +252,60 @@ fn fingerprint(cwd: &std::path::Path) -> Option<String> {
     let status = git(cwd, &["status", "--porcelain"]).ok()?;
     let diff = git(cwd, &["diff", "HEAD", "--numstat"]).unwrap_or_default();
     Some(format!("{head}\n{status}\n{diff}"))
+}
+
+/// True when the checkout holds a change made after `since_ms`: an uncommitted
+/// file written or removed, or a new commit. It does not depend on when the
+/// guard first looked, so work done before that (or before a retry) counts.
+fn changed_since(cwd: &std::path::Path, since_ms: i64) -> bool {
+    use crate::changes::git;
+    use std::os::unix::fs::MetadataExt;
+    let Ok(root) = git(cwd, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let root = std::path::PathBuf::from(root.trim_end_matches(['\r', '\n']));
+    // When the file system last saw a change to it. Not the modification time,
+    // which `cp -p`, `tar` and the like set to something older.
+    let changed_at = |m: std::fs::Metadata| m.ctime() * 1000 + m.ctime_nsec() / 1_000_000;
+    // Commit times are whole seconds; HEAD's log tells a commit made just after
+    // the start from one made just before it, within the same second.
+    let head_moved = git(&root, &["rev-parse", "--git-path", "logs/HEAD"])
+        .ok()
+        .and_then(|p| std::fs::metadata(root.join(p.trim_end_matches(['\r', '\n']))).ok())
+        .map(changed_at);
+    let committed = git(&root, &["log", "-1", "--format=%ct"])
+        .ok()
+        .and_then(|t| t.trim().parse::<i64>().ok())
+        .is_some_and(|t| match head_moved {
+            Some(moved) => t >= since_ms / 1000 && moved >= since_ms,
+            None => t.saturating_mul(1000) > since_ms,
+        });
+    if committed {
+        return true;
+    }
+    let Ok(status) = git(&root, &["status", "--porcelain", "-z", "--untracked-files=all"]) else {
+        return false;
+    };
+    let written = |path: &std::path::Path| {
+        // A removed file shows in the time of the folder it was in.
+        path.ancestors()
+            .find_map(|p| std::fs::symlink_metadata(p).ok())
+            .is_some_and(|m| changed_at(m) >= since_ms)
+    };
+    let mut entries = status.split('\0');
+    while let Some(entry) = entries.next() {
+        let (Some(code), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        // A rename or copy is followed by the old name.
+        if code.contains(['R', 'C']) {
+            entries.next();
+        }
+        if written(&root.join(path)) {
+            return true;
+        }
+    }
+    false
 }
 
 impl Daemon {
@@ -162,6 +339,19 @@ impl Daemon {
         self.circles_state(id).paused.is_some()
     }
 
+    /// New token counts were read. The last request of a turn is often counted
+    /// only after the turn-end check, and an idle helper is not polled.
+    pub(super) fn circles_tokens_read(&self, id: &SessionId) {
+        let idle = self
+            .summary(id)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.status != SessionStatus::Working);
+        if idle && let Err(error) = self.circles_check(id, false) {
+            tracing::warn!(%error, session = %id, "circles check");
+        }
+    }
+
     /// The helper's turn just ended.
     pub(super) fn circles_turn_ended(&self, id: &SessionId) {
         if let Err(error) = self.circles_check(id, true) {
@@ -169,9 +359,28 @@ impl Daemon {
         }
     }
 
-    fn circles_spent(&self, id: &SessionId, since: i64) -> Option<f64> {
-        let totals = self.lock().store.token_totals(id, since).ok()?;
-        super::tokens::breakdown(&self.token_prices(), totals).0.and_then(|u| u.estimated_usd)
+    /// What was spent since `since`, without the requests that waiting caused.
+    fn circles_spent(&self, id: &SessionId, since: i64, events: &[Event]) -> Option<f64> {
+        let prices = self.token_prices();
+        let cost = |rows| {
+            super::tokens::breakdown(&prices, rows)
+                .0
+                .and_then(|u| u.estimated_usd)
+        };
+        // A sum first: under the limit there is nothing more to work out.
+        let total = self.lock().store.token_totals(id, since).ok()?;
+        let total = cost(total)?;
+        if total < SPEND_NO_EDIT_USD {
+            return Some(total);
+        }
+        let mut waited = std::collections::HashMap::new();
+        for (from, before) in exempt_ranges(events) {
+            let store = &self.lock().store;
+            if let Ok(Some((key, row))) = store.first_token_sample(id, from.max(since), before) {
+                waited.insert(key, row);
+            }
+        }
+        Some(total - cost(waited.into_values().collect()).unwrap_or(0.))
     }
 
     fn circles_check(&self, id: &SessionId, turn_ended: bool) -> Result<()> {
@@ -192,20 +401,32 @@ impl Daemon {
             return Ok(());
         }
         // Slow reads (events, git) happen before the transition lock.
-        let events = {
+        let (events, cut) = {
             let g = self.lock();
             let from = g.store.window_start_seq(id, first.since_ms, TAIL_EVENTS)?;
-            g.store.events_since(id, from, TAIL_EVENTS as u32 + 1_000)?
+            let cut = from > g.store.window_start_seq(id, first.since_ms, u64::MAX)?;
+            (g.store.events_since(id, from, TAIL_EVENTS as u32 + 1_000)?, cut)
+        };
+        // Older waits are not among the events read, so neither is older spending.
+        let spend_from = match events.first() {
+            Some(e) if cut => first.since_ms.max(e.at_ms),
+            _ => first.since_ms,
         };
         let read_only = self.lock().store.meta(&format!("{READ_ONLY_PREFIX}{id}"))?.is_some();
         let now_print = s.cwd.as_deref().and_then(fingerprint);
-        let spent = self.circles_spent(id, first.since_ms);
+        let spent = self.circles_spent(id, spend_from, &events);
+        // Only worth the git reads once the spending rule could apply.
+        let written = spent.is_some_and(|x| x >= SPEND_NO_EDIT_USD)
+            && s.cwd.as_deref().is_some_and(|cwd| changed_since(cwd, s.created_ms));
         let now = now_ms();
 
         let _turn = TRANSITIONS.lock().unwrap_or_else(|p| p.into_inner());
         // The state may have changed while reading: decide on the current one.
         let mut state = self.circles_state(id);
-        if state.paused.is_some() {
+        // Also when it was paused and resumed meanwhile: what was read is the old window's.
+        if state.paused.is_some()
+            || (state.since_ms, state.retries) != (first.since_ms, first.retries)
+        {
             return Ok(());
         }
         let changed = matches!((&state.fingerprint, &now_print), (Some(a), Some(b)) if a != b);
@@ -219,16 +440,18 @@ impl Daemon {
             now,
             ladder::DEFAULT_STUCK_MINUTES,
             ladder::process_started(),
-            spent.filter(|_| !changed),
+            spent.filter(|_| !changed && !written),
             read_only,
         )
-        .or_else(|| state.pending.clone());
+        // An older daemon may have saved a spending reason: it is decided afresh.
+        .or_else(|| state.pending.clone().filter(|p| !p.starts_with(SPENT)));
         let Some(reason) = reason else {
             return Ok(());
         };
         if !turn_ended && s.status == SessionStatus::Working {
             // Pause after its turn, never in the middle of it.
-            if state.pending.is_none() {
+            // Spending is judged again when the turn ends: files may change yet.
+            if state.pending.is_none() && !reason.starts_with(SPENT) {
                 state.pending = Some(reason);
                 self.save_circles_state(id, &state)?;
             }
@@ -425,7 +648,7 @@ pub(crate) async fn run(d: Arc<Daemon>, mut stop: tokio::sync::watch::Receiver<b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use styr_core::event::{TurnEndReason, ToolInfo};
+    use styr_core::event::TurnEndReason;
 
     fn ev(at_ms: i64, kind: EventKind) -> Event {
         Event {
@@ -567,6 +790,284 @@ mod tests {
         d.save_circles_state(&gone, &state).unwrap();
         assert!(d.circles_owner_due().is_empty());
         assert_eq!(d.circles_state(&gone), State::default());
+    }
+
+    fn run(call: &str, command: &str) -> EventKind {
+        EventKind::ToolCall {
+            call: call.into(),
+            tool: ToolInfo {
+                name: "Bash".into(),
+                kind: ToolKind::Execute,
+                title: "Run".into(),
+                input: serde_json::json!({ "command": command }),
+                locations: vec![],
+            },
+            status: ToolStatus::Completed,
+            output: None,
+        }
+    }
+
+    fn wakeup(call: &str, input: serde_json::Value) -> EventKind {
+        EventKind::ToolCall {
+            call: call.into(),
+            tool: ToolInfo {
+                name: "ScheduleWakeup".into(),
+                kind: ToolKind::Other,
+                title: "ScheduleWakeup".into(),
+                input,
+                locations: vec![],
+            },
+            status: ToolStatus::Completed,
+            output: None,
+        }
+    }
+
+    #[test]
+    fn waits_are_recognised() {
+        let waits = |kind: EventKind| match kind {
+            EventKind::ToolCall { tool, .. } => is_wait(&tool, false),
+            _ => false,
+        };
+        for command in [
+            "sleep 420; tail -2 build.log",
+            "sleep 540; grep -E \"test result|running\" t.log | tail -40",
+            "export A=1 && styr workload 2>&1 | head; sleep 90",
+            "until ! pgrep -f 'cargo test'; do sleep 20; done; cat rust.log",
+        ] {
+            assert!(waits(run("w", command)), "{command}");
+        }
+        for command in [
+            "cargo test",
+            "sleep 60; cargo test",
+            "sleep 2; tail log",
+            "styr workload",
+            "styr turn -- cargo test",
+            "grep -v \"^styr turn\" tests.log",
+            "cat notes-about-sleep",
+        ] {
+            assert!(!waits(run("w", command)), "{command}");
+        }
+        let queued = |kind: EventKind| match kind {
+            EventKind::ToolCall { tool, .. } => is_wait(&tool, true),
+            _ => false,
+        };
+        assert!(queued(run("w", "cd x; nice -n 10 styr turn --label t -- cargo test | tail")));
+        assert!(!queued(run("w", "styr turn -- cargo test; python3 fix.py")));
+        assert!(waits(wakeup("s", serde_json::json!({"delaySeconds": 1200}))));
+        assert!(!waits(wakeup("s", serde_json::json!({"stop": true}))));
+    }
+
+    #[test]
+    fn a_wait_excuses_only_the_requests_it_caused() {
+        let started = || EventKind::TurnStarted { turn: None };
+        let mut refused = run("r", "sleep 600");
+        if let EventKind::ToolCall { status, .. } = &mut refused {
+            *status = ToolStatus::Failed;
+        }
+        let events = [
+            ev(10, run("a", "cargo check")),
+            ev(20, run("b", "sleep 500; tail log")),
+            ev(30, run("b", "sleep 500; tail log")),
+            ev(40, run("c", "cat src.rs")),
+            ev(50, wakeup("d", serde_json::json!({"delaySeconds": 900}))),
+            ev(60, started()),
+            ev(70, started()),
+            ev(80, refused),
+        ];
+        let mut ranges = exempt_ranges(&events);
+        ranges.sort();
+        // After the sleep, after the wake-up call, and the turn it woke.
+        assert_eq!(ranges, [(30, 40), (50, 80), (60, 80)]);
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "t@t"],
+            vec!["config", "user.name", "t"],
+            vec!["commit", "-q", "--allow-empty", "-m", "base"],
+        ] {
+            crate::changes::git(dir.path(), &args).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn changes_made_since_the_start_count_however_late_the_guard_looks() {
+        let dir = repo();
+        let path = dir.path();
+        // Git records commit times in whole seconds.
+        std::thread::sleep(Duration::from_millis(1100));
+        let start = now_ms();
+        assert!(!changed_since(path, start));
+        std::fs::write(path.join("new file.rs"), "x").unwrap();
+        assert!(changed_since(path, start));
+        // What was already there when the helper started is not its change.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!changed_since(path, now_ms()));
+        std::thread::sleep(Duration::from_millis(1100));
+        let later = now_ms();
+        crate::changes::git(path, &["add", "-A"]).unwrap();
+        crate::changes::git(path, &["commit", "-q", "-m", "work"]).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert!(changed_since(path, later - 1000));
+        // A removed file counts too.
+        let after = now_ms();
+        assert!(!changed_since(path, after));
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::remove_file(path.join("new file.rs")).unwrap();
+        assert!(changed_since(path, after));
+    }
+
+    #[test]
+    fn a_commit_or_an_old_timestamp_copy_right_after_the_start_counts() {
+        let dir = repo();
+        let path = dir.path();
+        let commit = |message: &str| {
+            crate::changes::git(path, &["add", "-A"]).unwrap();
+            crate::changes::git(path, &["commit", "-q", "--allow-empty", "-m", message]).unwrap();
+        };
+        std::fs::write(path.join("a.rs"), "one").unwrap();
+        commit("base");
+        std::thread::sleep(Duration::from_millis(20));
+        let start = now_ms();
+        // The base may be from the same second as the start.
+        assert!(!changed_since(path, start));
+        std::thread::sleep(Duration::from_millis(20));
+        commit("work");
+        assert!(changed_since(path, start));
+        std::thread::sleep(Duration::from_millis(20));
+        let start = now_ms();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(path.join("a.rs"), "two").unwrap();
+        // As `cp -p` leaves it: the source's old modification time.
+        std::fs::File::options()
+            .write(true)
+            .open(path.join("a.rs"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000))
+            .unwrap();
+        assert!(changed_since(path, start));
+    }
+
+    /// A helper of a new Lead, working in `cwd`.
+    fn helper_in(d: &Daemon, cwd: &std::path::Path) -> SessionId {
+        let lead = session(d, "lead");
+        let native = NativeSessionRef::new(styr_core::ids::AgentKind::Claude, "helper");
+        let (id, _) = d
+            .ingest(
+                &SessionUpdate { cwd: Some(cwd.into()), ..SessionUpdate::for_native(native.clone()) },
+                EventSource::Hook,
+                vec![EventKind::SessionStarted {
+                    agent: styr_core::ids::AgentKind::Claude,
+                    native: native.clone(),
+                    cwd: Some(cwd.into()),
+                    model: None,
+                    workspace_roots: vec![],
+                    title: None,
+                    start: styr_core::event::StartKind::New,
+                }],
+            )
+            .unwrap();
+        d.set_sharing(&native, true).unwrap();
+        assert_eq!(d.summary(&id).unwrap().unwrap().cwd.as_deref(), Some(cwd));
+        d.remember_helper(&lead, styr_core::ids::AgentKind::Claude, &id);
+        id
+    }
+
+    /// A request costing $5 (a million input tokens).
+    fn spend(d: &Daemon, id: &SessionId, turn: u64) {
+        let sample = super::super::tokens::Sample {
+            key: format!("turn-{turn}"),
+            turn,
+            model: Some("claude-opus".into()),
+            at: now_ms(),
+            tokens: styr_core::usage::Tokens {
+                input: 1_000_000,
+                ..Default::default()
+            },
+        };
+        d.lock()
+            .store
+            .save_token_samples(id, &Default::default(), &[sample])
+            .unwrap();
+    }
+
+    fn daemon() -> Arc<Daemon> {
+        Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap()
+    }
+
+    fn ended() -> EventKind {
+        EventKind::TurnEnded { turn: None, reason: TurnEndReason::EndTurn, last_message: None }
+    }
+
+    #[tokio::test]
+    async fn spending_seen_mid_turn_is_judged_again_when_the_turn_ends() {
+        let (d, dir) = (daemon(), repo());
+        let helper = helper_in(&d, dir.path());
+        put(&d, &helper, vec![EventKind::TurnStarted { turn: None }]);
+        spend(&d, &helper, 1);
+        d.circles_check(&helper, false).unwrap();
+        assert_eq!(d.circles_state(&helper).pending, None);
+        // The reason an older daemon saved mid-turn does not stick either.
+        let mut state = d.circles_state(&helper);
+        state.pending = Some("spent $3.00 with no file changed".into());
+        d.save_circles_state(&helper, &state).unwrap();
+        // Written by a shell command: only the checkout shows it.
+        std::fs::write(dir.path().join("a.rs"), "x").unwrap();
+        put(&d, &helper, vec![ended()]);
+        d.circles_turn_ended(&helper);
+        assert!(!d.circles_paused(&helper));
+        // Retried, then only waiting: the work done before the retry still counts.
+        let mut state = d.circles_state(&helper);
+        state.since_ms = now_ms();
+        state.retries = 1;
+        state.fingerprint = None;
+        d.save_circles_state(&helper, &state).unwrap();
+        put(&d, &helper, vec![EventKind::TurnStarted { turn: None }]);
+        spend(&d, &helper, 2);
+        put(&d, &helper, vec![ended()]);
+        d.circles_turn_ended(&helper);
+        assert!(!d.circles_paused(&helper));
+    }
+
+    #[tokio::test]
+    async fn a_cost_read_after_the_turn_ended_still_pauses() {
+        let (d, dir) = (daemon(), repo());
+        let helper = helper_in(&d, dir.path());
+        put(&d, &helper, vec![EventKind::TurnStarted { turn: None }, ended()]);
+        assert!(!d.circles_paused(&helper));
+        d.refresh_tokens_with(&helper, |_, cursor, _| {
+            let sample = super::super::tokens::Sample {
+                key: "late".into(),
+                turn: 1,
+                model: Some("claude-opus".into()),
+                at: now_ms(),
+                tokens: styr_core::usage::Tokens { input: 1_000_000, ..Default::default() },
+            };
+            Ok(Some((cursor, vec![sample])))
+        });
+        assert!(d.circles_paused(&helper));
+    }
+
+    #[tokio::test]
+    async fn spending_with_nothing_written_still_pauses_but_waiting_does_not() {
+        let (d, dir) = (daemon(), repo());
+        let helper = helper_in(&d, dir.path());
+        put(&d, &helper, vec![EventKind::TurnStarted { turn: None }, run("a", "sleep 600")]);
+        std::thread::sleep(Duration::from_millis(5));
+        spend(&d, &helper, 1);
+        put(&d, &helper, vec![ended()]);
+        d.circles_turn_ended(&helper);
+        assert!(!d.circles_paused(&helper));
+        put(&d, &helper, vec![EventKind::TurnStarted { turn: None }, run("b", "cat a.rs")]);
+        std::thread::sleep(Duration::from_millis(5));
+        spend(&d, &helper, 2);
+        put(&d, &helper, vec![ended()]);
+        d.circles_turn_ended(&helper);
+        let paused = d.circles_state(&helper).paused.expect("paused");
+        assert_eq!(paused.reason, "spent $5.00 with no file changed");
     }
 
     #[tokio::test]

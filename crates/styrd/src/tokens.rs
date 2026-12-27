@@ -501,7 +501,7 @@ impl Daemon {
         self.refresh_tokens_with(id, parse_incremental);
     }
 
-    fn refresh_tokens_with(
+    pub(super) fn refresh_tokens_with(
         &self,
         id: &SessionId,
         parse: impl FnOnce(&SessionRecord, Cursor, bool) -> Result<Option<(Cursor, Vec<Sample>)>>,
@@ -545,6 +545,7 @@ impl Daemon {
         match result {
             Ok(true) => {
                 self.notify_session_progress(id);
+                self.circles_tokens_read(id);
                 if let Some(history) = self.ladder_history(id) {
                     for step in history.steps.iter().filter(|step| step.session != *id) {
                         self.notify_session_progress(&step.session);
