@@ -332,6 +332,7 @@ final class DaemonConnection {
     /// A routing edit is on its way: its reply (or error) is for the Routing screen.
     private(set) var routingEditing = false
     @ObservationIgnored private var formRequests: [String: CheckedContinuation<RunFormReply, Error>] = [:]
+    @ObservationIgnored private var appPairing: CheckedContinuation<AppPairingCode, Error>?
     @ObservationIgnored private var glanceRequests: [String: CheckedContinuation<String, Error>] = [:]
     private(set) var jobs: JobsSnapshot?
     private(set) var sessionBranches: [SessionBranch] = []
@@ -1411,6 +1412,28 @@ final class DaemonConnection {
         return data
     }
 
+    /// Owner only: ask the Mac for a one-time code that lets another app in `link.dir` in.
+    func approveAppPairing(_ link: PairAppLink) async throws -> AppPairingCode {
+        guard state == .connected else { throw AppPairingError("Your Mac isn't connected.") }
+        guard appPairing == nil else { throw AppPairingError("Another pairing is waiting for the Mac.") }
+        let timeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            self?.finishAppPairing(.failure(AppPairingError("No reply from the Mac. Update Styrman on it, then try again.")))
+        }
+        defer { timeout.cancel() }
+        return try await withCheckedThrowingContinuation { continuation in
+            appPairing = continuation
+            send(.approveAppPairing(app: link.app, dir: link.dir, challenge: link.challenge)) { [weak self] in
+                self?.finishAppPairing(.failure(AppPairingError("The request didn't reach the Mac.")))
+            }
+        }
+    }
+
+    private func finishAppPairing(_ result: Result<AppPairingCode, AppPairingError>) {
+        appPairing?.resume(with: result.mapError { $0 as Error })
+        appPairing = nil
+    }
+
     private func finishGlance(_ id: String, _ result: Result<String, ScreenGlanceError>) {
         glanceRequests.removeValue(forKey: id)?.resume(with: result.mapError { $0 as Error })
     }
@@ -1813,6 +1836,8 @@ final class DaemonConnection {
             notesSupported = true
         case .sailBoard(let board):
             sailBoards[board.session] = board
+        case .appPairingCode(let code):
+            finishAppPairing(.success(code))
         case .screenGlance(let requestId, let ok, let image, let error):
             if ok, let image {
                 finishGlance(requestId, .success(image))
@@ -1962,6 +1987,14 @@ final class DaemonConnection {
             }
             if message.contains("unknown variant `forms`") {
                 for id in Array(formRequests.keys) { failForm(id, "Update Styrman on this Mac to use saved forms.") }
+                break
+            }
+            if appPairing != nil, message.contains("unknown variant `approve_app_pairing`") {
+                finishAppPairing(.failure(AppPairingError("This Mac needs a Styrman update to do this.")))
+                break
+            }
+            if appPairing != nil, id == nil || id == "app-pairing" {
+                finishAppPairing(.failure(AppPairingError(message)))
                 break
             }
             if message.contains("unknown variant `request_screen_glance`") {
@@ -4406,6 +4439,11 @@ extension DaemonConnection {
     func autoHandoff(for summary: SessionSummary) -> AutoHandoffState {
         AutoHandoffState.make(summary, contextPercent: autoFreshContextPercent)
     }
+}
+
+struct AppPairingError: LocalizedError, Equatable {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
 }
 
 /// Why a screen glance didn't give a picture, in words for the alert.
