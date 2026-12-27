@@ -112,7 +112,8 @@ final class DaemonConnection {
         #if DEBUG
         if isFixture { return }
         #endif
-        if task != nil { reconnectImmediately() } else { retryNow() }
+        // An attempt in flight (one socket or a race of two) starts over too.
+        if task != nil || !racing.isEmpty { reconnectImmediately() } else { retryNow() }
     }
 
     func appEnteredBackground() {
@@ -507,7 +508,7 @@ final class DaemonConnection {
     @ObservationIgnored private let encoder = JSONEncoder()
     /// How the live connection reaches the Mac (nil while not connected).
     private(set) var route: Route?
-    @ObservationIgnored private var activeURL: URL?
+    @ObservationIgnored private(set) var activeURL: URL?
 
     enum Route: Equatable {
         case tailscale
@@ -809,6 +810,8 @@ final class DaemonConnection {
         loop?.cancel()
         loop = nil
         task?.close()
+        for socket in racing { socket.close() }
+        racing.removeAll()
         clearConnection()
     }
 
@@ -913,54 +916,315 @@ final class DaemonConnection {
     /// try that first next time instead of waiting for Tailscale to time out.
     @ObservationIgnored private var preferLocal = false
 
-    private func runLocal(_ creds: Credentials, _ lan: LanRoute) async -> Bool {
-        pinner.pin(lan)
-        for url in lan.urls where !Task.isCancelled {
-            if await runOnce(creds, url: url, timeout: 4) { return true }
-            if state == .unauthorized { break }
-        }
-        return false
-    }
-
     /// The last Tailscale connection went by the Mac's address, not its name.
     @ObservationIgnored private var preferTailscaleIP = false
 
-    /// The paired name, then the Mac's Tailscale address (or that first, if it worked last).
-    private func runTailscale(_ creds: Credentials) async -> Bool {
-        var urls = [creds.wsURL] + (creds.tailscaleURLs ?? []).filter { $0 != creds.wsURL }
-        if preferTailscaleIP, urls.count > 1 { urls.append(urls.removeFirst()) }
-        for url in urls where !Task.isCancelled {
-            if await runOnce(creds, url: url) {
-                preferTailscaleIP = url != creds.wsURL
-                return true
+    /// One way to the Mac.
+    struct RouteCandidate: Equatable, Sendable {
+        let url: URL
+        /// The local-network fallback: its certificate is pinned, and it gives up sooner.
+        let local: Bool
+        var timeout: TimeInterval? { local ? 4 : nil }
+    }
+
+    /// The order routes are tried in, as before racing: the paired name, then the
+    /// Mac's Tailscale address (that first, if it worked last), then the local
+    /// network; or the local network first, if the last connection went that way.
+    nonisolated static func routeOrder(_ creds: Credentials, lan: LanRoute?, preferLocal: Bool,
+                                       preferTailscaleIP: Bool) -> [RouteCandidate] {
+        var tailscale = [creds.wsURL] + (creds.tailscaleURLs ?? []).filter { $0 != creds.wsURL }
+        if preferTailscaleIP, tailscale.count > 1 { tailscale.append(tailscale.removeFirst()) }
+        let remote = tailscale.map { RouteCandidate(url: $0, local: false) }
+        let local = (lan?.urls ?? []).map { RouteCandidate(url: $0, local: true) }
+        return preferLocal ? local + remote : remote + local
+    }
+
+    /// How long the preferred route has to answer before one alternative is tried
+    /// alongside it (leaving Wi-Fi shouldn't mean waiting out a dead route).
+    @ObservationIgnored var routeHeadStart: Duration = .milliseconds(1500)
+    /// A route that hasn't answered by then is given up while another is still
+    /// untried: two silent sockets mustn't keep a working third from being tried.
+    @ObservationIgnored var routeAnswerDeadline: Duration = .seconds(6)
+    /// A claimed route that sent no hello by then is given up while there is
+    /// another to try. With nothing else it is kept, as a lone route always was.
+    @ObservationIgnored var routeHelloDeadline: Duration = .seconds(5)
+    /// The Mac's last hello said it knows route probes (`route_probes_supported`).
+    /// Until then routes are tried one at a time, as before: an older Mac would
+    /// count every socket that reached it as the phone being there.
+    @ObservationIgnored var routeProbesSupported = false
+    /// Sockets of a race still being decided. None of them is `task`: they can't
+    /// send anything, and they're closed when the race is stopped.
+    @ObservationIgnored private var racing: [any DaemonSocket] = []
+    /// Local-network hosts trusted only with the Mac's certificate (for tests).
+    var pinnedLanHosts: Set<String> { pinner.pinnedHosts }
+    /// The connection's TLS delegate (tests check its certificate decisions).
+    var lanPinner: LanPinner { pinner }
+
+    /// The route whose hello arrived first, with the frames read on it (hello last).
+    private struct RouteWin {
+        let socket: any DaemonSocket
+        let route: RouteCandidate
+        let frames: [(ServerMsg, Data)]
+    }
+
+    private enum RaceNews: Sendable {
+        /// The Mac accepted the token on this route (`route_ready`).
+        case ready(Int)
+        case greeted(Int, [(ServerMsg, Data)])
+        /// The device is no longer paired (`route_refused`).
+        case refused(Int)
+        case failed(Int, unauthorized: Bool)
+        case headStartOver(Int)
+        /// No answer by `routeAnswerDeadline`.
+        case silent(Int)
+        /// Claimed, but no hello by `routeHelloDeadline`.
+        case noHello(Int)
+    }
+
+    nonisolated static let routeProbeHeader = "Styr-Route-Probe"
+    nonisolated static let claimRouteFrame = #"{"type":"claim_route"}"#
+
+    /// A route probe's own frame (`route_ready` or `route_refused`), told apart
+    /// from the connection's messages without decoding one.
+    nonisolated static func routeProbeFrame(_ text: String) -> String? {
+        guard text.utf8.count < 128,
+              let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let type = object["type"] as? String, type == "route_ready" || type == "route_refused"
+        else { return nil }
+        return type
+    }
+
+    /// A probe's "token accepted" (`route_ready`), told apart from a hello without decoding one.
+    nonisolated static func isRouteReady(_ text: String) -> Bool {
+        routeProbeFrame(text) == "route_ready"
+    }
+
+    /// Race the routes, at most two at a time: the first alone for
+    /// `routeHeadStart`, then the next alongside it; each that fails, or stays
+    /// silent while another is untried, makes room for the next. Every socket is
+    /// a probe, so the Mac doesn't count it as the phone being there until it's
+    /// claimed. The first route the Mac accepts is claimed, and it wins when its
+    /// hello arrives; the others are closed then. A claimed route that fails or
+    /// sends no hello in time, while there is another, makes way for it: the next
+    /// accepted one is claimed. A 401 or a refusal on any of them stops the race:
+    /// the device was revoked.
+    private func firstRoute(_ creds: Credentials, _ routes: [RouteCandidate]) async -> RouteWin? {
+        let decoder = frameDecoder
+        let (news, post) = AsyncStream.makeStream(of: RaceNews.self)
+        var open: [Int: any DaemonSocket] = [:]
+        var answered: Set<Int> = []
+        /// Accepted but not claimed, in the order they answered.
+        var waiting: [Int] = []
+        var claimed: Int?
+        var next = 0
+        var headStart: Task<Void, Never>?
+        var timers: [Task<Void, Never>] = []
+        var winner: (any DaemonSocket)?
+        defer {
+            headStart?.cancel()
+            for timer in timers { timer.cancel() }
+            post.finish()
+            for socket in open.values where socket !== winner {
+                socket.close()
+                racing.removeAll { $0 === socket }
             }
-            if state == .unauthorized { break }
         }
-        return false
+        func after(_ delay: Duration, _ item: RaceNews) {
+            timers.append(Task {
+                do { try await Task.sleep(for: delay) } catch { return }
+                post.yield(item)
+            })
+        }
+        func start() {
+            let index = next
+            next += 1
+            let route = routes[index]
+            if !open.isEmpty { logForReports("also trying \(route.url.host() ?? "another route")") }
+            let socket = openSocket(connectionRequest(creds, route, probe: true))
+            open[index] = socket
+            racing.append(socket)
+            socket.resume()
+            after(routeAnswerDeadline, .silent(index))
+            Task { @MainActor in
+                var frames: [(ServerMsg, Data)] = []
+                do {
+                    while true {
+                        guard let text = try await socket.receiveText() else { continue }
+                        switch Self.routeProbeFrame(text) {
+                        case "route_ready":
+                            post.yield(.ready(index))
+                            continue
+                        case "route_refused":
+                            post.yield(.refused(index))
+                            return
+                        default:
+                            break
+                        }
+                        // Skip an unreadable frame, as the connection does.
+                        guard let decoded = await decoder.decode(text) else { continue }
+                        frames.append(decoded)
+                        // Only hello makes a route the connection: not an error,
+                        // nor a message this app doesn't know.
+                        if case .hello = decoded.0 {
+                            post.yield(.greeted(index, frames))
+                            return
+                        }
+                    }
+                } catch {
+                    post.yield(.failed(index, unauthorized: socket.statusCode == 401))
+                }
+            }
+        }
+        func claim(_ index: Int) {
+            guard let socket = open[index] else { return }
+            claimed = index
+            socket.write(Self.claimRouteFrame) { ok in
+                if !ok { post.yield(.failed(index, unauthorized: false)) }
+            }
+            after(routeHelloDeadline, .noHello(index))
+        }
+        func armHeadStart() {
+            headStart?.cancel()
+            headStart = nil
+            guard open.count == 1, next < routes.count else { return }
+            let delay = routeHeadStart
+            let due = next
+            headStart = Task {
+                do { try await Task.sleep(for: delay) } catch { return }
+                post.yield(.headStartOver(due))
+            }
+        }
+        /// Give up on one route and go on with the others; false: none is left.
+        func drop(_ index: Int) -> Bool {
+            guard let socket = open.removeValue(forKey: index) else { return true }
+            socket.close()
+            racing.removeAll { $0 === socket }
+            waiting.removeAll { $0 == index }
+            if claimed == index {
+                claimed = nil
+                if !waiting.isEmpty { claim(waiting.removeFirst()) }
+            }
+            if open.isEmpty {
+                // Between attempts, as each failed one said before routes raced.
+                state = .offline("Can't reach \(creds.host)")
+                guard next < routes.count else { return false }
+            }
+            // The room it leaves goes to the next route at once.
+            if open.count < 2, next < routes.count { start() }
+            armHeadStart()
+            return true
+        }
+        start()
+        armHeadStart()
+        for await item in news {
+            // Stopped (or started over): news from this race changes nothing.
+            if Task.isCancelled { return nil }
+            switch item {
+            case .ready(let index):
+                guard open[index] != nil, answered.insert(index).inserted else { continue }
+                if claimed == nil { claim(index) } else { waiting.append(index) }
+            case .greeted(let index, let frames):
+                // The claimed route; or one a Mac served without a claim (it no
+                // longer knows probes), which is the connection already.
+                guard let socket = open[index] else { continue }
+                winner = socket
+                racing.removeAll { $0 === socket }
+                if index > 0 { logForReports("connected by \(routes[index].url.host() ?? "another route")") }
+                return RouteWin(socket: socket, route: routes[index], frames: frames)
+            case .refused(let index):
+                guard open[index] != nil else { continue }
+                state = .unauthorized
+                return nil
+            case .failed(let index, let unauthorized):
+                guard open[index] != nil else { continue }
+                if unauthorized {
+                    state = .unauthorized
+                    return nil
+                }
+                if !drop(index) { return nil }
+            case .headStartOver(let due):
+                // Still only one in flight and nothing else started since.
+                guard due == next, open.count == 1, next < routes.count else { continue }
+                headStart = nil
+                start()
+            case .silent(let index):
+                // Not a word yet, and a route is still untried: make room for it.
+                guard open[index] != nil, !answered.contains(index), next < routes.count else { continue }
+                logForReports("no answer by \(routes[index].url.host() ?? "a route")")
+                if !drop(index) { return nil }
+            case .noHello(let index):
+                // Accepted, claimed, then nothing: try another, if there is one.
+                guard claimed == index, open[index] != nil, open.count > 1 || next < routes.count else { continue }
+                logForReports("no hello by \(routes[index].url.host() ?? "a route")")
+                if !drop(index) { return nil }
+            }
+        }
+        return nil
+    }
+
+    private func connectionRequest(_ creds: Credentials, _ route: RouteCandidate, probe: Bool) -> URLRequest {
+        var req = URLRequest(url: route.url)
+        if let timeout = route.timeout { req.timeoutInterval = timeout }
+        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
+        req.setValue("1", forHTTPHeaderField: "Styr-Session-Enrichment")
+        req.setValue("1", forHTTPHeaderField: "Styr-Prompt-Receipts")
+        req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
+        req.setValue("1", forHTTPHeaderField: "Styr-Request-Shown")
+        req.setValue("1", forHTTPHeaderField: "Styr-Mac-Watch")
+        if probe { req.setValue("1", forHTTPHeaderField: Self.routeProbeHeader) }
+        return req
+    }
+
+    private func openSocket(_ req: URLRequest) -> any DaemonSocket {
+        if let makeSocket { return makeSocket(req) }
+        let webSocket = session.webSocketTask(with: req)
+        // Older daemons can send a large history in a single frame.
+        webSocket.maximumMessageSize = 16 * 1024 * 1024
+        return webSocket
     }
 
     private func run() async {
         while !Task.isCancelled, let creds = credentials {
             state = .connecting
             let lan = LanRoute(credentials: creds)
-            var ok = false
-            var triedLocal = false
-            if preferLocal, let lan {
-                triedLocal = true
-                ok = await runLocal(creds, lan)
-                if !ok { preferLocal = false }
-            }
-            if !ok, !Task.isCancelled, state != .unauthorized {
-                ok = await runTailscale(creds)
-                if ok { preferLocal = false }
-                // Tailscale unreachable: try the Mac on the local network.
-                if !ok, !triedLocal, !Task.isCancelled, state != .unauthorized, let lan {
-                    ok = await runLocal(creds, lan)
-                    if ok { preferLocal = true }
+            // Before any local-network socket exists: that route is trusted only
+            // with the certificate the Mac sent over Tailscale.
+            if let lan { pinner.pin(lan) }
+            let routes = Self.routeOrder(creds, lan: lan, preferLocal: preferLocal,
+                                         preferTailscaleIP: preferTailscaleIP)
+            var won: RouteCandidate?
+            if routeProbesSupported, routes.count > 1 {
+                if let win = await firstRoute(creds, routes) {
+                    guard !Task.isCancelled else {
+                        win.socket.close()
+                        return
+                    }
+                    if await serve(creds, win.socket, url: win.route.url, frames: win.frames) { won = win.route }
+                } else if !Task.isCancelled {
+                    clearConnection()
+                }
+            } else {
+                // One route at a time, as before routes raced (a lone route, or a
+                // Mac that doesn't know probes).
+                for route in routes where !Task.isCancelled {
+                    let socket = openSocket(connectionRequest(creds, route, probe: false))
+                    socket.resume()
+                    if await serve(creds, socket, url: route.url, frames: []) {
+                        won = route
+                        break
+                    }
+                    if state == .unauthorized { break }
                 }
             }
-            if Task.isCancelled || state == .unauthorized { break }
-            if ok { backoff = .seconds(1) }
+            if Task.isCancelled { break }
+            if let won {
+                if !won.local { preferTailscaleIP = won.url != creds.wsURL }
+                preferLocal = won.local
+            } else {
+                preferLocal = false
+            }
+            if state == .unauthorized { break }
+            if won != nil { backoff = .seconds(1) }
             let delay = backoff
             let sleeper = Task<Void, Never> {
                 try? await Task.sleep(for: delay)
@@ -974,28 +1238,23 @@ final class DaemonConnection {
         if !Task.isCancelled { loop = nil }
     }
 
-    /// One connection; returns whether it got as far as `hello`.
-    private func runOnce(_ creds: Credentials, url: URL, timeout: TimeInterval? = nil) async -> Bool {
-        var req = URLRequest(url: url)
-        if let timeout { req.timeoutInterval = timeout }
-        req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
-        req.setValue("1", forHTTPHeaderField: "Styr-Session-Enrichment")
-        req.setValue("1", forHTTPHeaderField: "Styr-Prompt-Receipts")
-        req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
-        req.setValue("1", forHTTPHeaderField: "Styr-Request-Shown")
-        req.setValue("1", forHTTPHeaderField: "Styr-Mac-Watch")
-        let socket: any DaemonSocket
-        if let makeSocket {
-            socket = makeSocket(req)
-        } else {
-            let webSocket = session.webSocketTask(with: req)
-            // Older daemons can send a large history in a single frame.
-            webSocket.maximumMessageSize = 16 * 1024 * 1024
-            socket = webSocket
-        }
+    /// The connection on the route that won; returns whether it got as far as `hello`.
+    /// Only this socket is `task`: it alone subscribes, sends drafts and answers.
+    private func serve(_ creds: Credentials, _ socket: any DaemonSocket, url: URL,
+                       frames: [(ServerMsg, Data)]) async -> Bool {
         task = socket
-        socket.resume()
         var greeted = false
+        func take(_ decoded: ServerMsg, _ frame: Data) {
+            if case .hello = decoded {
+                if !greeted { scheduleHeartbeat(for: socket) }
+                greeted = true
+                activeURL = url
+                route = (creds.lanURLs ?? []).contains(url) ? .localNetwork : .tailscale
+            }
+            handle(decoded, frame: frame)
+        }
+        if !frames.isEmpty { lastFrameAt = .now }
+        for (decoded, frame) in frames { take(decoded, frame) }
         do {
             while !Task.isCancelled {
                 let text = try await socket.receiveText()
@@ -1005,13 +1264,7 @@ final class DaemonConnection {
                 // Skip an unreadable frame so it can't cause repeated reconnects.
                 guard let text, let (decoded, frame) = await frameDecoder.decode(text) else { continue }
                 guard !Task.isCancelled else { return greeted }
-                if case .hello = decoded {
-                    if !greeted { scheduleHeartbeat(for: socket) }
-                    greeted = true
-                    activeURL = url
-                    route = (creds.lanURLs ?? []).contains(url) ? .localNetwork : .tailscale
-                }
-                handle(decoded, frame: frame)
+                take(decoded, frame)
             }
         } catch {
             guard !Task.isCancelled else { return greeted }
@@ -1295,6 +1548,7 @@ final class DaemonConnection {
             resetOlderClosedTasks()
             state = .connected
             requestShownSupported = Self.helloSays("request_shown_supported", in: frame)
+            routeProbesSupported = Self.helloSays("route_probes_supported", in: frame)
             self.workloadSupported = workloadSupported
             if Self.helloSays("push_levels_supported", in: frame) {
                 send(.getPushPlan)
@@ -4093,6 +4347,9 @@ final class LanPinner: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             cert = route.cert
         }
     }
+
+    /// The hosts whose TLS must present the pinned certificate.
+    var pinnedHosts: Set<String> { lock.withLock { hosts } }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {

@@ -28,6 +28,36 @@ fn catch_up_wire_shape() {
 }
 
 #[test]
+fn route_probe_wire_shape() {
+    use styr_core::phone::{ROUTE_PROBE_HEADER, RouteProbeMsg};
+    // The app writes these frames and this header by hand.
+    assert_eq!(ROUTE_PROBE_HEADER, "styr-route-probe");
+    for (msg, wire) in [
+        (RouteProbeMsg::RouteReady, json!({"type": "route_ready"})),
+        (RouteProbeMsg::ClaimRoute, json!({"type": "claim_route"})),
+        (RouteProbeMsg::RouteRefused, json!({"type": "route_refused"})),
+    ] {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<RouteProbeMsg>(wire).unwrap(), msg);
+    }
+    // Neither is a message of the normal connection.
+    assert!(serde_json::from_value::<ServerMsg>(json!({"type": "route_ready"})).is_err());
+    assert!(serde_json::from_value::<ClientMsg>(json!({"type": "claim_route"})).is_err());
+    // An older Mac's hello says nothing: the app tries its routes one at a time.
+    let hello: ServerMsg = serde_json::from_str(
+        r#"{"type":"hello","protocol":1,"daemon_version":"old","device_id":"d","host":"h"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        hello,
+        ServerMsg::Hello {
+            route_probes_supported: false,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn hello_catch_up_gap_is_additive() {
     for since in [None, Some(1000)] {
         let mut wire = json!({
