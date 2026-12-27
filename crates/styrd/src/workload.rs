@@ -22,6 +22,8 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::Daemon;
 
+pub(crate) mod stuck;
+
 const REFRESH: Duration = Duration::from_secs(15);
 const GB: f64 = 1_000_000_000.0;
 
@@ -95,6 +97,11 @@ pub struct Pressure {
 
 pub trait Probe: Send + Sync {
     fn pressure(&self) -> Pressure;
+
+    /// CPU seconds used by each root's processes (see the stuck-run watchdog).
+    fn group_cpus(&self, roots: &[u32]) -> HashMap<u32, stuck::Usage> {
+        stuck::system_group_cpus(roots)
+    }
 }
 
 struct SystemProbe(PathBuf);
@@ -168,6 +175,8 @@ struct Running {
     item: WorkloadItem,
     agents: HashSet<SessionId>,
     job_tree: Option<PathBuf>,
+    /// The stuck-run watchdog's view of its processes.
+    watch: Option<stuck::Watch>,
 }
 
 #[derive(Default)]
@@ -193,6 +202,12 @@ struct State {
     released: HashSet<String>,
     /// The minute of the day, for tests (none: the Mac's local clock).
     minute_clock: Option<Arc<dyn Fn() -> u32 + Send + Sync>>,
+    /// When the stuck-run watchdog last sampled (ms).
+    last_watch: Option<i64>,
+    /// Runs the owner chose **Keep waiting** for, and the file they are kept in
+    /// (a command that outlives a daemon restart stays silenced).
+    silenced: HashSet<String>,
+    silenced_file: Option<PathBuf>,
 }
 
 /// Recheck while an item waits out quiet hours (the window can be edited meanwhile).
@@ -397,6 +412,9 @@ impl Gate {
         state.settings = settings;
         state.waited = waited;
         state.waits_file = Some(waits);
+        let silenced = dir.join("workload-silenced.txt");
+        state.silenced = stuck::saved_silenced(&silenced);
+        state.silenced_file = Some(silenced);
         state.probe = Some(Arc::new(SystemProbe(dir.to_owned())));
         state.quiet = quiet;
         state.quiet_file = Some(quiet_file);
@@ -498,6 +516,17 @@ impl Gate {
         let mut state = self.lock();
         match action {
             WorkloadAction::Show => return Ok(()),
+            WorkloadAction::Stop { id } => {
+                drop(state);
+                self.stop_run(&id)?;
+                return Ok(());
+            }
+            WorkloadAction::KeepWaiting { id } => {
+                drop(state);
+                self.keep_waiting(&id)?;
+                self.wake();
+                return Ok(());
+            }
             WorkloadAction::Pause { paused } => state.paused = paused,
             WorkloadAction::MoveFirst { id } => {
                 let entry = take_waiting(&mut state, &id)?;
@@ -610,6 +639,7 @@ impl Gate {
                     started_at: None,
                     state: WorkloadState::Waiting,
                     command,
+                    stuck_ms: None,
                 },
                 after,
             });
@@ -644,11 +674,13 @@ impl Gate {
             started_at: Some(started_at),
             state: WorkloadState::Running,
             command: None,
+            stuck_ms: None,
         };
         self.lock().running.push(Running {
             item,
             agents,
             job_tree: None,
+            watch: None,
         });
         self.wake();
         Permit {
@@ -922,6 +954,8 @@ impl Gate {
                 }
                 lease.child = Some(child);
                 lease.seen = std::time::Instant::now();
+                drop(turns);
+                self.track_turn_child(id, pid, child, &command);
                 return true;
             }
         }
@@ -930,8 +964,9 @@ impl Gate {
         let command = styr_core::workload::safe_command_label(&command);
         let permit = self.restore(id.to_owned(), WorkloadKind::Checks, label, None, now_ms());
         if let Some(run) = self.lock().running.iter_mut().find(|r| r.item.id == id) {
-            run.item.command = Some(command);
+            run.item.command = Some(command.clone());
         }
+        self.track_turn_child(id, pid, child, &command);
         self.turns.lock().unwrap_or_else(|p| p.into_inner()).insert(
             id.to_owned(),
             Lease {
@@ -1074,6 +1109,7 @@ pub(crate) async fn refresh(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>
         }
         let d = daemon.clone();
         let _ = tokio::task::spawn_blocking(move || d.workload.refresh_processes(&d)).await;
+        stuck::watch(daemon.clone()).await;
     }
 }
 
@@ -1176,6 +1212,7 @@ fn start(gate: &Arc<Gate>, state: &mut State, id: &str) -> Permit {
         item,
         agents: HashSet::new(),
         job_tree: None,
+        watch: None,
     });
     gate.wake();
     Permit {

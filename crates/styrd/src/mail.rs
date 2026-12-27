@@ -927,6 +927,11 @@ impl Daemon {
                 } = &event.kind
                     && *resolved == request
                 {
+                    // Another app's token is no phone, whoever allowed it.
+                    ensure!(
+                        !device.as_str().starts_with(super::apps::APP_DEVICE_PREFIX),
+                        "mail access needs the Mac owner's approval"
+                    );
                     let g = self.lock();
                     let actor = g.store.active_phone_person(device.as_str())?;
                     let allowed = match owner {

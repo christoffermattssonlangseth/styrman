@@ -32,6 +32,7 @@ verify = 'git cat-file -e "$(cat "$SHIP_DIR/before/commit")^{commit}"'
 # This stages the Rust programs and never touches a phone. In this repository an
 # iPhone build is only accepted through install-ios.sh, called on its own with
 # "$SHIP_COMMIT"; other ways to put the app on a device are refused.
+# install-ios.sh runs the crash rehearsal first, so give that step timeout = "45m" or more.
 [install]
 run = [
   'cargo build --release --locked -p styrd -p styr',

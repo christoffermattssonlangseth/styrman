@@ -838,3 +838,48 @@ async fn a_dropped_message_is_sent_again_and_a_dismissed_one_is_not() {
     let wait = c.shown().await;
     assert_eq!(wait.note.as_deref(), Some("its message was dismissed"));
 }
+
+#[tokio::test]
+async fn a_check_run_flagged_as_stuck_counts_as_a_result() {
+    use crate::workload::stuck::FixedCpu;
+    let c = crew();
+    let cpu = std::sync::Arc::new(FixedCpu::default());
+    cpu.0.lock().unwrap().insert(5150, 2.0);
+    c.d.set_workload_probe(cpu);
+    c.check("run-q", ChecksState::Running, "running");
+    let _permit = c
+        .d
+        .workload
+        .enqueue(
+            "run-q".into(),
+            WorkloadKind::Checks,
+            "nightshift".into(),
+            Some(c.lead.clone()),
+        )
+        .wait()
+        .await
+        .unwrap();
+    c.d.workload.track_process("run-q", 5150, Some("cargo test"));
+    let wait = c.wait(&[], &["run-q"], false).await;
+    assert_eq!(outcomes(&wait), [Pending]);
+    end(&c.d, "lead", TurnEndReason::EndTurn, "Waiting.");
+    c.tick();
+    assert!(c.sent(&c.lead).is_empty());
+
+    let none = |_: &SessionId| None;
+    let t0 = now_ms();
+    c.d.workload.watch_tick(t0, std::time::Duration::from_secs(1200), &none);
+    c.d.workload
+        .watch_tick(t0 + 40 * 60_000, std::time::Duration::from_secs(1200), &none);
+    c.tick();
+    let sent = c.sent(&c.lead);
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0]
+            .text
+            .contains("cargo test looks stuck in nightshift, 0% CPU for 40 min"),
+        "{}",
+        sent[0].text
+    );
+    assert_eq!(outcomes(&c.shown().await), [Failed]);
+}

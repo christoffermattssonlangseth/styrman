@@ -28,6 +28,10 @@ styr doctor --fix   # repairs it, one line per fix
 
 `styr setup` is the whole install: it starts the background service, installs hooks for the agents it finds (Claude Code, agy, Codex), routes them through Styrman, checks Tailscale, and then shows the pairing QR right away if no phone is paired yet. Scan it, and it ends with what to try next (start an agent, approve something from the phone). It installs the Claude Code plugin from a copy built into `styr`, so you don't need to keep the checkout around. It asks before touching your shell config and backs that file up first. `styr setup --yes` answers yes to everything, for scripts. `styr pair` still shows a fresh QR code on its own (a second phone, or after the five minutes ran out).
 
+### Many helpers at once
+
+Each helper agent holds a few connections to the daemon. macOS gives background jobs only 256 open files by default, so with about a dozen busy helpers the daemon could run out and new calls failed with "Too many open files". The daemon now raises its own limit to 10240 at startup, and `styr service install` writes the same limit into the launchd job. Nothing to set; the limit only goes up, never down.
+
 ### `styr doctor` and `--fix`
 
 `styr doctor` checks every part and ends with what's wrong and who can fix it, for example "3 things can be fixed: run `styr doctor --fix`". `styr doctor --fix` then works through the list, one line per fix:
@@ -509,6 +513,25 @@ heavy processes** counts builds observed outside the daemon's work.
 From the Mac's terminal, use `styr workload`, `styr workload pause`,
 `styr workload resume`, `styr workload first <id>` or `styr workload cancel <id>`.
 
+### Runs that look stuck
+
+Once a minute Styrman samples the processes of each running item (a `styr turn`
+command, checks, a rehearsal, or a job's or night's agent). If its process tree
+has used no CPU time for 20 minutes (so it has printed nothing either), the run is
+marked **Looks stuck** in Workload and one push goes out ("cargo test looks stuck
+in nightshift, 0% CPU for 40 min"). The push is about the Lead of the session the
+run is for, or the run's own session when it has no Lead, and it goes to your
+phones. Workload then offers **Stop it** (the run's processes get SIGTERM, and
+SIGKILL ten seconds later if they are still there) and **Keep waiting**, which
+silences that run for good. From the terminal: `styr workload stop <id>` and
+`styr workload keep-waiting <id>`.
+
+Styrman never stops anything by itself. Quiet steps are legitimate (a big link, a
+network wait, a test that sleeps on purpose), which is why the threshold is long
+and **Keep waiting** exists. A [Lead's wait](#let-the-lead-wait-for-results) counts a run flagged as stuck
+as a result (as failed, with the line above), so the Lead isn't left waiting on
+it. Detached ship runs aren't watched.
+
 When the Mac is under pressure, new work waits and Styrman checks again every
 15 seconds. To override the defaults below, create `workload.toml` in the
 daemon's data directory and restart the daemon.
@@ -798,7 +821,7 @@ Goal Briefs adopted in Lead goal mode default to $2 for small, $8 for medium, an
 
 #### Goal permit
 
-Approve a goal once and its Claude helpers stop asking about routine steps. After its plan, the Lead asks for a permit (`styr goal permit --check "cargo test"`, one `--check` per command). You get a push, and the goal's card lists what they may do:
+Approve a goal once and its Claude and Codex helpers stop asking about routine steps. After its plan, the Lead asks for a permit (`styr goal permit --check "cargo test"`, one `--check` per command). You get a push, and the goal's card lists what they may do:
 
 - edit files in their own worktree (not delete or move them)
 - commit there, with `git add` and `git commit -m`
@@ -808,7 +831,11 @@ Approve a goal once and its Claude helpers stop asking about routine steps. Afte
 
 **Revoke** on the card takes effect with the next request. The permit also ends when the goal's text changes, the Lead marks the goal finished (`styr goal permit --end`), or the Lead session ends, is cleared, moves to another terminal or stops being shared. An ended permit never comes back, also not when the Lead is resumed; the Lead has to ask again. Only a fresh Lead that takes over from a running one takes the permit along.
 
-The permit adds these limits to the rules of [night runs](#night-runs), and its helpers start the same way: in Claude Code's own sandbox, without network and without your Claude Code settings, plugins and MCP servers. It covers Claude helpers that the Lead or its crew start with `--worktree` after you allow it. A helper that was already running, or one resumed later in another terminal, asks as usual. So do Codex helpers (Codex asks in its own terminal menu, which a permit can't answer) and agy helpers (agy can't be restricted); a notice in their conversation says so.
+The permit adds these limits to the rules of [night runs](#night-runs), and its helpers start the same way: in Claude Code's own sandbox, without network and without your Claude Code settings, plugins and MCP servers. It covers Claude helpers that the Lead or its crew start with `--worktree` after you allow it. A helper that was already running, or one resumed later in another terminal, asks as usual. 
+
+**Codex helpers** work under the permit differently, because Codex asks in its own terminal menu, which a permit can't answer. A Codex helper that the Lead starts with `--worktree` starts like a night attempt: `--sandbox workspace-write --ask-for-approval on-request`, no network. Its sandbox can also write what a commit and a build need: its worktree's git folder, its own branch's ref, lock and reflog files, a commit store of its own, and its own build folder (`CARGO_TARGET_DIR`, `STYRMAN_SCRATCH_DIR`). The commit store is listed in your repository's alternates while the helper works, so `git log --all` sees its commits; when you apply the branch, Styrman re-hashes the objects with git, adds them to your repository and checks the worktree's git links first (a discard deletes the store). Inside that sandbox the helper isn't limited to the named list: it can run any command that stays in its folders (including deleting its own worktree files), and the permit lists no answers for it. Anything that leaves the sandbox (pushing, installing, writing elsewhere, the network) still shows Codex's menu on your phone as before. With no network a build that needs new crates or packages fails; cargo is set to offline so it says so at once, and the helper's first prompt and a notice in its conversation tell it to report that to the Lead instead of working around it. If this Codex doesn't offer the sandbox flags (Styrman reads them from `codex --help`), or the permit was revoked before the terminal opened, the helper starts as before and asks for everything, with a notice saying why. Revoking a permit doesn't change the sandbox of a Codex helper that is already running; it keeps it until it ends.
+
+agy helpers (agy can't be restricted) ask as usual; a notice in their conversation says so.
 
 In team mode only an owner can allow or revoke a permit, and a workspace rule about a request goes before it.
 
@@ -970,11 +997,23 @@ styrman://new?agent=claude|codex&dir=<absolute folder>&prompt=<text>
 
 - **`styrman://form/<slug>`** opens that form's run screen (Forms) with its fields filled in. `checkout` is the folder the form lives in and is required; it must be a folder with forms the Mac already lists, otherwise the screen says "This folder isn't known to Styrman" and fills nothing. Every other parameter is a field name; names the form doesn't have are ignored, and the form's own rules check the values as usual.
 - **`styrman://new`** opens the New session sheet with the agent, folder and prompt filled in; all three are optional. `agent` must be `claude` or `codex` (anything else is refused). `dir` must be a recent folder, a pinned project or a session's folder on the Mac, otherwise it says "This folder isn't known to Styrman" and leaves the folder unselected. The full prompt and folder are shown on the sheet.
+- **`styrman://pair-app?app=lunta&dir=<folder>&challenge=<43 characters>&callback=lunta://styrman-paired`** (owner only) opens an Allow sheet: "Let Lunta run Claude and Codex in ~/Lunta Agent on <Mac>?", what the app can and can't do, Allow and Cancel (several Macs: you choose the Mac first). `dir` is absolute or starts with `~/` (the Mac expands it; bare `~` and `~user` are refused). Allow asks the Mac for a one-time code and then opens the app's callback with `code`, `mac`, `pin` and `dir`; only a callback the app is allowed to use is opened (Lunta: `lunta://styrman-paired`). Cancel sends nothing. Links with a bad folder, challenge, hidden characters or an unknown app are refused. Revoke an app with `styr devices revoke`.
 - Paths must be absolute, with no `.` or `..` parts. A prompt over 4000 characters, or any other value over 1000 (counted in Unicode scalars), is refused with a message, and so is any value with hidden or direction-control characters (zero-width, right-to-left overrides). Field names that aren't plain ASCII are ignored, and so are paths other than `form/<slug>` and `new`. Percent-encode values (`%20`, `%26`).
 - A folder is matched against the Mac's own list by its canonical Unicode spelling, the Mac's spelling is what gets used, and a folder the Mac resolves to a different place (a symlink that moved) is refused.
 - There is no host parameter: the link opens on your paired Mac, and with several Macs the app asks which one first.
 
 In an agent's reply, `lunta://open?id=<paper>` (optionally `&highlight=<id>`) is tappable and opens Lunta. If Lunta isn't installed the app says so. Only that shape is linked, no other `lunta://` address and no other custom scheme. Links written in Markdown in a reply keep working only for `http`, `https` and `mailto`; `file:`, `javascript:` and other schemes are shown as plain text.
+
+## Apps that run agents through Styrman
+
+An app such as Lunta can run Claude and Codex through Styrman, in one folder you choose. When the app asks, Styrman shows **Let Lunta run Claude/Codex in ~/Lunta Agent on <Mac>?** and lists what it can and can't do. If you tap Allow, the app gets its own token.
+
+That token only works for that folder, which must be a git checkout inside your home folder. With it the app can list, read, start, message, answer and stop sessions there, including ones you started there yourself. If a session's agent moves to another folder, even a subfolder, the app loses it until it comes back. In team mode the app can do no more than the person who allowed it. It can't reach other sessions, projects, jobs, settings or files, and it can't make tokens. Everything it does is in `styr audit` as "via Lunta". Its approvals still reach your phone as usual, and approvals to read your mail or spend a goal's review reserve can only be answered there.
+
+- **Pairing from the Mac:** `styr pair --app lunta --dir "~/Lunta Agent"` prints a code to type into the app. The code works once and expires in 2 minutes.
+- **Revoking:** the app shows up in `styr devices` as **Lunta (app) · ~/Lunta Agent**. `styr devices revoke <id>` cuts it off at once.
+
+The API and the pairing flow are in [apps.md](apps.md).
 
 ## Shared notes
 
@@ -1021,6 +1060,26 @@ The picture and the sessions are those of the window you're in, and the report g
 **Fix it** starts a small helper in its own worktree of Styrman's source. Its brief is the report's text (your words, item numbers, app build, connection changes), which goes to the agent's provider like any prompt. The screenshot can show private code or mail, so the helper is not told about it unless you turn on **Let the helper see the screenshot** first; that sends the picture to the provider. A helper doesn't start on usage kept in reserve for you. It uses Claude if set up, else the next agent, and it doesn't merge or push. The Mac finds the source from your sessions, so start a session in that folder once if it says it doesn't know where it is. The helper's usual approvals reach your phone, including reading a shared screenshot, which is outside its folder. Earlier reports are listed under the sheet, with **Fix it** or **Open the helper**. Only the Mac's owner can report or fix.
 
 While you're typing, a shake stays iOS's undo, and in a card deck it undoes the last card.
+
+## Crash cards
+
+When the app crashes, the Inbox shows one card for it: **iPhone app crashed · SessionListView.apply · build 99f365e1 · 2× today**. Crashes at the same place (the same top frames in the app's own code) share a card. The card says when the crashes happened, not when their reports arrived: the phone sends its crash reports (MetricKit) on the next launch, sometimes a day later, and the card then says so. It also shows the system's reason, including Swift's own message when there is one ("No Observable object of type Machines found"), whether the install watchdog put the last good build back, and, under **Stack**, the crashed thread's frames, the app's own in bold.
+
+The Mac reads the phone's reports (`diagnostics/`, see `styr diagnostics`) and the Mac app's own (`~/Library/Logs/DiagnosticReports/Styrman-*.ips`). Crashes in the simulator, from the crash rehearsal or the launch check, are left out.
+
+**Symbols.** The frames are named and given file and line from the build's symbols, which also say which commit the build was. `install-ios.sh` keeps them for each build it installs (`styr crashes keep-symbols <commit> <build folder>`, the last 10 builds, in `crashes/symbols/` in Styrman's data folder), and notes installs and rollbacks (`styr crashes installed <commit>`, `styr crashes rolled-back <commit> --to <commit>`). Without symbols the app's frames are raw addresses, and the card says why.
+
+**Fix it** starts a small helper in its own worktree of Styrman's source, as [This looks wrong](#this-looks-wrong) does. Its brief is the card: the stack, the build's commit, when it crashed, and the phone connection changes the Mac saw in the 15 minutes before (since the daemon last started). The brief is a file only you can read (`crashes/briefs/` in Styrman's data folder); the helper's opening prompt only names it, so people the session is shared with don't get the stack from the prompt. The helper reads the file (which may ask you first, as reading outside its folder does), and what it reads goes to the agent's provider like any prompt. **Open helper** goes to it afterwards. **Done** hides the card until that place crashes again; a crash that came in after the card was loaded keeps it.
+
+A stack can name file paths, so only the Mac's owner sees the cards. `styr crashes` lists the same cards in the terminal.
+
+### Crash rehearsal before an install
+
+Before any install on the phone, `install-ios.sh` (and so [Ship it](#ship-it)) runs `ios/scripts/crash-rehearsal.sh` on the commit to install. The app is built as a separate app for it (its own bundle id), on simulators of its own ("Styrman Rehearsal iPhone" and "Styrman Rehearsal iPad"), so your installed apps and your simulators are left as they are. The app pairs with a fake Mac in chaos mode (`styr-chaos-daemon`, its own throwaway data folder): a recorded session streams in fast, turn after turn with its permission request, side sessions end or are deleted mid-stream, and every connection drops now and then, so the app reconnects and catches up. The fake Mac starts nothing on your Mac: taps on Start session, Fix it or a shell are refused there. Meanwhile the rehearsal taps at random for a few minutes, from every root (Inbox, Work list, a Work item, a session, Settings, the Lead row), opening the sheets, popovers and menus there: three minutes on an iPhone, two on an iPad, then two minutes of the Mac app (Mac Catalyst) on this Mac, which moves the pointer while it runs. If the app didn't pair, a root was never reached or the test didn't finish its taps, the rehearsal is **broken**, which refuses the install too.
+
+Any crash, or the main thread stuck for over 2 seconds (the app's hang watch, on only in the rehearsal, turns that into a crash with the stack where it hung), refuses the install. The crash reports, the test log and the run's seed are kept in `crash-rehearsals/` in Styrman's data folder. Every run prints its seed; `REHEARSAL_SEED=<seed>` replays the same taps and the same chaos.
+
+It is a heavy build, so it waits for its turn in the [workload queue](#mac-workload), and it doesn't run during quiet hours (22:00 to 08:00), which refuses the install then too (`REHEARSAL_QUIET_OK=1` runs it anyway). A Ship it recipe that calls `install-ios.sh` needs `timeout = "45m"` or more in `[install]`, and Ship it refuses an `install-ios.sh` that doesn't yet run the rehearsal and the `styr crashes` notes (see docs/development.md). `REHEARSAL_PASSES="iphone ipad"` leaves out the Mac pass; the Mac installer can run `REHEARSAL_PASSES=mac` alone.
 
 ## Continue on another Mac
 
@@ -1367,6 +1426,7 @@ Design details and the reasoning behind them are in [`docs/design.md`](design.md
 |---|---|
 | **Network** | The phone API binds to loopback and the Mac's Tailscale addresses (port 4719), never `0.0.0.0`. The phone connects through the Mac's MagicDNS name over the WireGuard tunnel. iOS allows plain `ws://` only to `ts.net` hosts. |
 | **Tailscale down** | Tailscale on a Mac can lose its tunnel while still saying Running. When the Mac has had no Tailscale address for 30 s, `styrd` restarts Tailscale (at most every 10 minutes; never when you stopped it yourself). `styr net` shows the state and `styr net restart` does it by hand. Meanwhile, on the same Wi-Fi, the phone falls back to the Mac's private local-network address on port 4720. That listener speaks TLS only, with a certificate made on the Mac; the phone learns its SHA-256 over Tailscale and accepts no other certificate there. Pairing is not offered on it. |
+| **Changing networks** | When the network changes (leaving Wi-Fi, say), a connection that still answers a ping is kept. One that stalls is replaced: the app tries the route that worked last first, and if it hasn't answered within 1.5 s it tries the next one alongside it, never more than two at once, in the same order as before (the Mac's name, its Tailscale address, the local network). A route that says nothing for 6 s makes room for one not yet tried. The first route the Mac accepts is claimed and becomes the connection once the Mac greets the app on it; if that greeting doesn't come within 5 s, another accepted route is claimed instead. Until the app claims a route, the Mac treats that socket as a check only: it doesn't count the phone as present (so no notification is held back for it), sends no history and takes no commands. When the app claims a new route, the Mac closes the app's earlier one itself, so a socket left behind on the old network can't hold back a notification either. A revoked device stops trying on every route. Routes race only to a Mac whose last greeting said it can; until then (an older Mac, or the first connection after the app starts) they are tried one at a time, as before. |
 | **Pairing** | The QR code holds a one-time code (about 49 bits) that expires after 5 minutes. Ten wrong codes cancel all outstanding codes. The link contains no other secret. |
 | **Devices** | Each phone has a 256-bit bearer token, stored in the iOS Keychain and sent only in the `Authorization` header. The daemon stores only SHA-256 of the token and compares in constant time. After 20 failed logins in a minute, logins are refused for a minute. Revoking a phone takes effect immediately. |
 | **Browsers** | Any request carrying an `Origin` header is refused, so a web page on the Mac (including a DNS-rebinding page) can't use the API. |

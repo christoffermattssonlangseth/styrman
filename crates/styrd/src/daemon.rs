@@ -102,6 +102,8 @@ pub(crate) mod digest;
 pub(crate) mod handoff;
 #[path = "ideas.rs"]
 mod ideas;
+#[path = "crashes.rs"]
+pub mod crashes;
 #[path = "looks_wrong.rs"]
 pub(crate) mod looks_wrong;
 #[path = "work_items.rs"]
@@ -137,10 +139,17 @@ pub use crate::policy;
 pub(crate) enum PhoneDisconnect {
     Device(String),
     All,
+    /// This device's app claimed a new route (`keep`): its earlier claimed
+    /// routes close, so a socket on a network the phone left can't count as
+    /// present. Connections that never came through a route probe stay.
+    Replaced { device: String, keep: u64 },
 }
 
 #[path = "coverage.rs"]
 pub(crate) mod coverage;
+
+#[path = "apps.rs"]
+pub(crate) mod apps;
 
 #[path = "team.rs"]
 pub(crate) mod team;
@@ -210,6 +219,8 @@ pub struct Daemon {
     pub auth: crate::auth::Auth,
     pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
     pub auth_throttle: crate::api::AuthThrottle,
+    /// Other apps' start limits (docs/apps.md).
+    pub(crate) app_limits: apps::AppLimits,
     pub(crate) preview: crate::api::preview::Preview,
     api_urls: Mutex<Vec<String>>,
     /// Local-network fallback: `wss://` URLs and the certificate's SHA-256.
@@ -636,8 +647,9 @@ impl Daemon {
             auth: crate::auth::Auth::default(),
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
             auth_throttle: Default::default(),
+            app_limits: Default::default(),
             preview: Default::default(),
-            phone_disconnect: broadcast::channel(16).0,
+            phone_disconnect: broadcast::channel(64).0,
             phone_presence,
             shown_requests: Mutex::default(),
             api_urls: Mutex::new(Vec::new()),
@@ -3931,10 +3943,7 @@ impl Daemon {
         let pointer;
         let text = if text.chars().count() > crate::prompts::MAX_PROMPT_CHARS {
             let path = self.save_upload(session, "message.md", text.as_bytes())?;
-            pointer = format!(
-                "My message was too long to type here, so it's saved in a file. Read all of it and treat it as my message: {}",
-                path.display()
-            );
+            pointer = crate::prompts::long_prompt_pointer(&path);
             pointer.as_str()
         } else {
             text
@@ -3944,12 +3953,19 @@ impl Daemon {
         self.send_user_prompt(session, prompt)
     }
 
+    /// Whether `device` is a paired phone or another app, whose person's role counts
+    /// (not this Mac's own CLI, jobs or agents).
+    fn remote_device(store: &Store, device: &styr_core::ids::DeviceId) -> Result<bool> {
+        Ok(device.as_str().starts_with(apps::APP_DEVICE_PREFIX)
+            || store.device(device.as_str())?.is_some())
+    }
+
     pub(crate) fn requires_text_prompt(
         store: &Store,
         device: &styr_core::ids::DeviceId,
     ) -> Result<bool> {
         Ok(store.team_mode()? == policy::Mode::Team
-            && store.device(device.as_str())?.is_some()
+            && Self::remote_device(store, device)?
             && !store
                 .person_for_device(device.as_str())?
                 .is_some_and(|p| p.role == policy::Role::Owner))
@@ -5388,8 +5404,7 @@ impl Daemon {
         tool: &ToolInfo,
     ) -> Result<()> {
         let g = self.lock();
-        if g.store.team_mode()? == policy::Mode::Team && g.store.device(device.as_str())?.is_some()
-        {
+        if g.store.team_mode()? == policy::Mode::Team && Self::remote_device(&g.store, device)? {
             let actor = g
                 .store
                 .person_for_device(device.as_str())?
@@ -6528,6 +6543,23 @@ impl Daemon {
             Request::CreatePairingFor { person } => {
                 self.owner_terminal(peer_pid, || self.create_pairing(Some(&person)))
             }
+            Request::CreateAppPairing {
+                app,
+                dir,
+                challenge,
+            } => self.owner_terminal(peer_pid, || {
+                let issued = self.create_app_pairing(&app, &dir, challenge.as_deref(), None, None)?;
+                Ok(Response::AppPairing {
+                    app: issued.app.name.into(),
+                    code: issued.code,
+                    expires_ms: issued.expires_ms,
+                    mac_url: issued.mac_url,
+                    pin: issued.pin,
+                    dir: issued.dir.to_string_lossy().into_owned(),
+                    dir_display: issued.dir_display,
+                    host: issued.host,
+                })
+            }),
             Request::ListPeople => self.list_ipc_people(),
             Request::AddPerson { name, role } => self.owner_terminal(peer_pid, || {
                 self.apply_admin_direct(styr_core::team::AdminChange::AddPerson {
@@ -7722,7 +7754,11 @@ impl Daemon {
                     ))
                 }
             }
-            Request::ListDevices => self.devices().map(|devices| Response::Devices { devices }),
+            // Phones, then other apps' tokens ("Lunta (app) · ~/Lunta Agent").
+            Request::ListDevices => self.devices().and_then(|mut devices| {
+                devices.extend(self.app_devices()?);
+                Ok(Response::Devices { devices })
+            }),
             Request::ScreenGlanceAccess { device, on } => {
                 if let Some(device) = device {
                     self.require_owner_terminal(peer_pid)?;
@@ -7733,6 +7769,9 @@ impl Daemon {
             }
             Request::RevokeDevice { id } => {
                 self.require_owner_terminal(peer_pid)?;
+                if self.revoke_app(&id, None)? {
+                    return Ok(Response::Ok);
+                }
                 let review_roots = {
                     let mut inner = self.lock();
                     let roots = inner.store.review_roots(Some(&id), None)?;

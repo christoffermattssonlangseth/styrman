@@ -319,8 +319,11 @@ fn derive(g: &Inner, workload: &Gate, viewer: &Viewer, item: &mut WorkItem) {
         .iter()
         .filter_map(|h| Some((h.clone(), viewer.session(g, h)?)))
         .collect();
+    // Over the cap the newest go on showing, but the first (the builder) stays.
     let extra = helpers.len().saturating_sub(HELPERS_SHOWN);
-    helpers.drain(..extra);
+    if extra > 0 {
+        helpers.drain(1..=extra);
+    }
     item.helpers = helpers.iter().map(|(h, _)| h.clone()).collect();
     let lead_cwd = g
         .store
@@ -600,7 +603,12 @@ impl Daemon {
             .unwrap_or_default();
             items
                 .iter()
-                .flat_map(|i| i.helpers.iter().rev().take(HELPERS_SHOWN))
+                .flat_map(|i| {
+                    // The newest shown, and the first (the builder) kept over the cap.
+                    let n = i.helpers.len();
+                    let newest = i.helpers.iter().skip(n.saturating_sub(HELPERS_SHOWN - 1));
+                    i.helpers.first().into_iter().chain(newest)
+                })
                 .filter_map(|h| g.store.session(h).ok().flatten().and_then(|r| r.cwd))
                 .collect()
         };
@@ -1034,6 +1042,43 @@ impl Daemon {
         Ok(Some(parent))
     }
 
+    /// `wanted` by the stored title (and id, number) first; failing that, by the
+    /// short title the card shows. Derived from cached facts only (no git reads),
+    /// and only when the first lookup found nothing.
+    fn find_stored_or_derived(
+        &self,
+        g: &Inner,
+        session: &SessionId,
+        wanted: &str,
+    ) -> Result<WorkItem> {
+        let stored = g.store.work_items(session)?;
+        match find(&stored, wanted) {
+            Ok(item) => Ok(item.clone()),
+            Err(first) => {
+                let mut shown = stored.clone();
+                for item in &mut shown {
+                    derive(g, &self.workload, &Viewer::OWNER, item);
+                }
+                let wanted = wanted.trim();
+                let hit = shown
+                    .iter()
+                    .position(|i| i.title.eq_ignore_ascii_case(wanted))
+                    .or_else(|| {
+                        let lower = wanted.to_lowercase();
+                        let mut hits = shown
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, i)| i.title.to_lowercase().contains(&lower));
+                        match (hits.next(), hits.next()) {
+                            (Some((n, _)), None) => Some(n),
+                            _ => None,
+                        }
+                    });
+                hit.map(|n| stored[n].clone()).ok_or(first)
+            }
+        }
+    }
+
     /// `styr work`: agents act on their own session's items; the owner on any.
     pub(super) fn handle_work(
         &self,
@@ -1146,7 +1191,7 @@ impl Daemon {
                 let found = {
                     let g = self.lock();
                     let mut found = match &target {
-                        Some(session) => find(&g.store.work_items(session)?, &item)?.clone(),
+                        Some(session) => self.find_stored_or_derived(&g, session, &item)?,
                         // The owner's own terminal: an item id from any session.
                         None => g.store.work_item(item.trim())?.context(
                             "name the session with --session <id>, or give the item's full id",
@@ -1187,7 +1232,7 @@ impl Daemon {
                 let found = {
                     let g = self.lock();
                     let mut found = match &target {
-                        Some(session) => find(&g.store.work_items(session)?, item)?.clone(),
+                        Some(session) => self.find_stored_or_derived(&g, session, item)?,
                         None => g.store.work_item(item.trim())?.context(
                             "name the session with --session <id>, or give the item's full id",
                         )?,
@@ -2876,6 +2921,65 @@ mod tests {
                 .await,
         );
         assert_eq!(d.work_items(&lead).unwrap()[0].title, "Task: Release plan");
+    }
+
+    /// `styr work set "Edge turn pace"` finds the item by the title the card
+    /// shows, while the stored title still works.
+    #[tokio::test]
+    async fn work_set_finds_an_item_by_its_shown_title() {
+        let d = daemon();
+        let base = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let tree = fake_worktree(base.path(), "edge", "styrman/p2-edge-turn-pace", None, None);
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let helper = session(&d, "h1", &tree.to_string_lossy());
+        d.note_helper_work(
+            &lead,
+            &helper,
+            Some("Context: Lunta is a reference manager for scientific papers.\nDO: Fix the pace"),
+            false,
+        );
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list[0].title, "Edge turn pace");
+        for name in ["Edge turn pace", "edge turn pace"] {
+            let reply = d
+                .handle_from_peer(
+                    work(set_stage(name, WorkStage::Review), None, Some("lead")),
+                    Some(AGENT),
+                )
+                .await;
+            let found = items(reply);
+            assert_eq!(found[0].id, list[0].id, "{name}");
+        }
+        let reply = d
+            .handle_from_peer(
+                work(set_stage("No such thing", WorkStage::Review), None, Some("lead")),
+                Some(AGENT),
+            )
+            .await;
+        assert!(!matches!(reply, Response::WorkItems { .. }));
+    }
+
+    /// Over the cap the builder (first helper) stays, with the newest after it.
+    #[tokio::test]
+    async fn the_builder_is_never_dropped_from_the_shown_helpers() {
+        let d = daemon();
+        let repo = tempfile::tempdir().unwrap();
+        let lead = session(&d, "lead", &repo.path().to_string_lossy());
+        let builder = session(&d, "builder", "/tmp/work-builder");
+        d.note_helper_work(&lead, &builder, Some("GOAL: Build it"), false);
+        let mut all = vec![builder.clone()];
+        for n in 0..10 {
+            let r = session(&d, &format!("rev{n}"), &format!("/tmp/work-rev{n}"));
+            d.note_helper_work(&lead, &r, Some("GOAL: Build it"), false);
+            all.push(r);
+        }
+        let list = d.work_items(&lead).unwrap();
+        assert_eq!(list.len(), 1);
+        let shown = &list[0].helpers;
+        assert_eq!(shown.len(), HELPERS_SHOWN);
+        assert_eq!(shown[0], builder);
+        assert_eq!(shown[1..], all[all.len() - (HELPERS_SHOWN - 1)..]);
     }
 
     #[tokio::test]

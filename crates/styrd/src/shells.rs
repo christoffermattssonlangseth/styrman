@@ -440,6 +440,9 @@ fn spawn(
     cols: u16,
     rows: u16,
 ) -> Result<(std::fs::File, std::process::Child)> {
+    if crate::launcher::launches_off() {
+        bail!("this daemon starts nothing on the Mac (STYR_NO_LAUNCH)");
+    }
     let (mut master, mut slave) = (-1, -1);
     let mut ws = winsize(cols, rows);
     // SAFETY: openpty fills in two fds; the name and termios pointers may be null.

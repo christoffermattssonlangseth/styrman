@@ -330,6 +330,10 @@ impl Daemon {
 /// Start `styr doctor --live --agent <a> --auto` in the user's login shell (their
 /// PATH, as in a terminal) and wait for it, up to [`CHECK_TIMEOUT`].
 pub async fn run_check_process(agent: AgentKind) -> Result<()> {
+    anyhow::ensure!(
+        !crate::launcher::launches_off(),
+        "this daemon starts nothing on the Mac (STYR_NO_LAUNCH)"
+    );
     let styr = std::env::current_exe()?
         .parent()
         .map(|d| d.join("styr"))

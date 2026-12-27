@@ -386,6 +386,8 @@ mod night_api;
 pub(crate) mod preview;
 #[path = "results_api.rs"]
 mod results_api;
+#[path = "app_routes.rs"]
+mod app_routes;
 
 #[derive(Clone)]
 struct AppState {
@@ -421,9 +423,17 @@ pub fn router_with_catch_up_gap(
             .route(
                 "/v1/pair/challenge",
                 post(pair_challenge).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            // Other apps (docs/apps.md).
+            .route(
+                "/v1/app/pair",
+                post(app_routes::pair).layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
             );
     }
     r.route("/v1/ws", get(ws).layer(Extension(catch_up_gap)))
+        .route("/v1/app/ws", get(app_routes::ws))
+        .route("/v1/app/file/{session}/{file}", get(app_routes::file))
+        .route("/v1/app/upload", post(app_routes::upload))
         .route(
             "/v1/mac-watch",
             post(mac_beat).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -589,6 +599,9 @@ pub fn router_with_catch_up_gap(
             ),
         )
         .route("/v1/looks-wrong/{id}/fix", post(looks_wrong_fix))
+        .route("/v1/crashes", get(crash_list))
+        .route("/v1/crashes/{key}/fix", post(crash_fix))
+        .route("/v1/crashes/{key}/done", post(crash_done))
         .route(
             "/v1/prompt/{session}",
             post(prompt_from_notification).layer(axum::extract::DefaultBodyLimit::max(
@@ -1467,6 +1480,82 @@ async fn diagnostics(
 /// fixing one starts an agent: the owner only.
 const LOOKS_WRONG_OWNER: &str = "Only the owner can report and fix screen problems.";
 
+/// Crash cards: a stack can name file paths, and Fix it starts an agent.
+const CRASHES_OWNER: &str = "Only the owner can see and fix the app's crashes.";
+
+async fn crash_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authed_owner(&st, &headers, CRASHES_OWNER) {
+        return r;
+    }
+    let daemon = st.daemon.clone();
+    match tokio::task::spawn_blocking(move || daemon.crash_cards()).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => {
+            tracing::error!("crash cards: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read the crashes")
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CrashDoneQuery {
+    /// The newest crash time the card showed (ms); later crashes stay.
+    #[serde(default)]
+    seen: Option<i64>,
+}
+
+async fn crash_done(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(key): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<CrashDoneQuery>,
+) -> Response {
+    if let Err(r) = authed_owner(&st, &headers, CRASHES_OWNER) {
+        return r;
+    }
+    let daemon = st.daemon.clone();
+    match tokio::task::spawn_blocking(move || daemon.crash_done(&key, query.seen)).await {
+        Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => {
+            tracing::error!("crash done: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't mark it done")
+        }
+    }
+}
+
+async fn crash_fix(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(key): axum::extract::Path<String>,
+) -> Response {
+    let (device, person) = match authed_owner(&st, &headers, CRASHES_OWNER) {
+        Ok(auth) => auth,
+        Err(r) => return r,
+    };
+    let daemon = st.daemon.clone();
+    let (from, owner) = (device.clone(), person.as_ref().map(|p| p.id.clone()));
+    let result =
+        tokio::task::spawn_blocking(move || daemon.fix_crash(&key, &from, owner.as_deref())).await;
+    match result {
+        Ok(Ok(fix)) => {
+            audit_as(
+                &st.daemon,
+                &device,
+                person.as_ref(),
+                AuditEntry::new(AuditKind::StartSession, "started a fix for an app crash"),
+            );
+            Json(fix).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        Err(e) => {
+            tracing::error!("crash fix: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't start the fix")
+        }
+    }
+}
+
 async fn looks_wrong_save(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -1966,10 +2055,37 @@ async fn ws(
     let reports_shown = headers
         .get(styr_core::phone::REQUEST_SHOWN_HEADER)
         .is_some_and(|value| value == "1");
+    let probe = headers
+        .get(styr_core::phone::ROUTE_PROBE_HEADER)
+        .is_some_and(|value| value == "1");
+    let token = bearer(&headers).unwrap_or_default().to_owned();
     upgrade
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
+            let mut disconnect = disconnect;
+            let (socket, claimed_route) = if probe {
+                let mut stop = st.stop.clone();
+                match hold_route_probe(&st.daemon, &device, &token, socket, &mut disconnect, &mut stop)
+                    .await
+                {
+                    Some(socket) => {
+                        let keep = ROUTE_CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let _ = st.daemon.phone_disconnect.send(PhoneDisconnect::Replaced {
+                            device: device.clone(),
+                            keep,
+                        });
+                        (socket, Some(keep))
+                    }
+                    None => {
+                        tracing::debug!(%device, "route probe closed unclaimed");
+                        return;
+                    }
+                }
+            } else {
+                (socket, None)
+            };
             tracing::info!(%device, "phone connected");
+            crate::daemon::crashes::note_connection(&device, "phone connected");
             if let Err(e) = Connection::new(
                 st,
                 device.clone(),
@@ -1980,13 +2096,105 @@ async fn ws(
                 reports_shown,
                 catch_up_gap,
             )
-            .run(socket, disconnect)
+            .run(socket, disconnect, claimed_route)
             .await
             {
                 tracing::debug!(%device, "phone connection ended: {e:#}");
             }
             tracing::info!(%device, "phone disconnected");
+            crate::daemon::crashes::note_connection(&device, "phone disconnected");
         })
+}
+
+/// How long a route probe may wait for the app to claim it.
+const ROUTE_PROBE_CLAIM: Duration = Duration::from_secs(10);
+
+/// Numbers the claimed route probes, for `PhoneDisconnect::Replaced`.
+static ROUTE_CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A socket the app opened only to try a route (`ROUTE_PROBE_HEADER`): say the
+/// token was accepted, then wait for the app to claim it. Until then it is not
+/// the phone's connection: it isn't counted as present (so it can't hold back a
+/// push), gets no hello and can't subscribe or send anything. `None`: closed,
+/// timed out, revoked or the daemon is stopping; the socket is dropped. A device
+/// revoked while its probe waited is told so (`RouteRefused`) before the close.
+async fn hold_route_probe(
+    daemon: &Daemon,
+    device: &str,
+    token: &str,
+    mut socket: WebSocket,
+    disconnect: &mut broadcast::Receiver<PhoneDisconnect>,
+    stop: &mut watch::Receiver<bool>,
+) -> Option<WebSocket> {
+    use styr_core::phone::RouteProbeMsg;
+    enum Outcome {
+        Claimed,
+        Invalidated,
+        Gone,
+    }
+    let ready = serde_json::to_string(&RouteProbeMsg::RouteReady).ok()?;
+    tokio::time::timeout(ROUTE_PROBE_CLAIM, socket.send(Message::Text(ready.into())))
+        .await
+        .ok()?
+        .ok()?;
+    let revoked = async {
+        loop {
+            match disconnect.recv().await {
+                Ok(PhoneDisconnect::Device(id)) if id != device => {}
+                // Another claimed route closes connections, not routes still being tried.
+                Ok(PhoneDisconnect::Replaced { .. }) => {}
+                _ => return,
+            }
+        }
+    };
+    let outcome = {
+        let claim = async {
+            loop {
+                match socket.recv().await? {
+                    Ok(Message::Text(text)) => {
+                        return Some(matches!(
+                            serde_json::from_str::<RouteProbeMsg>(text.as_str()),
+                            Ok(RouteProbeMsg::ClaimRoute)
+                        ));
+                    }
+                    Ok(Message::Close(_)) | Err(_) => return None,
+                    Ok(_) => {} // Ping and pong frames.
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = until_stopped(stop) => Outcome::Gone,
+            _ = revoked => Outcome::Invalidated,
+            claimed = tokio::time::timeout(ROUTE_PROBE_CLAIM, claim) => {
+                if matches!(claimed, Ok(Some(true))) { Outcome::Claimed } else { Outcome::Gone }
+            }
+        }
+    };
+    let close = |mut socket: WebSocket, refused: bool| async move {
+        if refused
+            && let Ok(text) = serde_json::to_string(&RouteProbeMsg::RouteRefused)
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Text(text.into())))
+                .await;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), socket.send(Message::Close(None))).await;
+    };
+    // Closed, timed out or stopping: nothing to look up (losing routes end here).
+    if matches!(outcome, Outcome::Gone) {
+        close(socket, false).await;
+        return None;
+    }
+    // Revoked between the upgrade and the claim: never serve it.
+    if daemon.authenticate_websocket(token).as_deref() != Some(device) {
+        close(socket, true).await;
+        return None;
+    }
+    if matches!(outcome, Outcome::Invalidated) {
+        close(socket, false).await;
+        return None;
+    }
+    Some(socket)
 }
 
 /// The phone's new-session worker, using the same routed/queued path as the CLI.
@@ -2428,6 +2636,28 @@ impl Connection {
         });
     }
 
+    /// The apps paired with this Mac, or why they couldn't be read.
+    fn paired_apps(&self) -> ServerMsg {
+        match self.daemon.app_devices() {
+            Ok(apps) => ServerMsg::Apps {
+                apps: apps
+                    .into_iter()
+                    .filter(|a| !a.revoked)
+                    .map(|a| styr_core::phone::PairedApp {
+                        id: a.id,
+                        name: a.name,
+                        created_ms: a.created_ms,
+                        last_seen_ms: a.last_seen_ms,
+                    })
+                    .collect(),
+            },
+            Err(e) => ServerMsg::Error {
+                message: format!("{e:#}"),
+                id: Some(APPS_ERROR.into()),
+            },
+        }
+    }
+
     /// Run `job` on a blocking thread; its messages go out when it's done.
     fn spawn_job(&self, job: impl FnOnce() -> Vec<ServerMsg> + Send + 'static) {
         let jobs = self.jobs.clone();
@@ -2443,10 +2673,13 @@ impl Connection {
         });
     }
 
+    /// `claimed_route`: this connection came through a route probe the app
+    /// claimed; a later claim by the same device replaces it.
     async fn run(
         self,
         socket: WebSocket,
         mut disconnect: broadcast::Receiver<PhoneDisconnect>,
+        claimed_route: Option<u64>,
     ) -> anyhow::Result<()> {
         let (sink, rx) = socket.split();
         let mut tx = Tx {
@@ -2458,11 +2691,11 @@ impl Connection {
         let daemon = self.daemon.clone();
         let invalidated = async {
             loop {
-                if !matches!(
-                    disconnect.recv().await,
-                    Ok(PhoneDisconnect::Device(id)) if id != device
-                ) {
-                    return;
+                match disconnect.recv().await {
+                    Ok(PhoneDisconnect::Device(id)) if id != device => {}
+                    Ok(PhoneDisconnect::Replaced { device: id, keep })
+                        if id != device || claimed_route.is_none_or(|mine| mine == keep) => {}
+                    _ => return,
                 }
             }
         };
@@ -2555,6 +2788,7 @@ impl Connection {
                 live_check_supported: true,
                 push_levels_supported: true,
                 ship_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
+                route_probes_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -3766,6 +4000,16 @@ impl Connection {
                 {
                     *id = Some(format!("branch-{session}"));
                 }
+                if matches!(msg, ClientMsg::ApproveAppPairing { .. })
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(APP_PAIRING_ERROR.into());
+                }
+                if matches!(msg, ClientMsg::ListApps | ClientMsg::RevokeApp { .. })
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(APPS_ERROR.into());
+                }
                 if let ClientMsg::Forms { id: request, .. } = &msg
                     && let ServerMsg::Error { id, .. } = &mut reply
                 {
@@ -3968,7 +4212,9 @@ impl Connection {
             ClientMsg::WorkloadMoveFirst { .. }
             | ClientMsg::WorkloadCancel { .. }
             | ClientMsg::WorkloadRunNow { .. }
-            | ClientMsg::WorkloadPause { .. } => unreachable!("handled as a workload action"),
+            | ClientMsg::WorkloadPause { .. }
+            | ClientMsg::WorkloadStop { .. }
+            | ClientMsg::WorkloadKeepWaiting { .. } => unreachable!("handled as a workload action"),
             ClientMsg::GetRules => {
                 let reply = self.daemon.rules_snapshot().map(|rules| {
                     self.last_rules = Some(rules.clone());
@@ -5247,6 +5493,61 @@ impl Connection {
                 });
                 Ok(())
             }
+            ClientMsg::ApproveAppPairing {
+                app,
+                dir,
+                challenge,
+                callback,
+            } => {
+                // Audited by `create_app_pairing`.
+                let reply = match self.daemon.create_app_pairing(
+                    &app,
+                    &dir,
+                    Some(&challenge),
+                    callback.as_deref(),
+                    actor.map(|p| p.id.clone()),
+                ) {
+                    Ok(issued) => ServerMsg::AppPairingCode {
+                        app: issued.app.name.into(),
+                        callback_url: styr_core::app_api::callback_url(
+                            issued.app.callback,
+                            &issued.code,
+                            &issued.mac_url,
+                            issued.pin.as_deref(),
+                            &issued.dir.to_string_lossy(),
+                        ),
+                        code: issued.code,
+                        mac_url: issued.mac_url,
+                        pin: issued.pin,
+                        dir: issued.dir.to_string_lossy().into_owned(),
+                        dir_display: issued.dir_display,
+                        expires_ms: issued.expires_ms,
+                        host: issued.host,
+                    },
+                    Err(e) => ServerMsg::Error {
+                        message: format!("{e:#}"),
+                        id: Some(APP_PAIRING_ERROR.into()),
+                    },
+                };
+                send(tx, &reply).await
+            }
+            ClientMsg::ListApps => send(tx, &self.paired_apps()).await,
+            // Audited by `revoke_app`.
+            ClientMsg::RevokeApp { id } => {
+                let revoked = self.daemon.revoke_app(&id, actor.map(|p| p.id.clone()));
+                let reply = match revoked {
+                    Ok(true) => self.paired_apps(),
+                    Ok(false) => ServerMsg::Error {
+                        message: "That app isn't paired any more.".into(),
+                        id: Some(APPS_ERROR.into()),
+                    },
+                    Err(e) => ServerMsg::Error {
+                        message: format!("{e:#}"),
+                        id: Some(APPS_ERROR.into()),
+                    },
+                };
+                send(tx, &reply).await
+            }
             ClientMsg::RevertTurn {
                 session,
                 seq,
@@ -5592,6 +5893,10 @@ fn workload_action(msg: &ClientMsg) -> Option<WorkloadAction> {
         ClientMsg::WorkloadCancel { id } => WorkloadAction::Cancel { id: id.clone() },
         ClientMsg::WorkloadPause { paused } => WorkloadAction::Pause { paused: *paused },
         ClientMsg::WorkloadRunNow { id } => WorkloadAction::RunNow { id: id.clone() },
+        ClientMsg::WorkloadStop { id } => WorkloadAction::Stop { id: id.clone() },
+        ClientMsg::WorkloadKeepWaiting { id } => {
+            WorkloadAction::KeepWaiting { id: id.clone() }
+        }
         _ => return None,
     })
 }
@@ -5663,6 +5968,11 @@ fn changes_msg(
     })
 }
 
+/// The `error` id of a refused or failed `approve_app_pairing`.
+pub const APP_PAIRING_ERROR: &str = "app-pairing";
+/// The `error` id of a refused or failed `list_apps` or `revoke_app`.
+pub const APPS_ERROR: &str = "apps";
+
 /// What a phone message asks of the policy: read, start work, steer a session
 /// (message it), answer its question, or approve on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5696,6 +6006,7 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::WorkloadSubscribe | ClientMsg::WorkloadMoveFirst { .. }
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. }
         | ClientMsg::WorkloadRunNow { .. }
+        | ClientMsg::WorkloadStop { .. } | ClientMsg::WorkloadKeepWaiting { .. }
         | ClientMsg::DismissQuietReport { .. } | ClientMsg::CreateMacWatch { .. }
         | ClientMsg::AddMacWatcher { .. } | ClientMsg::ForgetMacWatch { .. } => (Need::Manage, None, ""),
         // Shipping installs on this Mac and the owner's devices: owner only.
@@ -5793,6 +6104,10 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),
         // The screen shows everything on the Mac: owner only.
         ClientMsg::RequestScreenGlance { .. } => (Need::Manage, None, ""),
+        // Lets another app run agents in a folder: owner only.
+        ClientMsg::ApproveAppPairing { .. }
+        | ClientMsg::ListApps
+        | ClientMsg::RevokeApp { .. } => (Need::Manage, None, ""),
         // Notes too (they are rules now); members may only propose one.
         ClientMsg::SaveIdea { .. }
         | ClientMsg::DeleteIdea { .. }

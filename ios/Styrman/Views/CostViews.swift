@@ -105,7 +105,7 @@ struct GoalPermitCard: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Claude helpers may do this without asking:")
                     ForEach(permit.allowances, id: \.self) { Text("• \($0)") }
-                    Text("Anything else still asks you, and so do Codex and agy helpers.")
+                    Text("Anything else still asks you, and so do agy helpers. Codex helpers work in their own sandbox, without network.")
                 }
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)

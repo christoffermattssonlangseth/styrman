@@ -28,6 +28,36 @@ fn catch_up_wire_shape() {
 }
 
 #[test]
+fn route_probe_wire_shape() {
+    use styr_core::phone::{ROUTE_PROBE_HEADER, RouteProbeMsg};
+    // The app writes these frames and this header by hand.
+    assert_eq!(ROUTE_PROBE_HEADER, "styr-route-probe");
+    for (msg, wire) in [
+        (RouteProbeMsg::RouteReady, json!({"type": "route_ready"})),
+        (RouteProbeMsg::ClaimRoute, json!({"type": "claim_route"})),
+        (RouteProbeMsg::RouteRefused, json!({"type": "route_refused"})),
+    ] {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<RouteProbeMsg>(wire).unwrap(), msg);
+    }
+    // Neither is a message of the normal connection.
+    assert!(serde_json::from_value::<ServerMsg>(json!({"type": "route_ready"})).is_err());
+    assert!(serde_json::from_value::<ClientMsg>(json!({"type": "claim_route"})).is_err());
+    // An older Mac's hello says nothing: the app tries its routes one at a time.
+    let hello: ServerMsg = serde_json::from_str(
+        r#"{"type":"hello","protocol":1,"daemon_version":"old","device_id":"d","host":"h"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        hello,
+        ServerMsg::Hello {
+            route_probes_supported: false,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn hello_catch_up_gap_is_additive() {
     for since in [None, Some(1000)] {
         let mut wire = json!({
@@ -1539,6 +1569,8 @@ fn workload_wire_shape() {
         json!({"type":"workload_move_first","id":"C"}),
         json!({"type":"workload_cancel","id":"J"}),
         json!({"type":"workload_pause","paused":false}),
+        json!({"type":"workload_stop","id":"C"}),
+        json!({"type":"workload_keep_waiting","id":"C"}),
     ] {
         let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(msg).unwrap(), wire);
@@ -1546,7 +1578,7 @@ fn workload_wire_shape() {
     let wire = json!({
         "type":"workload",
         "items":[
-            {"id":"C","kind":"checks","label":"Repo","queued_at":1,"started_at":2,"state":"running"},
+            {"id":"C","kind":"checks","label":"Repo","queued_at":1,"started_at":2,"state":"running","stuck_ms":1500000},
             {"id":"J","kind":"job","label":"Index","queued_at":3,"session":"S","state":"held"}
         ],
         "paused":false,"auto_hold":"Disk low","other_heavy":3,"build_bytes":38000000000_u64
@@ -2433,4 +2465,91 @@ fn quiet_hours_are_additive_on_the_workload_wire() {
     assert!(matches!(msg, ClientMsg::WorkloadRunNow { id } if id == "a"));
     let request: Request = serde_json::from_value(json!({"op":"quiet_hours","set":"22:00-08:00"})).unwrap();
     assert!(matches!(request, Request::QuietHours { set: Some(s) } if s == "22:00-08:00"));
+}
+
+/// The app API (docs/apps.md) is its own contract with other apps: pin every shape.
+#[test]
+fn app_api_wire_shape() {
+    use styr_core::app_api::{AppClientMsg, AppPairRequest, AppPairResponse, AppServerMsg};
+    fn roundtrip_client(wire: serde_json::Value) {
+        let msg: AppClientMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+    fn roundtrip_server(wire: serde_json::Value) {
+        let msg: AppServerMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+    roundtrip_client(json!({"type": "hello", "api": 1}));
+    roundtrip_client(json!({"type": "list"}));
+    roundtrip_client(json!({"type": "start", "agent": "claude", "prompt": "Go",
+        "attachments": [{"name": "a.png", "data": "AAAA"}, {"upload": "x.pdf"}], "id": "s1"}));
+    roundtrip_client(json!({"type": "send", "session": "S", "text": "hi"}));
+    roundtrip_client(json!({"type": "answer", "request": "R", "decision": "deny", "note": "no"}));
+    roundtrip_client(json!({"type": "answer", "request": "R", "decision": "allow",
+        "answers": {"Which?": "A"}, "session": "S", "id": "a1"}));
+    roundtrip_client(json!({"type": "stop", "session": "S"}));
+    roundtrip_client(json!({"type": "subscribe", "session": "S", "after_seq": 4}));
+    roundtrip_client(json!({"type": "unsubscribe", "session": "S"}));
+
+    roundtrip_server(json!({"type": "hello", "api": 1, "features": ["list"], "app": "lunta",
+        "dir": "/Users/me/Lunta Agent", "agents": ["claude", "codex"], "host": "Mac"}));
+    roundtrip_server(json!({"type": "sessions", "sessions": [{"id": "S", "agent": "codex",
+        "title": "T", "status": "needs_approval", "updated": 5, "last_seq": 9}]}));
+    roundtrip_server(json!({"type": "session", "session": {"id": "S", "agent": "claude",
+        "status": "working", "updated": 5, "last_seq": 9}}));
+    roundtrip_server(json!({"type": "subscribed", "session": "S", "last_seq": 9}));
+    roundtrip_server(json!({"type": "unsubscribed", "session": "S", "message": "Not allowed."}));
+    roundtrip_server(json!({"type": "started", "session": "S", "id": "s1"}));
+    roundtrip_server(json!({"type": "queued", "message": "later"}));
+    roundtrip_server(json!({"type": "sent", "session": "S", "queued": true, "id": "m1"}));
+    roundtrip_server(json!({"type": "answered", "request": "R"}));
+    roundtrip_server(json!({"type": "stopped", "session": "S"}));
+    roundtrip_server(json!({"type": "error", "code": "denied", "message": "Not allowed.", "id": "m1"}));
+    for event in [
+        json!({"kind": "text_delta", "message": "M", "text": "He"}),
+        json!({"kind": "message", "role": "assistant", "text": "Hello", "message": "M"}),
+        json!({"kind": "message", "role": "user", "text": "Hi"}),
+        json!({"kind": "tool", "call": "C", "title": "Run `ls`", "status": "completed"}),
+        json!({"kind": "approval", "request": "R", "title": "Run `rm x`", "detail": "rm x",
+            "choices": [{"decision": "allow", "label": "Yes"}, {"decision": "deny", "label": "No"}]}),
+        json!({"kind": "question", "request": "R", "title": "Pick", "questions": [{"question": "Which?"}]}),
+        json!({"kind": "resolved", "request": "R", "outcome": "allow"}),
+        json!({"kind": "turn_end", "reason": "end_turn", "last_message": "Done"}),
+        json!({"kind": "status", "status": "working"}),
+        json!({"kind": "file", "file": "f.png", "name": "plot.png", "mime": "image/png",
+            "url": "/v1/app/file/S/f.png"}),
+    ] {
+        let mut wire = json!({"type": "event", "session": "S", "seq": 3, "at_ms": 7});
+        wire.as_object_mut().unwrap().extend(event.as_object().unwrap().clone());
+        roundtrip_server(wire);
+    }
+
+    let pair: AppPairRequest = serde_json::from_value(json!({"code": "C", "verifier": "V"})).unwrap();
+    assert_eq!(serde_json::to_value(pair).unwrap(), json!({"code": "C", "verifier": "V"}));
+    let paired = json!({"token": "sa1.I.S", "api": 1, "app": "lunta", "dir": "/d",
+        "agents": ["claude", "codex"], "id": "I"});
+    let r: AppPairResponse = serde_json::from_value(paired.clone()).unwrap();
+    assert_eq!(serde_json::to_value(r).unwrap(), paired);
+
+    // The owner-only phone message that allows a pairing, and its reply.
+    let approve = json!({"type": "approve_app_pairing", "app": "lunta", "dir": "~/Lunta Agent",
+        "challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "callback": "lunta://styrman-paired"});
+    let msg: ClientMsg = serde_json::from_value(approve.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), approve);
+    let code = json!({"type": "app_pairing_code", "app": "lunta", "code": "K7M2Q9X4RT",
+        "mac_url": "http://mac.ts.net:4719", "pin": "ab", "dir": "/Users/me/Lunta Agent",
+        "dir_display": "~/Lunta Agent", "callback_url": "lunta://styrman-paired?code=K7M2Q9X4RT",
+        "expires_ms": 9, "host": "Mac"});
+    let msg: ServerMsg = serde_json::from_value(code.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), code);
+
+    // Paired apps in the phone's device list (owner only).
+    for wire in [json!({"type": "list_apps"}), json!({"type": "revoke_app", "id": "I"})] {
+        let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+    let apps = json!({"type": "apps", "apps": [{"id": "I", "name": "Lunta (app) · ~/Lunta Agent",
+        "created_ms": 5, "last_seen_ms": 9}]});
+    let msg: ServerMsg = serde_json::from_value(apps.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), apps);
 }

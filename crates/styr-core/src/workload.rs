@@ -54,6 +54,10 @@ pub struct WorkloadItem {
     /// so older apps still decode them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Set when a running item looks stuck: how long (ms) its processes have used
+    /// no CPU time. Only alerts the owner; nothing is stopped for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_ms: Option<i64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +92,10 @@ pub enum WorkloadAction {
     Pause { paused: bool },
     /// Start a waiting item now, even in quiet hours.
     RunNow { id: String },
+    /// Stop a running item's processes (what **Stop it** on a stuck run does).
+    Stop { id: String },
+    /// Silence a stuck run's alert: it is not flagged again.
+    KeepWaiting { id: String },
 }
 
 impl WorkloadAction {
@@ -98,6 +106,8 @@ impl WorkloadAction {
             Self::Cancel { id } => Some(format!("cancel {id}")),
             Self::Pause { paused } => Some(if *paused { "pause" } else { "resume" }.into()),
             Self::RunNow { id } => Some(format!("run now {id}")),
+            Self::Stop { id } => Some(format!("stop {id}")),
+            Self::KeepWaiting { id } => Some(format!("keep waiting for {id}")),
         }
     }
 }

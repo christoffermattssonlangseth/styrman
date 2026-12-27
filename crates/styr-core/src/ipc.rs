@@ -832,6 +832,14 @@ pub enum Request {
     CreatePairingFor {
         person: String,
     },
+    /// `styr pair --app <app> --dir <dir>`: a one-time code for another app
+    /// (docs/apps.md), owner only. Without `challenge` the code needs no verifier.
+    CreateAppPairing {
+        app: String,
+        dir: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        challenge: Option<String>,
+    },
     ListPeople,
     AddPerson {
         name: String,
@@ -1084,6 +1092,19 @@ pub enum Response {
     },
     Devices {
         devices: Vec<DeviceInfo>,
+    },
+    /// An app pairing code (`Request::CreateAppPairing`).
+    AppPairing {
+        app: String,
+        code: String,
+        expires_ms: TimestampMs,
+        /// The app-API base URL (MagicDNS first).
+        mac_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+        dir: String,
+        dir_display: String,
+        host: String,
     },
     ScreenGlanceAccess {
         devices: Vec<ScreenGlanceDevice>,

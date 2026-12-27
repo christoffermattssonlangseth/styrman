@@ -20,6 +20,9 @@ async fn main() -> anyhow::Result<()> {
         return styrd::run_ship(std::env::args().nth(2).as_deref());
     }
 
+    // Before any socket is bound: launchd's default of 256 is too few for many helpers.
+    styrd::fd_limit::raise_nofile_limit();
+
     let paths = Paths::resolve();
     styrd::run(paths, shutdown_signal()).await
 }

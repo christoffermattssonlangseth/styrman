@@ -188,6 +188,46 @@ pub fn authorize(mode: Mode, person: Option<&Person>, action: &Action<'_>) -> Re
     }
 }
 
+/// What an app token (docs/apps.md) is bound to: one canonical folder and the
+/// agents it may run.
+#[derive(Debug, Clone, Copy)]
+pub struct AppScope<'a> {
+    pub dir: &'a std::path::Path,
+    pub agents: &'a [styr_core::ids::AgentKind],
+}
+
+/// The session an app action concerns, or for a start the folder and agent asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct AppTarget<'a> {
+    /// Canonical: the session's own folder and the one its agent is in now.
+    pub folders: &'a [std::path::PathBuf],
+    pub agent: styr_core::ids::AgentKind,
+    /// The Lead steers the whole Mac: never an app's, whatever its folder.
+    pub lead: bool,
+}
+
+/// Whether an app token's own scope covers `target`: only sessions (and starts) that
+/// are in its folder and nowhere else, with its agents, and never the Lead. The rules
+/// for the person who allowed the pairing come on top, the same as for their phone
+/// (`Daemon::authorize_app`).
+pub fn app_in_scope(scope: &AppScope<'_>, target: Option<AppTarget<'_>>) -> Result<(), Denied> {
+    let outside = || Denied::new("that session isn't in this app's folder");
+    let target = target.ok_or_else(outside)?;
+    if target.lead {
+        return Err(Denied::new("apps can't use the Lead"));
+    }
+    if target.folders.is_empty() || target.folders.iter().any(|f| f != scope.dir) {
+        return Err(outside());
+    }
+    if !scope.agents.contains(&target.agent) {
+        return Err(Denied::new(format!(
+            "this app may not use {}",
+            target.agent.as_str()
+        )));
+    }
+    Ok(())
+}
+
 /// Workspace facts resolved from the target folder and the authenticated person.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WorkspaceAccess {
@@ -514,6 +554,31 @@ mod tests {
             name: id.into(),
             role,
         }
+    }
+
+    #[test]
+    fn app_scope_allows_only_its_folder_and_agents() {
+        use std::path::{Path, PathBuf};
+        use styr_core::ids::AgentKind::{Antigravity, Claude, Codex};
+        let here = PathBuf::from("/Users/me/Lunta Agent");
+        let sub = here.join("sub");
+        let other = PathBuf::from("/Users/me/other");
+        let scope = AppScope { dir: Path::new("/Users/me/Lunta Agent"), agents: &[Claude, Codex] };
+        let check = |folders: &[PathBuf], agent, lead| {
+            app_in_scope(&scope, Some(AppTarget { folders, agent, lead })).is_ok()
+        };
+        assert!(check(&[here.clone()], Claude, false));
+        assert!(check(&[here.clone(), here.clone()], Codex, false));
+        assert!(!check(&[here.clone()], Antigravity, false));
+        assert!(!check(&[here.clone()], Claude, true), "the Lead");
+        assert!(!check(&[other.clone()], Claude, false));
+        assert!(!check(&[sub.clone()], Claude, false));
+        // Started here, but its agent is somewhere else now (or the other way round).
+        assert!(!check(&[here.clone(), sub], Claude, false));
+        assert!(!check(&[here.clone(), other.clone()], Claude, false));
+        assert!(!check(&[other, here], Claude, false));
+        assert!(!check(&[], Claude, false), "no known folder");
+        assert!(app_in_scope(&scope, None).is_err());
     }
 
     #[test]

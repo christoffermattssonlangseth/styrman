@@ -51,6 +51,7 @@ mod usage_cli;
 mod voice;
 mod turn;
 mod workload;
+mod crashes;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -626,6 +627,12 @@ enum Cmd {
         #[arg(long, value_name = "RUN", conflicts_with_all = ["items", "base", "dir"])]
         status: Option<String>,
     },
+    /// The app's crashes, one card per place (as in the app's Inbox), and the
+    /// install scripts' notes for them (symbols, installs, rollbacks).
+    Crashes {
+        #[command(subcommand)]
+        action: Option<crashes::CrashesCmd>,
+    },
     /// Crash, hang and memory reports the phone app sent (newest first).
     Diagnostics {
         /// Print the newest report in full (JSON).
@@ -652,6 +659,17 @@ enum Cmd {
         /// Link the newly paired device to this person (name or id) when redeemed.
         #[arg(long)]
         person: Option<String>,
+        /// Pair another app instead of a phone (docs/apps.md): prints a one-time
+        /// code (2 minutes) the app trades at POST /v1/app/pair. Only `lunta` for now.
+        #[arg(long, requires = "dir", conflicts_with = "person")]
+        app: Option<String>,
+        /// With --app: the one folder (a git checkout inside your home) it may use.
+        #[arg(long, requires = "app")]
+        dir: Option<String>,
+        /// With --app: the app's PKCE challenge, base64url(SHA-256(verifier)); the
+        /// app must then send the verifier with the code.
+        #[arg(long, requires = "app")]
+        challenge: Option<String>,
     },
     /// Run styrd as a launchd agent (starts at login, restarted if it exits).
     Service {
@@ -1894,7 +1912,16 @@ fn main() -> Result<()> {
             rest,
             stats,
         } => config(&key, value.as_deref(), &rest, stats)?,
-        Cmd::Pair { url, json, person } => pair_for(url, json, person)?,
+        Cmd::Pair {
+            app: Some(app),
+            dir,
+            challenge,
+            json,
+            ..
+        } => pair_app(app, dir.unwrap_or_default(), challenge, json)?,
+        Cmd::Pair {
+            url, json, person, ..
+        } => pair_for(url, json, person)?,
         Cmd::Setup { yes } => setup::setup(yes)?,
         Cmd::Doctor {
             live: true,
@@ -2134,6 +2161,7 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Crashes { action } => crashes::run(action)?,
         Cmd::Diagnostics { full } => {
             let dir = styr_core::paths::Paths::resolve()
                 .data_dir
@@ -3117,6 +3145,46 @@ fn pair_for(url_override: Option<String>, json: bool, person: Option<String>) ->
     Ok(())
 }
 
+/// `styr pair --app`: a one-time code for another app (docs/apps.md).
+fn pair_app(app: String, dir: String, challenge: Option<String>, json: bool) -> Result<()> {
+    let Response::AppPairing {
+        app,
+        code,
+        expires_ms,
+        mac_url,
+        pin,
+        dir,
+        dir_display,
+        host,
+    } = call(Request::CreateAppPairing {
+        app,
+        dir,
+        challenge: challenge.clone(),
+    })?
+    else {
+        bail!("unexpected response");
+    };
+    if json {
+        let output = serde_json::json!({
+            "app": app, "code": code, "mac": mac_url, "pin": pin, "dir": dir,
+            "host": host, "expires_ms": expires_ms, "verifier_needed": challenge.is_some(),
+        });
+        println!("{output}");
+        return Ok(());
+    }
+    println!("\nLet {app} run Claude/Codex in {dir_display} on {host}:\n");
+    println!("  code     {}-{}", &code[..5], &code[5..]);
+    println!("  mac      {mac_url}");
+    if let Some(pin) = pin {
+        println!("  pin      {pin}");
+    }
+    println!("  folder   {dir}");
+    println!(
+        "\nEnter these in {app}. The code works once and expires in 2 minutes;\nrevoke the app later with `styr devices revoke <id>`."
+    );
+    Ok(())
+}
+
 /// The line before the `styrman://pair` link: the Mac app pairs from it on the same
 /// machine; elsewhere (a server) it's for pasting into the app.
 const PAIR_LINK_LINE: &str = if cfg!(target_os = "macos") {
@@ -3629,7 +3697,7 @@ fn goal_permit_text(permit: Option<&styr_core::phone::GoalPermit>) -> &'static s
         Some(S::Proposed) => {
             "Asked the owner. The answer comes as a message; helpers started before it ask as usual."
         }
-        Some(S::Granted) => "Granted: Claude helpers started with --worktree work under it. Codex and agy helpers ask as usual.",
+        Some(S::Granted) => "Granted: Claude helpers started with --worktree work under it, and Codex helpers in their own sandbox (no network). agy helpers ask as usual.",
         Some(_) => "The goal permit has ended; helpers ask as usual.",
     }
 }

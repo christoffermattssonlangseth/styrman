@@ -27,11 +27,16 @@ struct WorkloadItem: Decodable, Equatable, Identifiable {
     let state: State
     /// What a `styr turn` runs (nil for everything else).
     let command: String?
+    /// Milliseconds its processes have used no CPU, when the Mac flagged it as
+    /// looking stuck (nil otherwise, and from older Macs).
+    let stuckMs: Int64?
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, label, session, state, command
-        case queuedAt = "queued_at", startedAt = "started_at"
+        case queuedAt = "queued_at", startedAt = "started_at", stuckMs = "stuck_ms"
     }
+
+    var looksStuck: Bool { state == .running && stuckMs != nil }
 
     var timeOrigin: Date {
         Date(timeIntervalSince1970: Double(startedAt ?? queuedAt) / 1000)

@@ -206,7 +206,8 @@ impl Store {
 
     /// The granted permit `helper` works under. Only the very process Styrman started
     /// restricted counts: a session that ended, or came back in another terminal,
-    /// runs without those limits. Claude only (see `Daemon::permit_start`).
+    /// runs without those limits. Claude only: a Codex helper isn't listed, its sandbox is
+    /// its limit (see `Daemon::permit_start`).
     pub(crate) fn helper_permit(&self, helper: &SessionId) -> Result<Option<HelperPermit>> {
         let row = self
             .conn

@@ -28,6 +28,14 @@ pub const TERMINAL_FALLBACK_KEYS_HEADER: &str = "styr-terminal-fallback-keys";
 /// The app sends `request_shown` when it displays a request, so the Mac can
 /// send the push after all if it doesn't.
 pub const REQUEST_SHOWN_HEADER: &str = "styr-request-shown";
+/// "1": this socket only tries a route, while the app races two of them. The
+/// Mac answers `RouteProbeMsg::RouteReady` once the token is accepted and does
+/// nothing else on it (no hello, no presence, no subscriptions) until the app
+/// sends `RouteProbeMsg::ClaimRoute`; then it is a normal connection and hello
+/// follows. An unclaimed probe is closed after a few seconds. A Mac that
+/// doesn't know the header sends hello at once, as it always has; the app only
+/// races routes to a Mac whose hello said `route_probes_supported`.
+pub const ROUTE_PROBE_HEADER: &str = "styr-route-probe";
 /// Default TCP port of the phone API.
 pub const DEFAULT_PORT: u16 = 4719;
 /// The local-network fallback (TLS with a self-signed certificate the phone pins).
@@ -444,6 +452,21 @@ impl PushPlatform {
     }
 }
 
+/// The only frames on a route probe (`ROUTE_PROBE_HEADER`) before it is claimed.
+/// Kept apart from `ClientMsg`/`ServerMsg`: neither side sends them on a
+/// normal connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RouteProbeMsg {
+    /// Mac → phone: the token was accepted over this route.
+    RouteReady,
+    /// Phone → Mac: this route won; serve it as the phone's connection.
+    ClaimRoute,
+    /// Mac → phone, then the probe closes: the device is no longer paired
+    /// (revoked while the probe waited). The app stops, as on a 401.
+    RouteRefused,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
@@ -499,6 +522,14 @@ pub enum ClientMsg {
     },
     /// Start a waiting item now, even in quiet hours.
     WorkloadRunNow {
+        id: String,
+    },
+    /// Stop a running item that looks stuck.
+    WorkloadStop {
+        id: String,
+    },
+    /// Keep waiting for a run flagged as stuck: it is not flagged again.
+    WorkloadKeepWaiting {
         id: String,
     },
     RecallPrompt {
@@ -1087,6 +1118,26 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         review: bool,
     },
+    /// The owner allowed another app (a `styrman://pair-app` link) to run agents in
+    /// `dir`: owner only. Answered with `app_pairing_code`, or an `error` with id
+    /// `app-pairing`. `dir` is absolute or starts with `~/` (the daemon expands it
+    /// against its own home); `challenge` is base64url(SHA-256(verifier)).
+    ApproveAppPairing {
+        app: String,
+        dir: String,
+        challenge: String,
+        /// The link's `callback`: must be the one allowed for `app`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        callback: Option<String>,
+    },
+    /// The apps paired with this Mac, for the device list: owner only. Answered with
+    /// `apps`, or an `error` with id `apps`.
+    ListApps,
+    /// Revoke a paired app (`PairedApp::id`): owner only. Its token and sockets stop
+    /// working at once. Answered like `list_apps`.
+    RevokeApp {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1499,6 +1550,9 @@ pub enum ServerMsg {
         /// `ship_subscribe` is understood, and this device may ship.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ship_supported: bool,
+        /// `ROUTE_PROBE_HEADER` is understood: the app may race routes to this Mac.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        route_probes_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,
@@ -1744,6 +1798,39 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         undo_seq: Option<u64>,
     },
+    /// The one-time code for an allowed app pairing (2 minutes, single use).
+    /// Open `callback_url` (the app's callback with `code`, `mac`, `pin`, `dir`).
+    AppPairingCode {
+        app: String,
+        code: String,
+        /// This Mac's app-API base URL (MagicDNS when known), e.g. `http://mac.tail.ts.net:4719`.
+        mac_url: String,
+        /// SHA-256 of the local-network certificate, when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+        /// The canonical folder the token will be bound to.
+        dir: String,
+        /// The folder for people (`~/Lunta Agent`).
+        dir_display: String,
+        callback_url: String,
+        expires_ms: TimestampMs,
+        host: String,
+    },
+    /// The apps paired with this Mac (`ClientMsg::ListApps`, `RevokeApp`).
+    Apps {
+        apps: Vec<PairedApp>,
+    },
+}
+
+/// Another app with an active token (docs/apps.md), as a device list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedApp {
+    pub id: String,
+    /// "Lunta (app) · ~/Lunta Agent".
+    pub name: String,
+    pub created_ms: TimestampMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_ms: Option<TimestampMs>,
 }
 
 /// Review data for an owner viewing a session's Changes.
@@ -1850,7 +1937,7 @@ pub fn pair_link(ws_url: &str, code: &str, host: &str) -> String {
 }
 
 /// Percent-encode everything but RFC 3986 unreserved characters.
-fn pct(s: &str) -> String {
+pub(crate) fn pct(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
