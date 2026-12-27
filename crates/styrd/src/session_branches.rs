@@ -475,6 +475,8 @@ impl Daemon {
             if branch_exists(repo, branch) {
                 delete_branch(repo, branch)?;
             }
+            // A Codex helper under a goal permit had a store of its own.
+            self.drop_permit_store(repo, &row.tree)?;
             row.info.review = Some(JobReview::Discarded);
             row.info.ready = false;
             self.lock().store.save_session_branch(row)?;
@@ -511,6 +513,9 @@ impl Daemon {
                     anyhow::bail!("{why}");
                 }
                 super::night::explore::verify_night_tree(repo, &row.tree)?;
+            } else if self.has_permit_store(&row.tree) {
+                // A Codex helper's own object store and worktree links.
+                self.import_permit_store(repo, &row.tree, branch)?;
             }
             let dirty = !git(&row.tree, &["status", "--porcelain"])?.is_empty();
             let checking = dirty || row.checked_tip.is_none() || action == BranchAction::Recheck;

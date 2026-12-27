@@ -3637,7 +3637,7 @@ fn goal_permit_text(permit: Option<&styr_core::phone::GoalPermit>) -> &'static s
         Some(S::Proposed) => {
             "Asked the owner. The answer comes as a message; helpers started before it ask as usual."
         }
-        Some(S::Granted) => "Granted: Claude helpers started with --worktree work under it. Codex and agy helpers ask as usual.",
+        Some(S::Granted) => "Granted: Claude helpers started with --worktree work under it, and Codex helpers in their own sandbox (no network). agy helpers ask as usual.",
         Some(_) => "The goal permit has ended; helpers ask as usual.",
     }
 }

@@ -797,7 +797,7 @@ Goal Briefs adopted in Lead goal mode default to $2 for small, $8 for medium, an
 
 #### Goal permit
 
-Approve a goal once and its Claude helpers stop asking about routine steps. After its plan, the Lead asks for a permit (`styr goal permit --check "cargo test"`, one `--check` per command). You get a push, and the goal's card lists what they may do:
+Approve a goal once and its Claude and Codex helpers stop asking about routine steps. After its plan, the Lead asks for a permit (`styr goal permit --check "cargo test"`, one `--check` per command). You get a push, and the goal's card lists what they may do:
 
 - edit files in their own worktree (not delete or move them)
 - commit there, with `git add` and `git commit -m`
@@ -807,7 +807,11 @@ Approve a goal once and its Claude helpers stop asking about routine steps. Afte
 
 **Revoke** on the card takes effect with the next request. The permit also ends when the goal's text changes, the Lead marks the goal finished (`styr goal permit --end`), or the Lead session ends, is cleared, moves to another terminal or stops being shared. An ended permit never comes back, also not when the Lead is resumed; the Lead has to ask again. Only a fresh Lead that takes over from a running one takes the permit along.
 
-The permit adds these limits to the rules of [night runs](#night-runs), and its helpers start the same way: in Claude Code's own sandbox, without network and without your Claude Code settings, plugins and MCP servers. It covers Claude helpers that the Lead or its crew start with `--worktree` after you allow it. A helper that was already running, or one resumed later in another terminal, asks as usual. So do Codex helpers (Codex asks in its own terminal menu, which a permit can't answer) and agy helpers (agy can't be restricted); a notice in their conversation says so.
+The permit adds these limits to the rules of [night runs](#night-runs), and its helpers start the same way: in Claude Code's own sandbox, without network and without your Claude Code settings, plugins and MCP servers. It covers Claude helpers that the Lead or its crew start with `--worktree` after you allow it. A helper that was already running, or one resumed later in another terminal, asks as usual. 
+
+**Codex helpers** work under the permit differently, because Codex asks in its own terminal menu, which a permit can't answer. A Codex helper that the Lead starts with `--worktree` starts like a night attempt: `--sandbox workspace-write --ask-for-approval on-request`, no network. Its sandbox can also write what a commit and a build need: its worktree's git folder, its own branch's ref, lock and reflog files, a commit store of its own, and its own build folder (`CARGO_TARGET_DIR`, `STYRMAN_SCRATCH_DIR`). The commit store is listed in your repository's alternates while the helper works, so `git log --all` sees its commits; when you apply the branch, Styrman re-hashes the objects with git, adds them to your repository and checks the worktree's git links first (a discard deletes the store). Inside that sandbox the helper isn't limited to the named list: it can run any command that stays in its folders (including deleting its own worktree files), and the permit lists no answers for it. Anything that leaves the sandbox (pushing, installing, writing elsewhere, the network) still shows Codex's menu on your phone as before. With no network a build that needs new crates or packages fails; cargo is set to offline so it says so at once, and the helper's first prompt and a notice in its conversation tell it to report that to the Lead instead of working around it. If this Codex doesn't offer the sandbox flags (Styrman reads them from `codex --help`), or the permit was revoked before the terminal opened, the helper starts as before and asks for everything, with a notice saying why. Revoking a permit doesn't change the sandbox of a Codex helper that is already running; it keeps it until it ends.
+
+agy helpers (agy can't be restricted) ask as usual; a notice in their conversation says so.
 
 In team mode only an owner can allow or revoke a permit, and a workspace rule about a request goes before it.
 
