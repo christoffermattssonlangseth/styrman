@@ -387,6 +387,7 @@ async fn lead_request_reuses_the_live_role_after_restart() {
         cmux_workspace: None,
         force: false,
         replace: false,
+        replaces: None,
     };
     let before = daemon.summaries(false).unwrap();
     assert_eq!(
@@ -478,6 +479,7 @@ fn start_request(cwd: &Path) -> Request {
         cmux_workspace: None,
         force: false,
         replace: false,
+        replaces: None,
     }
 }
 
@@ -635,6 +637,7 @@ async fn lead_goal_budget_sizes_explicit_limit_and_config_changes() {
                     force: true,
                     name: None,
                     replace: false,
+                    replaces: None,
                 },
                 OWNER_CLIENT,
             )

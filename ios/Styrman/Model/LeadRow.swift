@@ -98,14 +98,14 @@ struct LeadIndex: Equatable, Sendable {
         sessions.contains { $0.role == "lead" && $0.status != .done }
     }
 
-    /// The name of the newest live Lead (its own name, else "Lead"); nil when none runs.
-    static func liveLeadName(in sessions: [SessionSummary]) -> String? {
+    /// The newest live Lead and its name (its own, else "Lead"); nil when none runs.
+    static func liveLead(in sessions: [SessionSummary]) -> (id: String, name: String)? {
         guard let lead = sessions
             .filter({ $0.role == "lead" && $0.status != .done })
             .max(by: { $0.createdMs < $1.createdMs })
         else { return nil }
         let name = lead.name ?? ""
-        return name.isEmpty ? "Lead" : name
+        return (lead.id, name.isEmpty ? "Lead" : name)
     }
 
     /// The repo a session belongs to: its own-branch repo or folder, widened to the
@@ -138,7 +138,12 @@ struct LeadIndex: Equatable, Sendable {
             .filter { $0.role == "lead" && $0.status != .done }
             .sorted { ($0.createdMs, $0.updatedMs, $0.id) > ($1.createdMs, $1.updatedMs, $1.id) }
         guard let lead = leads.first else { return .none }
-        let earlier = Array(leads.dropFirst())
+        // Leads replaced since this one started stay in its row while they wrap up
+        // and once they have ended, so the list never shows two of them.
+        let ended = sessions.filter {
+            $0.role == "lead" && $0.status == .done && $0.updatedMs >= lead.createdMs
+        }.sorted { ($0.updatedMs, $0.id) > ($1.updatedMs, $1.id) }
+        let earlier = Array(leads.dropFirst()) + ended
         // Known roots: every own-branch repo, plus the caller's (pinned projects). The
         // outermost root wins, so a nested one folds into its parent repo.
         let roots = Array(Set(sessions.compactMap { $0.ownBranchRepo }.map(normalizedRepo) + extraRoots.map(normalizedRepo)))

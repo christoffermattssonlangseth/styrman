@@ -704,7 +704,7 @@ struct SessionListView: View {
         // On the left, on its own: on an iPhone the right side is full, and a sixth
         // button there drops into an overflow menu where nobody finds it.
         ToolbarItem(placement: .topBarLeading) {
-            StartLeadMenu(connection: machines.current, showStartLead: machines.leadIndex.row == nil,
+            StartLeadMenu(connection: machines.current, showStartLead: true,
                           newSession: { showNewSession = true }) {
                 Image(systemName: "plus")
             }
@@ -781,7 +781,7 @@ struct SessionListView: View {
         VStack(spacing: 0) {
             Divider().overlay(Theme.hairline)
             HStack(spacing: 4) {
-                StartLeadMenu(connection: machines.shortcutConnection, showStartLead: machines.leadIndex.row == nil,
+                StartLeadMenu(connection: machines.shortcutConnection, showStartLead: true,
                               newSession: { showNewSession = true }) {
                     Label("New", systemImage: "plus")
                         .font(.footnote.weight(.medium))

@@ -55,11 +55,23 @@ struct LeadRowTests {
         #expect(row.earlier.isEmpty)
     }
 
-    @Test func liveLeadNameFindsTheRunningLead() {
-        #expect(LeadIndex.liveLeadName(in: [make("a")]) == nil)
-        #expect(LeadIndex.liveLeadName(in: [make("l", status: "done", role: "lead", name: "Kapten")]) == nil)
-        #expect(LeadIndex.liveLeadName(in: [make("l", role: "lead", name: "Kapten")]) == "Kapten")
-        #expect(LeadIndex.liveLeadName(in: [make("l", role: "lead")]) == "Lead")
+    @Test func liveLeadFindsTheRunningLeadAndItsId() {
+        #expect(LeadIndex.liveLead(in: [make("a")]) == nil)
+        #expect(LeadIndex.liveLead(in: [make("l", status: "done", role: "lead", name: "Kapten")]) == nil)
+        #expect(LeadIndex.liveLead(in: [make("l", role: "lead", name: "Kapten")])?.name == "Kapten")
+        #expect(LeadIndex.liveLead(in: [make("l", role: "lead")])?.name == "Lead")
+        #expect(LeadIndex.liveLead(in: [make("old", role: "lead", created: 1), make("new", role: "lead", created: 9)])?.id == "new")
+    }
+
+    @Test func aReplacedLeadThatEndedStaysInTheRowNotInTheList() throws {
+        let ended = make("old", status: "done", role: "lead", updated: 6_000, name: "Kapten", created: 1_000)
+        let older = make("ancient", status: "done", role: "lead", updated: 900, created: 100)
+        let new = make("new", status: "working", role: "lead", updated: 6_500, name: "Kapten", created: 5_000)
+        let sessions = [ended, older, new]
+        let index = LeadIndex.build(from: sessions)
+        #expect(index.row?.earlier.map(\.id) == ["old"])
+        // An older, long-finished Lead is an ordinary session, as before.
+        #expect(index.filter(sessions, repo: nil).map(\.id) == ["ancient"])
     }
 
     @Test func roleDecodesAndIsOptional() {

@@ -35,7 +35,7 @@ impl Daemon {
         peer_pid: Option<u32>,
         workspace: Option<String>,
         force: bool,
-        replace: bool,
+        replace: Option<Option<SessionId>>,
         name: Option<String>,
     ) -> Result<Response> {
         ensure!(
@@ -53,7 +53,8 @@ impl Daemon {
         cwd: PathBuf,
         workspace: Option<String>,
         force: bool,
-        replace: bool,
+        // `Some(None)`: replace whichever Lead is live; `Some(Some(id))`: only `id`.
+        replace: Option<Option<SessionId>>,
         device: DeviceId,
         name: Option<String>,
     ) -> Result<Response> {
@@ -72,10 +73,22 @@ impl Daemon {
             .as_deref()
             .map(normalize_lead_name)
             .filter(|name| !name.is_empty());
-        if replace && let Some(old) = self.live_lead()? {
-            return self
-                .replace_lead(old, agent, cwd, workspace, device, name)
-                .await;
+        if let Some(expected) = replace {
+            // One replacement at a time: the second sees the first one's successor.
+            let _one = self.lead_replace.lock().await;
+            if let Some(old) = self.live_lead()? {
+                ensure!(
+                    expected.as_ref().is_none_or(|expected| expected == &old),
+                    "The Lead changed while you were deciding. Look at the Lead again before replacing it."
+                );
+                return self
+                    .replace_lead(old, agent, cwd, workspace, device, name)
+                    .await;
+            }
+            ensure!(
+                expected.is_none(),
+                "The Lead you meant to replace is no longer running."
+            );
         }
         self.launch_lead(agent, cwd, workspace, force, device, name, None)
             .await
@@ -131,7 +144,16 @@ impl Daemon {
             .join("lead");
         std::fs::create_dir_all(&dir)?;
         let note = dir.join(format!("handoff-{old}.md"));
-        let _ = std::fs::remove_file(&note);
+        // A stale note must not pass for the new one.
+        match std::fs::remove_file(&note) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("couldn't clear the old handoff note"),
+        }
+        ensure!(
+            !self.lead_prompt_would_be_held(&old),
+            "The Lead has a context choice waiting (or is collecting a note). Answer it first, then replace the Lead."
+        );
         let name = name.or_else(|| {
             self.summary(&old)
                 .ok()
@@ -140,25 +162,29 @@ impl Daemon {
                 .map(|n| normalize_lead_name(&n))
                 .filter(|n| !n.is_empty())
         });
-        // Ask first: when the old Lead can't be reached nothing has changed.
-        self.send_prompt(
-            &old,
-            &lead_handoff_ask(&note),
-            device.clone(),
-            None,
-        )
-        .context("couldn't ask the current Lead for its handoff note")?;
+        // Start the successor first: when that fails the old Lead was never told
+        // anything. Only then ask the old Lead for its note.
         let reply = self
             .launch_lead(
                 agent,
                 cwd,
                 workspace,
                 true,
-                device,
+                device.clone(),
                 name,
                 Some(lead_successor_brief(&old, &note)),
             )
             .await?;
+        let Response::SessionStarting { session: new, .. } = &reply else {
+            return Ok(reply); // queued: the old Lead goes on until the owner starts it again
+        };
+        if let Err(error) = self.move_fresh_crew(&old, new, agent, None) {
+            tracing::warn!(%old, %error, "couldn't move the old Lead's helpers to its successor");
+        }
+        if let Err(error) = self.send_prompt(&old, &lead_handoff_ask(&note), device, None) {
+            tracing::warn!(%old, %error, "couldn't ask the replaced Lead for its handoff note");
+            return Ok(reply);
+        }
         let daemon = self.clone();
         tokio::spawn(async move { daemon.stop_lead_after_note(old, note).await });
         Ok(reply)

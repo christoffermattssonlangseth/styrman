@@ -74,7 +74,9 @@ struct LeadRowView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(disclosure.isExpanded ? "Hide repos" : "Show repos")
+                    .accessibilityLabel(row.repos.isEmpty
+                        ? (disclosure.isExpanded ? "Hide earlier Lead" : "Show earlier Lead")
+                        : (disclosure.isExpanded ? "Hide repos" : "Show repos"))
                     .accessibilityIdentifier("lead-repos-disclosure")
                 }
             }
@@ -128,7 +130,7 @@ struct LeadRowView: View {
                         HStack {
                             Text(row.earlierTitle(older))
                             Spacer(minLength: 8)
-                            Text(older.status == .working ? "working" : "wrapping up")
+                            Text(older.status == .done ? "ended" : older.status == .working ? "working" : "wrapping up")
                                 .foregroundStyle(.secondary)
                         }
                         .contentShape(Rectangle())
@@ -169,7 +171,7 @@ struct StartLeadMenu<Label: View>: View {
     @State private var namingLead = false
     @State private var name = ""
     /// The running Lead's name while we ask whether to replace it; nil: not asking.
-    @State private var replacing: String?
+    @State private var replacing: (id: String, name: String)?
 
     var body: some View {
         Menu {
@@ -178,7 +180,7 @@ struct StartLeadMenu<Label: View>: View {
                 Button("Start Lead") {
                     name = ""
                     // Read when tapped, not in `body`: the menu must not watch every session.
-                    if let live = LeadIndex.liveLeadName(in: connection.sessions) {
+                    if let live = LeadIndex.liveLead(in: connection.sessions) {
                         replacing = live
                     } else {
                         namingLead = true
@@ -199,12 +201,13 @@ struct StartLeadMenu<Label: View>: View {
             }
             Button("Cancel", role: .cancel) {}
         }
-        .alert("Start a fresh \(replacing ?? "Lead")?", isPresented: Binding(
+        .alert("Start a fresh \(replacing?.name ?? "Lead")?", isPresented: Binding(
             get: { replacing != nil },
             set: { if !$0 { replacing = nil } }
         )) {
             Button("Start fresh") {
-                connection.startLead(name: nil, replace: true)
+                // Only the Lead that was on screen when asked: a newer one refuses.
+                connection.startLead(name: nil, replace: true, replaces: replacing?.id)
                 replacing = nil
             }
             Button("Cancel", role: .cancel) { replacing = nil }

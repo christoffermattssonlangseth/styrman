@@ -730,6 +730,7 @@ fn start_lead_shape() {
             agent: agent.map(str::to_owned),
             name: name.map(str::to_owned),
             replace: false,
+            replaces: None,
         };
         assert_eq!(
             serde_json::from_value::<ClientMsg>(wire.clone()).unwrap(),
@@ -745,12 +746,25 @@ fn start_lead_shape() {
         ClientMsg::StartLead {
             agent: None,
             name: None,
-            replace: true
+            replace: true,
+            replaces: None
         }
     );
     assert_eq!(
         serde_json::to_value(replace).unwrap(),
         json!({"type": "start_lead", "replace": true})
+    );
+    let pinned: ClientMsg =
+        serde_json::from_value(json!({"type": "start_lead", "replace": true, "replaces": "L1"}))
+            .unwrap();
+    assert_eq!(
+        pinned,
+        ClientMsg::StartLead {
+            agent: None,
+            name: None,
+            replace: true,
+            replaces: Some("L1".into())
+        }
     );
 }
 

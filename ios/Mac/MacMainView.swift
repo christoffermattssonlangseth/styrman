@@ -544,7 +544,7 @@ struct MacMainView: View {
             .help("Morning brief: what your agents did, what waits for you, what broke")
         }
         ToolbarItem(placement: .primaryAction) {
-            StartLeadMenu(connection: machines.shortcutConnection, showStartLead: machines.leadIndex.row == nil,
+            StartLeadMenu(connection: machines.shortcutConnection, showStartLead: true,
                           newSession: { appState.showNewSession = true }) {
                 Label("New Session", systemImage: "plus")
             }

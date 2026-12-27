@@ -762,7 +762,7 @@ start another Lead beside the live one. The Lead follows the [playbook](lead.md)
 update per repo, and starts helpers only when you ask. Its notes live at
 `lead/notes.md` in the Styrman data directory so it can pick up after a restart.
 A fresh Lead receives its predecessor’s handoff privately.
-When no Lead is showing, hold **+** in the app and choose **Start Lead** to start one on the current Mac. If one is running, the app first asks **Start a fresh Kapten?** (with the Lead’s name): the current one writes a handoff note and stops; **Cancel** changes nothing. There is only ever one Lead row at the top, showing the newest Lead; any other live Lead is listed as **Earlier Lead** inside that row when you expand it, never as an ordinary session. You can give it a name when starting it or rename it from the Lead row’s context menu.
+Hold **+** in the app and choose **Start Lead** to start one on the current Mac. If one is running, the app first asks **Start a fresh Kapten?** (with the Lead’s name): the current one writes a handoff note and stops; **Cancel** changes nothing, and if another device replaced the Lead meanwhile the request is refused rather than replacing the new one. Only the owner can do this from the app. A Lead that was replaced and has ended stays in the Lead row too, not in the list. There is only ever one Lead row at the top, showing the newest Lead; any other live Lead is listed as **Earlier Lead** inside that row when you expand it, never as an ordinary session. You can give it a name when starting it or rename it from the Lead row’s context menu.
 
 In the app (iPhone, Mac Catalyst and the native Mac), a live Lead is pinned at the top
 of the session list with its name and status. Under it is one line per repo:

@@ -160,6 +160,7 @@ fn launch_request(
     name: Option<String>,
     force: bool,
     replace: bool,
+    replaces: Option<SessionId>,
     cmux_workspace: Option<String>,
     data_dir: &Path,
 ) -> Request {
@@ -176,6 +177,7 @@ fn launch_request(
         cmux_workspace,
         force,
         replace,
+        replaces,
     }
 }
 
@@ -210,13 +212,14 @@ pub(crate) fn run(
     };
     let paths = Paths::resolve();
     let workspace = std::env::var("CMUX_WORKSPACE_ID").ok();
-    let send = |replace: bool| {
+    let send = |replace: bool, replaces: Option<SessionId>| {
         let request = launch_request(
             cwd.clone(),
             agent,
             name.clone(),
             force,
             replace,
+            replaces,
             workspace.clone(),
             &paths.data_dir,
         );
@@ -224,12 +227,13 @@ pub(crate) fn run(
             .with_timeout(Some(Duration::from_secs(150)))
             .call(&request)
     };
-    let mut response = send(replace)?;
-    if let Response::LeadAlreadyLive { .. } = response
+    let mut response = send(replace, None)?;
+    // Replace exactly the Lead the owner was asked about.
+    if let Response::LeadAlreadyLive { session } = &response
         && !replace
         && ask_replace()
     {
-        response = send(true)?;
+        response = send(true, Some(session.clone()))?;
     }
     match response {
         Response::LeadAlreadyLive { session } => {
@@ -261,10 +265,11 @@ mod tests {
             None,
             false,
             true,
+            Some(SessionId::from("L1")),
             None,
             Path::new("/data"),
         );
-        assert!(matches!(request, Request::StartLead { replace: true, force: false, .. }));
+        assert!(matches!(request, Request::StartLead { replace: true, force: false, replaces: Some(_), .. }));
         assert!(confirmed("y\n") && confirmed(" YES "));
         assert!(!confirmed("") && !confirmed("n") && !confirmed("yep"));
     }
@@ -296,6 +301,7 @@ mod tests {
             name,
             new,
             false,
+            None,
             Some("workspace".into()),
             Path::new("/data"),
         );
@@ -307,6 +313,7 @@ mod tests {
             cmux_workspace,
             force,
             replace,
+            replaces,
         } = request
         else {
             panic!("expected a Lead launch request");
@@ -316,7 +323,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Captain"));
         assert_eq!(cmux_workspace.as_deref(), Some("workspace"));
         assert!(force);
-        assert!(!replace);
+        assert!(!replace && replaces.is_none());
         assert!(prompt.starts_with(PLAYBOOK.trim_end()));
         assert!(prompt.contains("/data/lead/notes.md"));
         assert!(crate::Cli::try_parse_from(["styr", "lead", "--agent", "pty"]).is_err());

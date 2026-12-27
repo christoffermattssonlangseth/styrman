@@ -277,6 +277,8 @@ pub struct Daemon {
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
     pub(crate) lead_start: Mutex<()>,
+    /// One Lead replacement at a time.
+    pub(crate) lead_replace: tokio::sync::Mutex<()>,
     #[cfg(feature = "testkit")]
     lead_test_terminal: std::sync::OnceLock<crate::launcher::TerminalOpener>,
     tasks: task::Tasks,
@@ -686,6 +688,7 @@ impl Daemon {
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
             lead_start: Mutex::new(()),
+            lead_replace: tokio::sync::Mutex::new(()),
             #[cfg(feature = "testkit")]
             lead_test_terminal: Default::default(),
             tasks: Default::default(),
@@ -6444,7 +6447,9 @@ impl Daemon {
                 force,
                 name,
                 replace,
+                replaces,
             } => {
+                let replace = replace.then_some(replaces);
                 self.start_lead_request(agent, cwd, peer_pid, cmux_workspace, force, replace, name)
                     .await
             }

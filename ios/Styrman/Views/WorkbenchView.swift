@@ -186,7 +186,7 @@ struct WorkbenchView: View {
             }
             .buttonStyle(.plain)
             Spacer()
-            StartLeadMenu(connection: machines.shortcutConnection, showStartLead: machines.leadIndex.row == nil,
+            StartLeadMenu(connection: machines.shortcutConnection, showStartLead: true,
                           newSession: { sheet = .newSession }) {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .medium))
