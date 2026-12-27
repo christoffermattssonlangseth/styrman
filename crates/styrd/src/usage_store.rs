@@ -160,27 +160,25 @@ impl Store {
         Ok(())
     }
 
-    /// Each sample since `since` with its time, oldest first.
-    pub(crate) fn token_samples_since(
+    /// The first sample at or after `from` and before `before`, with its key.
+    pub(crate) fn first_token_sample(
         &self,
         id: &SessionId,
-        since: i64,
-    ) -> Result<Vec<(i64, Option<String>, Tokens)>> {
-        let mut stmt = self.conn.prepare("SELECT at,model,input,output,cache_read,cache_write FROM token_samples WHERE session=?1 AND at>=?2 ORDER BY at")?;
+        from: i64,
+        before: i64,
+    ) -> Result<Option<(String, (Option<String>, Tokens))>> {
+        let mut stmt = self.conn.prepare_cached("SELECT key,model,input,output,cache_read,cache_write FROM token_samples WHERE session=?1 AND at>=?2 AND at<?3 ORDER BY at LIMIT 1")?;
         Ok(stmt
-            .query_map(params![id.as_str(), since], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    Tokens {
-                        input: r.get::<_, i64>(2)? as u64,
-                        output: r.get::<_, i64>(3)? as u64,
-                        cache_read: r.get::<_, i64>(4)? as u64,
-                        cache_write: r.get::<_, i64>(5)? as u64,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?)
+            .query_row(params![id.as_str(), from, before], |r| {
+                let tokens = Tokens {
+                    input: r.get::<_, i64>(2)? as u64,
+                    output: r.get::<_, i64>(3)? as u64,
+                    cache_read: r.get::<_, i64>(4)? as u64,
+                    cache_write: r.get::<_, i64>(5)? as u64,
+                };
+                Ok((r.get(0)?, (r.get(1)?, tokens)))
+            })
+            .optional()?)
     }
 
     /// Lifetime counts (i64::MAX) or the counts at a finished ladder step.
