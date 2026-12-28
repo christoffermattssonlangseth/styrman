@@ -287,6 +287,7 @@ mod tests {
                 waiting_on: None,
                 held: None,
                 queued_ms: 0,
+                quiet_until: None,
             },
         }
     }
