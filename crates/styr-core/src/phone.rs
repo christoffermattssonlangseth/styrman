@@ -16,6 +16,8 @@ use crate::ipc::{CheckoutPeer, SessionSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// "1": send current and subsequent owner-only daemon health warnings.
+pub const DAEMON_HEALTH_HEADER: &str = "styr-daemon-health";
 /// "1": the phone wants `ServerMsg::MacWatch` after hello.
 pub const MAC_WATCH_HEADER: &str = "styr-mac-watch";
 pub const PHONE_PROTOCOL: u32 = 1;
@@ -1502,6 +1504,10 @@ pub enum ServerMsg {
         ids: Vec<String>,
     },
     ClaimsChanged,
+    /// Replaces the settings banner. Empty on recovery.
+    DaemonHealth {
+        warnings: Vec<String>,
+    },
     Hello {
         protocol: u32,
         daemon_version: String,

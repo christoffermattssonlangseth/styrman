@@ -9,6 +9,15 @@ use styr_core::ipc::{Request, Response};
 use styr_core::phone::{AllowRule, ClientMsg, ServerMsg};
 
 #[test]
+fn daemon_health_is_opt_in_and_clears_with_an_empty_list() {
+    assert_eq!(styr_core::phone::DAEMON_HEALTH_HEADER, "styr-daemon-health");
+    for warnings in [vec!["open files 9/10".to_owned()], vec![]] {
+        let wire = json!({"type": "daemon_health", "warnings": warnings});
+        assert_eq!(serde_json::to_value(ServerMsg::DaemonHealth { warnings }).unwrap(), wire);
+    }
+}
+
+#[test]
 fn catch_up_wire_shape() {
     let wire = json!({
         "type": "catch_up",

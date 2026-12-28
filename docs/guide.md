@@ -32,6 +32,16 @@ styr doctor --fix   # repairs it, one line per fix
 
 Each helper agent holds a few connections to the daemon. macOS gives background jobs only 256 open files by default, so with about a dozen busy helpers the daemon could run out and new calls failed with "Too many open files". The daemon now raises its own limit to 10240 at startup, and `styr service install` writes the same limit into the launchd job. Nothing to set; the limit only goes up, never down.
 
+### Daemon health
+
+Run `styr health` for the latest sample or `styr health --json` for the timestamp, overall level and individual readings. The daemon samples itself at startup and every 30 seconds.
+
+- **Near** starts at 70% of the current soft open-file limit or the event bus capacity. The daemon logs one warning per cause until it recovers. Both `styr status` and `styr doctor` show active warnings.
+- **Over** starts at 90%. A failed measurement, a lagged event receiver or a push failure in the last ten minutes also counts as over. The owner gets a push if notifications are enabled, at most once an hour per cause, and a warning under the machine in Settings. The warning clears on recovery.
+- Threads, resident memory, SQLite database and WAL sizes, WebSockets and queued phone replies have no fixed daemon limit. They appear as counts or bytes with a null limit. Queue depth counts batches waiting across phones' background reply queues. A missing WAL is zero bytes.
+
+The monitor never restarts the daemon or stops a session.
+
 ### `styr doctor` and `--fix`
 
 `styr doctor` checks every part and ends with what's wrong and who can fix it, for example "3 things can be fixed: run `styr doctor --fix`". `styr doctor --fix` then works through the list, one line per fix:

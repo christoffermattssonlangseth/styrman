@@ -211,6 +211,7 @@ final class DaemonConnection {
     private(set) var digest: Digest?
     private(set) var digestSupported = true
     private(set) var catchUp: CatchUpSummary?
+    private(set) var daemonHealthWarnings: [String] = []
     /// Set after this Mac was quiet, until dismissed.
     private(set) var quietReport: QuietReport?
     /// Which Macs this one watches and reports to (owners only).
@@ -1172,6 +1173,7 @@ final class DaemonConnection {
         req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
         req.setValue("1", forHTTPHeaderField: "Styr-Request-Shown")
         req.setValue("1", forHTTPHeaderField: "Styr-Mac-Watch")
+        req.setValue("1", forHTTPHeaderField: "Styr-Daemon-Health")
         if probe { req.setValue("1", forHTTPHeaderField: Self.routeProbeHeader) }
         return req
     }
@@ -1544,6 +1546,7 @@ final class DaemonConnection {
             // Asked on every connection: the Mac may have been upgraded since the last one.
             // The Mac sends it again after hello while it still stands.
             quietReport = nil
+            daemonHealthWarnings = []
             machines?.forgetMacLinkRequests(self)
             macWatch = nil
             autoFreshConfirmed = false
@@ -1874,6 +1877,8 @@ final class DaemonConnection {
         case .catchUp(let summary):
             catchUp = !resubscribe && !summary.isEmpty
                 && summary.sessionIDs.allSatisfy { session($0)?.shared == true } ? summary : nil
+        case .daemonHealth(let warnings):
+            daemonHealthWarnings = warnings
         case .quietReport(let report):
             quietReport = report
         case .macWatch(let info):

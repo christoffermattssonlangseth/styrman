@@ -116,6 +116,17 @@ impl Server {
         prompt_receipts: bool,
         menu_keys: bool,
     ) -> Phone {
+        self.connect_with_headers(device, enrichment, prompt_receipts, menu_keys, false).await
+    }
+
+    async fn connect_with_headers(
+        &self,
+        device: &str,
+        enrichment: bool,
+        prompt_receipts: bool,
+        menu_keys: bool,
+        health: bool,
+    ) -> Phone {
         // Small enough that large history pages wait for the fake phone to read.
         let (phone, server) = tokio::io::duplex(16 * 1024);
         self.connections.send(server).await.unwrap();
@@ -126,6 +137,9 @@ impl Server {
                 .parse()
                 .unwrap(),
         );
+        if health {
+            request.headers_mut().insert(styr_core::phone::DAEMON_HEALTH_HEADER, "1".parse().unwrap());
+        }
         if enrichment {
             request
                 .headers_mut()
@@ -8650,5 +8664,138 @@ async fn a_claimed_route_leaves_connections_that_never_were_probes() {
     closed_by_mac(&mut other.0).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!server.daemon.is_device_live(DEVICE));
+    server.stop().await;
+}
+
+fn health_server(db: &Path) -> Server {
+    use styr_core::phone::PushPlatform;
+    use styrd::policy::{Mode, Role};
+
+    let server = Server::open(db);
+    let mut store = Store::open(db).unwrap();
+    store
+        .insert_device("viewer", "viewer", &auth::hash_secret(SECRET), now_ms())
+        .unwrap();
+    for (device, role) in [(DEVICE, Role::Owner), ("viewer", Role::Viewer)] {
+        store.add_person(device, device, role, now_ms()).unwrap();
+        store.link_device_to_person(device, Some(device)).unwrap();
+        store
+            .set_push_token(device, device, "sandbox", PushPlatform::Apns)
+            .unwrap();
+        store.set_notify(device, true, false).unwrap();
+    }
+    store.set_team_mode(Mode::Team).unwrap();
+    drop(store);
+    server
+}
+
+#[tokio::test]
+async fn daemon_health_warns_locally_then_shows_and_clears_an_owner_banner() {
+    use styr_core::ipc::HealthLevel;
+
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let server = health_server(&fixture.paths.db);
+    let daemon = &server.daemon;
+    daemon.test_sample_health(7, 10);
+    let mut owner = server
+        .connect_with_headers(DEVICE, false, false, false, true)
+        .await;
+    owner.hello().await; // No banner at 70%.
+    daemon.test_sample_health(7, 10);
+    let Response::Diagnostics { warnings, .. } = daemon.handle(Request::Diagnostics).await else {
+        panic!("expected diagnostics");
+    };
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.contains("open files 7/10"))
+            .count(),
+        1
+    );
+    let Response::Health { health } = daemon.handle(Request::Health).await else {
+        panic!("expected health");
+    };
+    assert_eq!(health.level, HealthLevel::Near);
+    assert_eq!(health.metrics.len(), 9);
+    assert_eq!(health.metrics["open_files"].limit, Some(10));
+    assert_eq!(health.metrics["websockets"].value, Some(1));
+    assert!(health.metrics["db_bytes"].value.unwrap() > 0);
+    assert!(health.metrics["wal_bytes"].value.is_some());
+    assert_eq!(
+        serde_json::to_value(health).unwrap()["metrics"]["open_files"]["level"],
+        "near"
+    );
+
+    async fn banner(phone: &mut Phone) -> Vec<String> {
+        loop {
+            if let ServerMsg::DaemonHealth { warnings } = phone.recv().await {
+                return warnings;
+            }
+        }
+    }
+    daemon.test_sample_health(9, 10);
+    let warnings = banner(&mut owner).await;
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("open files 9/10"));
+    owner.disconnect().await;
+
+    // Neither an old client nor a viewer gets the new message after hello.
+    let mut old = server.connect().await;
+    old.hello().await;
+    old.disconnect().await;
+    let mut viewer = server
+        .connect_with_headers("viewer", false, false, false, true)
+        .await;
+    viewer.hello().await;
+    viewer.disconnect().await;
+    let mut owner = server
+        .connect_with_headers(DEVICE, false, false, false, true)
+        .await;
+    assert!(matches!(owner.recv().await, ServerMsg::Hello { .. }));
+    assert_eq!(banner(&mut owner).await, warnings);
+    daemon.test_sample_health(6, 10);
+    assert!(banner(&mut owner).await.is_empty());
+    assert!(!daemon.warnings().iter().any(|w| w.contains("open files")));
+    owner.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_health_pushes_once_to_the_owner_even_across_recovery_and_restart() {
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let server = health_server(&fixture.paths.db);
+    let (tx, mut alerts) = mpsc::unbounded_channel();
+    let dir = &fixture.paths.data_dir;
+    std::fs::write(
+        dir.join(styrd::push::RELAY_FILE),
+        json!({
+            "url": "https://relay.invalid", "install_id": "test", "secret": "fake"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(server.daemon.reload_push(Some(dir)).unwrap());
+    server.daemon.pusher().unwrap().use_test_relay(tx.clone());
+    server.daemon.test_sample_health(7, 10);
+    server.daemon.test_sample_health(9, 10);
+    let alert = timeout(Duration::from_secs(5), alerts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(alert["token"], DEVICE);
+    assert_eq!(alert["category"], "DAEMON_HEALTH");
+    assert!(alert["body"].as_str().unwrap().contains("9/10"));
+    server.daemon.test_sample_health(6, 10);
+    server.daemon.test_sample_health(10, 10);
+    server.stop().await;
+    let server = Server::open(&fixture.paths.db);
+    assert!(server.daemon.reload_push(Some(dir)).unwrap());
+    server.daemon.pusher().unwrap().use_test_relay(tx.clone());
+    server.daemon.test_sample_health(10, 10);
+    assert!(
+        timeout(Duration::from_millis(250), alerts.recv())
+            .await
+            .is_err()
+    );
     server.stop().await;
 }

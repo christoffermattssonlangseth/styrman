@@ -80,6 +80,12 @@ struct MacSettingsView: View {
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                             }
+                            if !conn.daemonHealthWarnings.isEmpty {
+                                Label(conn.daemonHealthWarnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle.fill")
+                                    .font(.callout)
+                                    .foregroundStyle(Theme.attention)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if conn.state == .connected, !conn.isDemo, !conn.teamModeSupported || conn.isTeamOwner {
                                 MacScreenGlanceRow(connection: conn)
                             }
