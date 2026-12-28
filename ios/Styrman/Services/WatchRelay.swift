@@ -9,11 +9,13 @@ import Foundation
 struct WatchRelayCore: Sendable {
     var backend: SafeBackend
     var now: @Sendable () -> Date = { .now }
+    /// How long a write waits for the fresh list before answering without it.
+    var listAfterWrite: Double = 4
 
     static let maxItems = 20
     static let lineChars = 120
-    /// What the approval screen shows; longer requests can only be denied there.
-    static let textChars = 600
+    /// What the approval screen shows, details included; longer requests can only be denied there.
+    static let textChars = 1_200
     static let replyChars = 500
 
     private static func clip(_ text: String, _ max: Int) -> (String, Bool) {
@@ -52,7 +54,10 @@ struct WatchRelayCore: Sendable {
                                     text: clip(question, textChars).0))
                     continue
                 }
-                let (text, cut) = clip(r.text, textChars)
+                // The tool's input too: a short title can hide what an edit changes.
+                let detail = r.detail.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                let full = detail.isEmpty || detail == r.text ? r.text : r.text + "\n\n" + detail
+                let (text, cut) = clip(full, textChars)
                 // As on the safe screen: nothing is allowed that can't be read in full.
                 let whole = !cut && r.truncated != true
                 let allow = whole
@@ -97,8 +102,9 @@ struct WatchRelayCore: Sendable {
                             atMs: Int64(date.timeIntervalSince1970 * 1000))
     }
 
-    /// Every Mac at once, in pairing order.
+    /// Every Mac at once, in pairing order; stamped with when it began.
     func payload() async -> WatchPayload {
+        let started = now()
         let machines = backend.machines()
         let backend = backend
         let found = await withTaskGroup(of: (Int, Result<SafeSnapshot, any Error>).self) { group in
@@ -112,7 +118,56 @@ struct WatchRelayCore: Sendable {
             return out
         }
         let results = machines.indices.compactMap { i in found[i].map { (machines[i], $0) } }
-        return Self.payload(results, at: now())
+        return Self.payload(results, at: started)
+    }
+
+    /// `work`, or nil when it takes longer than `seconds`.
+    static func within<T: Sendable>(_ seconds: Double, _ work: @escaping @Sendable () async -> T) async -> T? {
+        await withTaskGroup(of: T?.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    /// After a write: its outcome comes back even when a Mac is slow to list.
+    private func written(_ outcome: WatchReply.Outcome) async -> WatchReply {
+        let done = Int64(now().timeIntervalSince1970 * 1000)
+        let core = self
+        let list = await Self.within(listAfterWrite) { await core.payload() }
+        return WatchReply(outcome: outcome, payload: list, atMs: done)
+    }
+
+    /// Where request `id` of `session` stands on one Mac.
+    enum Lookup: Equatable {
+        case open(WatchItem)
+        /// There, but not something to answer from the watch.
+        case onPhone
+        case closed
+        /// The session isn't on this Mac.
+        case elsewhere
+        /// The Mac's list is cut short or unreadable here: it can't say.
+        case unsure
+    }
+
+    static func lookup(_ session: String, _ id: String, on machine: String, _ snapshot: SafeSnapshot) -> Lookup {
+        if let item = items(on: machine, snapshot).first(where: { $0.session == session && $0.request == id }) {
+            return item.kind == .approval ? .open(item) : .onPhone
+        }
+        guard let s = snapshot.sessions.first(where: { $0.id == session }) else {
+            return (snapshot.omitted ?? 0) > 0 ? .unsure : .elsewhere
+        }
+        // Asking, but its requests weren't read, or only the first few were.
+        if s.requests.contains(where: { $0.id.hasPrefix("unreadable-") }) || s.requests.count >= SafeBounds.requests
+            || (s.requests.isEmpty && s.status == "needs_approval") {
+            return .unsure
+        }
+        return .closed
     }
 
     /// What the Mac says when the request is no longer open.
@@ -120,6 +175,12 @@ struct WatchRelayCore: Sendable {
         let message = error.localizedDescription.lowercased()
         return message.contains("already answered") || message.contains("no longer waiting")
             || message.contains("unknown session") || message.contains("no longer shared")
+    }
+
+    /// A write that failed: not sent, unless the line dropped once it was on its way.
+    static func notSent(_ error: any Error) -> WatchReply.Outcome {
+        if let url = error as? URLError, [.timedOut, .networkConnectionLost].contains(url.code) { return .unknown }
+        return .failed(error.localizedDescription)
     }
 
     /// The Mac named, or the only one when none is.
@@ -142,22 +203,30 @@ struct WatchRelayCore: Sendable {
             }
             var found: (Credentials, WatchItem)?
             var problem: String?
+            var unsure = false
+            var onPhone = false
             for c in candidates {
                 do {
-                    let snapshot = try await backend.snapshot(c)
+                    switch Self.lookup(session, id, on: c.deviceId, try await backend.snapshot(c)) {
                     // The very request shown, still open.
-                    if let open = Self.items(on: c.deviceId, snapshot)
-                        .first(where: { $0.kind == .approval && $0.session == session && $0.request == id }) {
-                        found = (c, open)
-                        break
+                    case .open(let item): found = (c, item)
+                    case .onPhone: onPhone = true
+                    case .unsure: unsure = true
+                    case .closed, .elsewhere: break
                     }
                 } catch {
                     problem = "Can't reach \(c.host). \(error.localizedDescription)"
                 }
+                if found != nil { break }
             }
             guard let hit = found else {
-                // Nothing sent: either it is closed, or the Mac can't say.
+                // Nothing sent: it is closed only when every Mac that could have it says so.
+                if onPhone { return WatchReply(outcome: .failed("Answer this one on your iPhone."), payload: nil) }
                 if let problem { return WatchReply(outcome: .failed(problem), payload: nil) }
+                if unsure {
+                    return WatchReply(outcome: .failed("Can't tell from here whether it is still open. Answer it on your iPhone."),
+                                      payload: nil)
+                }
                 return WatchReply(outcome: .closed, payload: await payload())
             }
             let (c, open) = hit
@@ -169,13 +238,22 @@ struct WatchRelayCore: Sendable {
             guard (allow ? open.allow?.id : open.deny?.id) == option else {
                 return WatchReply(outcome: .failed("This request changed. Look at it again."), payload: await payload())
             }
+            let result: SafeAnswerResult
             do {
-                try await backend.answer(c, session, id, option)
+                if let confirmed = backend.answerConfirmed {
+                    result = try await confirmed(c, session, id, option)
+                } else {
+                    try await backend.answer(c, session, id, option)
+                    result = .confirmed
+                }
             } catch {
-                return WatchReply(outcome: Self.isClosed(error) ? .closed : .failed(error.localizedDescription),
-                                  payload: await payload())
+                return WatchReply(outcome: Self.isClosed(error) ? .closed : Self.notSent(error), payload: await payload())
             }
-            return WatchReply(outcome: .answered(allow: allow), payload: await payload())
+            switch result {
+            case .confirmed: return await written(.answered(allow: allow))
+            case .unconfirmed: return await written(.unconfirmed(allow: allow))
+            case .closed: return await written(.closed)
+            }
 
         case let .prompt(machine, session, text):
             let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -185,10 +263,10 @@ struct WatchRelayCore: Sendable {
             }
             do {
                 try await backend.prompt(c, session, text)
-                return WatchReply(outcome: .sent, payload: await payload())
             } catch {
-                return WatchReply(outcome: .failed(error.localizedDescription), payload: nil)
+                return WatchReply(outcome: Self.notSent(error), payload: nil)
             }
+            return await written(.sent)
 
         case let .lastReply(machine, session):
             guard let c = machineNamed(machine) else {
@@ -218,6 +296,33 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self
         WCSession.default.activate()
+        // Opening or leaving the app is a moment to bring the watch's count up to date.
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { WatchRelay.shared.refreshWatch() }
+            }
+        }
+    }
+
+    @MainActor private var refreshing = false
+    @MainActor private var again = false
+
+    /// Send the watch the list as it is now; one at a time, however often asked.
+    @MainActor func refreshWatch() {
+        let s = WCSession.default
+        guard s.activationState == .activated, s.isPaired, s.isWatchAppInstalled else { return }
+        guard !refreshing else { again = true; return }
+        refreshing = true
+        let core = core
+        Task { @MainActor in
+            let task = UIApplication.shared.beginBackgroundTask(withName: "watch-list", expirationHandler: nil)
+            repeat {
+                again = false
+                Self.publish(await core.payload())
+            } while again
+            refreshing = false
+            UIApplication.shared.endBackgroundTask(task)
+        }
     }
 
     /// The reply handler WatchConnectivity gives (not marked Sendable; called once).
@@ -247,8 +352,7 @@ final class WatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
     /// application context (the complication's count).
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
         guard userInfo[WatchWire.key] as? String == "refresh" else { return }
-        let core = core
-        Task { Self.publish(await core.payload()) }
+        Task { @MainActor in self.refreshWatch() }
     }
 
     static func publish(_ payload: WatchPayload) {

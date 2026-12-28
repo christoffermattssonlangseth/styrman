@@ -15,9 +15,9 @@ final class WatchRelayTests: XCTestCase {
                                     Option(id: "aa", kind: "allow_always", label: "Always"),
                                     Option(id: "d1", kind: "reject_once", label: "No")]
 
-    private static func approval(_ id: String, text: String = "rm -rf build", truncated: Bool? = nil,
-                                 options: [Option] = allowDeny) -> Request {
-        Request(id: id, text: text, detail: nil, truncated: truncated, options: options, questions: nil)
+    private static func approval(_ id: String, text: String = "rm -rf build", detail: String? = nil,
+                                 truncated: Bool? = nil, options: [Option] = allowDeny) -> Request {
+        Request(id: id, text: text, detail: detail, truncated: truncated, options: options, questions: nil)
     }
 
     private static func session(_ id: String, status: String, prompts: Bool = true, agent: String = "Claude",
@@ -33,6 +33,10 @@ final class WatchRelayTests: XCTestCase {
         var snapshots: [String: SafeSnapshot] = [:]
         var down: Set<String> = []
         var answerError: (any Error)?
+        /// Set: answers say whether the agent confirmed them.
+        var confirm: SafeAnswerResult?
+        /// Listing takes this long once something was sent.
+        var slowAfterWrite: Double = 0
         var reply: String?
         private(set) var answers: [String] = []
         private(set) var prompts: [String] = []
@@ -43,7 +47,9 @@ final class WatchRelayTests: XCTestCase {
             SafeBackend(
                 machines: { self.locked { self.machines } },
                 snapshot: { c in
-                    try self.locked {
+                    let slow = self.locked { self.answers.isEmpty && self.prompts.isEmpty ? 0 : self.slowAfterWrite }
+                    if slow > 0 { try await Task.sleep(nanoseconds: UInt64(slow * 1_000_000_000)) }
+                    return try self.locked {
                         if self.down.contains(c.deviceId) { throw URLError(.timedOut) }
                         return self.snapshots[c.deviceId] ?? SafeSnapshot(sessions: [])
                     }
@@ -55,12 +61,24 @@ final class WatchRelayTests: XCTestCase {
                         self.answers.append("\(c.deviceId)/\(session)/\(request)/\(option)")
                     }
                 },
-                prompt: { c, session, text in self.locked { self.prompts.append("\(c.deviceId)/\(session)/\(text)") } })
+                prompt: { c, session, text in self.locked { self.prompts.append("\(c.deviceId)/\(session)/\(text)") } },
+                answerConfirmed: confirmer)
+        }
+
+        private var confirmer: (@Sendable (Credentials, String, String, String) async throws -> SafeAnswerResult)? {
+            guard let result = locked({ confirm }) else { return nil }
+            return { c, session, request, option in
+                try self.locked {
+                    if let e = self.answerError { throw e }
+                    self.answers.append("\(c.deviceId)/\(session)/\(request)/\(option)")
+                }
+                return result
+            }
         }
     }
 
     private func core(_ fake: Fake) -> WatchRelayCore {
-        WatchRelayCore(backend: fake.backend, now: { Date(timeIntervalSince1970: 1000) })
+        WatchRelayCore(backend: fake.backend, now: { Date(timeIntervalSince1970: 1000) }, listAfterWrite: 0.3)
     }
 
     // MARK: The list
@@ -105,6 +123,19 @@ final class WatchRelayTests: XCTestCase {
         XCTAssertEqual(items[1].deny?.id, "d1")
         XCTAssertEqual(items[2].allow?.id, "a1")
         XCTAssertLessThanOrEqual(items[1].line.count, WatchRelayCore.lineChars)
+    }
+
+    func testDetailsAreShownAndTooLongDetailsCanOnlyBeDenied() {
+        let snapshot = SafeSnapshot(sessions: [Self.session("s", status: "needs_approval", requests: [
+            Self.approval("short", text: "Edit", detail: "{\"path\": \"a.swift\"}"),
+            Self.approval("hidden", text: "Edit", detail: String(repeating: "z", count: WatchRelayCore.textChars)),
+        ])])
+        let items = WatchRelayCore.items(on: "m1", snapshot)
+        XCTAssertEqual(items[0].text, "Edit\n\n{\"path\": \"a.swift\"}", "what the edit does is on the screen")
+        XCTAssertEqual(items[0].allow?.id, "a1")
+        XCTAssertEqual(items[0].line, "Edit")
+        XCTAssertNil(items[1].allow, "a short title doesn't make a long edit allowable")
+        XCTAssertEqual(items[1].deny?.id, "d1")
     }
 
     func testOnlyAnAlwaysAllowSaysSo() {
@@ -177,6 +208,72 @@ final class WatchRelayTests: XCTestCase {
         XCTAssertEqual(reply.outcome, .answered(allow: true))
         XCTAssertEqual(fake.answers, ["m1/s1/r1/a1"])
         XCTAssertNotNil(reply.payload)
+    }
+
+    func testAnUnconfirmedAnswerSaysSo() async {
+        let fake = waitingFake()
+        fake.confirm = .unconfirmed
+        let reply = await core(fake).handle(.answer(machine: "m1", session: "s1", request: "r1", option: "a1", allow: true))
+        XCTAssertEqual(reply.outcome, .unconfirmed(allow: true))
+        XCTAssertEqual(fake.answers, ["m1/s1/r1/a1"])
+        XCTAssertFalse(reply.outcome.summary.contains("✓"))
+
+        let closed = waitingFake()
+        closed.confirm = .closed
+        let late = await core(closed).handle(.answer(machine: "m1", session: "s1", request: "r1", option: "a1", allow: true))
+        XCTAssertEqual(late.outcome, .closed)
+    }
+
+    func testAWriteAnswersEvenWhenTheListIsSlow() async {
+        let fake = waitingFake()
+        fake.slowAfterWrite = 5
+        let started = Date()
+        let reply = await core(fake).handle(.answer(machine: "m1", session: "s1", request: "r1", option: "d1", allow: false))
+        XCTAssertEqual(reply.outcome, .answered(allow: false))
+        XCTAssertNil(reply.payload, "the outcome isn't held back by the list")
+        XCTAssertEqual(reply.atMs, 1_000_000)
+        let sent = await core(fake).handle(.prompt(machine: "m1", session: "s1", text: "go on"))
+        XCTAssertEqual(sent.outcome, .sent)
+        XCTAssertNil(sent.payload)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+    }
+
+    func testALineLostAfterSendingIsNotCalledNotSent() async {
+        let fake = waitingFake()
+        fake.answerError = URLError(.timedOut)
+        let reply = await core(fake).handle(.answer(machine: "m1", session: "s1", request: "r1", option: "a1", allow: true))
+        XCTAssertEqual(reply.outcome, .unknown)
+        XCTAssertTrue(reply.outcome.settled, "not offered again as if nothing happened")
+        XCTAssertTrue(WatchRequest.prompt(machine: "", session: "", text: "").writes)
+        XCTAssertFalse(WatchRequest.refresh.writes)
+    }
+
+    func testARequestTheListCanNotSettleIsNotCalledClosed() async {
+        let lists: [SafeSnapshot] = [
+            // An older Mac couldn't read the session's history.
+            SafeSnapshot(sessions: [Self.session("s1", status: "needs_approval", requests: [
+                Request(id: "unreadable-s1", text: "?", detail: nil, truncated: nil, options: [], questions: nil)])]),
+            // Only its first requests were listed.
+            SafeSnapshot(sessions: [Self.session("s1", status: "needs_approval",
+                                                 requests: (0..<SafeBounds.requests).map { Self.approval("x\($0)") })]),
+            // Asking, but past the sessions the Mac reads.
+            SafeSnapshot(sessions: [Self.session("s1", status: "needs_approval")]),
+            // Left out to keep the list small.
+            SafeSnapshot(sessions: [], omitted: 3),
+        ]
+        for (i, list) in lists.enumerated() {
+            let fake = Fake()
+            fake.snapshots["m1"] = list
+            let reply = await core(fake).handle(.answer(machine: "m1", session: "s1", request: "r1", option: "a1", allow: true))
+            guard case .failed(let message) = reply.outcome else { XCTFail("\(i): \(reply.outcome)"); continue }
+            XCTAssertTrue(message.contains("iPhone"), message)
+            XCTAssertTrue(fake.answers.isEmpty)
+        }
+        // Gone from a complete list: closed.
+        let fake = Fake()
+        fake.snapshots["m1"] = SafeSnapshot(sessions: [Self.session("s2", status: "working")])
+        let reply = await core(fake).handle(.answer(machine: "m1", session: "s1", request: "r1", option: "a1", allow: true))
+        XCTAssertEqual(reply.outcome, .closed)
     }
 
     func testDenySendsTheDenyOption() async {
@@ -294,8 +391,9 @@ final class WatchRelayTests: XCTestCase {
         let payload = WatchPayload(items: WatchRelayCore.items(on: "m1", SafeSnapshot(sessions: [
             Self.session("s1", status: "needs_approval", requests: [Self.approval("r1")]),
         ])), more: 2, unreachable: ["x"], atMs: 5)
-        for outcome: WatchReply.Outcome in [.listed, .answered(allow: true), .closed, .sent, .reply(nil), .reply("r"), .failed("f")] {
-            let reply = WatchReply(outcome: outcome, payload: payload)
+        for outcome: WatchReply.Outcome in [.listed, .answered(allow: true), .unconfirmed(allow: false),
+                                                  .closed, .sent, .reply(nil), .reply("r"), .failed("f"), .unknown] {
+            let reply = WatchReply(outcome: outcome, payload: payload, atMs: 7)
             XCTAssertEqual(WatchWire.decode(WatchReply.self, WatchWire.encode(reply)), reply)
         }
         XCTAssertNil(WatchWire.decode(WatchRequest.self, Data("{\"bogus\":{}}".utf8)))

@@ -37,6 +37,35 @@ final class WatchDelegate: NSObject, WKApplicationDelegate, UNUserNotificationCe
             UNNotificationCategory(identifier: "PERMISSION_ACT_ALWAYS", actions: [allowAlways, deny],
                                    intentIdentifiers: [], options: []),
         ])
+        Self.scheduleRefresh()
+    }
+
+    /// The face's count goes stale while the app is closed: ask the phone now and then.
+    static func scheduleRefresh() {
+        WKApplication.shared().scheduleBackgroundRefresh(withPreferredDate: .now.addingTimeInterval(15 * 60),
+                                                         userInfo: nil) { _ in }
+    }
+
+    func handle(_ backgroundTasks: Set<WKRefreshBackgroundTask>) {
+        for task in backgroundTasks {
+            switch task {
+            case let refresh as WKApplicationRefreshBackgroundTask:
+                // Out of reach, this queues one ask; the list then comes back as context.
+                Task { @MainActor in
+                    await WatchStore.shared.refresh()
+                    Self.scheduleRefresh()
+                    refresh.setTaskCompletedWithSnapshot(false)
+                }
+            case let delivery as WKWatchConnectivityRefreshBackgroundTask:
+                // The list arrives through the session's delegate; give it a moment.
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    delivery.setTaskCompletedWithSnapshot(false)
+                }
+            default:
+                task.setTaskCompletedWithSnapshot(false)
+            }
+        }
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)

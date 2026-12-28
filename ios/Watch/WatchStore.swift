@@ -11,8 +11,9 @@ import WidgetKit
 final class WatchStore {
     static let shared = WatchStore()
 
-    /// The latest list; from disk (old) until the phone answers.
-    private(set) var payload: WatchPayload? = WatchCount.load()
+    /// The latest list from the phone. Only kept in memory: what an agent asked stays
+    /// off the watch's disk (the complication keeps just the count).
+    private(set) var payload: WatchPayload?
     /// The list came from the phone since launch.
     private(set) var fresh = false
     private(set) var reachable = false
@@ -20,6 +21,8 @@ final class WatchStore {
     private(set) var problem: String?
     /// Allow / Deny tapped on a notification, to send and show the outcome of.
     var notificationAnswer: NotificationAnswer?
+    /// Lists the phone began before this (its clock) are older than a write since.
+    @ObservationIgnored private var floorMs: Int64 = 0
 
     struct NotificationAnswer: Identifiable, Equatable {
         let id = UUID()
@@ -52,16 +55,35 @@ final class WatchStore {
     func ask(_ request: WatchRequest) async -> WatchReply {
         reachable = WCSession.default.isReachable
         let reply = await Self.send(request)
-        if let payload = reply.payload { take(payload) }
-        if case .failed = reply.outcome {} else { problem = nil }
+        if let at = reply.atMs { floorMs = max(floorMs, at) }
+        if let payload = reply.payload {
+            take(payload)
+        } else if case .answer(let machine, let session, let id, _, _) = request, reply.outcome.answeredOrClosed {
+            // The Macs were slow to list: at least drop the one just answered.
+            drop(machine: machine, session: session, request: id)
+        }
+        switch reply.outcome {
+        case .failed, .unknown: break
+        default: problem = nil
+        }
         return reply
     }
 
+    /// A list begun before the one shown, or before a write since, is out of date.
     fileprivate func take(_ payload: WatchPayload) {
+        guard payload.atMs >= floorMs, payload.atMs >= (self.payload?.atMs ?? 0) else { return }
         self.payload = payload
         fresh = true
         problem = nil
         WatchCount.save(payload)
+        WidgetCenter.shared.reloadTimelines(ofKind: WatchCount.widgetKind)
+    }
+
+    private func drop(machine: String, session: String, request: String) {
+        guard var now = payload else { return }
+        now.items.removeAll { ($0.machine == machine || machine.isEmpty) && $0.session == session && $0.request == request }
+        payload = now
+        WatchCount.save(now)
         WidgetCenter.shared.reloadTimelines(ofKind: WatchCount.widgetKind)
     }
 
@@ -72,22 +94,25 @@ final class WatchStore {
     }
 
     /// Off the main actor: WatchConnectivity calls back on its own queue.
-    private nonisolated static func send(_ request: WatchRequest) async -> WatchReply {
+    nonisolated static func send(_ request: WatchRequest) async -> WatchReply {
         let session = WCSession.default
         guard session.activationState == .activated, session.isReachable else {
-            // Ask again once the phone is back; the list then comes as context.
-            if session.activationState == .activated, request == .refresh {
+            // Ask again once the phone is back (once, however often asked); the list then comes as context.
+            if session.activationState == .activated, request == .refresh,
+               !session.outstandingUserInfoTransfers.contains(where: { $0.userInfo[WatchWire.key] as? String == "refresh" }) {
                 session.transferUserInfo([WatchWire.key: "refresh"])
             }
             return WatchReply(outcome: .failed("Can't reach your iPhone. Keep it nearby with Bluetooth on."))
         }
         let data = WatchWire.encode(request)
+        // Once a write is on its way, a lost reply doesn't mean it wasn't sent.
+        let lost: WatchReply.Outcome = request.writes ? .unknown : .failed("Your iPhone didn't answer.")
         return await withCheckedContinuation { (done: CheckedContinuation<WatchReply, Never>) in
             session.sendMessageData(data, replyHandler: { reply in
                 done.resume(returning: WatchWire.decode(WatchReply.self, reply)
-                    ?? WatchReply(outcome: .failed("Update Styrman on your iPhone.")))
-            }, errorHandler: { error in
-                done.resume(returning: WatchReply(outcome: .failed("Your iPhone didn't answer. \(error.localizedDescription)")))
+                    ?? WatchReply(outcome: request.writes ? .unknown : .failed("Update Styrman on your iPhone.")))
+            }, errorHandler: { _ in
+                done.resume(returning: WatchReply(outcome: lost))
             })
         }
     }
@@ -101,7 +126,7 @@ final class WatchStore {
             let reachable = session.isReachable
             let context = session.receivedApplicationContext[WatchWire.key] as? Data
             Task { @MainActor in
-                if let context, let payload = WatchWire.decode(WatchPayload.self, context), self.store?.fresh != true {
+                if let context, let payload = WatchWire.decode(WatchPayload.self, context) {
                     self.store?.take(payload)
                 }
                 self.store?.reachabilityChanged(reachable)

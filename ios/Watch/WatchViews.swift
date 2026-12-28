@@ -84,7 +84,15 @@ struct OutcomeText: View {
     var body: some View {
         Text(outcome.summary)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(outcome.settled ? Color.green : Color.orange)
+            .foregroundStyle(good ? Color.green : Color.orange)
+    }
+
+    /// Done as asked; anything unsure or refused is in orange.
+    private var good: Bool {
+        switch outcome {
+        case .answered, .sent, .listed, .reply, .closed: true
+        case .unconfirmed, .unknown, .failed: false
+        }
     }
 }
 
@@ -250,6 +258,7 @@ struct ApprovalView: View {
             DictateButton(title: "Say allow or deny") { said in
                 switch WatchVoice.decision(from: said) {
                 case true? where item.allow == nil: note = "Heard “allow”, but this can only be denied here."
+                case false? where item.deny == nil: note = "Heard “deny”, but this one can't be denied here."
                 case let decision?: note = nil; heard = decision
                 case nil: note = "Heard “\(said)”. Say “allow” or “deny”."
                 }

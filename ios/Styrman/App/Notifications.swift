@@ -324,6 +324,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                 n.threadIdentifier = content.threadIdentifier
                 try? await center.add(UNNotificationRequest(identifier: "answer-failed-\(request)", content: n, trigger: nil))
             }
+            #if !targetEnvironment(macCatalyst)
+            // Also answered from a watch showing the phone's buttons: its list follows.
+            await MainActor.run { WatchRelay.shared.refreshWatch() }
+            #endif
             return
         }
         if action == "ADMIN_APPROVE" || action == "ADMIN_DENY" {
