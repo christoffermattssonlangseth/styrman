@@ -189,6 +189,8 @@ struct State {
     hold: Option<(String, Instant)>,
     /// Set by the machine watchdog while the Mac is strained: nothing new starts.
     machine_hold: Option<String>,
+    /// `StartsHeld` guards alive: nothing new starts while there is one.
+    starts_held: u32,
     other_heavy: u32,
     settings: Settings,
     probe: Option<Arc<dyn Probe>>,
@@ -376,6 +378,20 @@ impl Gate {
         if changed {
             self.wake();
         }
+    }
+
+    /// Nothing new starts until the guard is dropped.
+    pub(crate) fn hold_starts(self: &Arc<Self>) -> StartsHeld {
+        self.lock().starts_held += 1;
+        StartsHeld(self.clone())
+    }
+
+    /// What runs now: the program and its subcommand, or `None` where the queue
+    /// doesn't know the command (jobs, nights, checks).
+    pub(crate) fn running_commands(&self) -> Vec<Option<String>> {
+        let state = self.lock();
+        let running = state.running.iter();
+        running.map(|run| run.item.command.clone()).collect()
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -962,6 +978,16 @@ fn check_waiting(state: &State, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// See `Gate::hold_starts`.
+pub(crate) struct StartsHeld(Arc<Gate>);
+
+impl Drop for StartsHeld {
+    fn drop(&mut self) {
+        self.0.lock().starts_held -= 1;
+        self.0.wake();
+    }
+}
+
 /// Why nothing new starts, apart from a pause.
 fn hold_reason(state: &State) -> Option<String> {
     state
@@ -973,6 +999,7 @@ fn hold_reason(state: &State) -> Option<String> {
 fn is_next(state: &State, id: &str) -> bool {
     !state.paused
         && state.machine_hold.is_none()
+        && state.starts_held == 0
         && state.running.is_empty()
         && state
             .waiting

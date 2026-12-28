@@ -6906,9 +6906,19 @@ impl Daemon {
             } => Ok(Response::Workload {
                 workload: self.workload_snapshot(),
             }),
-            Request::Machine => Ok(Response::Machine {
-                machine: self.machine.health().map(|h| Box::new((*h).clone())),
-            }),
+            Request::Machine => {
+                let machine = self.machine.health().map(|h| (*h).clone());
+                // In team mode names and paths across sessions are the owner's.
+                let team = self.lock().store.team_mode()? == policy::Mode::Team;
+                let machine = if team && !self.caller_is_owner(peer_pid) {
+                    machine.map(styr_core::machine::MachineHealth::without_names)
+                } else {
+                    machine
+                };
+                Ok(Response::Machine {
+                    machine: machine.map(Box::new),
+                })
+            }
             Request::Turn { action } => {
                 use styr_core::workload::TurnAction;
                 let gone = || anyhow::anyhow!("That place in the queue is gone (canceled, or the daemon restarted). Run the command again.");

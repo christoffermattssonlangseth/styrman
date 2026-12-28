@@ -41,7 +41,8 @@ pub struct IdleHelper {
 pub struct BootedSimulator {
     pub udid: String,
     pub name: String,
-    /// A running (or queued) xcodebuild may be using it.
+    /// It runs an app, a build may be using it, or it hasn't been seen idle for long
+    /// enough to say that it isn't used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_use: bool,
 }
@@ -104,7 +105,18 @@ pub struct MachineHealth {
 }
 
 impl MachineHealth {
-    /// Booted simulators that no build uses.
+    /// The level and the numbers, without what names sessions, simulators or folders.
+    pub fn without_names(self) -> Self {
+        Self {
+            idle_helpers: Vec::new(),
+            simulators: Vec::new(),
+            build_folders: Vec::new(),
+            log: Vec::new(),
+            ..self
+        }
+    }
+
+    /// Booted simulators that nothing has used for a while.
     pub fn idle_simulators(&self) -> impl Iterator<Item = &BootedSimulator> {
         self.simulators.iter().filter(|s| !s.in_use)
     }

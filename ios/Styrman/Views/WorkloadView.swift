@@ -123,6 +123,10 @@ private struct WorkloadView: View {
         } message: { ask in
             Text(ask.detail)
         }
+        .onChange(of: connection.machine.critical) { _, critical in
+            // The Mac recovered while this was open: nothing is offered any more.
+            if !critical { asking = nil }
+        }
         .onAppear { connection.openWorkload() }
         .onDisappear { connection.closeWorkload() }
     }
@@ -182,7 +186,7 @@ private enum MachineAsk {
         case .helpers(let all):
             "\(MachineHealth.listed(all.map(\.name))). They have nothing uncommitted, and stay in the list as finished."
         case .simulators(let all):
-            "\(MachineHealth.listed(all.map(\.name))). No build uses them."
+            "\(MachineHealth.listed(all.map(\.name))). Nothing has run in them for ten minutes."
         }
     }
 
@@ -213,9 +217,9 @@ private struct MachineSection: View {
             }
             Text("Agent sessions: \(health.sessions), \(health.idleSessions) idle")
                 .foregroundStyle(Theme.textSecondary)
-            if !health.idleHelpers.isEmpty {
-                Button("End idle helpers (\(health.idleHelpers.count))", systemImage: "moon.zzz") {
-                    asking = .helpers(health.idleHelpers)
+            if !health.offeredHelpers.isEmpty {
+                Button("End idle helpers (\(health.offeredHelpers.count))", systemImage: "moon.zzz") {
+                    asking = .helpers(health.offeredHelpers)
                 }
                 .disabled(connection.machine.pending)
             }
@@ -223,9 +227,9 @@ private struct MachineSection: View {
                 Text("Booted simulators: \(health.simulators.count), \(health.idleSimulators.count) unused")
                     .foregroundStyle(Theme.textSecondary)
             }
-            if !health.idleSimulators.isEmpty {
-                Button("Shut down idle simulators (\(health.idleSimulators.count))", systemImage: "power") {
-                    asking = .simulators(health.idleSimulators)
+            if !health.offeredSimulators.isEmpty {
+                Button("Shut down idle simulators (\(health.offeredSimulators.count))", systemImage: "power") {
+                    asking = .simulators(health.offeredSimulators)
                 }
                 .disabled(connection.machine.pending)
             }

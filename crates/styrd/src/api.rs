@@ -2314,6 +2314,9 @@ struct Connection {
     last_workload: Option<Workload>,
     /// The machine level this phone was last told.
     machine_level: styr_core::machine::MachineLevel,
+    /// The machine's health is to be read and sent (a phone that doesn't show the
+    /// workload only hears of a new level).
+    machine_due: bool,
     next_workload: tokio::time::Instant,
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
@@ -2582,6 +2585,7 @@ impl Connection {
             workload_subscribed: false,
             last_workload: None,
             machine_level: Default::default(),
+            machine_due: false,
             next_workload: tokio::time::Instant::now(),
             subs: HashMap::new(),
             shown_prompt_reviews: HashSet::new(),
@@ -2831,7 +2835,13 @@ impl Connection {
         let mut retry_catch_up = true;
         let mut machine = self.daemon.machine.subscribe();
         machine.mark_changed(); // how it is now, unless that is OK
+        let mut machine_read = None;
         loop {
+            // One at a time, so an older answer never follows a newer one.
+            if self.machine_due && machine_read.is_none() {
+                self.machine_due = false;
+                machine_read = Some(self.read_machine());
+            }
             let history = self
                 .paged
                 .iter()
@@ -3063,8 +3073,17 @@ impl Connection {
                 _ = tokio::time::sleep_until(ship_due.unwrap_or_else(tokio::time::Instant::now)),
                     if ship_due.is_some() => self.read_ship_feed(),
                 Ok(()) = machine.changed() => {
-                    let health = machine.borrow_and_update().clone();
-                    self.send_machine(tx, health).await?;
+                    let level = machine.borrow_and_update().level;
+                    self.machine_due |= self.workload_subscribed || level != self.machine_level;
+                }
+                found = async { machine_read.as_mut().expect("reading").await }, if machine_read.is_some() => {
+                    machine_read = None;
+                    if let Ok(Some(health)) = found
+                        && (self.workload_subscribed || health.level != self.machine_level)
+                    {
+                        self.machine_level = health.level;
+                        send(tx, &ServerMsg::Machine { machine: Box::new((*health).clone()) }).await?;
+                    }
                 }
                 _ = tokio::time::sleep_until(self.next_workload), if self.workload_subscribed => {
                     self.next_workload = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -3096,21 +3115,15 @@ impl Connection {
         }
     }
 
-    /// The machine's health, as the watchdog left it: nothing is worked out here. A
-    /// phone that doesn't show the workload only hears of a new level.
-    async fn send_machine(
-        &mut self,
-        tx: &mut Tx,
-        health: Arc<styr_core::machine::MachineHealth>,
-    ) -> anyhow::Result<()> {
-        if !self.workload_subscribed && health.level == self.machine_level
-            || self.daemon.check(&self.device, Need::Manage, None).is_err()
-        {
-            return Ok(());
-        }
-        self.machine_level = health.level;
-        let machine = Box::new((*health).clone());
-        send(tx, &ServerMsg::Machine { machine }).await
+    /// The machine's health, as the watchdog left it, if this phone may see it. Asking
+    /// that waits for the daemon's lock, so it happens apart from the connection,
+    /// which must keep answering and sending pings.
+    fn read_machine(&self) -> tokio::task::JoinHandle<Option<Arc<styr_core::machine::MachineHealth>>> {
+        let (d, device) = (self.daemon.clone(), self.device.clone());
+        tokio::task::spawn_blocking(move || {
+            d.check(&device, Need::Manage, None).ok()?;
+            d.machine.health()
+        })
     }
 
     async fn send_sessions(&mut self, tx: &mut Tx, with_projects: bool) -> anyhow::Result<()> {
@@ -4081,11 +4094,20 @@ impl Connection {
 
     fn machine_action(
         &self,
-        act: impl FnOnce(&Arc<Daemon>) -> anyhow::Result<String> + Send + 'static,
+        act: impl FnOnce(&Arc<Daemon>, &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<String>
+        + Send
+        + 'static,
     ) {
-        let d = self.daemon.clone();
+        let (d, device) = (self.daemon.clone(), self.device.clone());
         self.spawn_job(move || {
-            let (ok, message) = match act(&d) {
+            // Asked again before each target: it can wait behind another action, and
+            // the phone may be revoked meanwhile.
+            let allowed = || {
+                d.check(&device, Need::Manage, None)
+                    .map(drop)
+                    .map_err(|denied| anyhow::anyhow!("not allowed: {denied}"))
+            };
+            let (ok, message) = match act(&d, &allowed) {
                 Ok(message) => (true, message),
                 Err(error) => (false, format!("{error:#}")),
             };
@@ -4248,10 +4270,8 @@ impl Connection {
             ClientMsg::WorkloadSubscribe => {
                 self.workload_subscribed = true;
                 self.last_workload = None;
-                match self.daemon.machine.health() {
-                    Some(health) => self.send_machine(tx, health).await,
-                    None => Ok(()),
-                }
+                self.machine_due = true;
+                Ok(())
             }
             ClientMsg::WorkloadUnsubscribe => {
                 self.workload_subscribed = false;
@@ -4265,11 +4285,15 @@ impl Connection {
             | ClientMsg::WorkloadKeepWaiting { .. } => unreachable!("handled as a workload action"),
             // Both take a while (git, simctl): apart from this connection.
             ClientMsg::MachineEndIdleHelpers { sessions } => {
-                self.machine_action(move |d| d.end_idle_helpers(&sessions));
+                self.machine_action(move |d, allowed| {
+                    d.end_idle_helpers(&sessions, now_ms(), allowed)
+                });
                 Ok(())
             }
             ClientMsg::MachineShutdownSimulators { simulators } => {
-                self.machine_action(move |d| d.shut_down_simulators(&simulators));
+                self.machine_action(move |d, allowed| {
+                    d.shut_down_simulators(&simulators, now_ms(), allowed)
+                });
                 Ok(())
             }
             ClientMsg::GetRules => {

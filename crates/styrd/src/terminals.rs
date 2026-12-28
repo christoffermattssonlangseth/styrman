@@ -1145,6 +1145,23 @@ impl Terminals {
         Self::send_end(&mut self.lock(), launch);
     }
 
+    /// `end`, but only if the wrapper is there to take it now: an end that waits for
+    /// the wrapper could reach an agent that has gone back to work. False if not.
+    pub(crate) fn end_if_attached(&self, launch: &str) -> bool {
+        let mut g = self.lock();
+        let sent = g
+            .attached
+            .remove(launch)
+            .is_some_and(|tx| tx.send(TerminalAction::End).is_ok());
+        if sent {
+            g.last_seen.insert(launch.to_owned(), Instant::now());
+            g.drop_queued_menu_answer(launch);
+            g.mode_sets.remove(launch);
+            g.live_actions.remove(launch);
+        }
+        sent
+    }
+
     pub fn end_for_reopen(&self, launch: &str) -> anyhow::Result<()> {
         let mut g = self.lock();
         anyhow::ensure!(

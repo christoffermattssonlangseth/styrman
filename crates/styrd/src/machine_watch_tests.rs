@@ -19,6 +19,13 @@ struct FakeMac {
     simulators: Mutex<Vec<(String, String)>>,
     dirty: Mutex<HashSet<PathBuf>>,
     down: Mutex<Vec<String>>,
+    /// Starts while git looks at a folder.
+    starts_during_git: Mutex<Option<Process>>,
+    /// (parent, pid) that started after the last listing.
+    just_started: Mutex<Vec<(u32, u32)>>,
+    /// Tried while a simulator shuts down: whether the queue started something.
+    queue: Mutex<Option<Arc<crate::workload::Gate>>>,
+    started: Mutex<Vec<bool>>,
 }
 
 impl FakeMac {
@@ -33,6 +40,29 @@ impl FakeMac {
             .unwrap()
             .push(process(pid, parent, program, args));
     }
+
+    /// Like `run`, but it started just now and not hours ago.
+    fn start(&self, pid: u32, parent: u32, program: &str, args: &str) {
+        self.processes.lock().unwrap().push(Process {
+            age_secs: Some(0),
+            ..process(pid, parent, program, args)
+        });
+    }
+
+    fn stop(&self, pid: u32) {
+        self.processes.lock().unwrap().retain(|p| p.pid != pid);
+    }
+
+    /// A booted simulator with what iOS runs in it.
+    fn boot(&self, pid: u32, udid: &str, name: &str) {
+        self.simulators
+            .lock()
+            .unwrap()
+            .push((udid.into(), name.into()));
+        let args = format!("launchd_sim /Users/x/Devices/{udid}/data/var/run/launchd.plist");
+        self.run(pid, 1, "launchd_sim", &args);
+        self.run(pid + 1, pid, &in_runtime("Spotlight.app/Spotlight"), "");
+    }
 }
 
 impl Sampler for FakeMac {
@@ -45,11 +75,34 @@ impl Sampler for FakeMac {
     fn booted_simulators(&self) -> Option<Vec<(String, String)>> {
         Some(self.simulators.lock().unwrap().clone())
     }
+    fn children(&self, pid: u32) -> Option<Vec<u32>> {
+        let mut all: Vec<u32> = self
+            .processes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.parent == pid)
+            .map(|p| p.pid)
+            .collect();
+        let new = self.just_started.lock().unwrap();
+        all.extend(new.iter().filter(|(parent, _)| *parent == pid).map(|p| p.1));
+        Some(all)
+    }
     fn shut_down_simulator(&self, udid: &str) -> Result<()> {
+        if let Some(gate) = &*self.queue.lock().unwrap() {
+            gate.set_machine_hold(None);
+            let ticket = gate.enqueue("b".into(), WorkloadKind::Checks, "b".into(), None);
+            let started = ticket.try_start().unwrap().is_some();
+            self.started.lock().unwrap().push(started);
+        }
         self.down.lock().unwrap().push(udid.into());
         Ok(())
     }
     fn is_clean(&self, dir: &Path) -> bool {
+        self.processes
+            .lock()
+            .unwrap()
+            .extend(self.starts_during_git.lock().unwrap().take());
         !self.dirty.lock().unwrap().contains(dir)
     }
     fn build_folders(&self) -> Vec<BuildFolderSize> {
@@ -60,11 +113,19 @@ impl Sampler for FakeMac {
     }
 }
 
+fn in_runtime(app: &str) -> String {
+    format!("/Volumes/x/iOS 27.simruntime/Contents/Resources/RuntimeRoot/Applications/{app}")
+}
+
+const YES: &dyn Fn() -> Result<()> = &|| Ok(());
+
+/// It has run for hours.
 fn process(pid: u32, parent: u32, program: &str, args: &str) -> Process {
     Process {
         pid,
         parent,
-        program: program.into(),
+        age_secs: Some(9 * 3600),
+        path: program.into(),
         args: args.into(),
     }
 }
@@ -75,6 +136,21 @@ fn open() -> (Arc<Daemon>, Arc<FakeMac>) {
     mac.set(1, 300, 5.0);
     d.set_machine_sampler(mac.clone());
     (d, mac)
+}
+
+/// Critical from now on.
+fn make_critical(d: &Daemon, mac: &FakeMac) {
+    mac.set(22, 6, 5.0);
+    d.machine_sample(now_ms());
+    d.machine_sample(now_ms());
+    assert_eq!(level(d), Critical);
+}
+
+/// Looks for a quarter of an hour, up to `to`.
+fn look_until(d: &Daemon, to: i64) {
+    for ago in (0..=30).rev() {
+        d.machine_look(to - ago * 30_000).unwrap();
+    }
 }
 
 fn level(d: &Daemon) -> MachineLevel {
@@ -249,25 +325,108 @@ fn swap_left_over_from_an_earlier_shortage_holds_nothing() {
 }
 
 #[test]
-fn a_sample_that_saw_nothing_changes_nothing() {
+fn an_unreadable_value_keeps_the_hold_for_a_while() {
     let (d, mac) = open();
-    mac.set(12, 300, 5.0);
+    let unreadable_disk = |v: Vitals| Vitals {
+        pressure: Pressure {
+            free_bytes: None,
+            ..v.pressure
+        },
+        ..v
+    };
+    mac.set(0, 12, 5.0);
     d.machine_sample(0);
-    *mac.vitals.lock().unwrap() = Vitals::default();
-    for at in 1..20 {
+    assert_eq!(level(&d), Strained);
+    // The rest is fine, but whether the disk recovered isn't known.
+    *mac.vitals.lock().unwrap() = unreadable_disk(vitals(0, 0, 5.0, 1));
+    let mut at = 0;
+    while at + 15_000 < READING_KEPT {
+        at += 15_000;
         d.machine_sample(at);
+    }
+    assert_eq!(level(&d), Strained);
+    assert_eq!(d.machine.health().unwrap().summary, "disk 12 GB free");
+    // Nor does it hold the builds forever.
+    for _ in 0..5 {
+        at += 15_000;
+        d.machine_sample(at);
+    }
+    assert_eq!(level(&d), Fine);
+
+    // The same when nothing at all can be read.
+    mac.set(0, 12, 5.0);
+    d.machine_sample(at);
+    *mac.vitals.lock().unwrap() = Vitals::default();
+    for n in 1..20 {
+        d.machine_sample(at + n * 15_000);
     }
     assert_eq!(level(&d), Strained);
 }
 
 #[test]
+fn old_swap_holds_nothing_where_memory_pressure_is_unknown() {
+    let (d, mac) = open();
+    let set = |swap: u64| {
+        let v = vitals(swap, 300, 5.0, 1);
+        *mac.vitals.lock().unwrap() = Vitals {
+            pressure: Pressure {
+                memory: None,
+                ..v.pressure
+            },
+            ..v
+        };
+    };
+    set(22);
+    for n in 0..100 {
+        d.machine_sample(n * 15_000);
+    }
+    assert_eq!(level(&d), Fine);
+    // Growing swap still counts.
+    set(23);
+    d.machine_sample(100 * 15_000);
+    assert_eq!(level(&d), Strained);
+}
+
+#[test]
+fn a_restart_does_not_repeat_the_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let (d, mac) = open();
+        d.machine.configure(dir.path());
+        d.set_machine_sampler(mac.clone());
+        (d, mac)
+    };
+    // All of it in the past: a push from the future isn't believed.
+    let now = now_ms() - 10 * 60_000;
+    let critical = |d: &Daemon, mac: &FakeMac, at: i64| {
+        mac.set(0, 6, 5.0);
+        d.machine_sample(at).push | d.machine_sample(at + 15_000).push
+    };
+    let (d, mac) = start();
+    assert!(critical(&d, &mac, now - 40 * 60_000));
+    // Still the same strain, however long ago the push was.
+    let (d, mac) = start();
+    assert!(!critical(&d, &mac, now - 2 * 60_000));
+    // It recovers; the next one may be told again.
+    mac.set(0, 300, 5.0);
+    for n in 0..5 {
+        d.machine_sample(now + n);
+    }
+    let (d, mac) = start();
+    assert!(critical(&d, &mac, now));
+    // Recovered and back at once, over a restart: too soon.
+    mac.set(0, 300, 5.0);
+    for n in 0..5 {
+        d.machine_sample(now + 20_000 + n);
+    }
+    let (d, mac) = start();
+    assert!(!critical(&d, &mac, now + 60_000));
+}
+
+#[test]
 fn critical_is_pushed_once_with_the_causes() {
     let (d, mac) = open();
-    mac.simulators
-        .lock()
-        .unwrap()
-        .push(("U1".into(), "iPhone 17".into()));
-    mac.run(5, 1, "launchd_sim", "launchd_sim U1");
+    mac.boot(5, "U1", "iPhone 17");
     let _live = helper(&d, &mac, "idle", 100).1;
     mac.set(22, 6, 5.0);
     assert!(!d.machine_sample(0).push);
@@ -275,14 +434,13 @@ fn critical_is_pushed_once_with_the_causes() {
     assert_eq!(
         due,
         Due {
-            look: true,
             folders: false,
             push: true
         }
     );
     d.machine_folders();
     let later = now_ms() + 2 * 3_600_000;
-    d.machine_look(later).unwrap();
+    look_until(&d, later);
     let n = d.machine_notification();
     assert_eq!(n.category, Some("MACHINE"));
     assert_eq!(
@@ -308,14 +466,19 @@ fn critical_is_pushed_once_with_the_causes() {
     assert!(push_after(PUSH_EVERY + 60_000));
 }
 
-fn sims(booted: &[(&str, &str)], processes: &[Process]) -> Vec<(String, bool)> {
-    let booted = booted
+/// What a simulator with only iOS's own processes in it counts as, next to `others`.
+fn busy(booted: &[(&str, &str)], others: &[Process], running: &[Option<String>]) -> Vec<bool> {
+    let mac = FakeMac::default();
+    for (n, (udid, name)) in booted.iter().enumerate() {
+        mac.boot(1000 + 10 * n as u32, udid, name);
+    }
+    let mut processes = mac.processes().unwrap();
+    processes.extend_from_slice(others);
+    let builds = Builds::find(&processes, running);
+    simulator_roots(&processes)
         .iter()
-        .map(|(udid, name)| (udid.to_string(), name.to_string()))
-        .collect();
-    simulators_in_use(booted, Some(processes))
-        .into_iter()
-        .map(|s| (s.udid, s.in_use))
+        .zip(booted)
+        .map(|(root, (_, name))| simulator_busy(root, name, &processes, &builds))
         .collect()
 }
 
@@ -327,14 +490,11 @@ fn simulators_a_build_may_use_are_never_idle() {
         ("U3", "Clone 1 of iPhone 17"),
     ];
     let used = |program: &str, args: &str| -> Vec<bool> {
-        sims(&booted, &[process(9, 1, program, args)])
-            .into_iter()
-            .map(|(_, used)| used)
-            .collect()
+        busy(&booted, &[process(9, 1, program, args)], &[])
     };
     let build = |rest: &str| used("xcodebuild", &format!("/x/xcodebuild {rest}"));
     let sim = "platform=iOS Simulator";
-    assert_eq!(sims(&booted, &[]).iter().filter(|s| s.1).count(), 0);
+    assert_eq!(busy(&booted, &[], &[]), [false; 3]);
     assert_eq!(
         build(&format!("-destination {sim},id=U2 -scheme A test")),
         [false, true, true]
@@ -387,21 +547,94 @@ fn simulators_a_build_may_use_are_never_idle() {
         used("simctl", "simctl spawn U2 log stream"),
         [false, true, false]
     );
-    // Not known what runs: nothing is idle.
-    let unknown = simulators_in_use(vec![("U1".into(), "iPhone 17".into())], None);
-    assert!(unknown[0].in_use);
+    // Whatever else names one.
+    assert_eq!(used("python3", "appium --udid U1"), [true, false, false]);
+    // What the queue runs: a script or a job could use any.
+    let queue = |command: Option<&str>| busy(&booted, &[], &[command.map(str::to_owned)]);
+    assert_eq!(queue(Some("cargo test")), [false; 3]);
+    assert_eq!(queue(Some("zsh")), [true; 3]);
+    assert_eq!(queue(None), [true; 3]);
+}
+
+#[test]
+fn a_simulator_with_an_app_or_tool_in_it_is_in_use() {
+    let with = |path: &str| busy(&[("U1", "iPhone 17")], &[process(9, 1000, path, "")], &[])[0];
+    for app in [
+        "/Users/x/Devices/U1/data/Containers/Bundle/Application/A/Kant.app/Kant",
+        "/Users/x/Devices/U1/data/Containers/Bundle/Application/A/Kant.app/PlugIns/W.appex/W",
+        &in_runtime("MobileSafari.app/MobileSafari"),
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/debugserver",
+        "/bin/zsh",
+        "something",
+    ] {
+        assert!(with(app), "{app}");
+    }
+    for system in [
+        "/usr/libexec/CoreSimulatorBridge",
+        "/System/Library/Frameworks/StoreKit.framework/Support/storekitd",
+        "assetsd",
+        &in_runtime("Photos.app/PlugIns/PhotosWidget.appex/PhotosWidget"),
+        "/x/RuntimeRoot/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+    ] {
+        assert!(!with(system), "{system}");
+    }
+}
+
+#[test]
+fn a_simulator_is_idle_only_after_ten_quiet_minutes() {
+    let (d, mac) = open();
+    mac.boot(10, "U1", "iPhone 17");
+    let half = |n: i64| n * 30_000;
+    let idle_at = |at: i64| {
+        d.machine_look(at).unwrap();
+        d.machine.health().unwrap().idle_simulators().count() == 1
+    };
+    let quiet = |from: i64| {
+        for n in 0..20 {
+            assert!(!idle_at(from + half(n)), "after {n} half minutes");
+        }
+        // One more, as looking takes a moment itself.
+        idle_at(from + half(20));
+        assert!(idle_at(from + half(21)));
+    };
+    quiet(0);
+    // An app opens: in use at once, and for ten minutes after it closes.
+    mac.start(
+        50,
+        10,
+        "/x/Containers/Bundle/Application/A/Kant.app/Kant",
+        "Kant",
+    );
+    assert!(!idle_at(half(22)));
+    mac.stop(50);
+    quiet(half(23));
+    // Booted again, or nobody looked for a while: the count starts over.
+    mac.stop(10);
+    mac.run(60, 1, "launchd_sim", "launchd_sim /x/Devices/U1/data");
+    quiet(half(45));
+    quiet(half(70));
 }
 
 #[test]
 fn reads_ps_and_simctl() {
     let all = parse_processes(
-        "    1     0 /sbin/launchd\n  812     1 /Applications/Xcode 26.app/x/xcodebuild\n",
+        "    1     0 02-02:45:41 /sbin/launchd\n  812     1    01:36 /Applications/Xcode 26.app/x/xcodebuild\n",
         "    1 /sbin/launchd\n  812 xcodebuild -scheme A test\n",
     );
+    assert_eq!(all[0].age_secs, Some(((2 * 24 + 2) * 60 + 45) * 60 + 41));
     assert_eq!(
         all[1],
-        process(812, 1, "xcodebuild", "xcodebuild -scheme A test")
+        Process {
+            age_secs: Some(96),
+            ..process(
+                812,
+                1,
+                "/Applications/Xcode 26.app/x/xcodebuild",
+                "xcodebuild -scheme A test"
+            )
+        }
     );
+    assert_eq!(all[1].program(), "xcodebuild");
     let json = r#"{"devices":{"iOS-26":[
         {"udid":"U1","name":"iPhone 17","state":"Booted"},
         {"udid":"U2","name":"iPad","state":"Shutdown"}]}}"#;
@@ -413,25 +646,59 @@ fn reads_ps_and_simctl() {
 }
 
 #[test]
-fn shutting_down_skips_what_a_build_took_meanwhile() {
+fn shutting_down_skips_what_was_taken_meanwhile() {
     let (d, mac) = open();
-    *mac.simulators.lock().unwrap() = vec![
-        ("U1".into(), "iPhone 17".into()),
-        ("U2".into(), "iPad".into()),
-    ];
-    mac.run(5, 1, "launchd_sim", "launchd_sim");
-    d.watch_machine_at(0).unwrap();
-    assert_eq!(d.machine.health().unwrap().idle_simulators().count(), 2);
-    // Confirmed on the phone while a test run starts on U1.
-    mac.run(9, 1, "xcodebuild", "xcodebuild -destination id=U1 test");
-    let text = d
-        .shut_down_simulators(&["U1".into(), "U2".into(), "U3".into()])
-        .unwrap();
+    mac.boot(10, "U1", "iPhone 17");
+    mac.boot(20, "U2", "iPad");
+    mac.boot(30, "U3", "iPhone Air");
+    look_until(&d, now_ms());
+    assert_eq!(d.machine.health().unwrap().idle_simulators().count(), 3);
+    let all = ["U1", "U2", "U3", "U4"].map(str::to_owned);
+    let shut = |allowed| d.shut_down_simulators(&all, now_ms(), allowed);
+    // Only while critical, and only for an owner.
+    let refused = |result: Result<String>, why: &str| {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.starts_with("Nothing was") && error.contains(why),
+            "{error}"
+        );
+        assert!(mac.down.lock().unwrap().is_empty());
+    };
+    refused(shut(YES), "no longer critically strained");
+    make_critical(&d, &mac);
+    refused(shut(&|| anyhow::bail!("not allowed: revoked")), "revoked");
+    // Confirmed on the phone while a test run takes U1 and an app opens in U3.
+    mac.start(9, 1, "xcodebuild", "xcodebuild -destination id=U1 test");
+    mac.start(
+        50,
+        30,
+        "/x/Containers/Bundle/Application/A/Kant.app/Kant",
+        "Kant",
+    );
+    // And the queue starts nothing until the simulator is down.
+    *mac.queue.lock().unwrap() = Some(d.workload.clone());
     assert_eq!(
-        text,
-        "Shut down 1 simulator. Left 1 that a build may be using."
+        shut(YES).unwrap(),
+        "Shut down 1 simulator. Left 2 that may be in use."
     );
     assert_eq!(*mac.down.lock().unwrap(), ["U2"]);
+    assert_eq!(*mac.started.lock().unwrap(), [false]);
+    let ticket = d
+        .workload
+        .enqueue("c".into(), WorkloadKind::Checks, "c".into(), None);
+    assert!(ticket.try_start().unwrap().is_some(), "and then goes on");
+}
+
+#[test]
+fn a_simulator_nobody_watched_is_not_shut_down() {
+    let (d, mac) = open();
+    mac.boot(10, "U1", "iPhone 17");
+    make_critical(&d, &mac);
+    let text = d
+        .shut_down_simulators(&["U1".into()], now_ms(), YES)
+        .unwrap();
+    assert_eq!(text, "Shut down 0 simulators. Left 1 that may be in use.");
+    assert!(mac.down.lock().unwrap().is_empty());
 }
 
 fn native(name: &str) -> NativeSessionRef {
@@ -511,8 +778,12 @@ fn only_idle_unused_and_clean_helpers_are_offered_and_ended() {
         ("queued", helper(&d, &mac, "queued", 106)),
     ];
     turn(&d, "working", false);
-    mac.run(200, 103, "zsh", "zsh -c x");
-    mac.run(201, 200, "cargo", "cargo test");
+    // Any program will do, and whatever its parent is.
+    mac.start(200, 103, "/bin/zsh", "zsh -c x");
+    mac.start(201, 200, "node", "node build.js");
+    // These don't make it busy.
+    mac.start(210, 100, "/x/bin/styr", "/x/bin/styr hook claude StopWait");
+    mac.run(211, 100, "/Applications/Lunta.app/x/lunta-mcp", "lunta-mcp");
     mac.dirty.lock().unwrap().insert("/x/dirty".into());
     mac.processes.lock().unwrap().retain(|p| p.pid != 105);
     let queued = others[5].1.0.clone();
@@ -527,6 +798,9 @@ fn only_idle_unused_and_clean_helpers_are_offered_and_ended() {
         "nothing is offered while the Mac is fine"
     );
     mac.set(12, 300, 5.0);
+    d.watch_machine_at(later).unwrap();
+    assert!(offered(&d).is_empty(), "nor while it is only strained");
+    make_critical(&d, &mac);
     d.watch_machine_at(now_ms()).unwrap();
     assert!(offered(&d).is_empty(), "nobody has been idle for an hour");
     d.watch_machine_at(later).unwrap();
@@ -540,7 +814,7 @@ fn only_idle_unused_and_clean_helpers_are_offered_and_ended() {
     d.machine.lock().settings.idle_hours = 1e-9;
     let mut all: Vec<SessionId> = others.iter().map(|(_, (id, _))| id.clone()).collect();
     all.push(idle.clone());
-    let text = d.end_idle_helpers(&all).unwrap();
+    let text = d.end_idle_helpers(&all, now_ms(), YES).unwrap();
     assert_eq!(
         text,
         "Ended 1 idle helper. Kept 6 that are in use or have uncommitted changes."
@@ -562,10 +836,171 @@ fn a_helper_that_got_a_message_meanwhile_is_kept() {
     let (d, mac) = open();
     let (id, mut terminal) = helper(&d, &mac, "idle", 100);
     d.machine.lock().settings.idle_hours = 1e-9;
+    make_critical(&d, &mac);
     turn(&d, "idle", false);
-    let text = d.end_idle_helpers(&[id]).unwrap();
+    let text = d.end_idle_helpers(&[id], now_ms(), YES).unwrap();
     assert!(text.starts_with("Ended 0 idle helpers. Kept 1"), "{text}");
     assert!(terminal.try_recv().is_err());
+}
+
+/// Work that starts while the helper is being checked.
+#[test]
+fn a_helper_that_starts_something_during_the_checks_is_kept() {
+    let end = |prepare: &dyn Fn(&FakeMac)| {
+        let (d, mac) = open();
+        let (id, mut terminal) = helper(&d, &mac, "idle", 100);
+        d.machine.lock().settings.idle_hours = 1e-9;
+        make_critical(&d, &mac);
+        prepare(&mac);
+        d.end_idle_helpers(&[id], now_ms(), YES).unwrap();
+        terminal.try_recv().is_ok()
+    };
+    assert!(end(&|_| {}));
+    // While git looks at its folder.
+    assert!(!end(&|mac| {
+        *mac.starts_during_git.lock().unwrap() = Some(Process {
+            age_secs: Some(0),
+            ..process(300, 100, "node", "node build.js")
+        });
+    }));
+    // After the last listing.
+    assert!(!end(&|mac| mac
+        .just_started
+        .lock()
+        .unwrap()
+        .push((100, 301))));
+}
+
+#[test]
+fn ending_helpers_stops_when_it_is_no_longer_allowed_or_needed() {
+    let (d, mac) = open();
+    let (id, mut terminal) = helper(&d, &mac, "idle", 100);
+    d.machine.lock().settings.idle_hours = 1e-9;
+    let end = |allowed| d.end_idle_helpers(std::slice::from_ref(&id), now_ms(), allowed);
+    let calm = format!("{:#}", end(YES).unwrap_err());
+    assert!(calm.contains("no longer critically strained"), "{calm}");
+    make_critical(&d, &mac);
+    // Revoked after the first check, before the helper is ended.
+    let asked = std::cell::Cell::new(0);
+    let revoked = end(&|| {
+        asked.set(asked.get() + 1);
+        ensure!(asked.get() < 2, "not allowed: revoked");
+        Ok(())
+    });
+    assert!(format!("{:#}", revoked.unwrap_err()).contains("revoked"));
+    assert_eq!(asked.get(), 2);
+    assert!(terminal.try_recv().is_err());
+}
+
+/// An end that nobody takes must not reach the agent later, when it is at work.
+#[test]
+fn an_end_is_never_left_for_later() {
+    let (d, mac) = open();
+    let (id, terminal) = helper(&d, &mac, "idle", 100);
+    d.machine.lock().settings.idle_hours = 1e-9;
+    make_critical(&d, &mac);
+    drop(terminal); // the wrapper is between two polls
+    let text = d.end_idle_helpers(&[id], now_ms(), YES).unwrap();
+    assert!(text.starts_with("Ended 0"), "{text}");
+    assert!(d.terminals.attach("idle").try_recv().is_err());
+}
+
+#[test]
+fn a_helper_with_an_open_background_task_is_not_idle() {
+    use styr_core::{
+        event::{ToolInfo, ToolKind, ToolStatus},
+        ids::ToolCallId,
+    };
+    let (d, mac) = open();
+    let (id, _terminal) = helper(&d, &mac, "idle", 100);
+    make_critical(&d, &mac);
+    let later = now_ms() + 2 * 3_600_000;
+    let is_offered = || {
+        d.machine_look(later).unwrap();
+        offered(&d).contains(&id)
+    };
+    let ended = |call: &str| EventKind::TaskEnded {
+        call: ToolCallId(call.into()),
+        status: "completed".into(),
+        summary: None,
+    };
+    // A turn that calls `name` and ends.
+    let calls = |call: &str, name: &str| {
+        let tool = EventKind::ToolCall {
+            call: ToolCallId(call.into()),
+            tool: ToolInfo {
+                name: name.into(),
+                kind: ToolKind::Other,
+                title: name.into(),
+                input: serde_json::json!({}),
+                locations: vec![],
+            },
+            status: ToolStatus::Completed,
+            output: None,
+        };
+        event(&d, "idle", tool);
+        turn(&d, "idle", true);
+        assert_eq!(
+            d.summary(&id).unwrap().unwrap().status,
+            SessionStatus::Waiting
+        );
+    };
+    assert!(is_offered());
+    let shell = EventKind::TaskStarted {
+        call: ToolCallId("c1".into()),
+        shell: "b1".into(),
+    };
+    event(&d, "idle", shell);
+    assert!(!is_offered(), "a shell in the background");
+    event(&d, "idle", ended("c1"));
+    assert!(is_offered());
+    // A subagent has no process of its own.
+    calls("c2", "Agent");
+    assert!(!is_offered());
+    event(&d, "idle", ended("c2"));
+    assert!(is_offered());
+    calls("c3", "Read");
+    assert!(is_offered());
+    calls("c4", "CronCreate");
+    assert!(!is_offered(), "it wakes itself");
+}
+
+#[test]
+fn only_known_processes_below_an_agent_are_harmless() {
+    let now = 1_000_000_000;
+    // It got to work an hour ago.
+    let below = |children: &[(u32, &str, &str, Option<u64>)]| {
+        let mut all = vec![process(100, 1, "claude", "claude")];
+        for (n, (parent, path, args, age_secs)) in children.iter().enumerate() {
+            all.push(Process {
+                age_secs: *age_secs,
+                ..process(101 + n as u32, *parent, path, args)
+            });
+        }
+        harmless_below(&all, 100, Some(now - 3_600_000), now).map(|found| found.len())
+    };
+    let hook = (100, "/x/styr", "/x/styr hook claude StopWait", Some(5));
+    let host = (100, "/x/codex-code-mode-host", "x --listen", Some(5));
+    assert_eq!(below(&[]), Some(0));
+    assert_eq!(
+        below(&[hook, host, (100, "lunta-mcp", "", Some(3601))]),
+        Some(3)
+    );
+    for work in [
+        (100, "node", "node server.js", Some(3599)),
+        (100, "/bin/zsh", "zsh -c x", Some(5)),
+        // Something Codex runs, below its host.
+        (102, "python3", "python3 train.py", Some(5)),
+        (100, "/x/styr", "/x/styr turn -- cargo test", Some(5)),
+        (100, "node", "node", None),
+    ] {
+        assert_eq!(below(&[hook, host, work]), None, "{work:?}");
+    }
+    assert_eq!(
+        harmless_below(&[], 100, None, now),
+        None,
+        "the agent is gone"
+    );
 }
 
 #[tokio::test]
@@ -629,53 +1064,155 @@ async fn agents_are_told_once_of_the_strain_and_once_of_its_end() {
     assert_eq!(said("PreToolUse", "ls").await, None);
 }
 
-/// While the causes take forever to look up, samples, the hold and what phones
-/// read go on.
-#[test]
-fn a_slow_look_never_holds_up_the_level_or_the_phones() {
-    struct Stuck(std::sync::Barrier, std::sync::Barrier);
-    impl Sampler for Stuck {
-        fn vitals(&self) -> Vitals {
-            vitals(22, 6, 400.0, 4)
-        }
-        fn processes(&self) -> Option<Vec<Process>> {
-            self.0.wait();
-            self.1.wait();
-            None
-        }
-        fn booted_simulators(&self) -> Option<Vec<(String, String)>> {
-            None
-        }
-        fn shut_down_simulator(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn is_clean(&self, _: &Path) -> bool {
-            false
-        }
-        fn build_folders(&self) -> Vec<BuildFolderSize> {
-            vec![]
-        }
+/// Blocks in `processes` until told to go on.
+struct Stuck {
+    entered: mpsc::Sender<()>,
+    go_on: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Sampler for Stuck {
+    fn vitals(&self) -> Vitals {
+        vitals(22, 6, 400.0, 4)
     }
+    fn processes(&self) -> Option<Vec<Process>> {
+        let _ = self.entered.send(());
+        let _ = self.go_on.lock().unwrap().recv();
+        None
+    }
+    fn children(&self, _: u32) -> Option<Vec<u32>> {
+        None
+    }
+    fn booted_simulators(&self) -> Option<Vec<(String, String)>> {
+        None
+    }
+    fn shut_down_simulator(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn is_clean(&self, _: &Path) -> bool {
+        false
+    }
+    fn build_folders(&self) -> Vec<BuildFolderSize> {
+        vec![]
+    }
+}
+
+/// While the causes take forever to look up, samples, the hold and what phones
+/// read go on, and further looks don't pile up behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_look_holds_nothing_up_and_the_next_ones_become_one() {
     let (d, _) = open();
-    let mac = Arc::new(Stuck(
-        std::sync::Barrier::new(2),
-        std::sync::Barrier::new(2),
-    ));
-    d.set_machine_sampler(mac.clone());
-    let looking = d.clone();
-    let look = std::thread::spawn(move || looking.machine_look(0));
-    mac.0.wait();
+    let (entered, inside) = mpsc::channel();
+    let (release, go_on) = mpsc::channel();
+    d.set_machine_sampler(Arc::new(Stuck {
+        entered,
+        go_on: Mutex::new(go_on),
+    }));
+    let looking = tokio::spawn(look(d.clone()));
+    let wait = Duration::from_secs(10);
+    inside.recv_timeout(wait).unwrap();
     // The look hangs in the middle now.
     d.machine_sample(1);
     d.machine_sample(2);
     assert_eq!(level(&d), Critical);
     assert!(d.workload.snapshot().auto_hold.is_some());
     assert!(d.summaries(false).is_ok(), "the daemon's lock is free");
-    mac.1.wait();
-    // The second listing in the same look (simulators, then what uses them).
-    mac.0.wait();
-    mac.1.wait();
-    look.join().unwrap().unwrap();
+    for _ in 0..5 {
+        tokio::time::timeout(wait, look(d.clone())).await.unwrap();
+    }
+    release.send(()).unwrap();
+    inside.recv_timeout(wait).unwrap();
+    release.send(()).unwrap();
+    tokio::time::timeout(wait, looking).await.unwrap().unwrap();
+    assert!(inside.try_recv().is_err(), "one more look for all five");
+}
+
+/// The session list is read without the daemon's lock: here something else holds it.
+#[test]
+fn sessions_are_read_without_the_daemons_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db")).unwrap();
+    let d = Daemon::open(store, crate::default_adapters()).unwrap();
+    let id = d.set_sharing(&native("one"), true).unwrap();
+    d.read_store(|_| Ok(())).unwrap(); // connected
+    let (stalled, is_stalled) = mpsc::channel();
+    let (release, until) = mpsc::channel::<()>();
+    let holder = d.clone();
+    let holding = std::thread::spawn(move || holder.stall_until(&stalled, &until));
+    is_stalled.recv().unwrap();
+    let (done, result) = mpsc::channel();
+    let reader = d.clone();
+    let read = id.clone();
+    std::thread::spawn(move || {
+        let rows = reader
+            .read_store(|store| store.summary_rows(false))
+            .unwrap();
+        let work = reader
+            .read_store(|store| store.work_since(&read, 0))
+            .unwrap();
+        let _ = done.send((rows.len(), work));
+    });
+    let found = result.recv_timeout(Duration::from_secs(10));
+    drop(release);
+    holding.join().unwrap();
+    assert_eq!(found.unwrap(), (1, (None, false)));
+}
+
+#[test]
+fn a_probe_is_bounded_with_everything_it_started() {
+    let limit = Duration::from_secs(20);
+    assert_eq!(
+        run_for(&["/bin/echo", "hi"], limit).as_deref(),
+        Some("hi\n")
+    );
+    assert_eq!(run_for(&["/usr/bin/false"], limit), None);
+    // It ends, but leaves something behind that keeps the output open.
+    let started = Instant::now();
+    let left = ["/bin/sh", "-c", "sleep 30 & echo hi"];
+    assert_eq!(run_for(&left, Duration::from_millis(300)), None);
+    assert_eq!(
+        run_for(&["/bin/sleep", "30"], Duration::from_millis(300)),
+        None
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn lists_the_children_of_a_process() {
+    let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let children = children_of(std::process::id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(children.contains(&child.id()));
+}
+
+/// In team mode, names and paths across sessions are for the owner's own terminal.
+#[tokio::test]
+async fn styr_machine_names_nothing_to_others_in_team_mode() {
+    use styr_core::ipc::{Request, Response};
+    let (d, mac) = open();
+    mac.boot(10, "U1", "iPhone 17");
+    make_critical(&d, &mac);
+    d.machine_look(now_ms()).unwrap();
+    let named = async |owner: bool| {
+        let reply = if owner {
+            d.handle_as_test_owner(Request::Machine).await
+        } else {
+            d.handle_from_test_peer(Request::Machine, u32::MAX).await
+        };
+        let Response::Machine { machine: Some(m) } = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(m.level, Critical);
+        assert_eq!(m.sessions, 0);
+        (m.simulators.len(), m.log.is_empty())
+    };
+    assert_eq!(named(false).await, (1, false), "your own Mac");
+    d.lock()
+        .store
+        .set_team_mode(crate::policy::Mode::Team)
+        .unwrap();
+    assert_eq!(named(false).await, (0, true));
+    assert_eq!(named(true).await, (1, false));
 }
 
 #[test]

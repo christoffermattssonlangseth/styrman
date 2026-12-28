@@ -194,6 +194,10 @@ struct MachineHealth: Decodable, Equatable, Sendable {
         String(format: "%.1f GB", Double(bytes) / 1e9)
     }
 
+    /// What the owner may end or shut down: only offered while critical.
+    var offeredHelpers: [IdleHelper] { level == .critical ? idleHelpers : [] }
+    var offeredSimulators: [Simulator] { level == .critical ? idleSimulators : [] }
+
     /// The names an action is about to touch, for its confirmation.
     static func listed(_ names: [String], limit: Int = 8) -> String {
         let shown = names.prefix(limit).joined(separator: ", ")

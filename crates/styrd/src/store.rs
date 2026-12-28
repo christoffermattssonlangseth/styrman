@@ -268,6 +268,28 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Its file, or `None` for a store in memory.
+    pub(crate) fn file(&self) -> Option<PathBuf> {
+        let path = self.conn.path().filter(|path| !path.is_empty())?;
+        Some(path.into())
+    }
+
+    /// Another connection to a store's file that only reads, so a slow query doesn't
+    /// make everything else wait.
+    pub(crate) fn reader(path: &Path) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        Ok(Self {
+            conn,
+            summary_token_totals: Default::default(),
+            committed_catch_up: Default::default(),
+        })
+    }
+
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -2716,6 +2738,66 @@ impl Store {
             )
             .optional()?;
         Ok(call.map(ToolCallId))
+    }
+
+    /// What `session` did from `since` on: when it first got to work, and whether
+    /// something it left running in the background has no end on record. A call that
+    /// may have gone to the background (a subagent) counts as running until its end
+    /// is recorded, and so does a schedule that can wake the session.
+    pub(crate) fn work_since(
+        &self,
+        session: &SessionId,
+        since: TimestampMs,
+    ) -> Result<(Option<TimestampMs>, bool)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at_ms, kind, json_extract(body, '$.call'),
+                    CASE WHEN kind = 'tool_call' THEN json_extract(body, '$.status') END,
+                    CASE WHEN kind = 'tool_call' THEN json_extract(body, '$.tool.name') END,
+                    CASE WHEN kind = 'tool_call'
+                         THEN json_extract(body, '$.tool.input.run_in_background') = 1 END
+             FROM events WHERE session_id = ?1 AND at_ms >= ?2 AND kind IN (
+                 'user_message', 'turn_started', 'assistant_message', 'reasoning',
+                 'tool_call', 'task_started', 'task_ended')
+             ORDER BY seq",
+        )?;
+        let mut rows = stmt.query(params![session.as_str(), since])?;
+        let mut first: Option<TimestampMs> = None;
+        let mut scheduled = false;
+        let mut open = std::collections::HashSet::new();
+        let mut ended = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            let at: TimestampMs = row.get(0)?;
+            first = Some(first.map_or(at, |first| first.min(at)));
+            let kind: String = row.get(1)?;
+            let Some(call) = row.get::<_, Option<String>>(2)? else {
+                continue;
+            };
+            let name: Option<String> = row.get(4)?;
+            let name = name.as_deref().unwrap_or_default();
+            match kind.as_str() {
+                "task_started" => {
+                    open.insert(call);
+                }
+                "task_ended" => {
+                    open.remove(&call);
+                    ended.insert(call);
+                }
+                "tool_call" if row.get::<_, Option<String>>(3)?.as_deref() == Some("failed") => {
+                    open.remove(&call);
+                    ended.insert(call);
+                }
+                "tool_call" => {
+                    scheduled |= name == "CronCreate";
+                    if matches!(name, "Agent" | "Task" | "Workflow" | "Monitor")
+                        || row.get::<_, Option<bool>>(5)? == Some(true)
+                    {
+                        open.insert(call);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok((first, scheduled || !open.is_subset(&ended)))
     }
 
     pub fn event_kinds(&self, session: &SessionId) -> Result<Vec<EventKind>> {

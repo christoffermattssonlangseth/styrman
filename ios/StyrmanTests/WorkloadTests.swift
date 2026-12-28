@@ -114,6 +114,19 @@ struct WorkloadTests {
         #expect(try health(#"{"type":"machine","machine":{"level":"on_fire"}}"#).level == .strained)
     }
 
+    @Test func machineActionsAreOfferedOnlyWhileCritical() throws {
+        for (level, offered) in [("ok", 0), ("strained", 0), ("critical", 1)] {
+            let health = try health("""
+            {"type":"machine","machine":{"level":"\(level)",
+             "idle_helpers":[{"session":"s1","name":"fix","idle_since_ms":1}],
+             "simulators":[{"udid":"u1","name":"iPhone 17"},{"udid":"u2","name":"iPad","in_use":true}]}}
+            """)
+            #expect(health.idleHelpers.count == 1)
+            #expect(health.offeredHelpers.count == offered)
+            #expect(health.offeredSimulators.count == offered)
+        }
+    }
+
     @Test func machineActionsNameWhatTheOwnerConfirmed() throws {
         func fields(_ message: ClientMsg) throws -> [String: Any] {
             try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(message)) as? [String: Any])

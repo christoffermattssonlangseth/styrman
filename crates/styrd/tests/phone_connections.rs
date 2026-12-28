@@ -7361,6 +7361,10 @@ struct StrainedMac {
 impl styrd::daemon::machine_watch::Sampler for StrainedMac {
     fn vitals(&self) -> styrd::daemon::machine_watch::Vitals {
         styrd::daemon::machine_watch::Vitals {
+            pressure: styrd::workload::Pressure {
+                memory: Some(2),
+                ..Default::default()
+            },
             swap_bytes: Some(self.swap.load(std::sync::atomic::Ordering::SeqCst)),
             ..Default::default()
         }
@@ -7369,9 +7373,13 @@ impl styrd::daemon::machine_watch::Sampler for StrainedMac {
         Some(vec![styrd::daemon::machine_watch::Process {
             pid: 7,
             parent: 1,
-            program: "launchd_sim".into(),
-            args: String::new(),
+            age_secs: Some(3600),
+            path: "launchd_sim".into(),
+            args: "launchd_sim /x/Devices/U1/data".into(),
         }])
+    }
+    fn children(&self, _: u32) -> Option<Vec<u32>> {
+        None
     }
     fn booted_simulators(&self) -> Option<Vec<(String, String)>> {
         Some(vec![("U1".into(), "iPhone 17".into())])
@@ -7411,8 +7419,11 @@ async fn the_owners_phone_hears_of_strain_and_can_shut_simulators_down() {
             }
         }
     }
-    watch(0).await;
-    watch(15_000).await;
+    // Watched for a while: the simulator is known to be idle.
+    let now = now_ms();
+    for ago in (1..=22).rev() {
+        watch(now - ago * 30_000).await;
+    }
 
     // Told as it connects, without asking.
     let mut phone = server.connect().await;
@@ -7421,7 +7432,7 @@ async fn the_owners_phone_hears_of_strain_and_can_shut_simulators_down() {
     assert_eq!(health.summary, "swap 22 GB");
     // The same level again is only for a phone that shows the workload.
     mac.swap.store(23_000_000_000, std::sync::atomic::Ordering::SeqCst);
-    watch(30_000).await;
+    watch(now).await;
     phone.send(json!({"type":"workload_subscribe"})).await;
     let health = next(&mut phone).await;
     assert_eq!(health.summary, "swap 23 GB");
@@ -7438,6 +7449,52 @@ async fn the_owners_phone_hears_of_strain_and_can_shut_simulators_down() {
     };
     assert_eq!(message, "Shut down 1 simulator.");
     assert_eq!(*mac.down.lock().unwrap(), ["U1"]);
+    drop(phone);
+    server.stop().await;
+}
+
+/// A new level while the daemon's lock is taken (a slow query, a stalled disk) must
+/// not keep a connection from answering or from sending its pings.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_machine_level_never_makes_a_connection_wait_for_the_daemon() {
+    use styr_core::machine::MachineLevel;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(&dir.path().join("db"));
+    let mac = Arc::new(StrainedMac {
+        swap: 12_000_000_000.into(),
+        down: Default::default(),
+    });
+    let mut phone = server.connect().await;
+    let answers = async |phone: &mut Phone| {
+        phone.send(json!({"no": "type"})).await;
+        loop {
+            match phone.recv().await {
+                ServerMsg::Error { message, .. } if message.starts_with("bad message") => break,
+                ServerMsg::Machine { .. } => panic!("sent without asking whether it may"),
+                _ => {}
+            }
+        }
+    };
+    answers(&mut phone).await;
+
+    let (stalled, is_stalled) = std::sync::mpsc::channel();
+    let (release, until) = std::sync::mpsc::channel::<()>();
+    let daemon = server.daemon.clone();
+    let holding = std::thread::spawn(move || daemon.stall_until(&stalled, &until));
+    is_stalled.recv().unwrap();
+    server.daemon.set_machine_sampler(mac);
+    server.daemon.sample_machine_at(now_ms());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    answers(&mut phone).await;
+
+    drop(release);
+    holding.join().unwrap();
+    loop {
+        if let ServerMsg::Machine { machine } = phone.recv().await {
+            assert_eq!(machine.level, MachineLevel::Strained);
+            break;
+        }
+    }
     drop(phone);
     server.stop().await;
 }

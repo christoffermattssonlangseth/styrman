@@ -562,22 +562,31 @@ is short now: memory pressure above normal, or swap that grew by more than 0.5 G
 the last ten minutes.
 
 The hold ends once every value has been clearly better than its limit for a minute,
-so with the default limits a full disk needs about 23.5 GB free again.
+so with the default limits a full disk needs about 23.5 GB free again. A value that
+can't be read counts as it last was for ten minutes, and after that not at all.
 
-Workload shows the level and the causes under **This Mac**, and offers two things.
-Both ask first, and the Mac checks each one again right before:
+There is one push per critical spell and at most one every 30 minutes, also when the
+daemon restarts in between.
+
+Workload shows the level and the causes under **This Mac**. While the Mac is
+critical it also offers two things. Both ask first, and the Mac checks each one again
+right before. Whatever isn't known to be idle is left alone:
 
 - **End idle helpers** ends helper sessions that have been idle for over an hour.
-  Only ones whose folder has nothing uncommitted or untracked, with no build, queued
-  work or message of their own, and that nobody waits for. They stay in the list as
-  finished sessions.
-- **Shut down idle simulators** shuts down booted simulators that no running or
-  queued `xcodebuild` may be using. If a build doesn't say which simulator it uses,
-  none is offered.
+  Only ones whose folder has nothing uncommitted or untracked, with no queued work,
+  message or open background task, and that nobody waits for. A helper that still
+  runs any program it started while working (a build, a dev server, a script) is
+  kept. They stay in the list as finished sessions.
+- **Shut down idle simulators** shuts down booted simulators in which nothing but iOS
+  itself has run for ten minutes: a simulator with an app open is never offered. Nor
+  is one that a running or queued `xcodebuild` may be using, or any at all while the
+  queue runs a script that could use one. The queue starts nothing during the
+  shutdown.
 
 By itself Styrman never ends a session, stops a build, shuts down a simulator or
 deletes a file; the largest build folders are only listed. `styr machine` prints the
-same in the terminal. In team mode all of this is for the machine's owner.
+same in the terminal. In team mode all of this is for the machine's owner: anyone
+else's `styr machine` shows the level and the numbers, but no names or folders.
 
 To change a limit, create `machine.toml` in the daemon's data directory with the
 lines you want to change, and restart the daemon:

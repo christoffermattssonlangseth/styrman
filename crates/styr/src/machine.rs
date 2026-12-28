@@ -81,11 +81,7 @@ fn lines(m: &MachineHealth, now: i64) -> Vec<String> {
     if !m.simulators.is_empty() {
         out.push("Booted simulators:".into());
         for s in &m.simulators {
-            let used = if s.in_use {
-                "in use"
-            } else {
-                "no build uses it"
-            };
+            let used = if s.in_use { "in use" } else { "idle" };
             out.push(format!("  {}  {}  {used}", s.udid, s.name));
         }
     }
