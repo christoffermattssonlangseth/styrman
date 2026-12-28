@@ -18,8 +18,16 @@ pub enum BuildsCmd {
         /// Only on this kind of device: iphone, ipad or mac.
         #[arg(long)]
         app: Option<String>,
+        /// While there is not enough data, wait up to this many minutes for
+        /// the build to be used enough (for an install script, before the
+        /// build becomes the known-good one: only exit 0 says healthy).
+        #[arg(long, value_name = "MINUTES")]
+        wait: Option<u64>,
     },
 }
+
+/// How often a waiting `verdict` looks again.
+const WAIT_STEP: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The exit code: 0, but a verdict's own (0 healthy, 1 worse, 2 not enough data).
 pub fn run(action: Option<BuildsCmd>, json: bool) -> Result<i32> {
@@ -42,9 +50,19 @@ pub fn run(action: Option<BuildsCmd>, json: bool) -> Result<i32> {
             }
             Ok(0)
         }
-        Some(BuildsCmd::Verdict { commit, app }) => {
-            let (verdict, why) =
-                build_health::verdict(&data, mac.as_deref(), &commit, app.as_deref(), now_ms());
+        Some(BuildsCmd::Verdict { commit, app, wait }) => {
+            let until = now_ms() + wait.unwrap_or(0).min(24 * 60) as i64 * 60_000;
+            let (verdict, why) = loop {
+                let now = now_ms();
+                let found =
+                    build_health::verdict(&data, mac.as_deref(), &commit, app.as_deref(), now);
+                if found.0 != Verdict::NotEnoughData || now >= until {
+                    break found;
+                }
+                std::thread::sleep(
+                    WAIT_STEP.min(std::time::Duration::from_millis((until - now) as u64)),
+                );
+            };
             if json {
                 println!(
                     "{}",

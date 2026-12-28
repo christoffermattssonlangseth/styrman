@@ -8,6 +8,9 @@ import Observation
 #if canImport(UIKit)
 import UIKit
 #endif
+#if os(macOS)
+import AppKit
+#endif
 
 /// A local peer for the same commands and API requests used by the live connection.
 @MainActor
@@ -516,6 +519,11 @@ final class DaemonConnection {
     /// When a greeted connection was lost with the app in the foreground.
     @ObservationIgnored private var healthLostAt: ContinuousClock.Instant?
     @ObservationIgnored private var healthSaidLaunch = false
+    #if targetEnvironment(macCatalyst) || os(macOS)
+    /// The app is the active one on this Mac (`watchMacActive`).
+    @ObservationIgnored private var macActive = true
+    @ObservationIgnored private var macActiveWatched = false
+    #endif
     /// Notices starts that ended early. Tests give their own; connections on
     /// injected sockets have none otherwise.
     @ObservationIgnored var launchWatch: LaunchWatch?
@@ -846,7 +854,7 @@ final class DaemonConnection {
     private func clearConnection() {
         stopHeartbeat()
         slowPings = 0
-        if healthGreeted && foreground && healthLostAt == nil { healthLostAt = .now }
+        if healthGreeted && healthForeground && healthLostAt == nil { healthLostAt = .now }
         healthGreeted = false
         buildHealthSupported = false
         task = nil
@@ -1376,9 +1384,11 @@ final class DaemonConnection {
     }
 
     /// Send a message; `failed` runs (on the main actor) if it didn't leave the phone.
-    private func send(_ msg: ClientMsg, failed: (@MainActor () -> Void)? = nil) {
+    /// `sent` runs (on the main actor) once it did.
+    private func send(_ msg: ClientMsg, failed: (@MainActor () -> Void)? = nil,
+                      sent: (@MainActor () -> Void)? = nil) {
         if let local {
-            if !local.send(msg, on: self) { failed?() }
+            if local.send(msg, on: self) { sent?() } else { failed?() }
             return
         }
         guard let task, let data = try? encoder.encode(msg), let text = String(data: data, encoding: .utf8) else {
@@ -1386,8 +1396,8 @@ final class DaemonConnection {
             return
         }
         task.write(text) { ok in
-            guard !ok, let failed else { return }
-            Task { @MainActor in failed() }
+            guard let then = ok ? sent : failed else { return }
+            Task { @MainActor in then() }
         }
     }
 
@@ -1401,20 +1411,19 @@ final class DaemonConnection {
         var launch = false
         var reconnectMs: UInt64?
         var launchFailures: Int?
+        let lost = healthLostAt
+        let watch = activeLaunchWatch
         if hello {
             let current = AppBuildInfo.current
             build = current
             launch = !healthSaidLaunch
             healthSaidLaunch = true
-            if let lost = healthLostAt {
+            if let lost {
                 reconnectMs = UInt64(max(0, (ContinuousClock.now - lost) / .milliseconds(1)))
             }
-            if let watch = activeLaunchWatch {
+            if let watch {
                 let failed = watch.failures(of: current.id)
-                if failed > 0 {
-                    launchFailures = failed
-                    watch.reported()
-                }
+                if failed > 0 { launchFailures = failed }
                 // Connected: this start went fine.
                 watch.settled()
             }
@@ -1422,8 +1431,57 @@ final class DaemonConnection {
         healthLostAt = nil
         let misses = healthMisses
         healthMisses = 0
-        send(.appHealth(build: build, foreground: foreground, launch: launch, reconnectMs: reconnectMs,
-                        heartbeatMisses: misses > 0 ? misses : nil, launchFailures: launchFailures))
+        watchMacActive()
+        let (saidLaunch, failures) = (launch, launchFailures)
+        send(.appHealth(build: build, foreground: healthForeground, launch: launch, reconnectMs: reconnectMs,
+                        heartbeatMisses: misses > 0 ? misses : nil, launchFailures: launchFailures),
+             failed: { [weak self] in
+                 // It never left: the next connection's first report says it all again.
+                 guard let self, hello else { return }
+                 if saidLaunch { self.healthSaidLaunch = false }
+                 self.healthMisses += misses
+                 if let lost, self.healthLostAt.map({ $0 > lost }) ?? true { self.healthLostAt = lost }
+             },
+             sent: {
+                 // Only now are the failed starts the Mac's to keep.
+                 if let failures { watch?.reported(failures) }
+             })
+    }
+
+    /// In the foreground, for the health score: on a Mac, only while the app is
+    /// the active one (its connection stays up behind other apps all day).
+    private var healthForeground: Bool {
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        foreground && macActive
+        #else
+        foreground
+        #endif
+    }
+
+    /// On a Mac: follow the app becoming active and resigning, once.
+    private func watchMacActive() {
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        guard !macActiveWatched else { return }
+        macActiveWatched = true
+        #if os(macOS)
+        macActive = NSApplication.shared.isActive
+        #else
+        macActive = UIApplication.shared.applicationState == .active
+        #endif
+        // AppKit's own notices, by name: a Catalyst app gets them too.
+        for (name, active) in [("NSApplicationDidBecomeActiveNotification", true),
+                               ("NSApplicationDidResignActiveNotification", false)] {
+            NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.macActive != active else { return }
+                    self.macActive = active
+                    // Time behind other apps is not time spent reconnecting.
+                    if !active { self.healthLostAt = nil }
+                    self.reportHealth()
+                }
+            }
+        }
+        #endif
     }
 
     /// A card or the waiting bar is showing this open request to the user.
@@ -4625,8 +4683,14 @@ final class LaunchWatch {
         defaults.string(forKey: Self.failedBuild) == build ? defaults.integer(forKey: Self.failed) : 0
     }
 
-    func reported() {
-        defaults.removeObject(forKey: Self.failed)
-        defaults.removeObject(forKey: Self.failedBuild)
+    /// The Mac has `count` of them.
+    func reported(_ count: Int) {
+        let left = defaults.integer(forKey: Self.failed) - count
+        if left > 0 {
+            defaults.set(left, forKey: Self.failed)
+        } else {
+            defaults.removeObject(forKey: Self.failed)
+            defaults.removeObject(forKey: Self.failedBuild)
+        }
     }
 }

@@ -310,6 +310,8 @@ struct Open {
     foreground: bool,
     /// Foreground time is counted up to here.
     since_ms: i64,
+    /// The app is back on a newer connection and has told of losing this one.
+    superseded: bool,
 }
 
 impl Open {
@@ -325,29 +327,54 @@ impl Open {
 }
 
 static OPEN: LazyLock<Mutex<HashMap<u64, Open>>> = LazyLock::new(Default::default);
-/// When each device's last drop was counted: (data folder, device) → when.
-static DROPPED: LazyLock<Mutex<HashMap<(PathBuf, String), i64>>> = LazyLock::new(Default::default);
+/// Drops the Mac counted when a connection ended, which the app hasn't told
+/// of yet: (data folder, device) → when each was counted.
+static DROPPED: LazyLock<Mutex<HashMap<(PathBuf, String), Vec<i64>>>> =
+    LazyLock::new(Default::default);
 /// The Mac's and the app's view of one drop are at most this far apart (the app
 /// finds a dead connection by its next ping, up to half a minute later).
 const SAME_DROP_MS: i64 = 45_000;
+/// The longest reconnect taken at its word.
+const MAX_RECONNECT_MS: u64 = 3_600_000;
+/// When this daemon first had a connection, per data folder: a connection the
+/// app lost before then was to the daemon before this one (a restart), which
+/// is not the build's doing.
+static STARTED: LazyLock<Mutex<HashMap<PathBuf, i64>>> = LazyLock::new(Default::default);
 
-/// Count a drop the app reported, unless it was counted when it happened.
+/// Count a drop the app reported? Not one the Mac counted when it happened
+/// (each of those answers for one report), and not one from before this
+/// daemon had connections.
 fn fresh_drop(data_dir: &Path, device: &str, now: i64, reconnect_ms: u64) -> bool {
-    let mut dropped = DROPPED.lock().unwrap_or_else(|p| p.into_inner());
-    let key = (data_dir.to_owned(), device.to_owned());
-    let lost = now - reconnect_ms.min(3_600_000) as i64 - SAME_DROP_MS;
-    if dropped.get(&key).is_some_and(|&at| at >= lost) {
+    let lost = now - reconnect_ms.min(MAX_RECONNECT_MS) as i64;
+    let started = STARTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(data_dir)
+        .copied();
+    if started.is_none_or(|started| lost < started) {
         return false;
     }
-    dropped.insert(key, now);
-    true
+    let mut dropped = DROPPED.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(marks) = dropped.get_mut(&(data_dir.to_owned(), device.to_owned())) else {
+        return true;
+    };
+    marks.retain(|&at| now - at <= MAX_RECONNECT_MS as i64 + SAME_DROP_MS);
+    match marks.iter().position(|&at| at >= lost - SAME_DROP_MS) {
+        Some(same) => {
+            marks.remove(same);
+            false
+        }
+        None => true,
+    }
 }
 
 fn note_drop(data_dir: &Path, device: &str, now: i64) {
-    DROPPED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert((data_dir.to_owned(), device.to_owned()), now);
+    let mut dropped = DROPPED.lock().unwrap_or_else(|p| p.into_inner());
+    let marks = dropped
+        .entry((data_dir.to_owned(), device.to_owned()))
+        .or_default();
+    marks.retain(|&at| now - at <= MAX_RECONNECT_MS as i64 + SAME_DROP_MS);
+    marks.push(now);
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
@@ -377,9 +404,38 @@ pub fn connected(data_dir: &Path, device: &str, now: i64) -> u64 {
             build: None,
             foreground: false,
             since_ms: now,
+            superseded: false,
         },
     );
+    STARTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(data_dir.to_owned())
+        .or_insert(now);
     id
+}
+
+/// A binary is built at most this long before the install script notes it ...
+const BUILT_BEFORE_INSTALL_MS: i64 = 6 * 3_600_000;
+/// ... and its file is at most this much newer than the note (written at install).
+const BUILT_AFTER_INSTALL_MS: i64 = 3_600_000;
+
+/// The commit the install notes name for a build first seen now: only the
+/// iPhone's (the install script's device), and only when the binary was built
+/// for that install. An older binary on another phone is not the commit
+/// installed last.
+fn installed(data_dir: &Path, app: &str, built: &str, now: i64) -> Option<String> {
+    if app != "iPhone" {
+        return None;
+    }
+    let (commit, noted_ms) = crashes::installed_note_at(data_dir, now)?;
+    let built =
+        time::OffsetDateTime::parse(built.trim(), &time::format_description::well_known::Rfc3339)
+            .ok()?;
+    let built_ms = (built.unix_timestamp_nanos() / 1_000_000) as i64;
+    (noted_ms - BUILT_BEFORE_INSTALL_MS..=noted_ms + BUILT_AFTER_INSTALL_MS)
+        .contains(&built_ms)
+        .then_some(commit)
 }
 
 /// The app's report on a connection. True when it told of a drop not yet counted.
@@ -404,6 +460,15 @@ pub fn report(conn: u64, report: &Report, now: i64) -> bool {
         o.foreground = foreground;
     }
     let (data_dir, device) = (o.data_dir.clone(), o.device.clone());
+    if report.reconnect_ms.is_some() {
+        // The app has told of losing what it had before: when the Mac notices
+        // that an older connection is dead, that is this same loss.
+        for (other, o) in all.iter_mut() {
+            if *other < conn && o.data_dir == data_dir && o.device == device {
+                o.superseded = true;
+            }
+        }
+    }
     drop(all);
     let dropped = report
         .reconnect_ms
@@ -417,9 +482,7 @@ pub fn report(conn: u64, report: &Report, now: i64) -> bool {
                 uuids: clean_uuids(build),
                 built: clean(&build.built, 40),
                 first_seen_ms: now,
-                installed: (app != "Mac")
-                    .then(|| crashes::installed_commit_at(&data_dir, now))
-                    .flatten(),
+                installed: installed(&data_dir, app, &build.built, now),
             });
         }
         let n = counts(state, &id, &device, app, now);
@@ -432,7 +495,7 @@ pub fn report(conn: u64, report: &Report, now: i64) -> bool {
             n.launches += 1;
         }
         if let Some(ms) = report.reconnect_ms {
-            let ms = ms.min(3_600_000);
+            let ms = ms.min(MAX_RECONNECT_MS);
             n.reconnects += 1;
             n.reconnect_ms += ms;
             n.reconnect_max_ms = n.reconnect_max_ms.max(ms);
@@ -475,7 +538,7 @@ pub fn disconnected(conn: u64, now: i64, counts_as_drop: bool) -> bool {
     let Some((id, app)) = o.build.clone() else {
         return false;
     };
-    let dropped = o.foreground && counts_as_drop && !another;
+    let dropped = o.foreground && counts_as_drop && !another && !o.superseded;
     if step == 0 && !dropped {
         return false;
     }
@@ -854,6 +917,12 @@ fn alert(s: &BuildScore) -> crate::push::Notification {
 /// Pushes tried that reached no phone: (data folder, build/app) → when.
 static TRIED: LazyLock<Mutex<HashMap<(PathBuf, String), i64>>> = LazyLock::new(Default::default);
 
+/// When each data folder's builds were last looked at for a push.
+static LOOKED: LazyLock<Mutex<HashMap<PathBuf, i64>>> = LazyLock::new(Default::default);
+/// A connection that stays open has its builds looked at this often: for a
+/// crash report that came in since, or a push that reached no phone.
+const LOOK_EVERY_MS: i64 = 10 * 60_000;
+
 impl Daemon {
     /// The app's `app_health` on a connection.
     pub(crate) async fn app_health(self: &Arc<Self>, conn: u64, said: Report) {
@@ -862,13 +931,23 @@ impl Daemon {
             .await
             .unwrap_or(false);
         if worth_a_look || dropped {
-            self.build_health_alert().await;
+            self.build_health_look();
         }
     }
 
     /// A connection's minute passed.
     pub(crate) async fn build_health_tick(self: &Arc<Self>, conn: u64) {
         let _ = tokio::task::spawn_blocking(move || tick(conn, now_ms())).await;
+        let Some(dir) = self.data_dir() else { return };
+        let now = now_ms();
+        let due = LOOKED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&dir)
+            .is_none_or(|&at| now - at >= LOOK_EVERY_MS);
+        if due {
+            self.build_health_look();
+        }
     }
 
     /// A connection ended (`stopping`: because the daemon is).
@@ -877,8 +956,22 @@ impl Daemon {
             .await
             .unwrap_or(false);
         if dropped {
-            self.build_health_alert().await;
+            self.build_health_look();
         }
+    }
+
+    /// Look for a build to tell the owner about, off the connection's own loop:
+    /// reading the crash reports and reaching the push services can take a while,
+    /// and the phone's approvals don't wait for it.
+    fn build_health_look(self: &Arc<Self>) {
+        if let Some(dir) = self.data_dir() {
+            LOOKED
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(dir, now_ms());
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move { daemon.build_health_alert().await });
     }
 
     /// Tell the owner, once, about a fresh build that is clearly worse.
@@ -1104,6 +1197,8 @@ mod tests {
     fn reports_add_up_and_a_sleeping_mac_is_not_foreground_time() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
+        // The connection it had before, which the Mac hasn't seen end.
+        let before = connected(d, "phone", T0 - MIN);
         let conn = connected(d, "phone", T0);
         report(
             conn,
@@ -1140,6 +1235,95 @@ mod tests {
         assert_eq!(s.verdict, Verdict::Worse);
         assert_eq!(s.why, "1 failed launch (no earlier build to compare with)");
         disconnected(conn, T0 + 480 * MIN, false);
+        disconnected(before, T0 + 480 * MIN, false);
+    }
+
+    #[test]
+    fn two_losses_close_together_are_two_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let back = |ms| Report {
+            reconnect_ms: Some(ms),
+            ..hello(OLD)
+        };
+        // Each time the app is back on a new route before the Mac has seen the
+        // old connection end: only the app's word counts them.
+        let first = connected(d, "phone", T0);
+        report(first, &hello(OLD), T0);
+        let second = connected(d, "phone", T0 + 10_000);
+        assert!(report(second, &back(2_000), T0 + 10_000));
+        let third = connected(d, "phone", T0 + 20_000);
+        assert!(report(third, &back(1_000), T0 + 20_000), "another loss");
+        // The Mac notices the dead ones later, the last of them with nothing
+        // else open: they were counted when the app told of them.
+        assert!(!disconnected(first, T0 + 30_000, true));
+        let fourth = connected(d, "phone", T0 + 40_000);
+        assert!(report(fourth, &back(3_000), T0 + 40_000));
+        assert!(!disconnected(third, T0 + 50_000, true));
+        assert!(!disconnected(second, T0 + 50_000, true));
+        assert!(!disconnected(fourth, T0 + 60_000, false));
+        assert!(!disconnected(fourth, T0 + 60_000, true), "gone already");
+        let s = scores(d, None, T0 + MIN).remove(0);
+        assert_eq!((s.connects, s.drops, s.reconnects), (4, 3, 3));
+    }
+
+    #[test]
+    fn a_daemon_restart_is_not_the_apps_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // The daemon is new (no connection yet); the app lost the one before
+        // it 8 seconds ago, in the foreground, and says so.
+        let conn = connected(d, "phone", T0);
+        let said = Report {
+            reconnect_ms: Some(8_000),
+            ..hello(NEW)
+        };
+        assert!(!report(conn, &said, T0 + 100));
+        let s = scores(d, None, T0 + MIN).remove(0);
+        assert_eq!((s.drops, s.reconnects, s.reconnect_max_ms), (0, 1, 8_000));
+        // A loss after that is the app's.
+        assert!(disconnected(conn, T0 + MIN, true));
+        let again = connected(d, "phone", T0 + MIN + 5_000);
+        assert!(
+            !report(again, &said, T0 + MIN + 5_000),
+            "the Mac counted it"
+        );
+        let last = connected(d, "phone", T0 + 2 * MIN);
+        let said = Report {
+            reconnect_ms: Some(1_000),
+            ..hello(NEW)
+        };
+        assert!(report(last, &said, T0 + 2 * MIN));
+        assert_eq!(scores(d, None, T0 + 2 * MIN).remove(0).drops, 2);
+        disconnected(again, T0 + 3 * MIN, false);
+        disconnected(last, T0 + 3 * MIN, false);
+    }
+
+    #[test]
+    fn the_installed_commit_is_for_the_iphone_binary_built_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        crashes::note_install(d, "installed", "cccc3333", None).unwrap();
+        let now = now_ms();
+        let at = |ms: i64| {
+            time::OffsetDateTime::from_unix_timestamp_nanos(ms as i128 * 1_000_000)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        };
+        let fresh = at(now - 10 * MIN);
+        assert_eq!(
+            installed(d, "iPhone", &fresh, now + 1).as_deref(),
+            Some("cccc3333")
+        );
+        // An iPad, or a phone still on a binary from last week: not that commit.
+        assert_eq!(installed(d, "iPad", &fresh, now + 1), None);
+        assert_eq!(installed(d, "Mac", &fresh, now + 1), None);
+        assert_eq!(installed(d, "iPhone", &at(now - 7 * DAY_MS), now + 1), None);
+        assert_eq!(installed(d, "iPhone", "", now + 1), None);
+        // A pasted name that is no commit finds nothing, and doesn't panic.
+        assert_eq!(verdict(d, None, "1234567é", None, now).0.exit_code(), 2);
+        assert!(!crashes::same_build("1234567é", "12345678"));
     }
 
     #[test]
@@ -1189,7 +1373,27 @@ mod tests {
         let d = dir.path();
         // The phone ran the old build fine; the install notes name both.
         crashes::note_install(d, "installed", "aaaa1111", None).unwrap();
-        let t = session(d, "phone", OLD, now_ms(), 40, false);
+        // Built for that install, a few minutes before it.
+        let from = now_ms();
+        let built =
+            time::OffsetDateTime::from_unix_timestamp_nanos((from - 5 * MIN) as i128 * 1_000_000)
+                .unwrap()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+        let conn = connected(d, "phone", from);
+        let mut said = hello(OLD);
+        said.build.as_mut().unwrap().built = built;
+        report(conn, &said, from);
+        for m in 1..=40 {
+            tick(conn, from + m * MIN);
+        }
+        let t = from + 40 * MIN;
+        let away = Report {
+            foreground: Some(false),
+            ..Default::default()
+        };
+        report(conn, &away, t);
+        assert!(!disconnected(conn, t, true));
         crashes::note_install(d, "installed", "bbbb2222", None).unwrap();
         crashes::note_install(d, "rolled_back", "bbbb2222", Some("aaaa1111")).unwrap();
         let list = scores(d, None, t.max(now_ms()));

@@ -1181,8 +1181,19 @@ struct BuildHealthTests {
         #expect(socket.messages(of: "app_health").isEmpty)
         #expect(watch.failures(of: AppBuildInfo.current.id) == 1)
 
-        socket.push(#"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac","build_health_supported":true}"#)
+        // The report doesn't leave the phone: the failed start is not forgotten.
+        let asks = #"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac","build_health_supported":true}"#
+        socket.refusesWrites = true
+        socket.push(asks)
         for _ in 0..<500 where !test.connection.buildHealthSupported { try await Task.sleep(for: .milliseconds(10)) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(socket.messages(of: "app_health").isEmpty)
+        #expect(watch.failures(of: AppBuildInfo.current.id) == 1)
+
+        // The next hello's report says it again, the launch too.
+        socket.refusesWrites = false
+        socket.push(asks)
+        for _ in 0..<500 where socket.messages(of: "app_health").isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         let first = try #require(socket.messages(of: "app_health").first)
         let build = try #require(first["build"] as? [String: Any])
         let uuids = try #require(build["uuids"] as? [String])
@@ -1194,6 +1205,8 @@ struct BuildHealthTests {
         #expect(first["launch"] as? Bool == true)
         #expect(first["launch_failures"] as? Int == 1)
         #expect(first["reconnect_ms"] == nil && first["heartbeat_misses"] == nil)
+        // Sent: the Mac has it now.
+        for _ in 0..<500 where watch.failures(of: AppBuildInfo.current.id) != 0 { try await Task.sleep(for: .milliseconds(10)) }
         #expect(watch.failures(of: AppBuildInfo.current.id) == 0)
 
         // Coming back and leaving again say only that.
@@ -1225,7 +1238,7 @@ struct BuildHealthTests {
         second.settled()
         let third = start("A")
         #expect(third.failures(of: "A") == 1)
-        third.reported()
+        third.reported(1)
         #expect(third.failures(of: "A") == 0)
         // Another build's unfinished start says nothing about this one.
         #expect(start("B").failures(of: "B") == 0)

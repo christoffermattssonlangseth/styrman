@@ -1111,14 +1111,24 @@ pub fn commit_of(data_dir: &Path, uuids: &[String]) -> Option<String> {
         .map(|(commit, _)| commit.clone())
 }
 
-/// The build the install notes say was on the phone at `at_ms`.
-pub fn installed_commit_at(data_dir: &Path, at_ms: i64) -> Option<String> {
-    installed_at(&installs(data_dir), at_ms)
+/// The build the install notes say was on the phone at `at_ms`, and when
+/// that was noted.
+pub fn installed_note_at(data_dir: &Path, at_ms: i64) -> Option<(String, i64)> {
+    installs(data_dir)
+        .into_iter()
+        .filter(|n| n.at_ms <= at_ms)
+        .filter_map(|n| match n.event.as_str() {
+            "installed" => Some((n.commit, n.at_ms)),
+            "rolled_back" => n.to.map(|to| (to, n.at_ms)),
+            _ => None,
+        })
+        .next_back()
 }
 
 /// Two commits, one perhaps shortened, name the same build.
 pub fn same_build(a: &str, b: &str) -> bool {
-    same_commit(a, b)
+    // Commits are ASCII; anything else is no commit (and can't be cut by bytes).
+    a.is_ascii() && b.is_ascii() && same_commit(a, b)
 }
 
 /// Mark `keys` Done: hidden until that place crashes after `newest_ms`.
