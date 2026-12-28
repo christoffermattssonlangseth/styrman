@@ -215,9 +215,7 @@ fn failures(
                     );
                 }
             }
-            EventKind::Checks { brief }
-                if brief.state != ChecksState::Running && brief.by_command.is_none() =>
-            {
+            EventKind::Checks { brief } if brief.state != ChecksState::Running => {
                 let bad = brief.state.is_bad().then(|| BriefBroke {
                     kind: BrokeKind::ChecksFail,
                     title: label(&id),

@@ -174,10 +174,17 @@ fn quiet_execute() -> Result<bool> {
     let _slot = crate::turn::Slot::acquire("styr check", "styr check")?;
     let mut out = CheckStdout(std::io::stdout().lock(), false);
     let started_ms = styr_core::event::now_ms();
-    let mut verdict = Verdict::default();
-    let passed = quiet_run(&root, &config, &log_dir, &mut out, &mut verdict)?;
-    report_verdict(&root, passed, &verdict, started_ms);
+    let mut verdict = session_launch().map(|_| Verdict::default());
+    let passed = quiet_run(&root, &config, &log_dir, &mut out, verdict.as_mut())?;
+    if let Some(verdict) = &verdict {
+        report_verdict(&root, passed, verdict, started_ms);
+    }
     Ok(passed)
+}
+
+/// The launch id of the `styr` session this runs in, if any.
+pub(crate) fn session_launch() -> Option<String> {
+    std::env::var("STYR_LAUNCH_ID").ok().filter(|s| !s.is_empty())
 }
 
 /// Tell the daemon how a run ended, for its session's row and the owner's push.
@@ -188,7 +195,7 @@ pub(crate) fn report_verdict(
     verdict: &Verdict,
     started_ms: i64,
 ) {
-    let Some(launch_id) = std::env::var("STYR_LAUNCH_ID").ok().filter(|s| !s.is_empty()) else {
+    let Some(launch_id) = session_launch() else {
         return;
     };
     let (tests_passed, tests_failed) = verdict.counts();
@@ -331,7 +338,7 @@ fn quiet_run(
     config: &styr_core::checks::Config,
     log_dir: &std::path::Path,
     out: &mut impl std::io::Write,
-    verdict: &mut Verdict,
+    mut verdict: Option<&mut Verdict>,
 ) -> Result<bool> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -391,13 +398,20 @@ fn quiet_run(
                 }
             }
         }
-        if let Ok(bytes) = std::fs::read(&log) {
-            String::from_utf8_lossy(&bytes)
-                .lines()
-                .for_each(|line| verdict.feed(line));
+        if let Some(verdict) = verdict.as_deref_mut()
+            && let Ok(file) = std::fs::File::open(&log)
+        {
+            // Line by line: a verbose build's log can be very large.
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(file).split(b'\n') {
+                let Ok(line) = line else { break };
+                verdict.feed(&String::from_utf8_lossy(&line));
+            }
         }
         if !ok {
-            verdict.fail_suite(&check.name);
+            if let Some(verdict) = verdict.as_deref_mut() {
+                verdict.fail_suite(&check.name);
+            }
             all_pass = false;
             print_failures(&log, out)?;
         }
@@ -575,7 +589,7 @@ run = "printf 'test a ... ok\ntest example ... FAILED\nthread panicked at src/li
 "#).unwrap();
         let mut out = Vec::new();
         let mut verdict = Verdict::default();
-        assert!(!quiet_run(dir.path(), &cfg, dir.path(), &mut out, &mut verdict).unwrap());
+        assert!(!quiet_run(dir.path(), &cfg, dir.path(), &mut out, Some(&mut verdict)).unwrap());
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("[pass] ok") && out.contains("[fail] FAILED"));
         assert!(

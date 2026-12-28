@@ -756,7 +756,8 @@ extension EventKind: Decodable {
                                           name: s(.name) ?? "file", mime: s(.mime) ?? "",
                                           bytes: (try? c.decode(Int64.self, forKey: .bytes)) ?? 0,
                                           caption: s(.caption)))
-        case "checks":
+        // "agent_checks": the same row, for a run the agent started itself.
+        case "checks", "agent_checks":
             self = .checks(try ChecksBrief(from: decoder))
         case "goal_report":
             self = .goalReport(try GoalReport(from: decoder))

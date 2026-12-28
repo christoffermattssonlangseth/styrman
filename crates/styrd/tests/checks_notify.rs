@@ -14,7 +14,7 @@ use styr_core::ipc::{Request, Response};
 use tokio::sync::mpsc;
 
 fn verdict(run: &str) -> EventKind {
-    EventKind::Checks {
+    EventKind::AgentChecks {
         brief: ChecksBrief {
             run: run.into(),
             state: ChecksState::Passed,
@@ -106,22 +106,14 @@ async fn a_phone_hears_the_verdict_once_when_it_asked() {
     while let Some(Ok(_)) = ws.next().await {}
     drop(ws);
 
-    // The first run above used this session's push for these ten minutes, so
-    // use another session.
-    d.ingest("other", vec![EventKind::TurnStarted { turn: None }])
-        .await;
-    d.call(Request::SetSharing {
-        native: NativeSessionRef::new(AgentKind::Claude, "other"),
-        shared: true,
-    })
-    .await;
-    d.ingest("other", vec![verdict("two")]).await;
+    // Nobody heard the first run, so it didn't use up these ten minutes.
+    d.ingest("plain", vec![verdict("two")]).await;
     let push = next_checks(&mut pushes, 5).await.expect("the verdict");
     assert_eq!(
         push["body"],
         "styrman/main: checks passed (Rust 1469, app 781)"
     );
-    d.ingest("other", vec![verdict("three")]).await;
+    d.ingest("plain", vec![verdict("three")]).await;
     assert_eq!(next_checks(&mut pushes, 1).await, None, "rate limited");
     d.stop().await;
     server.abort();

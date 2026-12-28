@@ -168,8 +168,10 @@ impl Verdict {
             Some(n) => {
                 let tests = if n == 1 { "test" } else { "tests" };
                 let mut names: Vec<&str> = self.names.iter().take(VERDICT_NAMES).map(String::as_str).collect();
-                let more = format!("+{} more", self.names.len().saturating_sub(VERDICT_NAMES));
-                if self.names.len() > VERDICT_NAMES {
+                // Against the reported total: not every failure may have printed a name.
+                let unnamed = n as usize - names.len();
+                let more = format!("+{unnamed} more");
+                if unnamed > 0 && !names.is_empty() {
                     names.push(&more);
                 }
                 if names.is_empty() {

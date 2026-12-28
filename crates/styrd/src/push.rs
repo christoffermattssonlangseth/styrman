@@ -1223,6 +1223,9 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
     // the turn's end doesn't send a second one.
     let mut reported = HashSet::new();
     let checks = crate::daemon::checks_notify::Limiter::default();
+    daemon.resume_held_checks(&checks);
+    // Failed checks just pushed, by the sessions whose goal report would say it again.
+    let mut covered: HashMap<SessionId, (Instant, bool)> = HashMap::new();
     while let Some(mut ev) = events.next(&daemon, &mut stop).await {
         Daemon::redact_unscoped_permission_explanations(std::slice::from_mut(&mut ev));
         // A session that just ran out of budget: one push, with who could go on.
@@ -1238,8 +1241,19 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                 }
             });
         }
-        if let EventKind::Checks { brief } = &ev.kind {
+        if let EventKind::Checks { brief } | EventKind::AgentChecks { brief } = &ev.kind {
             daemon.notify_checks_finished(&checks, &ev.session, brief);
+            // Only "Done, checked" runs also update goal reports.
+            if matches!(ev.kind, EventKind::Checks { .. })
+                && brief.state.is_bad()
+                && !brief.rehearsed
+                && daemon.pusher().is_some()
+            {
+                let (sessions, lead) = daemon.checks_alert_covers(&ev.session);
+                for session in sessions {
+                    covered.insert(session, (Instant::now(), lead));
+                }
+            }
             continue;
         }
         // Its failed turn is that same news.
@@ -1449,6 +1463,12 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             // usual turn-length and peer-reply filters.
             let notify_slack =
                 !quiet && (!notify_every_reply || took.is_some_and(|d| d >= MIN_TURN_FOR_PUSH));
+            // The checks push already told these phones; the card still updates.
+            let heard = matches!(ev.kind, EventKind::GoalReportUpdate { .. })
+                .then(|| covered.remove(&ev.session))
+                .flatten()
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+                .map(|(_, lead)| lead);
             tokio::spawn(async move {
                 if matches!(n.category, Some("TURN" | "TURN_FAILED")) {
                     d.summarize_finished_turn(&ev, &mut n, detailed.as_mut());
@@ -1456,8 +1476,10 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                 if notify_slack {
                     d.push_to_slack(&n, detailed.as_ref());
                 }
-                d.push_to_devices_filtered(&n, detailed.as_ref(), notify_every_reply, |_| true)
-                    .await;
+                d.push_to_devices_filtered(&n, detailed.as_ref(), notify_every_reply, |device| {
+                    !heard.is_some_and(|lead| device.notify_checks.wants(lead))
+                })
+                .await;
             });
         }
     }

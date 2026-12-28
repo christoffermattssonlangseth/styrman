@@ -3352,7 +3352,11 @@ final class DaemonConnection {
     /// started), "all" or "off". The Mac treats a phone that never said as "lead".
     var notifyChecks: String {
         get { UserDefaults.standard.string(forKey: "notifyChecks") ?? "lead" }
-        set { UserDefaults.standard.set(newValue, forKey: "notifyChecks"); sendNotificationSettings() }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "notifyChecks")
+            // One choice for the phone: every connected Mac hears it now.
+            for connection in machines?.all ?? [self] { connection.sendNotificationSettings() }
+        }
     }
 
     var reminderMinutes: Int {

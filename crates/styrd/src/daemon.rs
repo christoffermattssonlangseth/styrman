@@ -1855,6 +1855,7 @@ impl Daemon {
                 !matches!(
                     kind,
                     EventKind::Checks { .. }
+                        | EventKind::AgentChecks { .. }
                         | EventKind::Notice { .. }
                         | EventKind::TaskEnded { .. }
                         | EventKind::FileShared { .. }

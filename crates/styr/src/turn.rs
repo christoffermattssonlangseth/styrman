@@ -175,12 +175,16 @@ pub(crate) fn run(label: Option<String>, command: Vec<String>) -> Result<()> {
     let shown = styr_core::workload::safe_command_label(&command.join(" "));
     let label = label.unwrap_or_else(|| shown.clone());
     let slot = Slot::acquire(&label, &shown)?;
-    // A project check script's output is read on its way past, for the verdict.
-    let checks = is_check_script(&command);
+    // A project check script's output is read on its way past, for the verdict
+    // (only in a `styr` session: there's nobody to tell otherwise).
+    let checks = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| checked_repo(&command, &cwd, std::env::var_os("STYR_CHECK_REPO")))
+        .filter(|_| crate::checks::session_launch().is_some());
     let started_ms = styr_core::event::now_ms();
     let mut process = std::process::Command::new(program);
     process.args(&command[1..]).env(TURN_SLOT_ENV, slot.env());
-    if checks {
+    if checks.is_some() {
         process.stdout(std::process::Stdio::piped());
     }
     let child = process.spawn();
@@ -227,24 +231,37 @@ pub(crate) fn run(label: Option<String>, command: Vec<String>) -> Result<()> {
         let verdict = verdict.lock().unwrap_or_else(|p| p.into_inner()).clone();
         // A killed or canceled run has no verdict.
         if status.code().is_some()
-            && let Ok(cwd) = std::env::current_dir()
+            && let Some(repo) = &checks
         {
-            crate::checks::report_verdict(&cwd, status.success(), &verdict, started_ms);
+            crate::checks::report_verdict(repo, status.success(), &verdict, started_ms);
         }
     }
     use std::os::unix::process::ExitStatusExt;
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
 }
 
-/// `scripts/check` (also through a shell), when it runs tests or a build.
-fn is_check_script(command: &[String]) -> bool {
+/// For `scripts/check` (also through a shell) running tests or a build: the
+/// checkout it checks, which is the script's own unless `STYR_CHECK_REPO` says.
+fn checked_repo(
+    command: &[String],
+    cwd: &std::path::Path,
+    check_repo: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
     let mut words = command.iter().map(String::as_str);
     let mut program = words.next().unwrap_or_default();
     if matches!(program.rsplit('/').next(), Some("bash" | "sh" | "zsh")) {
         program = words.next().unwrap_or_default();
     }
-    (program == "scripts/check" || program.ends_with("/scripts/check"))
-        && !words.any(|a| matches!(a, "defaults" | "removals" | "-h" | "--help"))
+    if !(program == "scripts/check" || program.ends_with("/scripts/check"))
+        || words.any(|a| matches!(a, "defaults" | "removals" | "-h" | "--help"))
+    {
+        return None;
+    }
+    let repo = match check_repo.filter(|r| !r.is_empty()) {
+        Some(repo) => cwd.join(repo),
+        None => cwd.join(program).parent()?.parent()?.to_owned(),
+    };
+    Some(repo.canonicalize().unwrap_or(repo))
 }
 
 /// Copy the command's output to ours, reading the verdict from it.
@@ -278,13 +295,21 @@ fn tee(
 
 #[cfg(test)]
 mod tests {
-    use super::is_check_script;
+    use super::checked_repo;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn only_check_script_runs_have_a_verdict() {
-        let is = |c: &str| is_check_script(&c.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let at = |c: &str, env: Option<&str>| {
+            let words: Vec<String> = c.split(' ').map(str::to_owned).collect();
+            checked_repo(&words, Path::new("/nowhere/a"), env.map(Into::into))
+        };
+        let is = |c: &str| at(c, None).is_some();
         assert!(is("scripts/check") && is("./scripts/check app") && is("bash /r/scripts/check build"));
         assert!(!is("scripts/check removals") && !is("scripts/check defaults"));
         assert!(!is("cargo test") && !is("myscripts/check"));
+        // The checkout is the script's, not where it was started from.
+        assert_eq!(at("/nowhere/b/scripts/check", None), Some(PathBuf::from("/nowhere/b")));
+        assert_eq!(at("scripts/check", Some("/nowhere/c")), Some(PathBuf::from("/nowhere/c")));
     }
 }

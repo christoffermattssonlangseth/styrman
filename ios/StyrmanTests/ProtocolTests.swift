@@ -80,6 +80,8 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(!AppDelegate.suppressForegroundNotification(category: "TURN_FAILED", originalCategory: nil, isShowingSession: true))
         #expect(!AppDelegate.suppressForegroundNotification(category: "TURN_REPLY", originalCategory: "TURN_FAILED", isShowingSession: true))
         #expect(!AppDelegate.suppressForegroundNotification(category: "PERMISSION", originalCategory: nil, isShowingSession: true))
+        #expect(AppDelegate.suppressForegroundNotification(category: "CHECKS", originalCategory: nil, isShowingSession: true))
+        #expect(!AppDelegate.suppressForegroundNotification(category: "CHECKS", originalCategory: nil, isShowingSession: false))
     }
 
     @Test func checkoutActivityDecodesAndFormatsTheWarning() throws {
@@ -360,6 +362,10 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         let brief = try JSONDecoder().decode(ChecksBrief.self, from: Data(json.utf8))
         #expect(brief.headline == "styrman/main: failed: 1 test (a)")
         #expect(brief.isBad)
+        let event = #"{"type":"agent_checks",\#(json.dropFirst())"#
+        let kind = try JSONDecoder().decode(EventKind.self, from: Data(event.utf8))
+        guard case .checks(let shown) = kind else { Issue.record("Expected the checks row"); return }
+        #expect(shown == brief)
     }
 }
 
