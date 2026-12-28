@@ -96,6 +96,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         #if DEBUG
         HangWatch.startIfAsked()
         #endif
+        #if !targetEnvironment(macCatalyst)
+        // The Apple Watch app asks through here, also when its message wakes the app.
+        WatchRelay.shared.start()
+        #endif
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         // Approvals the extension could look up get Allow / Deny right on the notification.
@@ -320,6 +324,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
                 n.threadIdentifier = content.threadIdentifier
                 try? await center.add(UNNotificationRequest(identifier: "answer-failed-\(request)", content: n, trigger: nil))
             }
+            #if !targetEnvironment(macCatalyst)
+            // Also answered from a watch showing the phone's buttons: its list follows.
+            await MainActor.run { WatchRelay.shared.refreshWatch() }
+            #endif
             return
         }
         if action == "ADMIN_APPROVE" || action == "ADMIN_DENY" {

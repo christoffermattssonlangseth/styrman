@@ -89,6 +89,15 @@ struct SafeAnswers: Equatable {
     }
 }
 
+/// What became of an answer sent to a Mac.
+enum SafeAnswerResult: Sendable, Equatable {
+    case confirmed
+    /// The Mac took it; the agent didn't confirm it took effect.
+    case unconfirmed
+    /// The request closed some other way before the answer took.
+    case closed
+}
+
 /// Where the safe screen gets and sends things (a fake one in UI tests).
 struct SafeBackend: Sendable {
     var machines: @Sendable () -> [Credentials]
@@ -96,6 +105,9 @@ struct SafeBackend: Sendable {
     var lastReply: @Sendable (Credentials, String) async throws -> String?
     var answer: @Sendable (Credentials, _ session: String, _ request: String, _ option: String) async throws -> Void
     var prompt: @Sendable (Credentials, _ session: String, _ text: String) async throws -> Void
+    /// `answer`, saying whether the agent confirmed it (the watch says so); nil: as `answer`.
+    var answerConfirmed: (@Sendable (Credentials, _ session: String, _ request: String, _ option: String) async throws
+        -> SafeAnswerResult)? = nil
 
     static let live = over(SafeClient())
 
@@ -105,7 +117,8 @@ struct SafeBackend: Sendable {
             snapshot: { try await client.snapshot($0) },
             lastReply: { try await client.lastReply($0, session: $1) },
             answer: { try await client.answer($0, session: $1, request: $2, option: $3) },
-            prompt: { try await client.prompt($0, session: $1, text: $2) })
+            prompt: { try await client.prompt($0, session: $1, text: $2) },
+            answerConfirmed: { try await client.answerConfirmed($0, session: $1, request: $2, option: $3) })
     }
 }
 

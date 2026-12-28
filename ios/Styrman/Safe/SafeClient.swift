@@ -397,14 +397,24 @@ struct SafeClient: Sendable {
     }
 
     func answer(_ c: Credentials, session: String, request: String, option: String) async throws {
+        _ = try await answerConfirmed(c, session: session, request: request, option: option)
+    }
+
+    /// `answer`, saying whether the agent confirmed it took effect (an older terminal
+    /// wrapper may take a menu choice without saying so).
+    func answerConfirmed(_ c: Credentials, session: String, request: String,
+                         option: String) async throws -> SafeAnswerResult {
+        struct Answered: Decodable { let confirmed: Bool? }
         let route = try await reach(c)
         if let base = route.http {
             let (data, status) = try await http(c, route, base, path: "v1/permission/\(session)/\(request)",
                                                 body: ["option": option])
             try Self.check(data, status)
-            return
+            // A Mac too old to say counts as confirmed, as it always did.
+            let confirmed = (try? JSONDecoder().decode(Answered.self, from: data))?.confirmed ?? true
+            return confirmed ? .confirmed : .unconfirmed
         }
-        try await talk(c, route) { talk in
+        return try await talk(c, route) { talk in
             guard let summary = try await talk.sessions().first(where: { $0.id == session }) else {
                 throw Self.refused("That session is no longer shared.")
             }
@@ -420,7 +430,13 @@ struct SafeClient: Sendable {
                 default: continue
                 }
                 for event in events where event.session == session {
-                    if case .permissionResolved(let id, _, _, _) = event.kind, id == request { return }
+                    guard case .permissionResolved(let id, let outcome, _, _) = event.kind, id == request else { continue }
+                    switch outcome {
+                    case .selected: return .confirmed
+                    case .sentUnconfirmed: return .unconfirmed
+                    // Closed by something else first.
+                    case .cancelled, .timedOut: return .closed
+                    }
                 }
             }
         }
