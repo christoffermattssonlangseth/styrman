@@ -147,14 +147,17 @@ pass() {
     # A fresh rehearsal app each time: no pairing left from an earlier run.
     xcrun simctl uninstall $id $RB 2>/dev/null || true
   fi
-  # 2. The link, made right before the launch.
-  rm -f "$CTL/link-$name"; touch "$CTL/pair-$name"
+  # 2. The link, made right before the launch. The chaos daemon holds its restarts
+  #    until the app touches paired-<name> (TEST_RUNNER_STYR_PAIRED_FLAG).
+  rm -f "$CTL/link-$name" "$CTL/paired-$name"; touch "$CTL/pair-$name"
   for i in $(seq 1 50); do [ -f "$CTL/link-$name" ] && break; sleep 0.2; done
   [ -f "$CTL/link-$name" ] || broken "no pairing link for $name (chaos.log)"
   touch "$TMP/start-$name"
   echo "REHEARSAL $name: ${secs}s of random taps"
   TEST_RUNNER_STYR_AUTOPAIR="$(cat "$CTL/link-$name")" TEST_RUNNER_STYR_REHEARSAL_SEED=$SEED \
   TEST_RUNNER_STYR_REHEARSAL_SECONDS=$secs TEST_RUNNER_STYR_HANG_WATCH=2 \
+  TEST_RUNNER_STYR_HANG_QUIET=$TMP/reading-$name \
+  TEST_RUNNER_STYR_PAIRED_FLAG=$CTL/paired-$name \
   nice -n 10 xcodebuild test-without-building -scheme Styrman -destination "$dest" -derivedDataPath "$DD" \
     -only-testing:StyrmanUITests/CrashRehearsalTests -resultBundlePath "$OUT/$name.xcresult" \
     $mac STYRMAN_BUNDLE_ID=$RB ENABLE_DEBUG_DYLIB=NO > "$OUT/$name.log" 2>&1

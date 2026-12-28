@@ -64,6 +64,17 @@
                ReferencedContainer = "container:Styrman.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "9F78AE64D6B10B4E9E233CC6"
+               BuildableName = "StyrmanUITests.xctest"
+               BlueprintName = "StyrmanUITests"
+               ReferencedContainer = "container:Styrman.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
       <CommandLineArguments>
       </CommandLineArguments>

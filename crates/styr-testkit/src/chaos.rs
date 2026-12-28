@@ -28,8 +28,30 @@ use styr_core::ipc::{Client, Request, Response};
 /// The recorded session (Claude Code 2.1, tools and a permission request).
 const RECORDING: &str = include_str!("../fixtures/chaos-claude-session.jsonl");
 
-/// How long a restart waits after a pairing link was handed out.
-const PAIRING_HOLD: Duration = Duration::from_secs(60);
+/// The longest a restart waits for the app to pair with a link that was handed
+/// out. Normally the wait ends sooner: when the app says it has paired (its flag
+/// file, see [`Hold`]). The cap only ends a run whose app never pairs.
+const PAIRING_CAP: Duration = Duration::from_secs(300);
+
+/// A pairing link is out: restarts wait until `paired` exists or `cap` has passed.
+#[derive(Debug, Clone)]
+struct Hold {
+    cap: Instant,
+    paired: PathBuf,
+}
+
+/// Whether a restart must wait now. Ends the hold once the app has paired or the cap
+/// has passed.
+fn restart_held(hold: &mut Option<Hold>, now: Instant) -> bool {
+    let Some(h) = hold else {
+        return false;
+    };
+    if h.paired.exists() || now >= h.cap {
+        *hold = None;
+        return false;
+    }
+    true
+}
 
 /// splitmix64: small, fast and the same on every machine, so a seed replays.
 #[derive(Debug, Clone)]
@@ -236,7 +258,7 @@ pub struct Chaos {
     big_turns: u64,
     sides: Vec<Side>,
     side_count: u64,
-    hold_until: Option<Instant>,
+    hold: Option<Hold>,
     pub report: ChaosReport,
 }
 
@@ -259,7 +281,7 @@ impl Chaos {
             big_turns: 0,
             sides: vec![],
             side_count: 0,
-            hold_until: None,
+            hold: None,
             report: ChaosReport::default(),
         }
     }
@@ -347,7 +369,7 @@ impl Chaos {
                 self.sides[i].turns += turns;
             }
             Step::DropConnections => {
-                if self.hold_until.is_some_and(|t| Instant::now() < t) {
+                if restart_held(&mut self.hold, Instant::now()) {
                     return;
                 }
                 eprintln!("chaos: dropping every connection (restart)");
@@ -455,6 +477,9 @@ impl Chaos {
                 continue;
             };
             let _ = std::fs::remove_file(entry.path());
+            // The app removes/creates this flag when it has paired: start without one.
+            let paired = dir.join(format!("paired-{device}"));
+            let _ = std::fs::remove_file(&paired);
             match pairing_link(daemon) {
                 Ok(link) => {
                     let tmp = dir.join(format!(".link-{device}"));
@@ -463,7 +488,10 @@ impl Chaos {
                     }
                     eprintln!("chaos: pairing link for {device}");
                     self.report.links.push(link);
-                    self.hold_until = Some(Instant::now() + PAIRING_HOLD);
+                    self.hold = Some(Hold {
+                        cap: Instant::now() + PAIRING_CAP,
+                        paired,
+                    });
                 }
                 Err(e) => eprintln!("chaos: no pairing link for {device}: {e:#}"),
             }
@@ -502,6 +530,31 @@ fn query(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_waits_for_the_app_to_pair_up_to_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let paired = dir.path().join("paired-iphone");
+        let now = Instant::now();
+        let mut hold = Some(Hold {
+            cap: now + PAIRING_CAP,
+            paired: paired.clone(),
+        });
+        // Not paired yet, long after the old 60 s timer would have ended: still held.
+        assert!(restart_held(&mut hold, now + Duration::from_secs(200)));
+        std::fs::write(&paired, "").unwrap();
+        assert!(!restart_held(&mut hold, now + Duration::from_secs(201)));
+        assert!(hold.is_none());
+
+        // An app that never pairs: the cap ends the hold.
+        let mut capped = Some(Hold {
+            cap: now + PAIRING_CAP,
+            paired: dir.path().join("never"),
+        });
+        assert!(restart_held(&mut capped, now + Duration::from_secs(299)));
+        assert!(!restart_held(&mut capped, now + PAIRING_CAP));
+        assert!(capped.is_none());
+    }
 
     #[test]
     fn a_seed_replays_the_same_plan() {
