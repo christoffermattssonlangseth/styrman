@@ -12,18 +12,21 @@ use styr_core::{
 };
 
 /// A held place in the queue; freed on drop. Holds nothing when the work runs
-/// inside a slot already (a job, a night, a check), or when the daemon is stopped.
+/// inside a slot already (a job, a night, a check), or the queue is unavailable.
 pub(crate) struct Slot(Option<String>);
 
 impl Slot {
-    /// Wait for a place. A stopped daemon allows an unqueued run with a notice.
+    /// Wait for a place, or print a notice if this caller cannot use the queue.
     pub(crate) fn acquire(label: &str, command: &str) -> Result<Slot> {
         if inside_slot() {
             return Ok(Slot(None));
         }
         let paths = Paths::resolve();
         let client = Client::new(&paths.socket);
-        wait_for_place(&paths, &client, label, command).map(Slot)
+        wait_for_place(&paths, label, command, |request, timeout| {
+            client.clone().with_timeout(Some(timeout)).call(request)
+        })
+        .map(Slot)
     }
 
     /// Value for `STYR_TURN_SLOT` in the command's environment.
@@ -63,52 +66,81 @@ fn daemon_stopped(paths: &Paths) -> std::io::Result<bool> {
     }
 }
 
-fn wait_for_reply(
-    client: &Client,
-    request: &Request,
-    initial_join: Option<&Paths>,
-) -> Result<Option<TurnStatus>> {
-    let mut first = true;
-    loop {
-        match client.call(request) {
-            Ok(Response::Turn { turn }) => return Ok(Some(turn)),
-            Ok(other) => bail!("unexpected workload queue reply ({other:?})"),
-            Err(error) => {
-                if first
-                    && error.is_not_running()
-                    && let Some(paths) = initial_join
-                    && daemon_stopped(paths)?
-                {
-                    eprintln!("styr turn: running without the queue ({error})");
-                    return Ok(None);
-                }
-                match &error {
-                    IpcError::NotRunning(_) => {}
-                    IpcError::Io(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::WouldBlock
-                                | ErrorKind::TimedOut
-                                | ErrorKind::Interrupted
-                                | ErrorKind::ConnectionReset
-                                | ErrorKind::ConnectionAborted
-                                | ErrorKind::BrokenPipe
-                        ) => {}
-                    _ => return Err(error.into()),
-                }
-                eprintln!("styr turn: waiting for the workload queue ({error})");
-                first = false;
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        }
+fn retryable(error: &IpcError) -> bool {
+    match error {
+        IpcError::NotRunning(_) | IpcError::Closed => true,
+        IpcError::Io(error) => matches!(
+            error.kind(),
+            ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+                | ErrorKind::Interrupted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+        ),
+        _ => false,
     }
+}
+
+fn join_queue(
+    call: &mut impl FnMut(&Request, Duration) -> Result<Response, IpcError>,
+    request: &Request,
+    paths: &Paths,
+    initial_join: bool,
+) -> Result<Option<TurnStatus>> {
+    let mut stopped = 0;
+    loop {
+        let error = match call(request, Duration::from_secs(5)) {
+            Ok(Response::Turn { turn }) => return Ok(Some(turn)),
+            Ok(other) if initial_join => {
+                eprintln!(
+                    "styr turn: running without the queue (daemon does not support it: {other:?})"
+                );
+                return Ok(None);
+            }
+            Ok(other) => bail!("unexpected workload queue reply ({other:?})"),
+            Err(error) => error,
+        };
+        let is_stopped = error.is_not_running() && daemon_stopped(paths)?;
+        let unavailable = is_stopped
+            || matches!(error, IpcError::ConnectDenied(_))
+            || matches!(&error, IpcError::Remote(message)
+                if message.starts_with("bad request: unknown variant `turn`"));
+        if initial_join && unavailable {
+            eprintln!("styr turn: running without the queue ({error})");
+            return Ok(None);
+        }
+        // Give a restarting daemon time to reclaim a known queued command.
+        // If it stays stopped, report the lost place rather than bypassing it.
+        stopped = if is_stopped { stopped + 1 } else { 0 };
+        if stopped == 3 {
+            return Err(error.into());
+        }
+        wait_to_retry(error)?;
+    }
+}
+
+fn wait_to_retry(error: IpcError) -> Result<()> {
+    if !retryable(&error) {
+        return Err(error.into());
+    }
+    eprintln!("styr turn: waiting for the workload queue ({error})");
+    std::thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
+fn place_lost(error: &IpcError) -> bool {
+    error.is_not_running()
+        || matches!(error, IpcError::Closed)
+        || matches!(error, IpcError::Remote(message)
+            if message.starts_with("That place in the queue is gone"))
 }
 
 fn wait_for_place(
     paths: &Paths,
-    client: &Client,
     label: &str,
     command: &str,
+    mut call: impl FnMut(&Request, Duration) -> Result<Response, IpcError>,
 ) -> Result<Option<String>> {
     let cwd = std::env::current_dir()
         .ok()
@@ -123,33 +155,49 @@ fn wait_for_place(
             token: Some(token),
         },
     };
-    let Some(mut status) = wait_for_reply(client, &enter, Some(paths))? else {
-        return Ok(None);
-    };
-    let poller = client.clone().with_timeout(Some(Duration::from_secs(30)));
+    let mut rejoins = 0;
     let mut told = None;
-    loop {
-        match status.state {
-            TurnState::Passthrough => return Ok(None),
-            TurnState::Canceled => bail!("canceled while queued; the command did not run"),
-            TurnState::Running => {
-                if told.is_some() {
-                    eprintln!("styr turn: your turn, running now");
-                }
-                return Ok(Some(status.id));
-            }
-            TurnState::Queued => {
-                let line = queued_line(&status);
-                if told.as_ref() != Some(&line) {
-                    eprintln!("{line}");
-                    told = Some(line);
-                }
-            }
-        }
-        let poll = Request::Turn {
-            action: TurnAction::Poll { id: status.id },
+    'join: loop {
+        let Some(mut status) = join_queue(&mut call, &enter, paths, rejoins == 0)? else {
+            return Ok(None);
         };
-        status = wait_for_reply(&poller, &poll, None)?.expect("poll never bypasses the queue");
+        loop {
+            match status.state {
+                TurnState::Passthrough => return Ok(None),
+                TurnState::Canceled => bail!("canceled while queued; the command did not run"),
+                TurnState::Running => {
+                    if told.is_some() {
+                        eprintln!("styr turn: your turn, running now");
+                    }
+                    return Ok(Some(status.id));
+                }
+                TurnState::Queued => {
+                    let line = queued_line(&status);
+                    if told.as_ref() != Some(&line) {
+                        eprintln!("{line}");
+                        told = Some(line);
+                    }
+                }
+            }
+            let poll = Request::Turn {
+                action: TurnAction::Poll { id: status.id },
+            };
+            status = loop {
+                match call(&poll, Duration::from_secs(30)) {
+                    Ok(Response::Turn { turn }) => break turn,
+                    Ok(other) => bail!("unexpected workload queue reply ({other:?})"),
+                    Err(error) if place_lost(&error) => {
+                        if rejoins == 3 {
+                            return Err(error.into());
+                        }
+                        rejoins += 1;
+                        eprintln!("styr turn: lost my place ({error}); joining again");
+                        continue 'join;
+                    }
+                    Err(error) => wait_to_retry(error)?,
+                }
+            };
+        }
     }
 }
 
@@ -223,66 +271,114 @@ pub(crate) fn run(label: Option<String>, command: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
+    use std::collections::VecDeque;
+
+    fn place(id: &str, state: TurnState) -> Response {
+        Response::Turn {
+            turn: TurnStatus {
+                id: id.into(),
+                state,
+                ahead: 0,
+                waiting_on: None,
+                held: None,
+                queued_ms: 0,
+            },
+        }
+    }
+
+    fn run_queue(
+        paths: &Paths,
+        replies: impl IntoIterator<Item = Result<Response, IpcError>>,
+    ) -> (Result<Option<String>>, Vec<serde_json::Value>) {
+        let mut replies: VecDeque<_> = replies.into_iter().collect();
+        let mut requests = Vec::new();
+        let result = wait_for_place(paths, "build", "cargo build", |request, _| {
+            requests.push(serde_json::to_value(request).unwrap());
+            replies.pop_front().expect("unexpected queue request")
+        });
+        assert!(replies.is_empty(), "some replies were never read");
+        (result, requests)
+    }
 
     #[test]
     fn a_timed_out_join_retries_the_same_request_and_waits_for_a_slot() {
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(home.path());
-        let listener = UnixListener::bind(&paths.socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let (first, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(first);
-            let mut original = String::new();
-            reader.read_line(&mut original).unwrap();
-            assert!(matches!(
-                serde_json::from_str::<Request>(&original).unwrap(),
-                Request::Turn {
-                    action: TurnAction::Enter { token: Some(_), .. }
-                }
-            ));
-            // Let the first reply time out before accepting the retry.
-            assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
-            let (mut second, _) = listener.accept().unwrap();
-            let mut retry = String::new();
-            BufReader::new(&second).read_line(&mut retry).unwrap();
-            assert_eq!(retry, original);
-            let response = Response::Turn {
-                turn: TurnStatus {
-                    id: "my-place".into(),
-                    state: TurnState::Running,
-                    ahead: 0,
-                    waiting_on: None,
-                    held: None,
-                    queued_ms: 0,
-                },
-            };
-            writeln!(second, "{}", serde_json::to_string(&response).unwrap()).unwrap();
-        });
-        let client = Client::new(&paths.socket).with_timeout(Some(Duration::from_millis(250)));
-        assert_eq!(
-            wait_for_place(&paths, &client, "build", "cargo build")
-                .unwrap()
-                .as_deref(),
-            Some("my-place")
+        let (result, requests) = run_queue(
+            &paths,
+            [
+                Err(IpcError::Io(ErrorKind::TimedOut.into())),
+                Ok(place("my-place", TurnState::Running)),
+            ],
         );
-        server.join().unwrap();
+        assert_eq!(result.unwrap().as_deref(), Some("my-place"));
+        assert!(requests[0]["action"]["token"].is_string());
+        assert_eq!(requests[0], requests[1]);
     }
 
     #[test]
     fn an_absent_daemon_can_bypass_the_queue_but_a_starting_daemon_holds_the_lock() {
-        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let home = tempfile::tempdir().unwrap();
         let paths = Paths::in_dir(home.path());
-        let client = Client::new(&paths.socket);
-        assert_eq!(
-            wait_for_place(&paths, &client, "build", "cargo build").unwrap(),
-            None
-        );
+        let not_running = || Err(IpcError::NotRunning(paths.socket.clone()));
+        let (result, _) = run_queue(&paths, [not_running()]);
+        assert_eq!(result.unwrap(), None);
+
         let lock = std::fs::File::create(paths.daemon_lock()).unwrap();
         lock.try_lock().unwrap();
-        assert!(!daemon_stopped(&paths).unwrap());
-        drop(lock);
-        assert!(daemon_stopped(&paths).unwrap());
+        let (result, _) = run_queue(
+            &paths,
+            [not_running(), Ok(place("my-place", TurnState::Running))],
+        );
+        assert_eq!(result.unwrap().as_deref(), Some("my-place"));
+    }
+
+    #[test]
+    fn a_queued_turn_rejoins_with_the_same_token_after_eof_and_a_lost_place() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(home.path());
+        let (result, requests) = run_queue(
+            &paths,
+            [
+                Ok(place("old", TurnState::Queued)),
+                Err(IpcError::Closed),
+                Ok(place("new", TurnState::Queued)),
+                Err(IpcError::Remote("That place in the queue is gone".into())),
+                Ok(place("final", TurnState::Running)),
+            ],
+        );
+        assert_eq!(result.unwrap().as_deref(), Some("final"));
+        assert_eq!(requests[1]["action"]["id"], "old");
+        assert_eq!(requests[3]["action"]["id"], "new");
+        assert_eq!(requests[0], requests[2]);
+        assert_eq!(requests[0], requests[4]);
+    }
+
+    #[test]
+    fn an_old_daemon_or_sandbox_refusal_can_bypass_the_queue() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(home.path());
+        for error in [
+            IpcError::Remote("bad request: unknown variant `turn`, expected `status`".into()),
+            IpcError::ConnectDenied(ErrorKind::PermissionDenied.into()),
+        ] {
+            let (result, _) = run_queue(&paths, [Err(error)]);
+            assert_eq!(result.unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn an_initial_join_can_bypass_the_queue_after_the_daemon_stops() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::in_dir(home.path());
+        let (result, requests) = run_queue(
+            &paths,
+            [
+                Err(IpcError::Closed),
+                Err(IpcError::NotRunning(paths.socket.clone())),
+            ],
+        );
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(requests[0], requests[1]);
     }
 }

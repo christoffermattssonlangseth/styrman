@@ -35,7 +35,14 @@ fn route_probe_wire_shape() {
     for (msg, wire) in [
         (RouteProbeMsg::RouteReady, json!({"type": "route_ready"})),
         (RouteProbeMsg::ClaimRoute, json!({"type": "claim_route"})),
-        (RouteProbeMsg::RouteRefused, json!({"type": "route_refused"})),
+        (
+            RouteProbeMsg::ConfirmRoute,
+            json!({"type": "confirm_route"}),
+        ),
+        (
+            RouteProbeMsg::RouteRefused,
+            json!({"type": "route_refused"}),
+        ),
     ] {
         assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
         assert_eq!(serde_json::from_value::<RouteProbeMsg>(wire).unwrap(), msg);

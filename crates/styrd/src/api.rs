@@ -2073,23 +2073,24 @@ async fn ws(
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
             let mut disconnect = disconnect;
-            let (socket, claimed_route) = if probe {
+            let socket = if probe {
                 let mut stop = st.stop.clone();
                 match hold_route_probe(&st.daemon, &device, &token, socket, &mut disconnect, &mut stop)
                     .await
                 {
-                    Some(socket) => {
-                        let keep = ROUTE_CLAIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        (socket, Some(keep))
-                    }
+                    Some(socket) => socket,
                     None => {
                         tracing::debug!(%device, "route probe closed unclaimed");
                         return;
                     }
                 }
             } else {
-                (socket, None)
+                socket
             };
+            // Opted-in plain sockets can be handed off too. Leave older apps'
+            // plain connections, including the safe screen, independent.
+            let route_id = (probe || fast_hello)
+                .then(|| PHONE_ROUTE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             tracing::info!(%device, "phone connected");
             crate::daemon::crashes::note_connection(&device, "phone connected");
             if let Err(e) = Connection::new(
@@ -2102,7 +2103,14 @@ async fn ws(
                 reports_shown,
                 catch_up_gap,
             )
-            .run(socket, disconnect, claimed_route, handoff, fast_hello)
+            .run(
+                socket,
+                disconnect,
+                route_id,
+                probe && !handoff,
+                handoff,
+                fast_hello,
+            )
             .await
             {
                 tracing::debug!(%device, "phone connection ended: {e:#}");
@@ -2121,8 +2129,8 @@ async fn websocket_device(daemon: &Arc<Daemon>, token: &str) -> anyhow::Result<O
 /// How long a route probe may wait for the app to claim it.
 const ROUTE_PROBE_CLAIM: Duration = Duration::from_secs(10);
 
-/// Numbers the claimed route probes, for `PhoneDisconnect::Replaced`.
-static ROUTE_CLAIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Orders the routes that can be retired by `PhoneDisconnect::Replaced`.
+static PHONE_ROUTE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A socket the app opened only to try a route (`ROUTE_PROBE_HEADER`): say the
 /// token was accepted, then wait for the app to claim it. Until then it is not
@@ -2536,13 +2544,14 @@ async fn send(tx: &mut Tx, msg: &ServerMsg) -> anyhow::Result<()> {
         .await
 }
 
-/// Read control frames even while the connection is writing history or handling a
-/// command. A bounded command inbox prevents a phone from stalling the reader.
+/// Read control frames separately from session work. A bounded command inbox
+/// limits memory when the client outpaces the application.
 async fn read_phone(
     mut rx: futures_util::stream::SplitStream<WebSocket>,
     commands: mpsc::Sender<axum::extract::ws::Utf8Bytes>,
     daemon: &Daemon,
     device: &str,
+    mut handoff: Option<(u64, tokio::sync::oneshot::Receiver<()>)>,
 ) -> anyhow::Result<()> {
     let mut next_seen = tokio::time::Instant::now() + HEARTBEAT;
     loop {
@@ -2555,6 +2564,19 @@ async fn read_phone(
         }
         match frame {
             Some(Ok(Message::Text(text))) => {
+                if handoff.is_some()
+                    && text.as_str().len() < 128
+                    && matches!(
+                        serde_json::from_str(text.as_str()),
+                        Ok(styr_core::phone::RouteProbeMsg::ConfirmRoute)
+                    )
+                    && let Some((keep, hello_written)) = handoff.take()
+                {
+                    if hello_written.await.is_ok() {
+                        replace_phone_route(daemon, device, keep);
+                    }
+                    continue;
+                }
                 tokio::time::timeout(PHONE_WRITE_TIMEOUT, commands.send(text))
                     .await
                     .context("phone command inbox stayed full")?
@@ -2565,6 +2587,13 @@ async fn read_phone(
             Some(Err(e)) => return Err(e.into()),
         }
     }
+}
+
+fn replace_phone_route(daemon: &Daemon, device: &str, keep: u64) {
+    let _ = daemon.phone_disconnect.send(PhoneDisconnect::Replaced {
+        device: device.to_owned(),
+        keep,
+    });
 }
 
 impl Connection {
@@ -2711,13 +2740,14 @@ impl Connection {
         });
     }
 
-    /// `claimed_route`: this connection came through a route probe the app
-    /// claimed. A legacy claim supersedes older claims after hello.
+    /// A legacy claim supersedes older routes after hello. A handoff waits
+    /// until the app confirms that hello reached it.
     async fn run(
         self,
         socket: WebSocket,
         mut disconnect: broadcast::Receiver<PhoneDisconnect>,
-        claimed_route: Option<u64>,
+        route_id: Option<u64>,
+        legacy_claim: bool,
         handoff: bool,
         fast_hello: bool,
     ) -> anyhow::Result<()> {
@@ -2730,31 +2760,33 @@ impl Connection {
                 match disconnect.recv().await {
                     Ok(PhoneDisconnect::Device(id)) if id != device => {}
                     Ok(PhoneDisconnect::Replaced { device: id, keep })
-                        if id != device || claimed_route.is_none_or(|mine| mine >= keep) => {}
+                        if id != device || route_id.is_none_or(|mine| mine >= keep) => {}
                     _ => return,
                 }
             }
         };
         let (commands, inbox) = mpsc::channel(128);
         let (out, frames) = mpsc::channel(1);
+        let (greeted, hello_written) = tokio::sync::oneshot::channel();
         let mut application = tokio::task::JoinSet::new();
         application.spawn(async move {
             self.serve(
                 &mut Tx(out),
                 inbox,
-                claimed_route.filter(|_| !handoff),
+                route_id.filter(|_| legacy_claim),
                 fast_hello,
+                handoff.then_some(greeted),
             )
             .await
         });
-        // The socket never runs session work, including any synchronous store
-        // calls made by the application task. Tungstenite handles client pings
-        // as the reader polls, even if the application has no reply ready.
+        // The transport and application run in separate tasks. Tungstenite
+        // handles client pings as the reader polls.
         let result = tokio::select! {
             biased;
             _ = until_stopped(&mut stop) => Ok(()),
             _ = invalidated => Ok(()),
-            result = read_phone(rx, commands, &daemon, &device) => result,
+            result = read_phone(rx, commands, &daemon, &device,
+                route_id.filter(|_| handoff).map(|keep| (keep, hello_written))) => result,
             result = application.join_next() => result.expect("one application task")
                 .context("phone application task ended").and_then(|result| result),
             result = write_phone(&mut sink, frames) => result,
@@ -2775,6 +2807,7 @@ impl Connection {
         mut inbox: mpsc::Receiver<axum::extract::ws::Utf8Bytes>,
         replaces_older_routes: Option<u64>,
         fast_hello: bool,
+        greeted: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> anyhow::Result<()> {
         // Subscribe before reading any state so nothing falls between snapshot and stream.
         let mut bus = self.daemon.subscribe();
@@ -2875,13 +2908,10 @@ impl Connection {
         )
         .await?;
         if let Some(keep) = replaces_older_routes {
-            let _ = self
-                .daemon
-                .phone_disconnect
-                .send(PhoneDisconnect::Replaced {
-                    device: self.device.clone(),
-                    keep,
-                });
+            replace_phone_route(&self.daemon, &self.device, keep);
+        }
+        if let Some(greeted) = greeted {
+            let _ = greeted.send(());
         }
         let sessions = match legacy_sessions {
             Some(sessions) => sessions,

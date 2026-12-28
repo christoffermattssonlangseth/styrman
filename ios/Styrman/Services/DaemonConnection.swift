@@ -100,7 +100,7 @@ final class DaemonConnection {
         foreground = true
         logForReports("app came to the front")
         if state == .connected {
-            if let task, probeID == nil { probe(task) }
+            if let task, probeID == nil { probe(task, eager: true) }
             return
         }
         guard state != .unauthorized, state != .unpaired else { return }
@@ -118,7 +118,6 @@ final class DaemonConnection {
     func appEnteredBackground() {
         foreground = false
         logForReports("app went to the background")
-        checkingChangedPath = false
         stopHeartbeat()
     }
 
@@ -128,8 +127,7 @@ final class DaemonConnection {
         if state == .connected {
             // iOS reports path updates often (Tailscale alone sends many) while the socket
             // is fine. Check it with a ping instead of dropping it; a dead one fails the ping.
-            checkingChangedPath = true
-            if let task, probeID == nil { probe(task) }
+            if let task, probeID == nil { probe(task, eager: true) }
             return
         }
         // Waiting out a backoff: try now. An attempt already in flight is left to finish
@@ -491,14 +489,11 @@ final class DaemonConnection {
     #endif
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var probeID: UUID?
-    @ObservationIgnored private var suspectProbeID: UUID?
-    @ObservationIgnored private var probeMisses = 0
     /// When the socket last delivered a frame. Frames arriving after a ping prove the
     /// connection is alive even if its pong is still queued behind them (big history).
     @ObservationIgnored private var lastFrameAt: ContinuousClock.Instant?
-    @ObservationIgnored var heartbeatInterval: Duration = .seconds(25)
-    @ObservationIgnored var pingTimeout: Duration = .seconds(10)
-    @ObservationIgnored private var checkingChangedPath = false
+    @ObservationIgnored var heartbeatInterval: Duration = .seconds(15)
+    @ObservationIgnored var pingTimeout: Duration = .seconds(4)
     @ObservationIgnored private var replacement: Task<Void, Never>?
     @ObservationIgnored private var greetedReplacement: RouteWin?
     @ObservationIgnored private var loop: Task<Void, Never>?
@@ -825,7 +820,6 @@ final class DaemonConnection {
 
     private func clearConnection() {
         stopHeartbeat()
-        checkingChangedPath = false
         lastFrameAt = nil
         usageReportFresh = false
         task = nil
@@ -867,59 +861,62 @@ final class DaemonConnection {
         heartbeat?.cancel()
         heartbeat = nil
         probeID = nil
-        suspectProbeID = nil
     }
 
-    private func scheduleHeartbeat(for socket: any DaemonSocket) {
+    private func scheduleHeartbeat(for socket: any DaemonSocket,
+                                   since activity: ContinuousClock.Instant = .now) {
         guard foreground else { return }
-        let interval = heartbeatInterval
+        let deadline = activity + heartbeatInterval
         heartbeat = Task { [weak self, weak socket] in
-            do { try await Task.sleep(for: interval) } catch { return }
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             guard !Task.isCancelled, let socket else { return }
             self?.probe(socket)
         }
     }
 
-    private func probe(_ socket: any DaemonSocket, id: UUID = UUID(), misses: Int = 0) {
+    private func probe(_ socket: any DaemonSocket, id: UUID = UUID(), misses: Int = 0,
+                       eager: Bool = false) {
         guard task === socket else { return }
         heartbeat?.cancel()
         probeID = id
-        suspectProbeID = nil
-        probeMisses = misses
-        let timeout = pingTimeout + (pingTimeout / 2) * misses
+        // After 15 seconds of quiet, normally allow another 4 + 5 + 6 seconds.
+        // Resume and path changes give the first ping at most 3 seconds.
+        let timeout = eager ? min(pingTimeout, .seconds(3)) : pingTimeout + (pingTimeout / 4) * misses
         let sentAt = ContinuousClock.now
         heartbeat = Task { [weak self, weak socket] in
             do { try await Task.sleep(for: timeout) } catch { return }
             guard let self, let socket, self.probeID == id, self.task === socket else { return }
             if let last = self.lastFrameAt, last > sentAt {
-                self.finishProbe(id, socket: socket, ok: true)
-            } else if misses < 2 && !self.checkingChangedPath {
+                self.finishProbe(socket, activity: last)
+            } else if misses < 2 {
+                if misses == 0 { self.startReplacement(for: socket) }
                 self.probe(socket, id: id, misses: misses + 1)
-            } else {
-                self.finishProbe(id, socket: socket, ok: false)
+            } else if self.greetedReplacement == nil, self.state != .unauthorized {
+                self.state = .offline("Connection lost")
+                self.clearConnection()
+                socket.close()
             }
         }
         socket.ping { [weak self, weak socket] ok in
             Task { @MainActor in
-                guard let self, let socket, ok || self.probeMisses == misses else { return }
+                guard let self, let socket, self.task === socket, self.probeID == id else { return }
                 // A late pong from any attempt proves the socket is still alive.
-                self.finishProbe(id, socket: socket, ok: ok || self.lastFrameAt.map { $0 > sentAt } == true)
+                if ok {
+                    self.finishProbe(socket)
+                } else if let last = self.lastFrameAt, last > sentAt {
+                    self.finishProbe(socket, activity: last)
+                } else {
+                    self.startReplacement(for: socket)
+                }
             }
         }
     }
 
-    private func finishProbe(_ id: UUID, socket: any DaemonSocket, ok: Bool) {
-        guard task === socket, probeID == id || (ok && suspectProbeID == id) else { return }
+    private func finishProbe(_ socket: any DaemonSocket, activity: ContinuousClock.Instant = .now) {
         stopHeartbeat()
-        checkingChangedPath = false
-        if ok {
-            cancelUngreetedReplacement()
-            checkLive()
-        } else {
-            suspectProbeID = id
-            startReplacement(for: socket)
-        }
-        scheduleHeartbeat(for: socket)
+        cancelUngreetedReplacement()
+        checkLive()
+        scheduleHeartbeat(for: socket, since: activity)
     }
 
     private func cancelUngreetedReplacement() {
@@ -983,6 +980,7 @@ final class DaemonConnection {
         let socket: any DaemonSocket
         let route: RouteCandidate
         let frames: [(ServerMsg, Data)]
+        let confirmHandoff: Bool
     }
 
     private enum RaceNews: Sendable {
@@ -1002,6 +1000,7 @@ final class DaemonConnection {
 
     nonisolated static let routeProbeHeader = "Styr-Route-Probe"
     nonisolated static let claimRouteFrame = #"{"type":"claim_route"}"#
+    nonisolated static let confirmRouteFrame = #"{"type":"confirm_route"}"#
 
     /// A route probe's own frame (`route_ready` or `route_refused`), told apart
     /// from the connection's messages without decoding one.
@@ -1155,7 +1154,10 @@ final class DaemonConnection {
                 winner = socket
                 racing.removeAll { $0 === socket }
                 if index > 0 { logForReports("connected by \(routes[index].url.host() ?? "another route")") }
-                return RouteWin(socket: socket, route: routes[index], frames: frames)
+                let confirm = probe == "handoff" && frames.last.map {
+                    Self.helloSays("route_handoff_supported", in: $0.1)
+                } == true
+                return RouteWin(socket: socket, route: routes[index], frames: frames, confirmHandoff: confirm)
             case .refused(let index):
                 guard open[index] != nil else { continue }
                 state = .unauthorized
@@ -1280,6 +1282,7 @@ final class DaemonConnection {
                     win.socket.close()
                     break
                 }
+                if win.confirmHandoff { win.socket.write(Self.confirmRouteFrame) { _ in } }
                 if await serve(creds, win.socket, url: win.route.url, frames: win.frames) { won = win.route }
             }
             if Task.isCancelled { break }
@@ -1324,19 +1327,19 @@ final class DaemonConnection {
         do {
             while !Task.isCancelled {
                 let text = try await socket.receiveText()
-                guard !Task.isCancelled else { return greeted }
+                guard !Task.isCancelled, task === socket else { return greeted }
                 if greetedReplacement != nil { break }
                 lastFrameAt = .now
                 cancelUngreetedReplacement()
                 // Decode off the main actor so big history pages don't stall switching.
                 // Skip an unreadable frame so it can't cause repeated reconnects.
                 guard let text, let (decoded, frame) = await frameDecoder.decode(text) else { continue }
-                guard !Task.isCancelled else { return greeted }
+                guard !Task.isCancelled, task === socket else { return greeted }
                 if greetedReplacement != nil { break }
                 take(decoded, frame)
             }
         } catch {
-            guard !Task.isCancelled else { return greeted }
+            guard !Task.isCancelled, task === socket else { return greeted }
             if socket.statusCode == 401 {
                 state = .unauthorized
             } else if greetedReplacement == nil, state != .unauthorized {

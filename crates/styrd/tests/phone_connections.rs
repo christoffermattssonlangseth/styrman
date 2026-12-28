@@ -8498,10 +8498,12 @@ impl Server {
                 .parse()
                 .unwrap(),
         );
-        request
-            .headers_mut()
-            .insert(styr_core::phone::ROUTE_PROBE_HEADER, mode.parse().unwrap());
-        if mode == "handoff" {
+        if mode != "plain" {
+            request
+                .headers_mut()
+                .insert(styr_core::phone::ROUTE_PROBE_HEADER, mode.parse().unwrap());
+        }
+        if mode != "1" {
             request
                 .headers_mut()
                 .insert(styr_core::phone::FAST_HELLO_HEADER, "1".parse().unwrap());
@@ -8634,8 +8636,7 @@ async fn a_busy_phone_command_does_not_block_pong_or_a_handoff_hello() {
         .daemon
         .set_sharing(&native("busy-command"), true)
         .unwrap();
-    let mut old = server.route_probe().await;
-    old.send(json!({"type": "claim_route"})).await;
+    let mut old = Phone(server.try_route_probe_mode("plain").await.unwrap());
     old.hello().await;
 
     let writer = rusqlite::Connection::open(&db).unwrap();
@@ -8661,10 +8662,13 @@ async fn a_busy_phone_command_does_not_block_pong_or_a_handoff_hello() {
     ));
     expect_pong(&mut old, b"old route still serves").await;
     expect_pong(&mut next, b"new route greets while snapshot waits").await;
+    next.send(json!({"type": "confirm_route"})).await;
     writer.execute_batch("ROLLBACK").unwrap();
     assert!(matches!(next.recv().await, ServerMsg::Sessions { .. }));
-    old.disconnect().await;
+    closed_by_mac(&mut old.0).await;
+    assert!(server.daemon.is_device_live(DEVICE));
     next.disconnect().await;
+    assert!(!server.daemon.is_device_live(DEVICE));
     server.stop().await;
 }
 

@@ -594,7 +594,8 @@ impl Gate {
                 }
                 (Ok(permit), None) => Some(permit),
                 (Err(_), lease) => {
-                    // Canceled (or shutting down): the caller is told, once, not to run.
+                    // Remember a cancel until the caller leaves or its lease
+                    // expires, so a lost poll reply cannot start canceled work.
                     if let Some(lease) = lease {
                         lease.canceled = true;
                     }
@@ -690,11 +691,7 @@ impl Gate {
                 lease.seen = std::time::Instant::now();
             }
             let status = self.turn_status(id)?;
-            if status.state == TurnState::Canceled {
-                self.turn_release(id);
-                return Some(status);
-            }
-            if status.state == TurnState::Running || Instant::now() >= deadline {
+            if status.state != TurnState::Queued || Instant::now() >= deadline {
                 return Some(status);
             }
             tokio::select! {
@@ -1377,13 +1374,25 @@ mod tests {
         gate.turn_leave(&b.id, owner(&gate, &b.id));
         gate.turn_leave(&a.id, owner(&gate, &a.id));
         assert!(running(&gate, &c.id).await);
-        // `styr workload cancel` of a waiting turn makes its next poll report it gone.
+        // A caller whose cancel reply was lost must still see it on retry.
         let d = gate.turn_enter("d".into(), "d".into(), None, None, None);
         gate.apply(WorkloadAction::Cancel { id: d.id.clone() }).unwrap();
         tokio::task::yield_now().await;
         let status = gate.turn_poll(&d.id, owner(&gate, &d.id)).await.unwrap();
         assert_eq!(status.state, TurnState::Canceled, "a cancel is terminal, not a lost place");
-        assert!(gate.turn_status(&d.id).is_none(), "reported once, then gone");
+        assert_eq!(
+            status.state,
+            TurnState::Canceled,
+            "a cancel is terminal, not a lost place"
+        );
+        assert_eq!(
+            gate.turn_poll(&d.id, owner(&gate, &d.id))
+                .await
+                .unwrap()
+                .state,
+            TurnState::Canceled
+        );
+        assert!(gate.turn_leave(&d.id, owner(&gate, &d.id)));
     }
 
     #[tokio::test(start_paused = true)]

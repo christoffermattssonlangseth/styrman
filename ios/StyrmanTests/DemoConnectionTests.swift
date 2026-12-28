@@ -335,7 +335,7 @@ struct DaemonReconnectTests {
         try await wait { first.closed }
     }
 
-    @Test func aLatePongAfterTwoMissesKeepsTheSocketAndThreeMissesStartAHandoff() async throws {
+    @Test func theFirstMissStartsAHandoffAndALatePongKeepsTheOldSocket() async throws {
         let test = try TestConnection()
         defer { test.cleanUp() }
         let connection = test.connection
@@ -346,18 +346,15 @@ struct DaemonReconnectTests {
         let first = test.sockets[0]
         first.hello()
         try await wait { connection.state == .connected }
+        try await wait { test.sockets.count == 2 }
+        #expect(first.pings.count == 2)
         // A pong arriving after two deadlines still proves the socket is alive.
-        try await wait { first.pings.count == 1 }
         try await wait { first.pings.count == 3 }
         #expect(!first.closed)
-        #expect(test.sockets.count == 1)
         first.pings[0](true)
-        try await wait { first.pings.count == 6 }
-        #expect(test.sockets.count == 1)
-
-        try await wait { test.sockets.count == 2 }
+        try await wait { test.sockets[1].closed }
         #expect(!first.closed)
-        #expect(first.pings.count == 6)
+        #expect(connection.state == .connected)
     }
 
     @Test func framesArrivingAfterAPingKeepTheSocketWhileItsPongIsQueued() async throws {
@@ -1574,7 +1571,42 @@ struct RouteRaceTests {
 
         second.hello(routeProbes: true, handoff: true)
         try await wait { first.closed && !second.messages(of: "get_auto_fresh_default").isEmpty }
+        #expect(second.messages(of: "confirm_route").count == 1)
         #expect(connection.state == .connected)
+    }
+
+    @Test func aSilentSocketGoesOfflineAndRetriesWhenEveryHandoffRouteFails() async throws {
+        let test = try racing(headStart: .seconds(30))
+        defer { test.cleanUp() }
+        let connection = test.connection
+        connection.heartbeatInterval = .seconds(60)
+        connection.pingTimeout = .milliseconds(150)
+        connection.troubleDelay = .milliseconds(20)
+        connection.appResumed()
+        try await wait { test.sockets.count == 1 }
+        let first = test.sockets[0]
+        first.routeReady()
+        try await wait { first.claimed }
+        first.hello(routeProbes: true, handoff: true)
+        try await wait { connection.state == .connected }
+
+        connection.networkPathChanged()
+        try await wait { test.sockets.count == 2 }
+        test.sockets[1].fail()
+        try await wait { test.sockets.count == 3 }
+        test.sockets[2].fail()
+        #expect(connection.state == .connected && !first.closed)
+
+        // The old socket never reports an error or answers a ping.
+        try await wait { connection.state == .offline("Connection lost") && first.closed }
+        #expect(first.pings.count == 3)
+        try await wait { connection.troubled }
+        try await wait { test.sockets.count == 4 }
+        let retry = test.sockets[3]
+        retry.routeReady()
+        try await wait { retry.claimed }
+        retry.hello(routeProbes: true, handoff: true)
+        try await wait { connection.state == .connected && !connection.troubled }
     }
 
     @Test func aLatePongCancelsAnUngreetedReplacementAfterAPathChange() async throws {

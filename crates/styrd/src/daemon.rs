@@ -139,9 +139,9 @@ pub use crate::policy;
 pub(crate) enum PhoneDisconnect {
     Device(String),
     All,
-    /// This device's newly claimed route (`keep`) sent hello: its earlier claimed
+    /// This device's newly claimed route (`keep`) greeted: its earlier managed
     /// routes close, so a socket on a network the phone left can't count as
-    /// present. Connections that never came through a route probe stay.
+    /// present. Connections that never opted into route management stay.
     Replaced { device: String, keep: u64 },
 }
 

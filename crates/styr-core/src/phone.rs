@@ -35,8 +35,8 @@ pub const REQUEST_SHOWN_HEADER: &str = "styr-request-shown";
 /// follows. An unclaimed probe is closed after a few seconds. A Mac that
 /// doesn't know the header sends hello at once, as it always has; the app only
 /// races routes to a Mac whose hello said `route_probes_supported`.
-/// "handoff": probe without closing the previous route on the Mac. The app
-/// closes it once it receives hello. Requires `route_handoff_supported`.
+/// "handoff": keep the previous route until the app confirms receiving hello.
+/// Requires `route_handoff_supported`.
 pub const ROUTE_PROBE_HEADER: &str = "styr-route-probe";
 /// The client can finish connecting before the session and approval snapshot.
 pub const FAST_HELLO_HEADER: &str = "styr-fast-hello";
@@ -456,9 +456,7 @@ impl PushPlatform {
     }
 }
 
-/// The only frames on a route probe (`ROUTE_PROBE_HEADER`) before it is claimed.
-/// Kept apart from `ClientMsg`/`ServerMsg`: neither side sends them on a
-/// normal connection.
+/// Control frames for a route opened with `ROUTE_PROBE_HEADER`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RouteProbeMsg {
@@ -466,6 +464,8 @@ pub enum RouteProbeMsg {
     RouteReady,
     /// Phone → Mac: this route won; serve it as the phone's connection.
     ClaimRoute,
+    /// Phone → Mac: hello arrived on a handoff route. Retire the older route.
+    ConfirmRoute,
     /// Mac → phone, then the probe closes: the device is no longer paired
     /// (revoked while the probe waited). The app stops, as on a 401.
     RouteRefused,
