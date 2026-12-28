@@ -3,7 +3,14 @@
 
 import CryptoKit
 import Foundation
+import MachO
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
+#if os(macOS)
+import AppKit
+#endif
 
 /// A local peer for the same commands and API requests used by the live connection.
 @MainActor
@@ -100,6 +107,7 @@ final class DaemonConnection {
         foreground = true
         logForReports("app came to the front")
         if state == .connected {
+            reportHealth()
             if let task, probeID == nil { probe(task, eager: true) }
             return
         }
@@ -119,6 +127,10 @@ final class DaemonConnection {
         foreground = false
         logForReports("app went to the background")
         stopHeartbeat()
+        // Time away is not time spent reconnecting, and an app that got this far started fine.
+        healthLostAt = nil
+        activeLaunchWatch?.settled()
+        reportHealth()
     }
 
     func networkPathChanged() {
@@ -499,6 +511,29 @@ final class DaemonConnection {
     @ObservationIgnored var pingTimeout: Duration = .seconds(4)
     @ObservationIgnored private var replacement: Task<Void, Never>?
     @ObservationIgnored private var greetedReplacement: RouteWin?
+    /// The Mac counts each build's connection health (`build_health_supported` in hello).
+    @ObservationIgnored private(set) var buildHealthSupported = false
+    /// Pings that got no answer in time since the last `app_health`.
+    @ObservationIgnored private var healthMisses = 0
+    /// The last ping counted in `healthMisses` (probe, ping within it): its
+    /// error and its timeout are one miss.
+    @ObservationIgnored private var healthMissNoted: (probe: UUID, ping: Int)?
+    /// A hello arrived on the current connection.
+    @ObservationIgnored private var healthGreeted = false
+    /// When a greeted connection was lost with the app in the foreground.
+    @ObservationIgnored private var healthLostAt: ContinuousClock.Instant?
+    @ObservationIgnored private var healthSaidLaunch = false
+    #if targetEnvironment(macCatalyst) || os(macOS)
+    /// The app is the active one on this Mac (`watchMacActive`).
+    @ObservationIgnored private var macActive = true
+    @ObservationIgnored private var macActiveWatched = false
+    #endif
+    /// Notices starts that ended early. Tests give their own; connections on
+    /// injected sockets have none otherwise.
+    @ObservationIgnored var launchWatch: LaunchWatch?
+    private var activeLaunchWatch: LaunchWatch? {
+        launchWatch ?? (makeSocket == nil && !isDemo ? LaunchWatch.shared : nil)
+    }
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var retryDelay: Task<Void, Never>?
     @ObservationIgnored private var backoff: Duration = .seconds(1)
@@ -781,6 +816,7 @@ final class DaemonConnection {
         if isFixture { return }
         #endif
         guard credentials != nil, loop == nil, state != .unauthorized else { return }
+        activeLaunchWatch?.begin(build: AppBuildInfo.current.id)
         loop = Task { [weak self] in await self?.run() }
     }
 
@@ -797,6 +833,8 @@ final class DaemonConnection {
     func disconnect() {
         guard !isDemo else { return }
         stopLoop()
+        // Let go on purpose: what follows is not a reconnect to time.
+        healthLostAt = nil
         if credentials != nil, state != .unauthorized {
             state = .offline("Disconnected")
             troubleTimer?.cancel()
@@ -825,6 +863,9 @@ final class DaemonConnection {
         stopHeartbeat()
         lastFrameAt = nil
         usageReportFresh = false
+        if healthGreeted && healthForeground && healthLostAt == nil { healthLostAt = .now }
+        healthGreeted = false
+        buildHealthSupported = false
         task = nil
         requestShownSupported = false
         for retry in recallRetries.values { retry.cancel() }
@@ -891,7 +932,10 @@ final class DaemonConnection {
             guard let self, let socket, self.probeID == id, self.task === socket else { return }
             if let last = self.lastFrameAt, last > sentAt {
                 self.finishProbe(socket, activity: last)
-            } else if misses < 2 {
+                return
+            }
+            self.noteHealthMiss(id, ping: misses)
+            if misses < 2 {
                 if misses == 0 { self.startReplacement(for: socket) }
                 self.probe(socket, id: id, misses: misses + 1)
             } else if self.greetedReplacement == nil, self.state != .unauthorized {
@@ -909,10 +953,18 @@ final class DaemonConnection {
                 } else if let last = self.lastFrameAt, last > sentAt {
                     self.finishProbe(socket, activity: last)
                 } else {
+                    self.noteHealthMiss(id, ping: misses)
                     self.startReplacement(for: socket)
                 }
             }
         }
+    }
+
+    /// One ping that got no answer in time (an error or its timeout), for `app_health`.
+    private func noteHealthMiss(_ probe: UUID, ping: Int) {
+        if let noted = healthMissNoted, noted.probe == probe, noted.ping == ping { return }
+        healthMissNoted = (probe, ping)
+        healthMisses += 1
     }
 
     private func finishProbe(_ socket: any DaemonSocket, activity: ContinuousClock.Instant = .now) {
@@ -1419,9 +1471,11 @@ final class DaemonConnection {
     }
 
     /// Send a message; `failed` runs (on the main actor) if it didn't leave the phone.
-    private func send(_ msg: ClientMsg, failed: (@MainActor () -> Void)? = nil) {
+    /// `sent` runs (on the main actor) once it did.
+    private func send(_ msg: ClientMsg, failed: (@MainActor () -> Void)? = nil,
+                      sent: (@MainActor () -> Void)? = nil) {
         if let local {
-            if !local.send(msg, on: self) { failed?() }
+            if local.send(msg, on: self) { sent?() } else { failed?() }
             return
         }
         guard let task, let data = try? encoder.encode(msg), let text = String(data: data, encoding: .utf8) else {
@@ -1429,9 +1483,92 @@ final class DaemonConnection {
             return
         }
         task.write(text) { ok in
-            guard !ok, let failed else { return }
-            Task { @MainActor in failed() }
+            guard let then = ok ? sent : failed else { return }
+            Task { @MainActor in then() }
         }
+    }
+
+    /// Tell the Mac which build this is and how the connection has been
+    /// (`app_health`, for its `styr builds`). `hello`: the first report on a
+    /// connection, with the build, the reconnect time and failed starts; later
+    /// ones say when the app goes to the background or comes back.
+    private func reportHealth(hello: Bool = false) {
+        guard buildHealthSupported, !isDemo, state == .connected else { return }
+        var build: AppBuild?
+        var launch = false
+        var reconnectMs: UInt64?
+        var launchFailures: Int?
+        let lost = healthLostAt
+        let watch = activeLaunchWatch
+        if hello {
+            let current = AppBuildInfo.current
+            build = current
+            launch = !healthSaidLaunch
+            healthSaidLaunch = true
+            if let lost {
+                reconnectMs = UInt64(max(0, (ContinuousClock.now - lost) / .milliseconds(1)))
+            }
+            if let watch {
+                let failed = watch.failures(of: current.id)
+                if failed > 0 { launchFailures = failed }
+                // Connected: this start went fine.
+                watch.settled()
+            }
+        }
+        healthLostAt = nil
+        let misses = healthMisses
+        healthMisses = 0
+        watchMacActive()
+        let (saidLaunch, failures) = (launch, launchFailures)
+        send(.appHealth(build: build, foreground: healthForeground, launch: launch, reconnectMs: reconnectMs,
+                        heartbeatMisses: misses > 0 ? misses : nil, launchFailures: launchFailures),
+             failed: { [weak self] in
+                 // It never left: the next connection's first report says it all again.
+                 guard let self, hello else { return }
+                 if saidLaunch { self.healthSaidLaunch = false }
+                 self.healthMisses += misses
+                 if let lost, self.healthLostAt.map({ $0 > lost }) ?? true { self.healthLostAt = lost }
+             },
+             sent: {
+                 // Only now are the failed starts the Mac's to keep.
+                 if let failures { watch?.reported(failures) }
+             })
+    }
+
+    /// In the foreground, for the health score: on a Mac, only while the app is
+    /// the active one (its connection stays up behind other apps all day).
+    private var healthForeground: Bool {
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        foreground && macActive
+        #else
+        foreground
+        #endif
+    }
+
+    /// On a Mac: follow the app becoming active and resigning, once.
+    private func watchMacActive() {
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        guard !macActiveWatched else { return }
+        macActiveWatched = true
+        #if os(macOS)
+        macActive = NSApplication.shared.isActive
+        #else
+        macActive = UIApplication.shared.applicationState == .active
+        #endif
+        // AppKit's own notices, by name: a Catalyst app gets them too.
+        for (name, active) in [("NSApplicationDidBecomeActiveNotification", true),
+                               ("NSApplicationDidResignActiveNotification", false)] {
+            NotificationCenter.default.addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.macActive != active else { return }
+                    self.macActive = active
+                    // Time behind other apps is not time spent reconnecting.
+                    if !active { self.healthLostAt = nil }
+                    self.reportHealth()
+                }
+            }
+        }
+        #endif
     }
 
     /// A card or the waiting bar is showing this open request to the user.
@@ -1650,6 +1787,9 @@ final class DaemonConnection {
             requestShownSupported = Self.helloSays("request_shown_supported", in: frame)
             routeProbesSupported = Self.helloSays("route_probes_supported", in: frame)
             routeHandoffSupported = Self.helloSays("route_handoff_supported", in: frame)
+            healthGreeted = true
+            buildHealthSupported = Self.helloSays("build_health_supported", in: frame)
+            reportHealth(hello: true)
             self.workloadSupported = workloadSupported
             if Self.helloSays("push_levels_supported", in: frame) {
                 send(.getPushPlan)
@@ -4545,4 +4685,118 @@ struct ScreenGlanceError: LocalizedError, Equatable {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
     static let needsUpdate = ScreenGlanceError("This Mac needs a Styrman update to do this.")
+}
+
+// MARK: - Build health
+
+/// Which build this app is, for the Mac's health score per build (`styr builds`).
+@MainActor
+enum AppBuildInfo {
+    static let current: AppBuild = read()
+
+    private static func read() -> AppBuild {
+        let info = Bundle.main.infoDictionary
+        let commit = (info?["StyrmanCommit"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        // The version number rarely changes; the program's own date tells builds apart.
+        let built = Bundle.main.executableURL
+            .flatMap { try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate }
+            .map { ISO8601DateFormatter().string(from: $0) } ?? ""
+        #if targetEnvironment(macCatalyst) || os(macOS)
+        let platform = "Mac"
+        #else
+        let platform = UIDevice.current.model
+        #endif
+        return AppBuild(version: info?["CFBundleShortVersionString"] as? String ?? "",
+                        number: info?["CFBundleVersion"] as? String ?? "",
+                        commit: commit,
+                        uuids: ownBinaryUUIDs(named: Bundle.main.executableURL?.lastPathComponent ?? "Styrman"),
+                        built: built, platform: platform)
+    }
+
+    /// The UUIDs of the loaded binaries that are the app's own: the program and,
+    /// in a debug build, its debug dylib ("Styrman", "Styrman.debug.dylib").
+    /// Crash reports name the same ones, and so do the symbols the Mac keeps.
+    nonisolated static func ownBinaryUUIDs(named program: String) -> [String] {
+        var found: [String] = []
+        for index in 0..<_dyld_image_count() {
+            guard let name = _dyld_get_image_name(index), let header = _dyld_get_image_header(index) else { continue }
+            let file = (String(cString: name) as NSString).lastPathComponent
+            guard file == program || file.hasPrefix(program + ".") else { continue }
+            if let uuid = uuid(of: header), !found.contains(uuid) { found.append(uuid) }
+        }
+        return found.sorted()
+    }
+
+    private nonisolated static func uuid(of header: UnsafePointer<mach_header>) -> String? {
+        guard header.pointee.magic == MH_MAGIC_64 else { return nil }
+        var command = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        for _ in 0..<header.pointee.ncmds {
+            let load = command.loadUnaligned(as: load_command.self)
+            if load.cmd == UInt32(LC_UUID) {
+                return UUID(uuid: command.loadUnaligned(as: uuid_command.self).uuid).uuidString
+            }
+            command = command.advanced(by: Int(load.cmdsize))
+        }
+        return nil
+    }
+}
+
+/// Notices starts of this build that ended before the app had settled: a mark
+/// is set when the app starts connecting and taken away once it is connected,
+/// goes to the background, or has run for a while. A mark still there at the
+/// next start means that start ended early; the count goes to the Mac with the
+/// next `app_health`.
+@MainActor
+final class LaunchWatch {
+    static let shared = LaunchWatch(defaults: .standard)
+    private static let launching = "buildHealth.launching"
+    private static let failed = "buildHealth.failedLaunches"
+    private static let failedBuild = "buildHealth.failedBuild"
+
+    private let defaults: UserDefaults
+    private let settleAfter: Duration?
+    private var began = false
+
+    /// `settleAfter`: nil never settles by itself (tests).
+    init(defaults: UserDefaults, settleAfter: Duration? = .seconds(15)) {
+        self.defaults = defaults
+        self.settleAfter = settleAfter
+    }
+
+    /// Once per start of the app.
+    func begin(build: String) {
+        guard !began else { return }
+        began = true
+        if defaults.string(forKey: Self.launching) == build {
+            defaults.set(failures(of: build) + 1, forKey: Self.failed)
+            defaults.set(build, forKey: Self.failedBuild)
+        }
+        defaults.set(build, forKey: Self.launching)
+        guard let settleAfter else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: settleAfter)
+            self?.settled()
+        }
+    }
+
+    /// The app got far enough: this start didn't fail.
+    func settled() {
+        defaults.removeObject(forKey: Self.launching)
+    }
+
+    /// Starts of `build` that ended early and the Mac hasn't heard of.
+    func failures(of build: String) -> Int {
+        defaults.string(forKey: Self.failedBuild) == build ? defaults.integer(forKey: Self.failed) : 0
+    }
+
+    /// The Mac has `count` of them.
+    func reported(_ count: Int) {
+        let left = defaults.integer(forKey: Self.failed) - count
+        if left > 0 {
+            defaults.set(left, forKey: Self.failed)
+        } else {
+            defaults.removeObject(forKey: Self.failed)
+            defaults.removeObject(forKey: Self.failedBuild)
+        }
+    }
 }

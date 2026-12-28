@@ -880,6 +880,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "MAC_QUIET"
             | "MAC_RECOVERY"
             | "DAEMON_HEALTH"
+            | "BUILD_HEALTH"
             | "HANDOFF"
             | "BRIEF"
             | "BUDGET"
@@ -972,7 +973,8 @@ impl Daemon {
     /// Whether `n` is for the person this phone belongs to.
     pub(crate) async fn can_receive_push(self: &Arc<Self>, device: &str, n: &Notification) -> bool {
         // An agent update is about this Mac: for its owner's phones, like admin news.
-        if matches!(n.category, Some("MAC_QUIET" | "DAEMON_HEALTH")) {
+        if matches!(n.category, Some("MAC_QUIET" | "DAEMON_HEALTH" | "BUILD_HEALTH")) {
+            // A worse build of the app is for those who manage this Mac, too.
             self.sees_quiet_report(device)
         } else if n.category == Some("MAC_RECOVERY") {
             // It names this Mac's folders: the owner's phones only.

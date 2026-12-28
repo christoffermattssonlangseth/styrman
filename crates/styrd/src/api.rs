@@ -2079,6 +2079,14 @@ async fn ws(
         .on_upgrade(move |socket| async move {
             let _socket = st.daemon.health.websockets.enter();
             let mut disconnect = disconnect;
+            // Counted before a claimed route replaces the one before it (after
+            // hello, or once the app confirms a handoff), so the replaced one's
+            // end is not taken for a drop.
+            let count = |st: &AppState| {
+                st.daemon
+                    .data_dir_path()
+                    .map(|dir| crate::daemon::build_health::connected(&dir, &device, now_ms()))
+            };
             let socket = if probe {
                 let mut stop = st.stop.clone();
                 match hold_route_probe(&st.daemon, &device, &token, socket, &mut disconnect, &mut stop)
@@ -2093,13 +2101,15 @@ async fn ws(
             } else {
                 socket
             };
+            let health = count(&st);
             // Opted-in plain sockets can be handed off too. Leave older apps'
             // plain connections, including the safe screen, independent.
             let route_id = (probe || fast_hello)
                 .then(|| PHONE_ROUTE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             tracing::info!(%device, "phone connected");
             crate::daemon::crashes::note_connection(&device, "phone connected");
-            if let Err(e) = Connection::new(
+            let (daemon, stopping) = (st.daemon.clone(), st.stop.clone());
+            let mut connection = Connection::new(
                 st,
                 device.clone(),
                 session_enrichment,
@@ -2109,21 +2119,41 @@ async fn ws(
                 terminal_fallback_keys,
                 reports_shown,
                 catch_up_gap,
-            )
-            .run(
-                socket,
-                disconnect,
-                route_id,
-                probe && !handoff,
-                handoff,
-                fast_hello,
-            )
-            .await
+            );
+            connection.health = health;
+            let minutes = health.map(|conn| {
+                let daemon = daemon.clone();
+                tokio::spawn(async move {
+                    let mut every = tokio::time::interval(crate::daemon::build_health::TICK);
+                    every.tick().await;
+                    loop {
+                        every.tick().await;
+                        daemon.build_health_tick(conn).await;
+                    }
+                })
+            });
+            if let Err(e) = connection
+                .run(
+                    socket,
+                    disconnect,
+                    route_id,
+                    probe && !handoff,
+                    handoff,
+                    fast_hello,
+                )
+                .await
             {
                 tracing::debug!(%device, "phone connection ended: {e:#}");
             }
             tracing::info!(%device, "phone disconnected");
             crate::daemon::crashes::note_connection(&device, "phone disconnected");
+            if let Some(minutes) = minutes {
+                minutes.abort();
+            }
+            if let Some(conn) = health {
+                let stopping = *stopping.borrow();
+                daemon.build_health_disconnected(conn, stopping).await;
+            }
         })
 }
 
@@ -2358,6 +2388,8 @@ struct Connection {
     prompt_receipts: bool,
     terminal_fallback_keys: bool,
     reports_shown: bool,
+    /// This connection in the builds' health counts (`build_health.rs`).
+    health: Option<u64>,
     last_rules: Option<Vec<styr_core::phone::Rule>>,
     last_brief_save: Option<oneshot::Receiver<()>>,
     workload_subscribed: bool,
@@ -2671,6 +2703,7 @@ impl Connection {
             prompt_receipts,
             terminal_fallback_keys,
             reports_shown,
+            health: None,
             last_rules: None,
             last_brief_save: None,
             workload_subscribed: false,
@@ -2930,6 +2963,7 @@ impl Connection {
                 ship_supported: manage_supported,
                 route_probes_supported: true,
                 route_handoff_supported: true,
+                build_health_supported: true,
                 catch_up_since_ms,
                 pending_requests,
             },
@@ -4310,6 +4344,27 @@ impl Connection {
         match msg {
             ClientMsg::RequestShown { session, id } => {
                 self.daemon.request_shown(&self.device, &session, &id);
+                Ok(())
+            }
+            ClientMsg::AppHealth {
+                build,
+                foreground,
+                launch,
+                reconnect_ms,
+                heartbeat_misses,
+                launch_failures,
+            } => {
+                if let Some(conn) = self.health {
+                    let said = crate::daemon::build_health::Report {
+                        build,
+                        foreground,
+                        launch,
+                        reconnect_ms,
+                        heartbeat_misses,
+                        launch_failures,
+                    };
+                    self.daemon.app_health(conn, said).await;
+                }
                 Ok(())
             }
             ClientMsg::WorkOverviewSubscribe => {
@@ -6258,6 +6313,8 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetSizes
         | ClientMsg::GetUsageReport { .. }
         | ClientMsg::GetRouting
+        // The app's own build and connection counts.
+        | ClientMsg::AppHealth { .. }
         | ClientMsg::GetJobRunDiff { .. } => (Need::Read, None, ""),
         ClientMsg::ReviewSessionBranch { action, .. } => (
             if *action == styr_core::branches::BranchAction::Show { Need::Read } else { Need::Approve },

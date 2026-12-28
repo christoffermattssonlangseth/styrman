@@ -1745,6 +1745,27 @@ enum PromptQueueStatus: Sendable {
     case gone
 }
 
+/// The build an app is, as it tells the Mac in `app_health`
+/// (crates/styr-core/src/builds.rs).
+struct AppBuild: Encodable, Equatable, Sendable {
+    /// "0.1.0".
+    var version: String
+    /// The build number; it rarely changes between installs.
+    var number: String
+    /// The build's commit, when the app was built with one.
+    var commit: String?
+    /// The UUIDs of the app's own binaries, as crash reports name them: the Mac
+    /// finds the commit by them.
+    var uuids: [String]
+    /// When the program was built (ISO 8601).
+    var built: String
+    /// "iPhone", "iPad" or "Mac".
+    var platform: String
+
+    /// What tells this build from another on this device.
+    var id: String { commit ?? uuids.first ?? built }
+}
+
 enum ClientMsg: Encodable, Sendable {
     case listSessions
     case projects
@@ -1837,6 +1858,11 @@ enum ClientMsg: Encodable, Sendable {
     /// This app has the request on screen (only if `hello` says
     /// `request_shown_supported`), so the Mac needn't push the alert after all.
     case requestShown(session: String, id: String)
+    /// Which build this app is and how its connection has been since the last
+    /// report (only if `hello` says `build_health_supported`): the Mac's
+    /// `styr builds` scores each build by it.
+    case appHealth(build: AppBuild? = nil, foreground: Bool? = nil, launch: Bool = false,
+                   reconnectMs: UInt64? = nil, heartbeatMisses: Int? = nil, launchFailures: Int? = nil)
     /// The owner confirms (or takes back) a Work item's manual condition.
     case workConfirm(session: String, item: String, condition: String, undo: Bool, commit: String? = nil)
     case shipSubscribe
@@ -1957,6 +1983,8 @@ enum ClientMsg: Encodable, Sendable {
         case permit, allow
         case shift
         case app, dir, challenge
+        case build, foreground, launch, reconnectMs = "reconnect_ms"
+        case heartbeatMisses = "heartbeat_misses", launchFailures = "launch_failures"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -2275,6 +2303,14 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("request_shown", forKey: .type)
             try c.encode(session, forKey: .session)
             try c.encode(id, forKey: .id)
+        case .appHealth(let build, let foreground, let launch, let reconnectMs, let heartbeatMisses, let launchFailures):
+            try c.encode("app_health", forKey: .type)
+            try c.encodeIfPresent(build, forKey: .build)
+            try c.encodeIfPresent(foreground, forKey: .foreground)
+            if launch { try c.encode(true, forKey: .launch) }
+            try c.encodeIfPresent(reconnectMs, forKey: .reconnectMs)
+            try c.encodeIfPresent(heartbeatMisses, forKey: .heartbeatMisses)
+            try c.encodeIfPresent(launchFailures, forKey: .launchFailures)
         case .workConfirm(let session, let item, let condition, let undo, let commit):
             try c.encode("work_confirm", forKey: .type)
             try c.encode(session, forKey: .session)

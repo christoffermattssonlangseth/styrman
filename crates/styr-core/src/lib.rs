@@ -6,6 +6,7 @@ pub mod app_api;
 pub mod agy_menu;
 pub mod audit;
 pub mod budget;
+pub mod builds;
 pub mod checks;
 pub mod codex_menu;
 pub mod command;

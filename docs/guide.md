@@ -1120,6 +1120,26 @@ Any crash, or the main thread stuck for over 2 seconds (the app's hang watch, on
 
 It is a heavy build, so it waits for its turn in the [workload queue](#mac-workload), and it doesn't run during quiet hours (22:00 to 08:00), which refuses the install then too (`REHEARSAL_QUIET_OK=1` runs it anyway). A Ship it recipe that calls `install-ios.sh` needs `timeout = "45m"` or more in `[install]`, and Ship it refuses an `install-ios.sh` that doesn't yet run the rehearsal and the `styr crashes` notes (see docs/development.md). `REHEARSAL_PASSES="iphone ipad"` leaves out the Mac pass; the Mac installer can run `REHEARSAL_PASSES=mac` alone.
 
+## Build health
+
+A build of the app that drops the connection more often than the one before should be caught the day it is installed. The Mac keeps a score per build.
+
+**What is counted.** The app tells the Mac which build it is when it connects, and when it goes to the background or comes back. Per build and device, for 14 days (`builds/health.json` in Styrman's data folder), the Mac counts connects, **drops** (a connection that ended while the app was in the foreground), time connected in the foreground, how long reconnecting took, pings that got no answer in time, launches, and launches that ended before the app had settled. Crashes come from the [crash cards](#crash-cards)' reports, and a build the watchdog took off the phone again counts as a failed launch. A reconnect the app reports (it lost the Mac in the foreground and is back) is the same drop, counted once. Two losses close together are two drops. A connection that ended while the same device had another, and the daemon's own restarts (also as the app saw them), are not drops. On a Mac the app is in the foreground while it is the active app. An older app that doesn't report its build is not counted.
+
+**Which build.** A build is known by its binaries, the same way crash reports name it, so the commit comes from the symbols `install-ios.sh` keeps (`styr crashes keep-symbols`), or else, for an iPhone binary built for that install, from the install notes (`styr crashes installed`). Without either it is listed by a short name for the binary ("uuid-1A2B3C4D").
+
+**The score.** Drops per foreground hour, next to the nearest earlier build on the same kind of device with at least half an hour of use. A build is **worse** with 3 or more drops at twice the earlier build's rate and at least 1 more per hour (4 per hour when there is nothing to compare with), with more failed launches than the build before, or with 2 or more crashes at twice its rate. With under half an hour in the foreground and nothing wrong yet, there is not enough data.
+
+```sh
+styr builds                      # every build, newest first, each with its verdict
+styr builds --json
+styr builds verdict <commit>     # exit 0 healthy, 1 worse, 2 not enough data
+styr builds verdict <commit> --app iphone
+styr builds verdict <commit> --app iphone --wait 45   # wait up to 45 minutes for enough data
+```
+
+`styr builds verdict` is for an install script to ask before it makes a build the known-good one: only exit 0 should promote it. Right after an install there is not enough data (exit 2), so the build stays unpromoted until it has half an hour in the foreground; `--wait <minutes>` keeps asking until the verdict is healthy or worse, or the time is up. When the newest build (first seen in the last 3 days) is worse, those who manage this Mac get one push about it.
+
 ## Continue on another Mac
 
 Open a shared session's menu and choose **Continue on another Mac…**. Pick a connected Mac and an agent, then review the goal, findings, next step, changed files, and unpushed commits. You can edit the handoff notes before sending. The target checks known repository folders for a matching Git remote. Enter a repository path on the target Mac if it cannot find one automatically.

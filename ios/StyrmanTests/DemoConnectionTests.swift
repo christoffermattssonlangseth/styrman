@@ -1145,6 +1145,116 @@ struct RequestShownTests {
     }
 }
 
+/// `app_health`: the app tells a Mac that asks which build it is and how its
+/// connection has been, for the Mac's health score per build (`styr builds`).
+@MainActor
+struct BuildHealthTests {
+    @Test func theBuildAndTheForegroundAreReportedOnlyToAMacThatAsks() async throws {
+        let test = try TestConnection()
+        defer { test.cleanUp() }
+        // The start before this one ended early.
+        LaunchWatch(defaults: test.defaults, settleAfter: nil).begin(build: AppBuildInfo.current.id)
+        let watch = LaunchWatch(defaults: test.defaults, settleAfter: nil)
+        test.connection.launchWatch = watch
+        // No ping decides anything here.
+        test.connection.pingTimeout = .seconds(60)
+        test.connection.connect()
+        for _ in 0..<500 where test.sockets.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let socket = try #require(test.sockets.first)
+
+        // A Mac that doesn't know the message would answer with an error.
+        socket.hello()
+        for _ in 0..<500 where test.connection.state != .connected { try await Task.sleep(for: .milliseconds(10)) }
+        test.connection.appEnteredBackground()
+        #expect(socket.messages(of: "app_health").isEmpty)
+        #expect(watch.failures(of: AppBuildInfo.current.id) == 1)
+
+        // The report doesn't leave the phone: the failed start is not forgotten.
+        let asks = #"{"type":"hello","protocol":1,"daemon_version":"test","device_id":"test","host":"Test Mac","build_health_supported":true}"#
+        socket.refusesWrites = true
+        socket.push(asks)
+        for _ in 0..<500 where !test.connection.buildHealthSupported { try await Task.sleep(for: .milliseconds(10)) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(socket.messages(of: "app_health").isEmpty)
+        #expect(watch.failures(of: AppBuildInfo.current.id) == 1)
+
+        // The next hello's report says it again, the launch too.
+        socket.refusesWrites = false
+        socket.push(asks)
+        for _ in 0..<500 where socket.messages(of: "app_health").isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let first = try #require(socket.messages(of: "app_health").first)
+        let build = try #require(first["build"] as? [String: Any])
+        let uuids = try #require(build["uuids"] as? [String])
+        #expect(!uuids.isEmpty && uuids.allSatisfy { UUID(uuidString: $0) != nil })
+        #expect(uuids == AppBuildInfo.current.uuids)
+        #expect((build["platform"] as? String)?.isEmpty == false)
+        #expect(build["version"] is String && build["number"] is String && build["built"] is String)
+        #expect(first["foreground"] as? Bool == false)
+        #expect(first["launch"] as? Bool == true)
+        #expect(first["launch_failures"] as? Int == 1)
+        #expect(first["reconnect_ms"] == nil && first["heartbeat_misses"] == nil)
+        // Sent: the Mac has it now.
+        for _ in 0..<500 where watch.failures(of: AppBuildInfo.current.id) != 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(watch.failures(of: AppBuildInfo.current.id) == 0)
+
+        // Coming back and leaving again say only that.
+        test.connection.appResumed()
+        test.connection.appEnteredBackground()
+        let sent = socket.messages(of: "app_health")
+        #expect(sent.count == 3)
+        #expect(sent.dropFirst().map { $0["foreground"] as? Bool } == [true, false])
+        #expect(sent.dropFirst().allSatisfy { $0["build"] == nil && $0["launch"] == nil && $0["launch_failures"] == nil })
+    }
+
+    @Test func aStartThatEndedEarlyIsCountedForItsBuildUntilReported() throws {
+        let suite = "BuildHealthTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func start(_ build: String) -> LaunchWatch {
+            let watch = LaunchWatch(defaults: defaults, settleAfter: nil)
+            // Asked more than once in one start: one start.
+            watch.begin(build: build)
+            watch.begin(build: build)
+            return watch
+        }
+        // The first start never settled.
+        #expect(start("A").failures(of: "A") == 0)
+        let second = start("A")
+        #expect(second.failures(of: "A") == 1)
+        #expect(second.failures(of: "B") == 0)
+        // One that settled is not a failure; the count waits for the Mac.
+        second.settled()
+        let third = start("A")
+        #expect(third.failures(of: "A") == 1)
+        third.reported(1)
+        #expect(third.failures(of: "A") == 0)
+        // Another build's unfinished start says nothing about this one.
+        #expect(start("B").failures(of: "B") == 0)
+        #expect(start("B").failures(of: "B") == 1)
+    }
+
+    @Test func everyFieldIsOptionalOnTheWire() throws {
+        func wire(_ message: ClientMsg) throws -> [String: Any] {
+            try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(message)) as? [String: Any])
+        }
+        #expect(try wire(.appHealth()).keys.sorted() == ["type"])
+        let build = AppBuild(version: "0.1.0", number: "1", commit: nil, uuids: ["1A2B3C4D-0000-0000-0000-000000000000"],
+                             built: "2026-12-27T10:00:00Z", platform: "iPhone")
+        #expect(build.id == "1A2B3C4D-0000-0000-0000-000000000000")
+        let full = try wire(.appHealth(build: build, foreground: true, launch: true, reconnectMs: 1500,
+                                       heartbeatMisses: 2, launchFailures: 1))
+        #expect(full["type"] as? String == "app_health")
+        #expect(full["foreground"] as? Bool == true && full["launch"] as? Bool == true)
+        #expect(full["reconnect_ms"] as? Int == 1500)
+        #expect(full["heartbeat_misses"] as? Int == 2 && full["launch_failures"] as? Int == 1)
+        let sent = try #require(full["build"] as? [String: Any])
+        #expect(sent["commit"] == nil)
+        #expect(sent["uuids"] as? [String] == build.uuids)
+        #expect(sent["version"] as? String == "0.1.0" && sent["number"] as? String == "1")
+        #expect(sent["built"] as? String == build.built && sent["platform"] as? String == "iPhone")
+    }
+}
+
 /// Racing routes to the Mac: the first claimed route to send hello is the
 /// connection; the others never send or count as the phone being there.
 @MainActor

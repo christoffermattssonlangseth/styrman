@@ -51,6 +51,7 @@ mod usage_cli;
 mod voice;
 mod turn;
 mod workload;
+mod builds;
 mod crashes;
 mod recover;
 
@@ -649,6 +650,15 @@ enum Cmd {
     Crashes {
         #[command(subcommand)]
         action: Option<crashes::CrashesCmd>,
+    },
+    /// A health score for every build of the app (drops per foreground hour,
+    /// crashes, failed launches; 14 days), each next to the build before it.
+    Builds {
+        #[command(subcommand)]
+        action: Option<builds::BuildsCmd>,
+        /// Print JSON.
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// Crash, hang and memory reports the phone app sent (newest first).
     Diagnostics {
@@ -2192,6 +2202,12 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Crashes { action } => crashes::run(action)?,
+        Cmd::Builds { action, json } => {
+            let code = builds::run(action, json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Cmd::Diagnostics { full } => {
             let dir = styr_core::paths::Paths::resolve()
                 .data_dir

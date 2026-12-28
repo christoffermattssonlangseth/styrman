@@ -482,6 +482,28 @@ pub enum ClientMsg {
         session: SessionId,
         id: crate::ids::RequestId,
     },
+    /// Which build the app runs and how its connection has been since its last
+    /// report (only if `hello` says `build_health_supported`): for `styr builds`.
+    /// Sent after hello, and again when the app goes to the background or comes back.
+    AppHealth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<crate::builds::AppBuild>,
+        /// The app is in the foreground. A connection that ends while it is counts as a drop.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground: Option<bool>,
+        /// The first connection since the app started.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        launch: bool,
+        /// How long the app, in the foreground, was without this Mac before this connection.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reconnect_ms: Option<u64>,
+        /// Pings that got no answer in time since the last report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heartbeat_misses: Option<u32>,
+        /// Starts of this build that ended before the app had settled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_failures: Option<u32>,
+    },
     WorkloadSubscribe,
     WorkloadUnsubscribe,
     /// Put away the "went quiet" card (`ServerMsg::QuietReport`).
@@ -1586,6 +1608,9 @@ pub enum ServerMsg {
         route_probes_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         route_handoff_supported: bool,
+        /// `app_health` is understood.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        build_health_supported: bool,
         /// Identifies a qualifying gap, including one with no reportable items.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         catch_up_since_ms: Option<TimestampMs>,
