@@ -81,6 +81,8 @@ pub mod audit;
 mod auto_helpers;
 #[path = "briefs.rs"]
 pub(crate) mod briefs;
+#[path = "health.rs"]
+pub(crate) mod health;
 #[path = "goal_limits.rs"]
 pub(crate) mod goal_limits;
 #[path = "goal_permit.rs"]
@@ -224,6 +226,7 @@ pub struct Daemon {
     weak_self: std::sync::Weak<Self>,
     resume_drafts: Mutex<HashMap<String, resume::Draft>>,
     bus: broadcast::Sender<BusMsg>,
+    pub(crate) health: health::Monitor,
     session_changes: session_updates::SessionChanges,
     pub auth: crate::auth::Auth,
     pub(crate) jwks: std::sync::LazyLock<crate::idp::JwksCache>,
@@ -651,7 +654,8 @@ impl Daemon {
             }
             inner.trackers.insert(rec.id.clone(), tracker);
         }
-        let (bus, _) = broadcast::channel(1024);
+        let (bus, _) = broadcast::channel(health::BUS_CAPACITY);
+        let health = health::Monitor::new(inner.store.database_path());
         let phone_db = inner.store.database_path();
         let phone_presence =
             phone_presence::PhonePresence::new(phone_db.clone(), inner.store.catch_up_cursor());
@@ -662,6 +666,7 @@ impl Daemon {
             resume_drafts: Mutex::new(HashMap::new()),
             session_changes: session_updates::SessionChanges::new(bus.clone()),
             bus,
+            health,
             auth: crate::auth::Auth::default(),
             jwks: std::sync::LazyLock::new(crate::idp::JwksCache::new),
             auth_throttle: Default::default(),
@@ -3396,7 +3401,10 @@ impl Daemon {
         else {
             return Ok(false);
         };
-        let p = crate::push::Pusher::load(&dir)?.map(Arc::new);
+        let p = crate::push::Pusher::load(&dir)?.map(|mut p| {
+            p.failures = self.health.failures.clone();
+            Arc::new(p)
+        });
         let on = p.is_some();
         *self.pusher.write().unwrap_or_else(|p| p.into_inner()) = p;
         Ok(on)
@@ -7587,6 +7595,9 @@ impl Daemon {
                 }
                 Ok(Response::Ok)
             }
+            Request::Health => Ok(Response::Health {
+                health: self.health.latest().context("no daemon health sample yet")?,
+            }),
             Request::Diagnostics => self.devices().map(|devices| Response::Diagnostics {
                 daemon_version: styr_core::VERSION.to_owned(),
                 pid: std::process::id(),
@@ -7595,7 +7606,7 @@ impl Daemon {
                 push_configured: self.pusher().is_some(),
                 devices,
                 agents: self.agent_versions(),
-                warnings: self.warnings(),
+                warnings: self.warnings().into_iter().chain(self.health.warnings()).collect(),
             }),
             Request::MarkVerified { agent, version } => {
                 self.mark_verified(agent, &version).map(|()| Response::Ok)

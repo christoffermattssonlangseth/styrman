@@ -15,6 +15,19 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
 }
 
 @Suite struct ProtocolTests {
+    @MainActor @Test func daemonHealthReplacesAndClearsTheMachineBanner() throws {
+        let connection = DaemonConnection(local: RecallTestDaemon())
+        let over = try decode(ServerMsg.self, #"{"type":"daemon_health","warnings":["open files 9/10"]}"#)
+        connection.receiveLocal(over)
+        #expect(connection.daemonHealthWarnings == ["open files 9/10"])
+        connection.receiveLocal(try decode(ServerMsg.self, #"{"type":"daemon_health","warnings":[]}"#))
+        #expect(connection.daemonHealthWarnings.isEmpty)
+        connection.receiveLocal(over)
+        connection.receiveLocal(.hello(protocolVersion: 1, daemonVersion: "old", deviceId: "device",
+                                       host: "Test", warnings: [], usageSupported: false, lan: nil))
+        #expect(connection.daemonHealthWarnings.isEmpty)
+    }
+
     @Test func decodesCatchUpWithTotalsAndRequestDetails() throws {
         let frame = """
         {

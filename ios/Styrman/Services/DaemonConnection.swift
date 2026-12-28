@@ -210,6 +210,7 @@ final class DaemonConnection {
     private(set) var digest: Digest?
     private(set) var digestSupported = true
     private(set) var catchUp: CatchUpSummary?
+    private(set) var daemonHealthWarnings: [String] = []
     /// Set after this Mac was quiet, until dismissed.
     private(set) var quietReport: QuietReport?
     /// What a crash interrupted (owner only): the Recovery card.
@@ -1203,6 +1204,7 @@ final class DaemonConnection {
         req.setValue("1", forHTTPHeaderField: "Styr-Request-Shown")
         req.setValue("1", forHTTPHeaderField: "Styr-Mac-Watch")
         req.setValue("1", forHTTPHeaderField: "Styr-Fast-Hello")
+        req.setValue("1", forHTTPHeaderField: "Styr-Daemon-Health")
         if let probe { req.setValue(probe, forHTTPHeaderField: Self.routeProbeHeader) }
         return req
     }
@@ -1618,6 +1620,7 @@ final class DaemonConnection {
             // The Mac sends it again after hello while it still stands.
             quietReport = nil
             recoveryReport = nil
+            daemonHealthWarnings = []
             machines?.forgetMacLinkRequests(self)
             macWatch = nil
             autoFreshConfirmed = false
@@ -1949,6 +1952,8 @@ final class DaemonConnection {
         case .catchUp(let summary):
             catchUp = !resubscribe && !summary.isEmpty
                 && summary.sessionIDs.allSatisfy { session($0)?.shared == true } ? summary : nil
+        case .daemonHealth(let warnings):
+            daemonHealthWarnings = warnings
         case .quietReport(let report):
             quietReport = report
         case .recovery(let report):

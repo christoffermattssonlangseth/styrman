@@ -366,6 +366,8 @@ pub enum Request {
         launch_id: String,
         mode: Option<String>,
     },
+    /// Last sample of the running daemon’s own resources.
+    Health,
     /// Everything `styr doctor` / `styr setup` need to know about the daemon.
     Diagnostics,
     /// Record that an agent version passed `styr doctor --live`.
@@ -1136,6 +1138,9 @@ pub enum Response {
         /// (device id, outcome)
         results: Vec<(String, String)>,
     },
+    Health {
+        health: DaemonHealth,
+    },
     Diagnostics {
         daemon_version: String,
         pid: u32,
@@ -1774,6 +1779,33 @@ pub struct AgentVersionInfo {
     /// The most recent live check of this agent (any version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<AgentCheck>,
+}
+
+/// Numeric readings stay in their native units (bytes or counts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonHealth {
+    pub sampled_ms: TimestampMs,
+    pub level: HealthLevel,
+    pub metrics: std::collections::BTreeMap<String, HealthMetric>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthLevel {
+    Ok,
+    Near,
+    Over,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthMetric {
+    pub level: HealthLevel,
+    /// None when the probe failed. A missing WAL, by contrast, measures zero bytes.
+    pub value: Option<u64>,
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub message: String,
 }
 
 /// One live check of an agent version (`styr doctor --live --agent <a>`).

@@ -146,6 +146,9 @@ pub enum SendResult {
 }
 
 pub struct Pusher {
+    pub(crate) failures: Arc<crate::daemon::health::Failures>,
+    #[cfg(feature = "testkit")]
+    test_relay: std::sync::OnceLock<(tokio::sync::mpsc::UnboundedSender<serde_json::Value>, SendResult)>,
     pub cfg: PushConfig,
     apns_key: Option<jsonwebtoken::EncodingKey>,
     fcm: Option<crate::fcm::Fcm>,
@@ -198,6 +201,9 @@ impl Pusher {
             return Ok(None);
         }
         Ok(Some(Self {
+            failures: Default::default(),
+            #[cfg(feature = "testkit")]
+            test_relay: Default::default(),
             cfg,
             apns_key,
             fcm,
@@ -215,6 +221,13 @@ impl Pusher {
 
     pub fn supports_apns(&self) -> bool {
         self.apns_key.is_some() || self.relay.is_some()
+    }
+
+    pub(crate) fn supports_platform(&self, platform: PushPlatform) -> bool {
+        match platform {
+            PushPlatform::Apns => self.supports_apns(),
+            PushPlatform::Fcm => self.fcm.is_some() || self.relay.is_some(),
+        }
     }
 
     pub(crate) fn apns_details(&self) -> bool {
@@ -272,7 +285,7 @@ impl Pusher {
         payload: &serde_json::Value,
         priority: u8,
     ) -> SendResult {
-        if let Some(key) = &self.apns_key {
+        let result = if let Some(key) = &self.apns_key {
             let topic = format!("{}.push-type.liveactivity", self.cfg.topic);
             self.apns(
                 key,
@@ -293,8 +306,10 @@ impl Pusher {
             )
             .await
         } else {
-            SendResult::Failed("APNs is not configured".into())
-        }
+            return SendResult::Failed("APNs is not configured".into());
+        };
+        self.failures.record(&result);
+        result
     }
 
     pub(crate) async fn send_to_device(
@@ -309,13 +324,19 @@ impl Pusher {
         } else {
             notification
         };
-        match device.push_platform {
+        let result = match device.push_platform {
             PushPlatform::Apns => {
                 let env = device.push_env.as_deref().unwrap_or("sandbox");
                 self.send(token, env, n).await
             }
             PushPlatform::Fcm => self.send_fcm(token, n, &Daemon::host_name()).await,
+        };
+        // A missing provider is a configuration choice. A failed health
+        // notification must not keep its own failure window open forever.
+        if self.supports_platform(device.push_platform) && n.category != Some("DAEMON_HEALTH") {
+            self.failures.record(&result);
         }
+        result
     }
 
     async fn send_fcm(&self, token: &str, n: &Notification, machine: &str) -> SendResult {
@@ -406,12 +427,36 @@ impl Pusher {
             .await
     }
 
+    /// Capture the same payload the relay would get without a TCP listener.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn use_test_relay(&self, tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>) {
+        self.use_test_relay_result(tx, SendResult::Sent);
+    }
+
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn use_test_relay_result(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+        result: SendResult,
+    ) {
+        self.test_relay.set((tx, result)).expect("one relay per test pusher");
+    }
+
     async fn relay_post(
         &self,
         r: &RelayConfig,
         route: &str,
         body: &serde_json::Value,
     ) -> SendResult {
+        #[cfg(feature = "testkit")]
+        if let Some((tx, result)) = self.test_relay.get() {
+            return match tx.send(body.clone()) {
+                Ok(()) => result.clone(),
+                Err(_) => SendResult::Failed("test relay disconnected".into()),
+            };
+        }
         let resp = self
             .client
             .post(format!("{}/v1/{route}", r.url.trim_end_matches('/')))
@@ -834,6 +879,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "TASK_DUE"
             | "MAC_QUIET"
             | "MAC_RECOVERY"
+            | "DAEMON_HEALTH"
             | "HANDOFF"
             | "BRIEF"
             | "BUDGET"
@@ -926,7 +972,7 @@ impl Daemon {
     /// Whether `n` is for the person this phone belongs to.
     pub(crate) async fn can_receive_push(self: &Arc<Self>, device: &str, n: &Notification) -> bool {
         // An agent update is about this Mac: for its owner's phones, like admin news.
-        if n.category == Some("MAC_QUIET") {
+        if matches!(n.category, Some("MAC_QUIET" | "DAEMON_HEALTH")) {
             self.sees_quiet_report(device)
         } else if n.category == Some("MAC_RECOVERY") {
             // It names this Mac's folders: the owner's phones only.

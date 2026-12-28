@@ -1368,6 +1368,8 @@ enum ServerMsg: Decodable, Sendable {
     case sessionUpdated(SessionSummary)
     case checkoutPeers(id: String, peers: [CheckoutPeer])
     case sessionRemoved(id: String)
+    /// Current daemon warnings for Settings. An empty list clears the banner.
+    case daemonHealth([String])
     /// The card for a Mac that stopped answering; nil takes it away.
     case quietReport(QuietReport?)
     /// What a crash interrupted (owner only); nil takes the card away.
@@ -1699,6 +1701,7 @@ enum ServerMsg: Decodable, Sendable {
                 watches: (try? c.decodeIfPresent([String].self, forKey: .watches)) ?? [],
                 watchers: (try? c.decodeIfPresent([String].self, forKey: .watchers)) ?? []))
         case "mac_watch_grant": self = .macWatchGrant(try c.decode(MacWatchGrant.self, forKey: .grant))
+        case "daemon_health": self = .daemonHealth(try c.decode([String].self, forKey: .warnings))
         case "quiet_report": self = .quietReport(try c.decodeIfPresent(QuietReport.self, forKey: .report))
         case "recovery": self = .recovery(try c.decodeIfPresent(RecoveryReport.self, forKey: .report))
         case "ideas": self = .ideas(try c.decode(Lossy<RemoteIdea>.self, forKey: .ideas).values)

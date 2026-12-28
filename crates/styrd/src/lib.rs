@@ -276,6 +276,7 @@ async fn run_daemon(
             d.resume_ships();
         }).await;
         // Start the notifier alongside listeners, not after slow maintenance.
+        let health = daemon::health::start(daemon.clone(), stop_rx.clone());
         let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
         let quiet = tokio::spawn(daemon::quiet::run(
             daemon.clone(), paths.data_dir.clone(), stop_rx.clone(),
@@ -387,6 +388,7 @@ async fn run_daemon(
         {
             tracing::warn!("deck share listener did not stop in time");
         }
+        let _ = health.await;
         let _ = notifier.await;
         let _ = quiet.await;
         let _ = recovery_watch.await;

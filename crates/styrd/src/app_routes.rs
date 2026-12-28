@@ -225,6 +225,7 @@ pub(super) async fn ws(
     upgrade
         .max_message_size(16 << 20)
         .on_upgrade(move |socket| async move {
+            let _socket = st.daemon.health.websockets.enter();
             tracing::info!(app = token.app.name, id = %token.id, "app connected");
             AppConn::new(st.daemon.clone(), token.clone())
                 .run(socket, disconnect)

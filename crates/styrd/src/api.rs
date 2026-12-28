@@ -2053,6 +2053,9 @@ async fn ws(
     let session_enrichment = headers
         .get(SESSION_ENRICHMENT_HEADER)
         .is_some_and(|value| value == "1");
+    let daemon_health = headers
+        .get(styr_core::phone::DAEMON_HEALTH_HEADER)
+        .is_some_and(|value| value == "1");
     let mac_watch = headers
         .get(styr_core::phone::MAC_WATCH_HEADER)
         .is_some_and(|value| value == "1");
@@ -2074,6 +2077,7 @@ async fn ws(
     upgrade
         .max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
+            let _socket = st.daemon.health.websockets.enter();
             let mut disconnect = disconnect;
             let socket = if probe {
                 let mut stop = st.stop.clone();
@@ -2100,6 +2104,7 @@ async fn ws(
                 device.clone(),
                 session_enrichment,
                 mac_watch,
+                daemon_health,
                 prompt_receipts,
                 terminal_fallback_keys,
                 reports_shown,
@@ -2322,6 +2327,26 @@ struct InitialCheckout {
     activity: HashMap<SessionId, CheckoutActivity>,
 }
 
+// Both async reply mailboxes feed the same socket writer. Count batches
+// through dequeue, including when a blocked connection is dropped unread.
+type Reply<T> = (T, crate::daemon::health::Counted);
+struct ReplySender<T> {
+    tx: mpsc::UnboundedSender<Reply<T>>,
+    depth: crate::daemon::health::Gauge,
+}
+
+impl<T> ReplySender<T> {
+    fn channel(daemon: &Daemon) -> (Arc<Self>, mpsc::UnboundedReceiver<Reply<T>>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let depth = daemon.health.replies.clone();
+        (Arc::new(Self { tx, depth }), rx)
+    }
+
+    fn send(&self, value: T) -> Result<(), mpsc::error::SendError<Reply<T>>> {
+        self.tx.send((value, self.depth.enter()))
+    }
+}
+
 struct Connection {
     daemon: Arc<Daemon>,
     stop: watch::Receiver<bool>,
@@ -2329,6 +2354,7 @@ struct Connection {
     catch_up_gap: Duration,
     session_enrichment: bool,
     mac_watch: bool,
+    daemon_health: bool,
     prompt_receipts: bool,
     terminal_fallback_keys: bool,
     reports_shown: bool,
@@ -2354,8 +2380,8 @@ struct Connection {
     /// The ship cards, while the phone shows them (`ship_subscribe`).
     ship_feed: Option<ShipFeed>,
     /// Strips and Work lists read off the loop come back here.
-    work_tx: mpsc::UnboundedSender<WorkDone>,
-    work_rx: Option<mpsc::UnboundedReceiver<WorkDone>>,
+    work_tx: Arc<ReplySender<WorkDone>>,
+    work_rx: Option<mpsc::UnboundedReceiver<Reply<WorkDone>>>,
     paged: HashMap<SessionId, PagedHistory>,
     /// Sessions the client has been told about (so removals are only sent for those).
     known: HashMap<SessionId, KnownSession>,
@@ -2365,8 +2391,8 @@ struct Connection {
     shells: HashMap<String, String>,
     /// Slow jobs (git, usage, models) run off the loop and send their replies here,
     /// so events and heartbeats keep flowing meanwhile.
-    jobs: mpsc::UnboundedSender<Vec<ServerMsg>>,
-    done: Option<mpsc::UnboundedReceiver<Vec<ServerMsg>>>,
+    jobs: Arc<ReplySender<Vec<ServerMsg>>>,
+    done: Option<mpsc::UnboundedReceiver<Reply<Vec<ServerMsg>>>>,
 }
 
 enum InitialHistory {
@@ -2479,12 +2505,17 @@ impl PagedHistory {
 }
 
 type Outgoing = (Message, tokio::sync::oneshot::Sender<()>);
-struct Tx(mpsc::Sender<Outgoing>);
+struct Tx {
+    out: mpsc::Sender<Outgoing>,
+    pending: crate::daemon::health::Gauge,
+}
 
 impl Tx {
     async fn write(&mut self, frame: Message) -> anyhow::Result<()> {
+        // Counted until the writer task has put the frame on the socket.
+        let _writing = self.pending.enter();
         let (sent, wait) = tokio::sync::oneshot::channel();
-        self.0
+        self.out
             .send((frame, sent))
             .await
             .context("phone writer ended")?;
@@ -2621,13 +2652,14 @@ impl Connection {
         device: String,
         session_enrichment: bool,
         mac_watch: bool,
+        daemon_health: bool,
         prompt_receipts: bool,
         terminal_fallback_keys: bool,
         reports_shown: bool,
         catch_up_gap: Duration,
     ) -> Self {
-        let (jobs, done) = mpsc::unbounded_channel();
-        let (work_tx, work_rx) = mpsc::unbounded_channel();
+        let (jobs, done) = ReplySender::channel(&st.daemon);
+        let (work_tx, work_rx) = ReplySender::channel(&st.daemon);
         Self {
             daemon: st.daemon,
             stop: st.stop,
@@ -2635,6 +2667,7 @@ impl Connection {
             catch_up_gap,
             session_enrichment,
             mac_watch,
+            daemon_health,
             prompt_receipts,
             terminal_fallback_keys,
             reports_shown,
@@ -2748,6 +2781,7 @@ impl Connection {
         fast_hello: bool,
     ) -> anyhow::Result<()> {
         let (mut sink, rx) = socket.split();
+        let pending = self.daemon.health.replies.clone();
         let mut stop = self.stop.clone();
         let device = self.device.clone();
         let daemon = self.daemon.clone();
@@ -2767,7 +2801,7 @@ impl Connection {
         let mut application = tokio::task::JoinSet::new();
         application.spawn(async move {
             self.serve(
-                &mut Tx(out),
+                &mut Tx { out, pending },
                 inbox,
                 route_id.filter(|_| legacy_claim),
                 fast_hello,
@@ -2911,6 +2945,13 @@ impl Connection {
             Some(sessions) => sessions,
             None => self.daemon.initial_phone_sessions(full).await?,
         };
+        let mut health = self.daemon.health.banner.subscribe();
+        if self.daemon_health && self.daemon.check(&self.device, Need::Manage, None).is_ok() {
+            let warnings = health.borrow_and_update().clone();
+            if !warnings.is_empty() {
+                send(tx, &ServerMsg::DaemonHealth { warnings }).await?;
+            }
+        }
         if self.mac_watch && self.daemon.sees_quiet_report(&self.device) {
             send(tx, &self.daemon.mac_watch_message()?).await?;
         }
@@ -2960,6 +3001,12 @@ impl Connection {
             let strips_due = self.strips_due();
             let ship_due = self.ship_feed.as_ref().and_then(ShipFeed::due);
             tokio::select! {
+                _ = health.changed(), if self.daemon_health => {
+                    if self.daemon.check(&self.device, Need::Manage, None).is_ok() {
+                        let warnings = health.borrow_and_update().clone();
+                        send(tx, &ServerMsg::DaemonHealth { warnings }).await?;
+                    }
+                }
                 Some(text) = inbox.recv() => {
                     match serde_json::from_str::<ClientMsg>(text.as_str()) {
                         Ok(m) => self.on_client(tx, m).await?,
@@ -3174,12 +3221,12 @@ impl Connection {
                         Err(error) => tracing::warn!(device = %self.device, %error, "could not build phone catch-up"),
                     }
                 }
-                Some(msgs) = done.recv() => {
+                Some((msgs, _)) = done.recv() => {
                     for m in msgs {
                         send(tx, &m).await?;
                     }
                 }
-                Some(found) = work_rx.recv() => self.on_work_done(tx, found).await?,
+                Some((found, _)) = work_rx.recv() => self.on_work_done(tx, found).await?,
                 _ = tokio::time::sleep_until(feed_due.unwrap_or_else(tokio::time::Instant::now)),
                     if feed_due.is_some() => self.read_work_feed(),
                 _ = tokio::time::sleep_until(strips_due.unwrap_or_else(tokio::time::Instant::now)),
@@ -6626,6 +6673,34 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
 mod deck_api;
 #[path = "task_api.rs"]
 mod task_api;
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn health_samples_phone_replies_every_thirty_seconds_and_releases_dropped_batches() {
+    use styr_core::ipc::Request;
+    let daemon = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let monitor = crate::daemon::health::start(daemon.clone(), stopped);
+    let (tx, mut rx) = ReplySender::channel(&daemon);
+    async fn depth(daemon: &Arc<Daemon>) -> u64 {
+        let IpcResponse::Health { health } = daemon.handle(Request::Health).await else {
+            panic!("expected a sample");
+        };
+        health.metrics["phone_send_queue_depth"].value.unwrap()
+    }
+    assert!(tx.send(1).is_ok() && tx.send(2).is_ok());
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(depth(&daemon).await, 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(depth(&daemon).await, 2);
+    drop(rx.recv().await);
+    drop(rx);
+    assert!(tx.send(3).is_err());
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(depth(&daemon).await, 0);
+    stop.send(true).unwrap();
+    monitor.await.unwrap();
+}
 
 #[cfg(test)]
 mod page_tests {

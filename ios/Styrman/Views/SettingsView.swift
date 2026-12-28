@@ -174,6 +174,12 @@ private struct MachineSettings: View {
                 LabeledContent("Connected", value: "Over Wi-Fi (Tailscale unreachable)")
             }
             LabeledContent("Status", value: statusText)
+            if !connection.daemonHealthWarnings.isEmpty {
+                Label(connection.daemonHealthWarnings.joined(separator: "\n"), systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(Theme.attention)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if connection.needsReauth {
                 Button {
                     onReauth()

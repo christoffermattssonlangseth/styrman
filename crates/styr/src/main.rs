@@ -361,6 +361,11 @@ enum Cmd {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Show the running daemon's latest resource and error sample.
+    Health {
+        #[arg(long)]
+        json: bool,
+    },
     /// List sessions known to styrd.
     Status {
         /// Group sessions by Git checkout and flag simultaneous work.
@@ -1817,6 +1822,18 @@ fn main() -> Result<()> {
                 launch_id: launch_id(),
                 on: state == "on",
             })?;
+        }
+        Cmd::Health { json } => {
+            let Response::Health { health } = call(Request::Health)? else {
+                bail!("unexpected response to health request");
+            };
+            if json {
+                stdout_line(format_args!("{}", serde_json::to_string_pretty(&health)?))?;
+            } else {
+                for metric in health.metrics.values() {
+                    stdout_line(format_args!("{}", metric.message))?;
+                }
+            }
         }
         Cmd::Status {
             cancel_start: Some(id),
@@ -4536,6 +4553,18 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn health_cli_accepts_plain_and_json_output() {
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "health"]).unwrap().cmd,
+            Cmd::Health { json: false }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "health", "--json"]).unwrap().cmd,
+            Cmd::Health { json: true }
+        ));
     }
 
     #[test]
