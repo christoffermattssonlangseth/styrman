@@ -171,6 +171,63 @@ async fn phone_approve(ws: &mut Ws, app: &str, dir: &str, challenge: &str, callb
     }
 }
 
+/// The phone's reply to `deny_app_pairing`: the refusal or the error.
+async fn phone_deny(ws: &mut Ws, app: &str, dir: &str, challenge: &str, callback: Option<&str>) -> ServerMsg {
+    let mut msg = json!({"type": "deny_app_pairing", "app": app, "dir": dir, "challenge": challenge});
+    if let Some(callback) = callback {
+        msg["callback"] = json!(callback);
+    }
+    send(ws, msg).await;
+    loop {
+        match recv(ws).await {
+            m @ ServerMsg::AppPairingRefused { .. } => return m,
+            m @ ServerMsg::Error { .. } => return m,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_pairing_reaches_the_app_through_its_callback() {
+    let d = daemon().await;
+    let (mut ws, _) = phone(&d).await;
+    let (_, challenge) = pkce("refused-verifier");
+    let callback = "lunta://styrman-paired";
+
+    // The owner refuses: the app gets the same callback as an approval, with error=refused.
+    let reply = phone_deny(&mut ws, "lunta", "~/Lunta Agent", &challenge, Some(callback)).await;
+    let ServerMsg::AppPairingRefused { app, callback_url } = reply else {
+        panic!("expected a refusal, got {reply:?}")
+    };
+    assert_eq!(app, "lunta");
+    assert_eq!(callback_url, "lunta://styrman-paired?error=refused");
+
+    // The callback is optional, as on approval; the refusal is the same.
+    let reply = phone_deny(&mut ws, "lunta", "~/Lunta Agent", &challenge, None).await;
+    assert!(
+        matches!(&reply, ServerMsg::AppPairingRefused { callback_url, .. } if callback_url == "lunta://styrman-paired?error=refused"),
+        "{reply:?}"
+    );
+
+    // A refusal the daemon can't match is an error with the app-pairing id, as on approval.
+    for (app, cb, challenge) in [
+        ("evil", callback, challenge.as_str()),
+        ("lunta", "evil://steal", challenge.as_str()),
+        ("lunta", callback, "not-a-challenge"),
+    ] {
+        let reply = phone_deny(&mut ws, app, "~/Lunta Agent", challenge, Some(cb)).await;
+        assert!(
+            matches!(&reply, ServerMsg::Error { id: Some(id), .. } if id == "app-pairing"),
+            "{app} {cb}: {reply:?}"
+        );
+    }
+
+    // A refusal makes no code: a later approval of the same request still works.
+    let reply = phone_approve(&mut ws, "lunta", "~/Lunta Agent", &challenge, callback).await;
+    assert!(matches!(reply, ServerMsg::AppPairingCode { .. }), "{reply:?}");
+    d.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pairing_with_pkce_and_its_refusals() {
     let d = daemon().await;

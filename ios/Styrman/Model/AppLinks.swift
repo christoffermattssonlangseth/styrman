@@ -235,6 +235,15 @@ enum AppPairing {
         return parts.count == 2 ? "~" : "~/" + parts.dropFirst(2).joined(separator: "/")
     }
 
+    /// `<callback>?error=refused`: what the app gets when the owner refuses. Same callback
+    /// as an approval, no code; nil if the callback isn't allowed for the app.
+    static func refusalURL(for link: PairAppLink) -> URL? {
+        guard let rule = rules[link.app], rule.allows(link.callback),
+              var c = URLComponents(url: link.callback, resolvingAgainstBaseURL: false) else { return nil }
+        c.percentEncodedQuery = "error=refused"
+        return c.url
+    }
+
     static func question(for link: PairAppLink, mac: String) -> String {
         "Let \(link.appName) run Claude and Codex in \(displayDir(link.dir)) on \(mac)?"
     }
@@ -256,18 +265,31 @@ enum AppPairing {
 /// injected so it is unit-tested without a connection.
 @MainActor @Observable
 final class AppPairFlow {
-    enum State: Equatable { case asking, working, done, failed(String) }
+    enum State: Equatable { case asking, working, done, refused, failed(String) }
     private(set) var state: State = .asking
     let link: PairAppLink
     private let approve: (PairAppLink) async throws -> AppPairingCode
     private let open: (URL) -> Void
+    private let deny: (PairAppLink) -> Void
 
     init(link: PairAppLink,
          approve: @escaping (PairAppLink) async throws -> AppPairingCode,
-         open: @escaping (URL) -> Void) {
+         open: @escaping (URL) -> Void,
+         deny: @escaping (PairAppLink) -> Void = { _ in }) {
         self.link = link
         self.approve = approve
         self.open = open
+        self.deny = deny
+    }
+
+    /// Refuse (Cancel, or the sheet closed while still asking): the app's callback gets
+    /// `error=refused` at once, and the Mac is told so it can audit it. Works offline too.
+    /// Does nothing once Allow has started.
+    func refuse() {
+        guard canAllow else { return }
+        state = .refused
+        if let url = AppPairing.refusalURL(for: link) { open(url) }
+        deny(link)
     }
 
     /// Allow: ask the Mac for the one-time code, then hand it to the app's callback.
@@ -290,7 +312,6 @@ final class AppPairFlow {
         }
     }
 
-    /// Cancel sends nothing to the Mac or the app.
     var canAllow: Bool { state == .asking || { if case .failed = state { return true } else { return false } }() }
 
     /// Opens `url` through the system (the app that registered the scheme).

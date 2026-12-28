@@ -3151,6 +3151,25 @@ fn pair_for(url_override: Option<String>, json: bool, person: Option<String>) ->
 
 /// `styr pair --app`: a one-time code for another app (docs/apps.md).
 fn pair_app(app: String, dir: String, challenge: Option<String>, json: bool) -> Result<()> {
+    let asked = app.clone();
+    let reply = match call(Request::CreateAppPairing {
+        app,
+        dir,
+        challenge: challenge.clone(),
+    }) {
+        Ok(reply) => reply,
+        Err(e) => {
+            // The daemon refused (not the owner's terminal, unknown app, folder not allowed):
+            // with --json, say so on stdout too, then exit non-zero as usual.
+            if json {
+                let output = serde_json::json!({
+                    "app": asked, "refused": true, "error": format!("{e:#}"),
+                });
+                println!("{output}");
+            }
+            return Err(e);
+        }
+    };
     let Response::AppPairing {
         app,
         code,
@@ -3160,18 +3179,15 @@ fn pair_app(app: String, dir: String, challenge: Option<String>, json: bool) -> 
         dir,
         dir_display,
         host,
-    } = call(Request::CreateAppPairing {
-        app,
-        dir,
-        challenge: challenge.clone(),
-    })?
+    } = reply
     else {
         bail!("unexpected response");
     };
     if json {
         let output = serde_json::json!({
             "app": app, "code": code, "mac": mac_url, "pin": pin, "dir": dir,
-            "host": host, "expires_ms": expires_ms, "verifier_needed": challenge.is_some(),
+            "dir_display": dir_display, "host": host, "expires_ms": expires_ms,
+            "verifier_needed": challenge.is_some(),
         });
         println!("{output}");
         return Ok(());

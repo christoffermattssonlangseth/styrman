@@ -1500,6 +1500,13 @@ final class DaemonConnection {
         }
     }
 
+    /// Owner only: tell the Mac the owner refused `link` (audited). Best effort: the app's
+    /// callback is opened by the phone whether or not the Mac hears it.
+    func denyAppPairing(_ link: PairAppLink) {
+        guard state == .connected else { return }
+        send(.denyAppPairing(app: link.app, dir: link.dir, challenge: link.challenge))
+    }
+
     private func finishAppPairing(_ result: Result<AppPairingCode, AppPairingError>) {
         appPairing?.resume(with: result.mapError { $0 as Error })
         appPairing = nil

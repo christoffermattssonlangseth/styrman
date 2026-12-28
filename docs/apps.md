@@ -71,6 +71,24 @@ Everything else is refused: other sessions and folders (subfolders too), project
 
 Without the phone, on the Mac: `styr pair --app lunta --dir "~/Lunta Agent"` prints a code for the same exchange, plus the `mac` and `pin`. Add `--challenge <challenge>` to require the verifier, or `--json` for JSON output. A code without a challenge needs no verifier: it was printed in your own terminal.
 
+`styr pair --app` works only from the owner's own terminal. An agent's command (or any other caller that isn't the owner at a terminal) is refused with `Only the owner can do this from their own terminal.`, and no code is made.
+
+With `--json`, success prints one object on stdout:
+
+```json
+{"app": "lunta", "code": "K7M2Q9X4RT", "mac": "http://my-mac.tail1234.ts.net:4719", "pin": null,
+ "dir": "/Users/me/Lunta Agent", "dir_display": "~/Lunta Agent", "host": "my-mac",
+ "expires_ms": 1798300000000, "verifier_needed": false}
+```
+
+`pin` is `null` when the Mac has no local-network certificate. A refusal prints one object on stdout and exits non-zero:
+
+```json
+{"app": "lunta", "refused": true, "error": "Only the owner can do this from their own terminal."}
+```
+
+In text mode the same refusal is printed on stderr as `Error: …`, with exit status 1. The callback below has no `dir_display`: the app shows `dir`, or shortens `/Users/<name>/…` to `~/…` itself.
+
 ### The phone message (for the Styrman app)
 
 ```json
@@ -89,6 +107,29 @@ Owner only (in team mode, `owner` role). The reply:
 ```
 
 On a refusal (unknown app, wrong callback, bad folder, not the owner) the reply is `{"type": "error", "id": "app-pairing", "message": "…"}`.
+
+### Refused on the phone
+
+Cancel on the Allow sheet is a refusal, and so is closing the sheet while it still asks. The phone then:
+
+1. opens the app's callback with `error=refused` at once, whether or not the Mac answers, so a waiting app stops:
+
+   ```
+   lunta://styrman-paired?error=refused
+   ```
+
+   There is no `code`, `mac`, `pin` or `dir` in it. An app should check `error` first: if it is set, nothing else in the URL is for pairing.
+
+2. tells the Mac, so the refusal is in the audit log, with the owner-only message:
+
+   ```json
+   {"type": "deny_app_pairing", "app": "lunta", "dir": "~/Lunta Agent",
+    "challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "callback": "lunta://styrman-paired"}
+   ```
+
+   `callback` is optional, as for approval. The reply is `{"type": "app_pairing_refused", "app": "lunta", "callback_url": "lunta://styrman-paired?error=refused"}`. Nothing is made: no code exists after a refusal, and a later Allow for the same link works as usual. An unknown app, a callback other than the app's, or a bad challenge is an `error` with id `app-pairing`.
+
+The terminal has no refusal to wait for: `styr pair --app` prints its code at once, and a code nobody uses expires in 2 minutes.
 
 ### Listing and revoking from the Styrman app
 
@@ -131,6 +172,7 @@ Both are answered with the apps that still have access:
 - **`answer`**: `allow` picks the agent's "allow once", and `deny` its "deny". A question (`kind: question`) takes `answers` (question → chosen label, or a list of labels) with `decision: allow`. A deny's `note` is sent to the agent as the next message. `session` is optional: the daemon finds the request among the folder's sessions.
 - **Attachments**: either inline, `{"name": "fig.png", "data": "<base64>"}`, or uploaded first with `POST /v1/app/upload?name=fig.png` (the raw bytes, token in the header), which returns `{"upload": "<name>"}`. You can send at most 10 per message. Files go to Styrman's data folder, never into the repository, and their paths are added at the end of the message. Size limits match the phone's (25 MB, or 100 MB for video). A message over the socket can be at most 16 MB.
 - **`stop`** stops the current turn, as the phone's stop button does.
+- **`start`** gets `started` (the session is open) or `queued` (the Mac's usage queue holds it, with the reason in `message`). A queued start doesn't come back as `started`: it runs when usage allows, with no message on the socket, so find the session with `list`. A start that loses access while it waits (the token, its person or its folder) doesn't run.
 
 ### Styrman → app
 
@@ -172,13 +214,32 @@ Events: `{"type": "event", "session", "seq", "at_ms", "kind", …}`. `seq` incre
 ```
 
 - **`message`**: `role` is `user` or `assistant`. `text_delta` streams parts of the assistant message `message`; the `message` event with the same id replaces them.
-- **`tool`** gives a summary only, never the input or output.
+- **`tool`** gives a summary only, never the input or output. Its `status` is `pending`, `running`, `completed` or `failed`.
+- **`turn_end`**: `reason` is `end_turn` (the agent finished), `interrupted`, `failed`, `max_steps` or `refusal`. `last_message` is the agent's last text, when it has one.
 - **`resolved`**: `outcome` is `allow`, `deny`, `answered` or `cancelled`. It is sent wherever the request was answered (the app, the phone, the terminal).
 - **`status`** values are `started`, `working` or `ended`.
 - **`file`**: fetch `url` with the token. Only images and PDFs are offered, up to 25 MB.
 
 ## Revoking
 
-The app is listed with your devices as **Lunta (app) · ~/Lunta Agent**. To revoke it, run `styr devices revoke <id>` (the end of the id is enough), or revoke it in the Styrman app once that shows paired apps. The token stops working at once. Its sockets close even in the middle of a replay, an upload in progress is dropped, and a start waiting in the usage queue won't run.
+The app is listed with your devices as **Lunta (app) · ~/Lunta Agent**. To revoke it, run `styr devices revoke <id>` (the end of the id is enough), or revoke it in the Styrman app once that shows paired apps. The token stops working at once. Its sockets close even in the middle of a replay, an upload in progress is dropped, and a start waiting in the usage queue won't run. An open socket gets a close frame with no code and no reason (a client sees the close code 1005, "no status"), and then the connection ends. Each HTTP request with the token gets `401` from then on.
 
-A socket also closes when people, roles or workspaces change in team mode. Connect again: the token still works if its person still has access.
+A socket also closes the same way when people, roles or workspaces change in team mode. Connect again: the token still works if its person still has access.
+
+### Bad tokens and limits
+
+A token that is missing or wrong gets `401` (`missing or invalid app token`). Its check comes first, so a bad token can get `429` before `401`: after 20 failed logins in a minute, every bad token gets `429` (`too many failed logins; try again in a minute`) until the minute is over. A good token is never blocked by that count. A bad token doesn't use up a good one's budget. A socket is refused the same way at connect time, as an HTTP response before any upgrade, so it never opens and gets no close frame.
+
+### HTTP errors
+
+An error reply is JSON with one `error` string: `{"error": "missing or invalid app token"}`. The status codes:
+
+- `400`: a folder that doesn't qualify when pairing, or an upload that is bad.
+- `401`: a missing or wrong token (see above).
+- `403`: a wrong, used or expired code (`that code is wrong, used or expired`), or a verifier that doesn't match (`the verifier doesn't match; start pairing again`); `Not allowed: …` for a folder, session or action the token may not use; `this app's access changed` for an upload cut off by a revoke or a change.
+- `404`: `no such file`, for a file the app may read but that is gone.
+- `429`: the pairing pause (`too many failed pairings; try again in a minute`), failed logins (above), or the request budget (`too many requests; slow down`).
+- `500`: an internal error, with its message.
+- `507`: the upload storage is full (`storage_full` on a socket).
+
+Socket errors are different: `{"type": "error", "code": "…", "message": "…", "id": "…"}`, with the codes listed above.
