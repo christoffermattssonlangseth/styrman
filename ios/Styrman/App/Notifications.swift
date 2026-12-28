@@ -96,6 +96,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
         #if DEBUG
         HangWatch.startIfAsked()
         #endif
+        #if !targetEnvironment(macCatalyst)
+        // The Apple Watch app asks through here, also when its message wakes the app.
+        WatchRelay.shared.start()
+        #endif
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         // Approvals the extension could look up get Allow / Deny right on the notification.

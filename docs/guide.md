@@ -215,6 +215,19 @@ For the iPhone's Action button, open Settings > Action Button, choose **Shortcut
 
 The phone asks your Mac directly. If it can't be reached you hear the last answer, with the time it was from. An agent's own words (questions, commands, code, file paths) are never read aloud: you hear who is asking and open the app to read it. The folder's name is spoken. With several Macs, all three use the one the app is showing; a message is never passed to another Mac's Lead. In a team, you only hear about your workspaces, and only the owner can tell the Lead something. The Mac needs a matching Styrman version.
 
+## Styrman on the Apple Watch
+
+The iPhone app comes with a watch app. It installs from the Watch app on the iPhone (My Watch > Available Apps). It shows what needs you on every paired Mac, so you can answer a simple approval with the phone still in your bag.
+
+- **The list:** approvals and questions first, then sessions that stopped with an error, then those waiting for your message. Each row has the agent's colour, the session's name and one line: the command, the question, or "Your turn". When nothing is waiting it says **Nothing needs you**.
+- **Approvals:** tap one to read the whole command, then press **Allow** or **Deny**. Afterwards the watch says Allowed, Denied, or **Already answered or expired** if it was answered elsewhere or timed out. In that case nothing was sent. A request too long to show in full can only be denied from the watch. Questions with choices are shown, but you answer them on the iPhone.
+- **Talking:** the microphone on a session, or at the top of the list, opens the watch's own dictation. You see the text before it goes, and it is sent only when you press **Send**. From the list you also pick which session gets it. On an approval, **Say allow or deny** works the same way: say "allow" or "deny", then confirm on screen. Anything negated, like "don't allow", is asked again.
+- **Read aloud:** with **Settings > Read aloud** on (it is off at first), the watch reads out an approval or question when you open it, and a session's short last reply.
+- **Notifications:** approval notifications already on your wrist keep their **Allow** and **Deny** buttons. Pressing one opens the watch app, which sends the answer and shows what happened.
+- **Complication:** add **Needs you** to a watch face to see the count. It updates whenever the watch hears from the phone.
+
+The watch opens no connection of its own. It asks the paired iPhone, and the iPhone asks your Mac the way Safe mode does, so this also works while the iPhone is locked and the app isn't open. An answer is sent only for the exact request the watch showed, and only after the Mac confirms it is still waiting. If the iPhone is out of reach, the watch shows the last list with the time it was from, and sends nothing.
+
 ## Mail (read-only)
 
 Connect mailboxes from your own terminal on the Mac that runs styrd. Mail setup requires the macOS Keychain.
