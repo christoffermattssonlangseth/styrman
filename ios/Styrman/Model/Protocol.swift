@@ -367,10 +367,13 @@ struct ChecksBrief: Codable, Hashable, Sendable {
     /// A batch rehearsal's run (`styr rehearse`): running the session's checks
     /// again wouldn't repeat it.
     var rehearsed: Bool?
+    /// A run the agent started itself (`styr check`, `scripts/check`): where it
+    /// ran ("styrman/main"). Its output isn't kept.
+    var byCommand: String?
 
     enum CodingKeys: String, CodingKey {
         case run, state, summary, passed, failed, inferred, failure, rehearsed
-        case startedMs = "started_ms", durationMs = "duration_ms"
+        case startedMs = "started_ms", durationMs = "duration_ms", byCommand = "by_command"
     }
 
     var isRehearsal: Bool { rehearsed == true }
@@ -382,7 +385,8 @@ struct ChecksBrief: Codable, Hashable, Sendable {
 
     /// The row's text: "Checked: 214 tests pass", "Claims done, tests fail: 3 failing".
     var headline: String {
-        switch state {
+        if let byCommand { return "\(byCommand): \(summary)" }
+        return switch state {
         case "running": "Checking…"
         case "passed": "Checked: \(summary)"
         case "timed_out": "Checks didn't finish: \(summary)"
@@ -752,7 +756,8 @@ extension EventKind: Decodable {
                                           name: s(.name) ?? "file", mime: s(.mime) ?? "",
                                           bytes: (try? c.decode(Int64.self, forKey: .bytes)) ?? 0,
                                           caption: s(.caption)))
-        case "checks":
+        // "agent_checks": the same row, for a run the agent started itself.
+        case "checks", "agent_checks":
             self = .checks(try ChecksBrief(from: decoder))
         case "goal_report":
             self = .goalReport(try GoalReport(from: decoder))
@@ -1817,7 +1822,7 @@ enum ClientMsg: Encodable, Sendable {
     case commit(session: String, message: String, push: Bool, review: Bool = false)
     case getModels(session: String)
     case setModel(session: String, model: String?, effort: String?)
-    case setNotifications(on: Bool, finished: Bool, reminderMinutes: Int? = nil)
+    case setNotifications(on: Bool, finished: Bool, reminderMinutes: Int? = nil, checks: String? = nil)
     case getRules
     case setRule(scope: String, text: String, revision: Int64? = nil)
     case getSizes
@@ -1982,7 +1987,7 @@ enum ClientMsg: Encodable, Sendable {
         case requestId = "request_id"
         case permit, allow
         case shift
-        case app, dir, challenge
+        case app, dir, challenge, checks
         case build, foreground, launch, reconnectMs = "reconnect_ms"
         case heartbeatMisses = "heartbeat_misses", launchFailures = "launch_failures"
     }
@@ -1998,11 +2003,12 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(choice, forKey: .choice)
         case .getUsage:
             try c.encode("get_usage", forKey: .type)
-        case .setNotifications(let on, let finished, let reminderMinutes):
+        case .setNotifications(let on, let finished, let reminderMinutes, let checks):
             try c.encode("set_notifications", forKey: .type)
             try c.encode(on, forKey: .on)
             try c.encode(finished, forKey: .finished)
             try c.encodeIfPresent(reminderMinutes, forKey: .reminderMinutes)
+            try c.encodeIfPresent(checks, forKey: .checks)
         case .projects:
             try c.encode("projects", forKey: .type)
         case .addProject(let path, let name):

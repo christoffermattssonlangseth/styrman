@@ -198,7 +198,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
     ) -> Bool {
         let finished = originalCategory.map { $0 == "TURN" }
             ?? (category == "TURN" || category == "TURN_REPLY" || category.hasPrefix("TURN_STEPS_"))
-        return finished && isShowingSession
+        return (finished || category == "CHECKS") && isShowingSession
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)

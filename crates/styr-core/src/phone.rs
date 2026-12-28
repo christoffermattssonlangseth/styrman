@@ -49,6 +49,43 @@ pub const LAN_PORT: u16 = 4720;
 /// URL scheme of pairing links: `styrman://pair?url=…&code=…&name=…`.
 pub const PAIR_SCHEME: &str = "styrman";
 
+/// Which finished check runs a phone hears about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChecksNotify {
+    /// Runs in a Lead, or in a session a Lead started.
+    #[default]
+    Lead,
+    All,
+    Off,
+}
+
+impl ChecksNotify {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lead => "lead",
+            Self::All => "all",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "all" => Self::All,
+            "off" => Self::Off,
+            _ => Self::Lead,
+        }
+    }
+
+    pub fn wants(self, lead_run: bool) -> bool {
+        match self {
+            Self::Lead => lead_run,
+            Self::All => true,
+            Self::Off => false,
+        }
+    }
+}
+
 /// Changes to requests while a paired device was away.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatchUpItems {
@@ -910,6 +947,9 @@ pub enum ClientMsg {
         finished: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reminder_minutes: Option<u32>,
+        /// "Notify when checks finish"; absent keeps what the phone had.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checks: Option<ChecksNotify>,
     },
     /// This phone's push levels, answered with `PushPlan`.
     GetPushPlan,
@@ -2065,6 +2105,7 @@ mod tests {
                 on: true,
                 finished: false,
                 reminder_minutes: None,
+                checks: None,
             }
         ));
     }

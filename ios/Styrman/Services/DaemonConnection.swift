@@ -3582,13 +3582,25 @@ final class DaemonConnection {
         set { UserDefaults.standard.set(newValue, forKey: "notifyFinished"); sendNotificationSettings() }
     }
 
+    /// "Notify when checks finish": "lead" (runs in a Lead or a session it
+    /// started), "all" or "off". The Mac treats a phone that never said as "lead".
+    var notifyChecks: String {
+        get { UserDefaults.standard.string(forKey: "notifyChecks") ?? "lead" }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "notifyChecks")
+            // One choice for the phone: every connected Mac hears it now.
+            for connection in machines?.all ?? [self] { connection.sendNotificationSettings() }
+        }
+    }
+
     var reminderMinutes: Int {
         get { UserDefaults.standard.object(forKey: "approvalReminderMinutes") as? Int ?? 3 }
         set { UserDefaults.standard.set(newValue, forKey: "approvalReminderMinutes"); sendNotificationSettings() }
     }
 
     private func sendNotificationSettings() {
-        if state == .connected { send(.setNotifications(on: notify, finished: notifyFinished, reminderMinutes: reminderMinutes)) }
+        if state == .connected { send(.setNotifications(on: notify, finished: notifyFinished, reminderMinutes: reminderMinutes,
+                                                             checks: UserDefaults.standard.string(forKey: "notifyChecks"))) }
     }
 
     /// Ask the Mac to keep these levels, now or once it's connected again.

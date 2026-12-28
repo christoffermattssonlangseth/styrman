@@ -176,6 +176,8 @@ mod change_reviews;
 pub(crate) mod checkouts;
 #[path = "checks.rs"]
 pub(crate) mod checks;
+#[path = "checks_notify.rs"]
+pub(crate) mod checks_notify;
 #[path = "deck.rs"]
 pub(crate) mod deck;
 #[path = "deck_share.rs"]
@@ -1879,6 +1881,7 @@ impl Daemon {
                 !matches!(
                     kind,
                     EventKind::Checks { .. }
+                        | EventKind::AgentChecks { .. }
                         | EventKind::Notice { .. }
                         | EventKind::TaskEnded { .. }
                         | EventKind::FileShared { .. }
@@ -3434,6 +3437,14 @@ impl Daemon {
 
     pub fn set_notify(&self, device: &str, on: bool, finished: bool) -> Result<()> {
         self.lock().store.set_notify(device, on, finished)
+    }
+
+    pub fn set_notify_checks(
+        &self,
+        device: &str,
+        checks: styr_core::phone::ChecksNotify,
+    ) -> Result<()> {
+        self.lock().store.set_notify_checks(device, checks.as_str())
     }
 
     pub fn set_reminder_minutes(&self, device: &str, minutes: u32) -> Result<()> {
@@ -7114,6 +7125,34 @@ impl Daemon {
                 .map_err(anyhow::Error::from)
                 .and_then(|r| r)
                 .map(|report| Response::Checks { report })
+            }
+            Request::CheckVerdict {
+                folder,
+                passed,
+                summary,
+                started_ms,
+                tests_passed,
+                tests_failed,
+                launch_id,
+            } => {
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let caller = daemon.local_caller(peer_pid, launch_id.as_deref());
+                    if let Some(launch) = caller.launch()? {
+                        daemon.checks_verdict(
+                            launch,
+                            &folder,
+                            passed,
+                            summary,
+                            started_ms,
+                            (tests_passed, tests_failed),
+                        )?;
+                    }
+                    Ok(Response::Ok)
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
             }
             Request::Rehearse {
                 folder,

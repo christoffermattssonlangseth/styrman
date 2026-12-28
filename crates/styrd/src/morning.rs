@@ -898,6 +898,7 @@ mod tests {
                     inferred: false,
                     failure: None,
                     rehearsed: false,
+                    by_command: None,
                 },
             },
         );

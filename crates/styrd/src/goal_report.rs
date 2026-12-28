@@ -474,6 +474,7 @@ mod tests {
     fn a_failed_check_is_never_hidden_by_a_newer_pass() {
         let run = |state, started_ms| ChecksBrief {
             rehearsed: false,
+            by_command: None,
             run: format!("{started_ms}"),
             state,
             summary: String::new(),
@@ -565,6 +566,7 @@ mod tests {
             rehearsal: None,
             brief: ChecksBrief {
                 rehearsed: false,
+                by_command: None,
                 run: "late".into(),
                 state: ChecksState::Failed,
                 summary: "1 failing".into(),

@@ -134,6 +134,17 @@ Replies from listed people in a thread created by the running daemon go to that 
 
 In team mode, listed people act as the first active local owner. Slack can answer only approvals that Styrman would route to that owner under the current workspace policy. Accepted prompts and decisions are audited with the Slack user ID (for example, `slack:U123`), and the team audit also records the owner. Rerun `styr slack set` with the desired list to change access. Without an app token or with an empty list, Slack sends notifications only.
 
+## Tell me when the checks finish
+
+When a check run ends, the phone gets one notification with the verdict, such as
+"styrman/main: checks passed (Rust 1469, app 781)" or "failed: 2 tests (…)", and the
+session shows the same line. It covers "Done, checked" runs, and `styr check` and
+`styr turn -- scripts/check` run inside a `styr` session. A session sends at most
+one in 10 minutes; runs finishing meanwhile are summed up in the next.
+
+**Settings → Notify when checks finish**: *Lead's runs* (the default: a Lead, or a
+session it started), *All sessions* or *Off*.
+
 ## Your Mac went quiet
 
 If a Mac stops answering while agents are working (asleep, frozen, offline or without power), your phone is told within about four minutes: "*Mac* went quiet · Stopped answering at 15:36. 4 agents were working." When the Mac is back, one card at the top of the session list shows which of those agents resumed (still there) and which died (process gone, session ended, or stopped with an error). Tap a row to open its session; close the card when you're done with it.

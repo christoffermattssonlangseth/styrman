@@ -17,9 +17,9 @@ struct ChecksRow: View {
     var body: some View {
         Button { showing = true } label: { label }
             .buttonStyle(.plain)
-            .disabled(brief.isRunning)
+            .disabled(brief.isRunning || brief.byCommand != nil)
             .accessibilityLabel(brief.headline)
-            .accessibilityHint(brief.isRunning ? "" : "Shows the output")
+            .accessibilityHint(brief.isRunning || brief.byCommand != nil ? "" : "Shows the output")
             .waitingSheet(isPresented: $showing) {
                 ChecksSheet(brief: brief, sessionId: sessionId)
                     .environment(connection)
@@ -59,7 +59,7 @@ struct ChecksRow: View {
                 Text("· " + detail).foregroundStyle(Theme.textSecondary)
             }
             Spacer(minLength: 0)
-            if !brief.isRunning {
+            if !brief.isRunning && brief.byCommand == nil {
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
             }
         }

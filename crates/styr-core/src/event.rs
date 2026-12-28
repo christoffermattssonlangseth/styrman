@@ -159,6 +159,12 @@ pub enum EventKind {
         #[serde(flatten)]
         brief: crate::checks::ChecksBrief,
     },
+    /// A check run the agent started itself (`styr check`, `scripts/check`). Its
+    /// own type so that older apps skip it: they would offer output it hasn't got.
+    AgentChecks {
+        #[serde(flatten)]
+        brief: crate::checks::ChecksBrief,
+    },
     /// The Lead's one-screen report of a finished goal (`styr goal report`).
     GoalReport {
         #[serde(flatten)]
@@ -250,6 +256,7 @@ impl EventKind {
             Self::TaskStarted { .. } => "task_started",
             Self::Error { .. } => "error",
             Self::Checks { .. } => "checks",
+            Self::AgentChecks { .. } => "agent_checks",
             Self::GoalReport { .. } => "goal_report",
             Self::GoalReportUpdate { .. } => "goal_report_update",
         }

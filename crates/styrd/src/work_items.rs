@@ -1662,6 +1662,7 @@ mod tests {
                     inferred: false,
                     failure: None,
                     rehearsed: false,
+                    by_command: None,
                 },
                 session: session.cloned(),
                 root,
@@ -2659,6 +2660,7 @@ mod tests {
                 rehearsal: None,
                 brief: ChecksBrief {
                     rehearsed: false,
+                    by_command: None,
                     run: "r".into(),
                     state: ChecksState::Passed,
                     summary: "3 tests pass".into(),

@@ -162,6 +162,7 @@ private struct MachineSettings: View {
     @State private var confirmForget = false
     @State private var notify = true
     @State private var notifyFinished = true
+    @State private var notifyChecks = "lead"
     @State private var showSizes = false
     @State private var showUsage = false
     @State private var showRouting = false
@@ -280,6 +281,16 @@ private struct MachineSettings: View {
             Toggle("When a turn finishes", isOn: $notifyFinished)
                 .onChange(of: notifyFinished) { _, on in connection.notifyFinished = on }
                 .disabled(!notify)
+            Picker("Notify when checks finish", selection: $notifyChecks) {
+                Text("Lead's runs").tag("lead")
+                Text("All sessions").tag("all")
+                Text("Off").tag("off")
+            }
+            .onChange(of: notifyChecks) { _, new in
+                // Showing the stored choice isn't choosing it.
+                if new != connection.notifyChecks { connection.notifyChecks = new }
+            }
+            .disabled(!notify)
             PushLevelsRow(connection: connection, enabled: notify)
             if connection.autoFreshSettingsSupported, connection.autoFreshConfirmed {
                 Toggle("Hand off automatically in new sessions", isOn: Binding(
@@ -314,6 +325,7 @@ private struct MachineSettings: View {
         .onAppear {
             notify = connection.notify
             notifyFinished = connection.notifyFinished
+            notifyChecks = connection.notifyChecks
             connection.getSizes()
         }
     }

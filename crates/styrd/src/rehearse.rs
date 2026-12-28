@@ -824,6 +824,7 @@ impl Daemon {
                 inferred: plan.source == Some(PlanSource::Inferred),
                 failure: None,
                 rehearsed: true,
+                by_command: None,
             },
             session: session.as_ref().map(|r| r.id.clone()),
             // Not the repository's root: a rehearsal isn't the checkout's latest run.

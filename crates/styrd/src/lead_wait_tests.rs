@@ -203,6 +203,7 @@ impl Crew {
             rehearsal: None,
             brief: ChecksBrief {
                 rehearsed: false,
+                by_command: None,
                 run: id.into(),
                 state,
                 summary: summary.into(),
