@@ -76,6 +76,12 @@ pub fn callback_url(
     url
 }
 
+/// The callback the Styrman app opens when the owner refuses the pairing:
+/// `<callback>?error=refused`. No code is in it.
+pub fn refusal_url(callback: &str) -> String {
+    format!("{callback}?error=refused")
+}
+
 /// `POST /v1/app/pair`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppPairRequest {

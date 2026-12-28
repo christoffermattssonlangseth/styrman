@@ -2784,6 +2784,16 @@ fn app_api_wire_shape() {
     let msg: ServerMsg = serde_json::from_value(code.clone()).unwrap();
     assert_eq!(serde_json::to_value(msg).unwrap(), code);
 
+    // The owner's refusal of the same request, and the reply that tells the app.
+    let deny = json!({"type": "deny_app_pairing", "app": "lunta", "dir": "~/Lunta Agent",
+        "challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"});
+    let msg: ClientMsg = serde_json::from_value(deny.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), deny);
+    let refused = json!({"type": "app_pairing_refused", "app": "lunta",
+        "callback_url": "lunta://styrman-paired?error=refused"});
+    let msg: ServerMsg = serde_json::from_value(refused.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), refused);
+
     // Paired apps in the phone's device list (owner only).
     for wire in [json!({"type": "list_apps"}), json!({"type": "revoke_app", "id": "I"})] {
         let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();

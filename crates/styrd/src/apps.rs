@@ -324,6 +324,36 @@ impl Daemon {
         })
     }
 
+    /// The owner refused `app`'s pairing request: checks the app, callback and challenge as
+    /// `create_app_pairing` does, makes no code, and audits the refusal. Returns the app.
+    pub(crate) fn refuse_app_pairing(
+        &self,
+        app: &str,
+        dir: &str,
+        challenge: &str,
+        callback: Option<&str>,
+        person: Option<String>,
+    ) -> Result<&'static app_api::KnownApp> {
+        let known = app_api::known_app(app).with_context(|| format!("unknown app '{app}'"))?;
+        if let Some(callback) = callback
+            && callback != known.callback
+        {
+            bail!("{} may only be sent back to {}", known.label, known.callback);
+        }
+        if !valid_challenge(challenge) {
+            bail!("the pairing challenge isn't a base64url SHA-256");
+        }
+        let mut entry = AuditEntry::new(
+            AuditKind::PeopleChange,
+            format!("refused {} pairing for {dir}", known.label),
+        );
+        if let Some(person) = person {
+            entry = entry.person(person);
+        }
+        self.audit(entry);
+        Ok(known)
+    }
+
     /// `POST /v1/app/pair`: trade a code (and its verifier) for an app token.
     pub(crate) fn pair_app(&self, req: &AppPairRequest) -> Result<AppPairResponse, AppPairError> {
         let code = self

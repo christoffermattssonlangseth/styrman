@@ -2029,6 +2029,9 @@ enum ClientMsg: Encodable, Sendable {
     /// Owner only: let another app run agents in `dir` (`~/…` or absolute, as the link gave
     /// it); answered with `app_pairing_code`.
     case approveAppPairing(app: String, dir: String, challenge: String)
+    /// Owner only: the owner refused the same request; the app is told by its callback
+    /// (`error=refused`), which the phone opens itself.
+    case denyAppPairing(app: String, dir: String, challenge: String)
     case dismissLongSession(session: String)
     case confirmFresh(session: String, replacement: String)
     case decideCache(session: String, offer: String, fresh: Bool)
@@ -2188,6 +2191,9 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode(minutes, forKey: .minutes)
         case .approveAppPairing(let app, let dir, let challenge):
             try c.encode("approve_app_pairing", forKey: .type)
+            try c.encode(app, forKey: .app); try c.encode(dir, forKey: .dir); try c.encode(challenge, forKey: .challenge)
+        case .denyAppPairing(let app, let dir, let challenge):
+            try c.encode("deny_app_pairing", forKey: .type)
             try c.encode(app, forKey: .app); try c.encode(dir, forKey: .dir); try c.encode(challenge, forKey: .challenge)
         case .requestScreenGlance(let requestId):
             try c.encode("request_screen_glance", forKey: .type); try c.encode(requestId, forKey: .requestId)

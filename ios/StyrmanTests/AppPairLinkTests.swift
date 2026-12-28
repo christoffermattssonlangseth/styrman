@@ -96,6 +96,32 @@ struct AppPairLinkTests {
         #expect(flow.state == .failed("Not the owner") && flow.canAllow && opened == 0)
     }
 
+    @Test func flowRefuseOpensRefusalOnceAndSendsNoCode() async throws {
+        let p = try #require(pair(link()))
+        var asked = 0
+        var opened: [URL] = []
+        var denied: [PairAppLink] = []
+        let flow = AppPairFlow(link: p, approve: { _ in asked += 1; throw AppPairingError("unused") },
+                               open: { opened.append($0) }, deny: { denied.append($0) })
+        flow.refuse()
+        flow.refuse()
+        #expect(flow.state == .refused && !flow.canAllow)
+        #expect(opened.map(\.absoluteString) == ["lunta://styrman-paired?error=refused"])
+        #expect(denied == [p] && asked == 0)
+        await flow.allow()
+        #expect(asked == 0, "a refused request can't be allowed afterwards")
+    }
+
+    @Test func flowRefuseAfterAllowDoesNothing() async throws {
+        let p = try #require(pair(link()))
+        var opened: [URL] = []
+        let flow = AppPairFlow(link: p, approve: { _ in AppPairingCode(code: "c", macURL: "m", pin: "p") },
+                               open: { opened.append($0) }, deny: { _ in Issue.record("denied after allow") })
+        await flow.allow()
+        flow.refuse()
+        #expect(flow.state == .done && opened.count == 1)
+    }
+
     @Test func protocolShapes() throws {
         let data = try JSONEncoder().encode(ClientMsg.approveAppPairing(app: "lunta", dir: "~/x", challenge: Self.challenge))
         let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: String])

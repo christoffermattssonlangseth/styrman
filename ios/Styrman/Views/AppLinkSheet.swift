@@ -33,7 +33,8 @@ struct AppLinkSheet: View {
                 .macRunSheetSize()
         case .pairApp(let pair):
             AppPairSheet(flow: AppPairFlow(link: pair, approve: { try await connection.approveAppPairing($0) },
-                                           open: { AppPairFlow.systemOpen($0) }),
+                                           open: { AppPairFlow.systemOpen($0) },
+                                           deny: { connection.denyAppPairing($0) }),
                          mac: connection.host)
                 .macSheet(width: 460, height: 560)
         case .newSession(let agent, let dir, let prompt):
@@ -163,7 +164,8 @@ private struct LinkedFormScreen: View {
 }
 
 /// "Let Lunta run Claude and Codex in ~/Lunta Agent on <Mac>?" with what it can and can't do.
-/// Allow asks the Mac for a one-time code and opens the app's callback; Cancel does nothing.
+/// Allow asks the Mac for a one-time code and opens the app's callback; Cancel (or closing
+/// the sheet unanswered) refuses: the app's callback gets `error=refused`.
 struct AppPairSheet: View {
     @State var flow: AppPairFlow
     let mac: String
@@ -181,6 +183,7 @@ struct AppPairSheet: View {
                     switch flow.state {
                     case .failed(let message): Text(message).foregroundStyle(.red)
                     case .done: Text("Allowed. Opening \(flow.link.appName).")
+                    case .refused: Text("Refused. Opening \(flow.link.appName) to say so.")
                     default: Text(AppPairing.footnote)
                     }
                 }
@@ -188,8 +191,10 @@ struct AppPairSheet: View {
             }
             .navigationTitle("Allow \(flow.link.appName)?")
             .navigationBarTitleDisplayMode(.inline)
+            // Swiped away while still asking: that is a refusal too.
+            .onDisappear { flow.refuse() }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { flow.refuse(); dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Allow") { Task { await flow.allow(); if flow.state == .done { dismiss() } } }
                         .disabled(!flow.canAllow)

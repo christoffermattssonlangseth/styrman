@@ -4229,8 +4229,10 @@ impl Connection {
                 {
                     *id = Some(format!("branch-{session}"));
                 }
-                if matches!(msg, ClientMsg::ApproveAppPairing { .. })
-                    && let ServerMsg::Error { id, .. } = &mut reply
+                if matches!(
+                    msg,
+                    ClientMsg::ApproveAppPairing { .. } | ClientMsg::DenyAppPairing { .. }
+                ) && let ServerMsg::Error { id, .. } = &mut reply
                 {
                     *id = Some(APP_PAIRING_ERROR.into());
                 }
@@ -5926,6 +5928,32 @@ impl Connection {
                 };
                 send(tx, &reply).await
             }
+            ClientMsg::DenyAppPairing {
+                app,
+                dir,
+                challenge,
+                callback,
+            } => {
+                // Audited by `refuse_app_pairing`. Nothing is made: the app gets the
+                // callback with `error=refused` and stops waiting.
+                let reply = match self.daemon.refuse_app_pairing(
+                    &app,
+                    &dir,
+                    &challenge,
+                    callback.as_deref(),
+                    actor.map(|p| p.id.clone()),
+                ) {
+                    Ok(known) => ServerMsg::AppPairingRefused {
+                        app: known.name.into(),
+                        callback_url: styr_core::app_api::refusal_url(known.callback),
+                    },
+                    Err(e) => ServerMsg::Error {
+                        message: format!("{e:#}"),
+                        id: Some(APP_PAIRING_ERROR.into()),
+                    },
+                };
+                send(tx, &reply).await
+            }
             ClientMsg::ListApps => send(tx, &self.paired_apps()).await,
             // Audited by `revoke_app`.
             ClientMsg::RevokeApp { id } => {
@@ -6363,7 +6391,7 @@ fn changes_msg(
     })
 }
 
-/// The `error` id of a refused or failed `approve_app_pairing`.
+/// The `error` id of a refused or failed `approve_app_pairing` or `deny_app_pairing`.
 pub const APP_PAIRING_ERROR: &str = "app-pairing";
 /// The `error` id of a refused or failed `list_apps` or `revoke_app`.
 pub const APPS_ERROR: &str = "apps";
@@ -6525,6 +6553,7 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         ClientMsg::RequestScreenGlance { .. } => (Need::Manage, None, ""),
         // Lets another app run agents in a folder: owner only.
         ClientMsg::ApproveAppPairing { .. }
+        | ClientMsg::DenyAppPairing { .. }
         | ClientMsg::ListApps
         | ClientMsg::RevokeApp { .. } => (Need::Manage, None, ""),
         // Notes too (they are rules now); members may only propose one.

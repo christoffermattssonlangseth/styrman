@@ -1291,6 +1291,18 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         callback: Option<String>,
     },
+    /// The owner refused another app's pairing request (a `styrman://pair-app` link):
+    /// owner only. Audited, and answered with `app_pairing_refused` (its `callback_url`
+    /// is the app's callback with `error=refused`), or an `error` with id `app-pairing`.
+    /// No code is made.
+    DenyAppPairing {
+        app: String,
+        dir: String,
+        challenge: String,
+        /// The link's `callback`: must be the one allowed for `app`, when given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        callback: Option<String>,
+    },
     /// The apps paired with this Mac, for the device list: owner only. Answered with
     /// `apps`, or an `error` with id `apps`.
     ListApps,
@@ -2029,6 +2041,12 @@ pub enum ServerMsg {
         callback_url: String,
         expires_ms: TimestampMs,
         host: String,
+    },
+    /// The owner refused an app pairing (`ClientMsg::DenyAppPairing`). Open
+    /// `callback_url` (the app's callback with `error=refused`) so the app stops waiting.
+    AppPairingRefused {
+        app: String,
+        callback_url: String,
     },
     /// The apps paired with this Mac (`ClientMsg::ListApps`, `RevokeApp`).
     Apps {
