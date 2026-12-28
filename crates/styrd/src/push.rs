@@ -839,6 +839,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "GOAL_LIMIT"
             | "GOAL_PERMIT"
             | "GOAL_REPORT"
+            | "CHECKS"
             | "JOB"
             | "USAGE_DECISION"
             | "USAGE_RESULT"
@@ -1221,6 +1222,7 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
     // Sessions whose current turn filed a goal report: that push is the news, so
     // the turn's end doesn't send a second one.
     let mut reported = HashSet::new();
+    let checks = crate::daemon::checks_notify::Limiter::default();
     while let Some(mut ev) = events.next(&daemon, &mut stop).await {
         Daemon::redact_unscoped_permission_explanations(std::slice::from_mut(&mut ev));
         // A session that just ran out of budget: one push, with who could go on.
@@ -1235,6 +1237,10 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                     d.push_to_devices(&n, false).await;
                 }
             });
+        }
+        if let EventKind::Checks { brief } = &ev.kind {
+            daemon.notify_checks_finished(&checks, &ev.session, brief);
+            continue;
         }
         // Its failed turn is that same news.
         if matches!(
@@ -1650,6 +1656,7 @@ mod tests {
             report_id: "r".into(),
             checks: Some(ChecksBrief {
                 rehearsed: false,
+                by_command: None,
                 run: "1".into(),
                 state,
                 summary: "2 failing".into(),
@@ -1789,6 +1796,7 @@ mod tests {
             start_token: None,
             notify,
             notify_finished,
+            notify_checks: Default::default(),
             reminder_minutes: 3,
         };
         let all = phone(true, true);
@@ -1970,6 +1978,7 @@ mod tests {
                 inferred: false,
                 failure: None,
                 rehearsed: false,
+                by_command: None,
             },
             session: Some(session.clone()),
             root: root.to_owned(),

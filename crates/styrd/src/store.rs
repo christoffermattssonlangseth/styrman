@@ -194,6 +194,9 @@ pub struct DeviceRecord {
     pub notify_finished: bool,
     #[serde(skip)]
     pub reminder_minutes: u32,
+    /// Which finished check runs to tell this phone about.
+    #[serde(skip)]
+    pub notify_checks: styr_core::phone::ChecksNotify,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -354,6 +357,12 @@ impl Store {
                 "ALTER TABLE devices ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
                  ALTER TABLE devices ADD COLUMN notify_finished INTEGER NOT NULL DEFAULT 1;",
             )?;
+        }
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'notify_checks'")?
+            .exists([])?
+        {
+            conn.execute_batch("ALTER TABLE devices ADD COLUMN notify_checks TEXT;")?;
         }
         if !conn
             .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'reminder_minutes'")?
@@ -2830,6 +2839,11 @@ impl Store {
             notify: r.get::<_, i64>("notify")? != 0,
             notify_finished: r.get::<_, i64>("notify_finished")? != 0,
             reminder_minutes: r.get("reminder_minutes")?,
+            notify_checks: styr_core::phone::ChecksNotify::parse(
+                r.get::<_, Option<String>>("notify_checks")?
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
         })
     }
 
@@ -3469,6 +3483,14 @@ impl Store {
         self.conn.execute(
             "UPDATE devices SET notify = ?2, notify_finished = ?3 WHERE id = ?1",
             params![id, on, finished],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_notify_checks(&mut self, id: &str, checks: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE devices SET notify_checks = ?2 WHERE id = ?1",
+            params![id, checks],
         )?;
         Ok(())
     }

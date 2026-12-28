@@ -556,6 +556,7 @@ async fn done_needs_the_other_familys_review_and_passing_checks() {
         rehearsal: None,
         brief: styr_core::checks::ChecksBrief {
             rehearsed: false,
+            by_command: None,
             run: "c1".into(),
             state: styr_core::checks::ChecksState::Passed,
             summary: "3 tests pass".into(),

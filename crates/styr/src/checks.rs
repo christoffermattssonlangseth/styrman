@@ -3,7 +3,9 @@
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
-use styr_core::checks::{ChecksAction, ChecksReport, ChecksRun, ChecksState, PlanSource};
+use styr_core::checks::{
+    ChecksAction, ChecksReport, ChecksRun, ChecksState, PlanSource, Verdict,
+};
 use styr_core::ipc::{Request, Response};
 
 #[derive(Subcommand)]
@@ -171,7 +173,34 @@ fn quiet_execute() -> Result<bool> {
     // Heavy: wait for a place in the Mac's workload queue (a no-op inside a job or night).
     let _slot = crate::turn::Slot::acquire("styr check", "styr check")?;
     let mut out = CheckStdout(std::io::stdout().lock(), false);
-    quiet_run(&root, &config, &log_dir, &mut out)
+    let started_ms = styr_core::event::now_ms();
+    let mut verdict = Verdict::default();
+    let passed = quiet_run(&root, &config, &log_dir, &mut out, &mut verdict)?;
+    report_verdict(&root, passed, &verdict, started_ms);
+    Ok(passed)
+}
+
+/// Tell the daemon how a run ended, for its session's row and the owner's push.
+/// Only from a `styr` session; an old or missing daemon is no error.
+pub(crate) fn report_verdict(
+    folder: &std::path::Path,
+    passed: bool,
+    verdict: &Verdict,
+    started_ms: i64,
+) {
+    let Some(launch_id) = std::env::var("STYR_LAUNCH_ID").ok().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let (tests_passed, tests_failed) = verdict.counts();
+    let _ = crate::call(Request::CheckVerdict {
+        folder: folder.to_owned(),
+        passed,
+        summary: verdict.text(passed),
+        started_ms,
+        tests_passed,
+        tests_failed,
+        launch_id: Some(launch_id),
+    });
 }
 
 /// Stdout for check summaries. When the reader goes away (`styr check | head`),
@@ -302,6 +331,7 @@ fn quiet_run(
     config: &styr_core::checks::Config,
     log_dir: &std::path::Path,
     out: &mut impl std::io::Write,
+    verdict: &mut Verdict,
 ) -> Result<bool> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -361,7 +391,13 @@ fn quiet_run(
                 }
             }
         }
+        if let Ok(bytes) = std::fs::read(&log) {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .for_each(|line| verdict.feed(line));
+        }
         if !ok {
+            verdict.fail_suite(&check.name);
             all_pass = false;
             print_failures(&log, out)?;
         }
@@ -538,7 +574,8 @@ name = "fail"
 run = "printf 'test a ... ok\ntest example ... FAILED\nthread panicked at src/lib.rs:42:\nassertion failed\n'; exit 3"
 "#).unwrap();
         let mut out = Vec::new();
-        assert!(!quiet_run(dir.path(), &cfg, dir.path(), &mut out).unwrap());
+        let mut verdict = Verdict::default();
+        assert!(!quiet_run(dir.path(), &cfg, dir.path(), &mut out, &mut verdict).unwrap());
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("[pass] ok") && out.contains("[fail] FAILED"));
         assert!(
@@ -547,6 +584,7 @@ run = "printf 'test a ... ok\ntest example ... FAILED\nthread panicked at src/li
                 && out.contains("assertion failed")
         );
         assert!(!out.contains("successful chatter") && !out.contains("test a ... ok"));
+        assert_eq!(verdict.text(false), "failed: 1 test (example)");
         assert!(
             std::fs::read_to_string(dir.path().join("1.log"))
                 .unwrap()

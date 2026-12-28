@@ -230,6 +230,7 @@ async fn repos_groups_worktrees_and_reports_recent_shared_activity() {
             inferred: false,
             failure: None,
             rehearsed: false,
+            by_command: None,
         },
         session: Some(helper.clone()),
         root: external.clone(),

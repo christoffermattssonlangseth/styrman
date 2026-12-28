@@ -1050,6 +1050,7 @@ fn checks_shape() {
                 inferred: true,
                 failure: None,
                 rehearsed: false,
+                by_command: None,
             },
         },
         json!({
@@ -1071,6 +1072,7 @@ fn checks_shape() {
                 inferred: false,
                 failure: None,
                 rehearsed: false,
+                by_command: None,
             },
         },
         json!({

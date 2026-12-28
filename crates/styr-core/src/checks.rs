@@ -90,6 +90,127 @@ pub struct ChecksBrief {
     /// running the checks again there wouldn't repeat it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rehearsed: bool,
+    /// Set for a run an agent started itself (`styr check`, `styr turn --
+    /// scripts/check`): where it ran ("styrman/main"). Its output isn't kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_command: Option<String>,
+}
+
+/// Names shown in a failed verdict; the rest are counted.
+const VERDICT_NAMES: usize = 3;
+
+/// The one-line verdict of a check run, read from what it printed: `cargo test`,
+/// `scripts/check` suite lines and XCTest / Swift Testing failures.
+#[derive(Debug, Default, Clone)]
+pub struct Verdict {
+    rust_passed: u32,
+    app_passed: u32,
+    failed: u32,
+    names: Vec<String>,
+    suites: Vec<String>,
+}
+
+impl Verdict {
+    pub fn feed(&mut self, line: &str) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("test result: ") {
+            self.rust_passed += count_before(rest, " passed");
+            self.failed += count_before(rest, " failed");
+        } else if let Some((label, rest)) = line.strip_prefix('[').and_then(|l| l.split_once("] ")) {
+            // `scripts/check`: "[workspace] ok: 12 passed, 0 failed (3s)".
+            let passed = count_before(rest, " passed");
+            if label == "app" {
+                self.app_passed += passed;
+            } else if matches!(label, "workspace" | "styr") && rest.contains(" passed") {
+                self.rust_passed += passed;
+                self.failed += count_before(rest, " failed");
+            }
+            if rest.starts_with("FAILED") || rest.starts_with("build FAILED") || rest.starts_with("CHANGED") {
+                self.fail_suite(label);
+            }
+        } else if let Some(name) = failed_test(line) {
+            let name: String = name.chars().take(80).collect();
+            if !self.names.contains(&name) {
+                self.names.push(name);
+            }
+        }
+    }
+
+    /// A check (or suite) that failed, named when no test name is known.
+    pub fn fail_suite(&mut self, name: &str) {
+        if !self.suites.iter().any(|s| s == name) {
+            self.suites.push(name.chars().take(40).collect());
+        }
+    }
+
+    /// (passed, failed tests), when the output said.
+    pub fn counts(&self) -> (Option<u32>, Option<u32>) {
+        let passed = self.rust_passed + self.app_passed;
+        let failed = self.failed.max(self.names.len() as u32);
+        ((passed > 0).then_some(passed), (failed > 0).then_some(failed))
+    }
+
+    /// "checks passed (Rust 1469, app 781)" or "failed: 2 tests (a, b)".
+    pub fn text(&self, passed: bool) -> String {
+        if passed {
+            let counts: Vec<String> = [("Rust", self.rust_passed), ("app", self.app_passed)]
+                .into_iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(label, n)| format!("{label} {n}"))
+                .collect();
+            return if counts.is_empty() {
+                "checks passed".into()
+            } else {
+                format!("checks passed ({})", counts.join(", "))
+            };
+        }
+        match self.counts().1 {
+            Some(n) => {
+                let tests = if n == 1 { "test" } else { "tests" };
+                let mut names: Vec<&str> = self.names.iter().take(VERDICT_NAMES).map(String::as_str).collect();
+                let more = format!("+{} more", self.names.len().saturating_sub(VERDICT_NAMES));
+                if self.names.len() > VERDICT_NAMES {
+                    names.push(&more);
+                }
+                if names.is_empty() {
+                    format!("failed: {n} {tests}")
+                } else {
+                    format!("failed: {n} {tests} ({})", names.join(", "))
+                }
+            }
+            None if !self.suites.is_empty() => format!("failed: {}", self.suites.join(", ")),
+            None => "checks failed".into(),
+        }
+    }
+}
+
+fn count_before(text: &str, word: &str) -> u32 {
+    text.find(word)
+        .and_then(|at| text[..at].rsplit(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+fn failed_test(line: &str) -> Option<&str> {
+    if let Some(name) = line.strip_prefix("FAIL ") {
+        return Some(name.trim());
+    }
+    if let Some(rest) = line.strip_prefix("test ") {
+        return rest.strip_suffix("... FAILED").map(str::trim);
+    }
+    if let Some(rest) = line.strip_prefix("---- ") {
+        return rest.strip_suffix(" stdout ----");
+    }
+    if let Some(rest) = line.strip_prefix("Test Case '") {
+        let (name, tail) = rest.split_once('\'')?;
+        return tail.trim_start().starts_with("failed").then_some(name);
+    }
+    let rest = line.strip_prefix("✘ Test ")?;
+    if rest.starts_with("run ") {
+        return None;
+    }
+    let end = rest.find(" failed").or_else(|| rest.find(" recorded"))?;
+    Some(&rest[..end])
 }
 
 /// Grouping metadata for a failed command with an identifiable diagnostic.
@@ -410,5 +531,41 @@ fn default_name(run: &str) -> String {
             .unwrap_or_default()
     } else {
         words.first().unwrap_or(&"check").to_string()
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::Verdict;
+
+    fn read(text: &str) -> Verdict {
+        let mut v = Verdict::default();
+        text.lines().for_each(|l| v.feed(l));
+        v
+    }
+
+    #[test]
+    fn verdict_counts_rust_and_app_suites() {
+        let v = read(
+            "[workspace] ok: 1400 passed, 0 failed (90s)\n[styr] ok: 69 passed, 0 failed (3s)\n\
+             [defaults] ok: 30 settings unchanged\n[app] ok on iPhone 17: 781 passed (200s)",
+        );
+        assert_eq!(v.text(true), "checks passed (Rust 1469, app 781)");
+        assert_eq!(read("all good").text(true), "checks passed");
+    }
+
+    #[test]
+    fn verdict_names_failed_tests_once() {
+        let v = read(
+            "FAIL a::one\n    thread panicked\ntest a::one ... FAILED\n---- b::two stdout ----\n\
+             [workspace] FAILED: 10 passed, 2 failed (9s)",
+        );
+        assert_eq!(v.text(false), "failed: 2 tests (a::one, b::two)");
+        assert_eq!(read("[workspace] build FAILED (2s)").text(false), "failed: workspace");
+        assert_eq!(read("").text(false), "checks failed");
+        let many = read("FAIL a\nFAIL b\nFAIL c\nFAIL d\nFAIL e");
+        assert_eq!(many.text(false), "failed: 5 tests (a, b, c, +2 more)");
+        let app = read("Test Case '-[T.S testX]' failed (0.1 seconds).\n✘ Test run with 3 tests failed");
+        assert_eq!(app.text(false), "failed: 1 test (-[T.S testX])");
     }
 }

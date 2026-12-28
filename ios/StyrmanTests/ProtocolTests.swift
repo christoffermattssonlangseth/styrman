@@ -349,6 +349,17 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
         #expect(obj["type"] as? String == "set_notifications")
         #expect(obj["on"] as? Bool == true)
         #expect(obj["finished"] as? Bool == false)
+        #expect(obj["checks"] == nil)
+    }
+
+    @Test func checksNotificationChoiceAndAgentRunsMatchRust() throws {
+        let data = try JSONEncoder().encode(ClientMsg.setNotifications(on: true, finished: true, checks: "all"))
+        let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        #expect(obj["checks"] as? String == "all")
+        let json = #"{"run":"r","state":"failed","summary":"failed: 1 test (a)","started_ms":1,"by_command":"styrman/main"}"#
+        let brief = try JSONDecoder().decode(ChecksBrief.self, from: Data(json.utf8))
+        #expect(brief.headline == "styrman/main: failed: 1 test (a)")
+        #expect(brief.isBad)
     }
 }
 

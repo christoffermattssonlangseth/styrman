@@ -3,6 +3,7 @@
 
 use anyhow::{Result, bail};
 use styr_core::{
+    checks::Verdict,
     ipc::{Request, Response},
     workload::{TURN_SLOT_ENV, TurnAction, TurnState, TurnStatus},
 };
@@ -174,10 +175,15 @@ pub(crate) fn run(label: Option<String>, command: Vec<String>) -> Result<()> {
     let shown = styr_core::workload::safe_command_label(&command.join(" "));
     let label = label.unwrap_or_else(|| shown.clone());
     let slot = Slot::acquire(&label, &shown)?;
-    let child = std::process::Command::new(program)
-        .args(&command[1..])
-        .env(TURN_SLOT_ENV, slot.env())
-        .spawn();
+    // A project check script's output is read on its way past, for the verdict.
+    let checks = is_check_script(&command);
+    let started_ms = styr_core::event::now_ms();
+    let mut process = std::process::Command::new(program);
+    process.args(&command[1..]).env(TURN_SLOT_ENV, slot.env());
+    if checks {
+        process.stdout(std::process::Stdio::piped());
+    }
+    let child = process.spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(error) => bail!("{program}: {error}"),
@@ -204,6 +210,7 @@ pub(crate) fn run(label: Option<String>, command: Vec<String>) -> Result<()> {
             }
         })
     });
+    let read = child.stdout.take().map(tee);
     let status = child.wait();
     drop(stop);
     if let Some(beat) = beat {
@@ -214,6 +221,70 @@ pub(crate) fn run(label: Option<String>, command: Vec<String>) -> Result<()> {
         Ok(status) => status,
         Err(error) => bail!("{program}: {error}"),
     };
+    if let Some((verdict, done)) = read {
+        // Something left running may hold the pipe open: don't wait for it.
+        let _ = done.recv_timeout(std::time::Duration::from_secs(2));
+        let verdict = verdict.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // A killed or canceled run has no verdict.
+        if status.code().is_some()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            crate::checks::report_verdict(&cwd, status.success(), &verdict, started_ms);
+        }
+    }
     use std::os::unix::process::ExitStatusExt;
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+}
+
+/// `scripts/check` (also through a shell), when it runs tests or a build.
+fn is_check_script(command: &[String]) -> bool {
+    let mut words = command.iter().map(String::as_str);
+    let mut program = words.next().unwrap_or_default();
+    if matches!(program.rsplit('/').next(), Some("bash" | "sh" | "zsh")) {
+        program = words.next().unwrap_or_default();
+    }
+    (program == "scripts/check" || program.ends_with("/scripts/check"))
+        && !words.any(|a| matches!(a, "defaults" | "removals" | "-h" | "--help"))
+}
+
+/// Copy the command's output to ours, reading the verdict from it.
+fn tee(
+    out: std::process::ChildStdout,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Verdict>>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    use std::io::{BufRead, Write};
+    let verdict = std::sync::Arc::new(std::sync::Mutex::new(Verdict::default()));
+    let (send, done) = std::sync::mpsc::channel();
+    let shared = verdict.clone();
+    std::thread::spawn(move || {
+        let mut out = std::io::BufReader::new(out);
+        let mut line = Vec::new();
+        while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            // A reader that went away (`| head`) doesn't stop the checks.
+            let mut ours = std::io::stdout().lock();
+            let _ = ours.write_all(&line).and_then(|()| ours.flush());
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .feed(&String::from_utf8_lossy(&line));
+            line.clear();
+        }
+        let _ = send.send(());
+    });
+    (verdict, done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_check_script;
+
+    #[test]
+    fn only_check_script_runs_have_a_verdict() {
+        let is = |c: &str| is_check_script(&c.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        assert!(is("scripts/check") && is("./scripts/check app") && is("bash /r/scripts/check build"));
+        assert!(!is("scripts/check removals") && !is("scripts/check defaults"));
+        assert!(!is("cargo test") && !is("myscripts/check"));
+    }
 }

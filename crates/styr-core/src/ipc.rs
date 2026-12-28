@@ -575,6 +575,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         launch_id: Option<String>,
     },
+    /// A check run the session's agent did itself (`styr check`, `styr turn --
+    /// scripts/check`) finished: show it in the session and tell the owner.
+    CheckVerdict {
+        folder: std::path::PathBuf,
+        passed: bool,
+        /// [`crate::checks::Verdict::text`].
+        summary: String,
+        started_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tests_passed: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tests_failed: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     /// Rehearse a batch (`styr rehearse`): merge `items` in order onto a
     /// temporary checkout of `base` (default: the checkout's branch) in the
     /// repository holding `folder`, run the base's checks there once, and reply

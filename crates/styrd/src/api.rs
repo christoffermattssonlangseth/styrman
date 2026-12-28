@@ -4758,8 +4758,12 @@ impl Connection {
                 on,
                 finished,
                 reminder_minutes,
+                checks,
             } => {
                 self.daemon.set_notify(&self.device, on, finished)?;
+                if let Some(checks) = checks {
+                    self.daemon.set_notify_checks(&self.device, checks)?;
+                }
                 if let Some(minutes) = reminder_minutes {
                     self.daemon
                         .set_reminder_minutes(&self.device, minutes.clamp(1, 30))?;

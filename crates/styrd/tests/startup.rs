@@ -53,6 +53,7 @@ fn check(id: &SessionId, paths: &Paths, run: &str, state: ChecksState) -> Checks
             inferred: false,
             failure: None,
             rehearsed: false,
+            by_command: None,
         },
         session: Some(id.clone()),
         root: paths.data_dir.join("repo"),
