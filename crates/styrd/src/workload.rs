@@ -750,6 +750,7 @@ impl Gate {
                 waiting_on: None,
                 held: None,
                 queued_ms: 0,
+                quiet_until: None,
             });
         }
         let label: String = label.chars().take(80).collect();
