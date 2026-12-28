@@ -72,7 +72,7 @@ pub fn lock_instance(paths: &Paths) -> Result<InstanceLock> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(paths.data_dir.join("styrd.lock"))?;
+        .open(paths.daemon_lock())?;
     // A just-stopped instance (or a child process mid-exec) can hold the lock for a
     // moment; retry briefly before declaring another daemon alive.
     for _ in 0..20 {

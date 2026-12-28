@@ -100,8 +100,7 @@ final class DaemonConnection {
         foreground = true
         logForReports("app came to the front")
         if state == .connected {
-            // Coming back to the app: a dead socket is likely, so reconnect on the first slow ping.
-            if let task, probeID == nil { probe(task, strict: true) }
+            if let task, probeID == nil { probe(task, eager: true) }
             return
         }
         guard state != .unauthorized, state != .unpaired else { return }
@@ -128,7 +127,7 @@ final class DaemonConnection {
         if state == .connected {
             // iOS reports path updates often (Tailscale alone sends many) while the socket
             // is fine. Check it with a ping instead of dropping it; a dead one fails the ping.
-            if let task, probeID == nil { probe(task) }
+            if let task, probeID == nil { probe(task, eager: true) }
             return
         }
         // Waiting out a backoff: try now. An attempt already in flight is left to finish
@@ -493,11 +492,10 @@ final class DaemonConnection {
     /// When the socket last delivered a frame. Frames arriving after a ping prove the
     /// connection is alive even if its pong is still queued behind them (big history).
     @ObservationIgnored private var lastFrameAt: ContinuousClock.Instant?
-    @ObservationIgnored var heartbeatInterval: Duration = .seconds(25)
-    @ObservationIgnored var pingTimeout: Duration = .seconds(3)
-    /// A periodic ping that timed out once: the next one decides. A slow mobile or
-    /// relayed path shouldn't turn every hiccup into a full reconnect.
-    @ObservationIgnored private var slowPings = 0
+    @ObservationIgnored var heartbeatInterval: Duration = .seconds(15)
+    @ObservationIgnored var pingTimeout: Duration = .seconds(4)
+    @ObservationIgnored private var replacement: Task<Void, Never>?
+    @ObservationIgnored private var greetedReplacement: RouteWin?
     @ObservationIgnored private var loop: Task<Void, Never>?
     @ObservationIgnored private var retryDelay: Task<Void, Never>?
     @ObservationIgnored private var backoff: Duration = .seconds(1)
@@ -810,6 +808,10 @@ final class DaemonConnection {
         backoff = .seconds(1)
         loop?.cancel()
         loop = nil
+        replacement?.cancel()
+        replacement = nil
+        greetedReplacement?.socket.close()
+        greetedReplacement = nil
         task?.close()
         for socket in racing { socket.close() }
         racing.removeAll()
@@ -818,7 +820,8 @@ final class DaemonConnection {
 
     private func clearConnection() {
         stopHeartbeat()
-        slowPings = 0
+        lastFrameAt = nil
+        usageReportFresh = false
         task = nil
         requestShownSupported = false
         for retry in recallRetries.values { retry.cancel() }
@@ -860,57 +863,66 @@ final class DaemonConnection {
         probeID = nil
     }
 
-    private func scheduleHeartbeat(for socket: any DaemonSocket) {
+    private func scheduleHeartbeat(for socket: any DaemonSocket,
+                                   since activity: ContinuousClock.Instant = .now) {
         guard foreground else { return }
-        let interval = heartbeatInterval
+        let deadline = activity + heartbeatInterval
         heartbeat = Task { [weak self, weak socket] in
-            do { try await Task.sleep(for: interval) } catch { return }
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             guard !Task.isCancelled, let socket else { return }
             self?.probe(socket)
         }
     }
 
-    /// `strict`: reconnect on the first timeout (used when the app comes back);
-    /// otherwise one timed-out ping is retried before reconnecting.
-    private func probe(_ socket: any DaemonSocket, strict: Bool = false) {
-        stopHeartbeat()
-        let id = UUID()
+    private func probe(_ socket: any DaemonSocket, id: UUID = UUID(), misses: Int = 0,
+                       eager: Bool = false) {
+        guard task === socket else { return }
+        heartbeat?.cancel()
         probeID = id
-        let timeout = pingTimeout
+        // After 15 seconds of quiet, normally allow another 4 + 5 + 6 seconds.
+        // Resume and path changes give the first ping at most 3 seconds.
+        let timeout = eager ? min(pingTimeout, .seconds(3)) : pingTimeout + (pingTimeout / 4) * misses
         let sentAt = ContinuousClock.now
         heartbeat = Task { [weak self, weak socket] in
             do { try await Task.sleep(for: timeout) } catch { return }
-            guard let self, let socket else { return }
+            guard let self, let socket, self.probeID == id, self.task === socket else { return }
             if let last = self.lastFrameAt, last > sentAt {
-                // Data kept arriving: the Mac is busy sending, not gone.
-                self.finishProbe(id, socket: socket, ok: true)
-            } else {
-                self.finishProbe(id, socket: socket, ok: false, timedOut: !strict)
+                self.finishProbe(socket, activity: last)
+            } else if misses < 2 {
+                if misses == 0 { self.startReplacement(for: socket) }
+                self.probe(socket, id: id, misses: misses + 1)
+            } else if self.greetedReplacement == nil, self.state != .unauthorized {
+                self.state = .offline("Connection lost")
+                self.clearConnection()
+                socket.close()
             }
         }
         socket.ping { [weak self, weak socket] ok in
             Task { @MainActor in
-                guard let socket else { return }
-                self?.finishProbe(id, socket: socket, ok: ok)
+                guard let self, let socket, self.task === socket, self.probeID == id else { return }
+                // A late pong from any attempt proves the socket is still alive.
+                if ok {
+                    self.finishProbe(socket)
+                } else if let last = self.lastFrameAt, last > sentAt {
+                    self.finishProbe(socket, activity: last)
+                } else {
+                    self.startReplacement(for: socket)
+                }
             }
         }
     }
 
-    private func finishProbe(_ id: UUID, socket: any DaemonSocket, ok: Bool, timedOut: Bool = false) {
-        guard probeID == id, task === socket else { return }
+    private func finishProbe(_ socket: any DaemonSocket, activity: ContinuousClock.Instant = .now) {
         stopHeartbeat()
-        if ok {
-            slowPings = 0
-            checkLive()
-            scheduleHeartbeat(for: socket)
-        } else if timedOut && slowPings == 0 && foreground {
-            // Only slow (no error from the socket): give it one more ping.
-            slowPings = 1
-            probe(socket)
-        } else {
-            slowPings = 0
-            reconnectImmediately()
-        }
+        cancelUngreetedReplacement()
+        checkLive()
+        scheduleHeartbeat(for: socket, since: activity)
+    }
+
+    private func cancelUngreetedReplacement() {
+        guard greetedReplacement == nil, state != .unauthorized else { return }
+        replacement?.cancel()
+        replacement = nil
     }
 
     /// The last connection that got as far as `hello` went over the local network:
@@ -953,6 +965,8 @@ final class DaemonConnection {
     /// Until then routes are tried one at a time, as before: an older Mac would
     /// count every socket that reached it as the phone being there.
     @ObservationIgnored var routeProbesSupported = false
+    @ObservationIgnored private var routeHandoffSupported = false
+    @ObservationIgnored var handoffDeadline: Duration = .seconds(25)
     /// Sockets of a race still being decided. None of them is `task`: they can't
     /// send anything, and they're closed when the race is stopped.
     @ObservationIgnored private var racing: [any DaemonSocket] = []
@@ -966,6 +980,7 @@ final class DaemonConnection {
         let socket: any DaemonSocket
         let route: RouteCandidate
         let frames: [(ServerMsg, Data)]
+        let confirmHandoff: Bool
     }
 
     private enum RaceNews: Sendable {
@@ -980,10 +995,12 @@ final class DaemonConnection {
         case silent(Int)
         /// Claimed, but no hello by `routeHelloDeadline`.
         case noHello(Int)
+        case handoffExpired(Int)
     }
 
     nonisolated static let routeProbeHeader = "Styr-Route-Probe"
     nonisolated static let claimRouteFrame = #"{"type":"claim_route"}"#
+    nonisolated static let confirmRouteFrame = #"{"type":"confirm_route"}"#
 
     /// A route probe's own frame (`route_ready` or `route_refused`), told apart
     /// from the connection's messages without decoding one.
@@ -1009,7 +1026,12 @@ final class DaemonConnection {
     /// sends no hello in time, while there is another, makes way for it: the next
     /// accepted one is claimed. A 401 or a refusal on any of them stops the race:
     /// the device was revoked.
-    private func firstRoute(_ creds: Credentials, _ routes: [RouteCandidate]) async -> RouteWin? {
+    private func firstRoute(_ creds: Credentials, _ routes: [RouteCandidate],
+                            handoff: Bool = false) async -> RouteWin? {
+        // A Mac with the first probe protocol closes older claims on its own.
+        // Use plain routes during a handoff to such a Mac.
+        let probe = handoff ? (routeHandoffSupported ? "handoff" : nil) : "1"
+        let width = probe == nil ? 1 : 2
         let decoder = frameDecoder
         let (news, post) = AsyncStream.makeStream(of: RaceNews.self)
         var open: [Int: any DaemonSocket] = [:]
@@ -1041,11 +1063,12 @@ final class DaemonConnection {
             next += 1
             let route = routes[index]
             if !open.isEmpty { logForReports("also trying \(route.url.host() ?? "another route")") }
-            let socket = openSocket(connectionRequest(creds, route, probe: true))
+            let socket = openSocket(connectionRequest(creds, route, probe: probe))
             open[index] = socket
             racing.append(socket)
             socket.resume()
             after(routeAnswerDeadline, .silent(index))
+            if handoff { after(handoffDeadline, .handoffExpired(index)) }
             Task { @MainActor in
                 var frames: [(ServerMsg, Data)] = []
                 do {
@@ -1087,7 +1110,7 @@ final class DaemonConnection {
         func armHeadStart() {
             headStart?.cancel()
             headStart = nil
-            guard open.count == 1, next < routes.count else { return }
+            guard width == 2, open.count == 1, next < routes.count else { return }
             let delay = routeHeadStart
             let due = next
             headStart = Task {
@@ -1107,11 +1130,11 @@ final class DaemonConnection {
             }
             if open.isEmpty {
                 // Between attempts, as each failed one said before routes raced.
-                state = .offline("Can't reach \(creds.host)")
+                if !handoff || task == nil { state = .offline("Can't reach \(creds.host)") }
                 guard next < routes.count else { return false }
             }
             // The room it leaves goes to the next route at once.
-            if open.count < 2, next < routes.count { start() }
+            if open.count < width, next < routes.count { start() }
             armHeadStart()
             return true
         }
@@ -1131,7 +1154,10 @@ final class DaemonConnection {
                 winner = socket
                 racing.removeAll { $0 === socket }
                 if index > 0 { logForReports("connected by \(routes[index].url.host() ?? "another route")") }
-                return RouteWin(socket: socket, route: routes[index], frames: frames)
+                let confirm = probe == "handoff" && frames.last.map {
+                    Self.helloSays("route_handoff_supported", in: $0.1)
+                } == true
+                return RouteWin(socket: socket, route: routes[index], frames: frames, confirmHandoff: confirm)
             case .refused(let index):
                 guard open[index] != nil else { continue }
                 state = .unauthorized
@@ -1158,12 +1184,14 @@ final class DaemonConnection {
                 guard claimed == index, open[index] != nil, open.count > 1 || next < routes.count else { continue }
                 logForReports("no hello by \(routes[index].url.host() ?? "a route")")
                 if !drop(index) { return nil }
+            case .handoffExpired(let index):
+                if !drop(index) { return nil }
             }
         }
         return nil
     }
 
-    private func connectionRequest(_ creds: Credentials, _ route: RouteCandidate, probe: Bool) -> URLRequest {
+    private func connectionRequest(_ creds: Credentials, _ route: RouteCandidate, probe: String? = nil) -> URLRequest {
         var req = URLRequest(url: route.url)
         if let timeout = route.timeout { req.timeoutInterval = timeout }
         req.setValue("Bearer \(creds.token)", forHTTPHeaderField: "Authorization")
@@ -1172,7 +1200,8 @@ final class DaemonConnection {
         req.setValue("1", forHTTPHeaderField: "Styr-Terminal-Fallback-Keys")
         req.setValue("1", forHTTPHeaderField: "Styr-Request-Shown")
         req.setValue("1", forHTTPHeaderField: "Styr-Mac-Watch")
-        if probe { req.setValue("1", forHTTPHeaderField: Self.routeProbeHeader) }
+        req.setValue("1", forHTTPHeaderField: "Styr-Fast-Hello")
+        if let probe { req.setValue(probe, forHTTPHeaderField: Self.routeProbeHeader) }
         return req
     }
 
@@ -1184,15 +1213,39 @@ final class DaemonConnection {
         return webSocket
     }
 
+    private func routes(for creds: Credentials) -> [RouteCandidate] {
+        let lan = LanRoute(credentials: creds)
+        if let lan { pinner.pin(lan) }
+        return Self.routeOrder(creds, lan: lan, preferLocal: preferLocal,
+                               preferTailscaleIP: preferTailscaleIP)
+    }
+
+    private func startReplacement(for socket: any DaemonSocket) {
+        guard foreground, replacement == nil, let creds = credentials else { return }
+        let candidates = routes(for: creds)
+        logForReports("checking another connection")
+        replacement = Task { [weak self, weak socket] in
+            guard let self, let socket, !Task.isCancelled else { return }
+            let win = await self.firstRoute(creds, candidates, handoff: true)
+            guard !Task.isCancelled else {
+                win?.socket.close()
+                return
+            }
+            if let win {
+                self.greetedReplacement = win
+                // Wake the receive loop so it can consume the greeted replacement.
+                if self.task === socket { socket.close() }
+            } else if self.task === socket {
+                self.replacement = nil
+                if self.state == .unauthorized { socket.close() }
+            }
+        }
+    }
+
     private func run() async {
         while !Task.isCancelled, let creds = credentials {
             state = .connecting
-            let lan = LanRoute(credentials: creds)
-            // Before any local-network socket exists: that route is trusted only
-            // with the certificate the Mac sent over Tailscale.
-            if let lan { pinner.pin(lan) }
-            let routes = Self.routeOrder(creds, lan: lan, preferLocal: preferLocal,
-                                         preferTailscaleIP: preferTailscaleIP)
+            let routes = routes(for: creds)
             var won: RouteCandidate?
             if routeProbesSupported, routes.count > 1 {
                 if let win = await firstRoute(creds, routes) {
@@ -1208,14 +1261,29 @@ final class DaemonConnection {
                 // One route at a time, as before routes raced (a lone route, or a
                 // Mac that doesn't know probes).
                 for route in routes where !Task.isCancelled {
-                    let socket = openSocket(connectionRequest(creds, route, probe: false))
+                    let socket = openSocket(connectionRequest(creds, route))
                     socket.resume()
                     if await serve(creds, socket, url: route.url, frames: []) {
                         won = route
                         break
                     }
-                    if state == .unauthorized { break }
+                    if state == .unauthorized || replacement != nil { break }
                 }
+            }
+            while !Task.isCancelled, let attempt = replacement {
+                if greetedReplacement == nil { await attempt.value }
+                guard !Task.isCancelled else { return }
+                replacement = nil
+                let win = greetedReplacement
+                greetedReplacement = nil
+                guard let win else { break }
+                if task != nil { clearConnection() }
+                guard state != .unauthorized else {
+                    win.socket.close()
+                    break
+                }
+                if win.confirmHandoff { win.socket.write(Self.confirmRouteFrame) { _ in } }
+                if await serve(creds, win.socket, url: win.route.url, frames: win.frames) { won = win.route }
             }
             if Task.isCancelled { break }
             if let won {
@@ -1259,24 +1327,27 @@ final class DaemonConnection {
         do {
             while !Task.isCancelled {
                 let text = try await socket.receiveText()
-                guard !Task.isCancelled else { return greeted }
-                if text != nil { lastFrameAt = .now }
+                guard !Task.isCancelled, task === socket else { return greeted }
+                if greetedReplacement != nil { break }
+                lastFrameAt = .now
+                cancelUngreetedReplacement()
                 // Decode off the main actor so big history pages don't stall switching.
                 // Skip an unreadable frame so it can't cause repeated reconnects.
                 guard let text, let (decoded, frame) = await frameDecoder.decode(text) else { continue }
-                guard !Task.isCancelled else { return greeted }
+                guard !Task.isCancelled, task === socket else { return greeted }
+                if greetedReplacement != nil { break }
                 take(decoded, frame)
             }
         } catch {
-            guard !Task.isCancelled else { return greeted }
+            guard !Task.isCancelled, task === socket else { return greeted }
             if socket.statusCode == 401 {
                 state = .unauthorized
-            } else {
+            } else if greetedReplacement == nil, state != .unauthorized {
                 state = .offline(greeted ? "Connection lost" : "Can't reach \(creds.host)")
             }
             socket.close()
         }
-        clearConnection()
+        if greetedReplacement == nil { clearConnection() }
         return greeted
     }
 
@@ -1572,6 +1643,7 @@ final class DaemonConnection {
             state = .connected
             requestShownSupported = Self.helloSays("request_shown_supported", in: frame)
             routeProbesSupported = Self.helloSays("route_probes_supported", in: frame)
+            routeHandoffSupported = Self.helloSays("route_handoff_supported", in: frame)
             self.workloadSupported = workloadSupported
             if Self.helloSays("push_levels_supported", in: frame) {
                 send(.getPushPlan)

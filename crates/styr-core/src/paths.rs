@@ -28,6 +28,10 @@ impl Paths {
         }
     }
 
+    pub fn daemon_lock(&self) -> PathBuf {
+        self.data_dir.join("styrd.lock")
+    }
+
     /// Default locations, then `STYR_HOME` (data dir) and `STYR_SOCKET` (socket path) overrides.
     pub fn resolve() -> Self {
         let mut p = Self::resolve_dirs();

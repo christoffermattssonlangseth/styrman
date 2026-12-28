@@ -8482,6 +8482,13 @@ impl Server {
     async fn try_route_probe(
         &self,
     ) -> Result<WebSocketStream<DuplexStream>, tokio_tungstenite::tungstenite::Error> {
+        self.try_route_probe_mode("1").await
+    }
+
+    async fn try_route_probe_mode(
+        &self,
+        mode: &'static str,
+    ) -> Result<WebSocketStream<DuplexStream>, tokio_tungstenite::tungstenite::Error> {
         let (phone, server) = tokio::io::duplex(16 * 1024);
         self.connections.send(server).await.unwrap();
         let mut request = "ws://styr.test/v1/ws".into_client_request().unwrap();
@@ -8491,9 +8498,16 @@ impl Server {
                 .parse()
                 .unwrap(),
         );
-        request
-            .headers_mut()
-            .insert(styr_core::phone::ROUTE_PROBE_HEADER, "1".parse().unwrap());
+        if mode != "plain" {
+            request
+                .headers_mut()
+                .insert(styr_core::phone::ROUTE_PROBE_HEADER, mode.parse().unwrap());
+        }
+        if mode != "1" {
+            request
+                .headers_mut()
+                .insert(styr_core::phone::FAST_HELLO_HEADER, "1".parse().unwrap());
+        }
         timeout(
             Duration::from_secs(5),
             tokio_tungstenite::client_async(request, phone),
@@ -8596,6 +8610,66 @@ async fn a_revoked_phone_cannot_claim_a_route_probe() {
 /// Reads until the Mac closes the socket.
 async fn closed_by_mac(socket: &mut WebSocketStream<DuplexStream>) {
     while next_text(socket).await.is_some() {}
+}
+
+async fn expect_pong(phone: &mut Phone, ping: &'static [u8]) {
+    phone.0.send(Message::Ping(ping.into())).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            match phone.0.next().await.expect("phone connected").unwrap() {
+                Message::Pong(bytes) if bytes.as_ref() == ping => return,
+                Message::Close(_) => panic!("phone closed while waiting for pong"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("pong must not wait for application work");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_phone_command_does_not_block_pong_or_a_handoff_hello() {
+    let home = tempfile::tempdir().unwrap();
+    let db = Paths::in_dir(home.path()).db;
+    let server = Server::open(&db);
+    let session = server
+        .daemon
+        .set_sharing(&native("busy-command"), true)
+        .unwrap();
+    let mut old = Phone(server.try_route_probe_mode("plain").await.unwrap());
+    old.hello().await;
+
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    old.send(json!({"type":"set_notify_replies", "session": session, "on":true}))
+        .await;
+    // Let the command start its SQLite write before sending control traffic.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    expect_pong(&mut old, b"still connected").await;
+
+    let mut next = Phone(server.try_route_probe_mode("handoff").await.unwrap());
+    assert_eq!(
+        next_text(&mut next.0).await.as_deref(),
+        Some(r#"{"type":"route_ready"}"#)
+    );
+    next.send(json!({"type": "claim_route"})).await;
+    assert!(matches!(
+        timeout(Duration::from_secs(2), next.recv()).await.unwrap(),
+        ServerMsg::Hello {
+            route_handoff_supported: true,
+            ..
+        }
+    ));
+    expect_pong(&mut old, b"old route still serves").await;
+    expect_pong(&mut next, b"new route greets while snapshot waits").await;
+    next.send(json!({"type": "confirm_route"})).await;
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(matches!(next.recv().await, ServerMsg::Sessions { .. }));
+    closed_by_mac(&mut old.0).await;
+    assert!(server.daemon.is_device_live(DEVICE));
+    next.disconnect().await;
+    assert!(!server.daemon.is_device_live(DEVICE));
+    server.stop().await;
 }
 
 #[tokio::test]

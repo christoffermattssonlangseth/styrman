@@ -1850,6 +1850,10 @@ pub enum IpcError {
     #[error("daemon not running (socket {0})")]
     NotRunning(PathBuf),
     #[error("io: {0}")]
+    ConnectDenied(std::io::Error),
+    #[error("protocol: daemon closed the connection")]
+    Closed,
+    #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("protocol: {0}")]
     Protocol(String),
@@ -1892,6 +1896,7 @@ impl Client {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
                 IpcError::NotRunning(self.socket.clone())
             }
+            std::io::ErrorKind::PermissionDenied => IpcError::ConnectDenied(e),
             _ => IpcError::Io(e),
         })?;
         stream.set_read_timeout(self.timeout)?;
@@ -1902,7 +1907,7 @@ impl Client {
         let mut reader = BufReader::new(&stream).take(MAX_FRAME_BYTES as u64);
         let mut buf = String::new();
         if reader.read_line(&mut buf)? == 0 {
-            return Err(IpcError::Protocol("daemon closed the connection".into()));
+            return Err(IpcError::Closed);
         }
         match serde_json::from_str(&buf).map_err(|e| IpcError::Protocol(e.to_string()))? {
             Response::Error { message } => Err(IpcError::Remote(message)),

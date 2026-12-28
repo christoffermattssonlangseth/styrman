@@ -139,9 +139,9 @@ pub use crate::policy;
 pub(crate) enum PhoneDisconnect {
     Device(String),
     All,
-    /// This device's app claimed a new route (`keep`): its earlier claimed
+    /// This device's newly claimed route (`keep`) greeted: its earlier managed
     /// routes close, so a socket on a network the phone left can't count as
-    /// present. Connections that never came through a route probe stay.
+    /// present. Connections that never opted into route management stay.
     Replaced { device: String, keep: u64 },
 }
 
@@ -227,6 +227,7 @@ pub struct Daemon {
     lan: Mutex<(Vec<String>, Option<String>)>,
     pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
     pub(crate) phone_presence: phone_presence::PhonePresence,
+    phone_db: Option<std::path::PathBuf>,
     /// Requests an app said it has on screen, newest last.
     shown_requests: Mutex<std::collections::VecDeque<(SessionId, RequestId)>>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
@@ -635,10 +636,9 @@ impl Daemon {
             inner.trackers.insert(rec.id.clone(), tracker);
         }
         let (bus, _) = broadcast::channel(1024);
-        let phone_presence = phone_presence::PhonePresence::new(
-            inner.store.database_path(),
-            inner.store.catch_up_cursor(),
-        );
+        let phone_db = inner.store.database_path();
+        let phone_presence =
+            phone_presence::PhonePresence::new(phone_db.clone(), inner.store.catch_up_cursor());
         let daemon = Arc::new_cyclic(|weak_self| Self {
             inner: Mutex::new(inner),
             weak_self: weak_self.clone(),
@@ -653,6 +653,7 @@ impl Daemon {
             preview: Default::default(),
             phone_disconnect: broadcast::channel(64).0,
             phone_presence,
+            phone_db,
             shown_requests: Mutex::default(),
             api_urls: Mutex::new(Vec::new()),
             lan: Mutex::new((Vec::new(), None)),
@@ -2618,6 +2619,10 @@ impl Daemon {
         full: bool,
     ) -> Result<(Vec<SessionSummary>, Vec<PendingRequest>)> {
         self.summary_list(false, full, true)
+    }
+
+    pub(crate) fn phone_sessions(&self, full: bool) -> Result<Vec<SessionSummary>> {
+        Ok(self.summary_list(false, full, false)?.0)
     }
 
     fn summary_list(
@@ -4855,23 +4860,52 @@ impl Daemon {
     pub fn authenticate(&self, token: &str) -> Option<String> {
         let (id, secret) = crate::auth::parse_token(token)?;
         let mut g = self.lock();
-        let id = Self::verified_device(&g.store, id, secret)?;
+        let id = Self::verified_device(&g.store, id, secret).ok()??;
         let _ = g.store.touch_device(&id, now_ms());
         Some(id)
     }
 
     /// The presence worker records last seen when this WebSocket opens.
-    pub(crate) fn authenticate_websocket(&self, token: &str) -> Option<String> {
-        let (id, secret) = crate::auth::parse_token(token)?;
-        Self::verified_device(&self.lock().store, id, secret)
+    pub(crate) fn authenticate_websocket(&self, token: &str) -> Result<Option<String>> {
+        let Some((id, secret)) = crate::auth::parse_token(token) else {
+            return Ok(None);
+        };
+        self.with_phone_reader(|store| Self::verified_device(store, id, secret))?
     }
 
-    fn verified_device(store: &Store, id: &str, secret: &str) -> Option<String> {
-        let dev = store.device(id).ok()??;
-        if dev.revoked || !crate::auth::secret_matches(secret, &dev.secret_hash) {
-            return None;
+    fn with_phone_reader<T>(&self, read: impl FnOnce(&Store) -> T) -> Result<T> {
+        match &self.phone_db {
+            // WAL readers can authenticate and greet even while the daemon is
+            // holding its main store lock for another connection.
+            Some(path) => Ok(read(&Store::open_reader(path)?)),
+            None => Ok(read(&self.lock().store)),
         }
-        Some(dev.id)
+    }
+
+    pub(crate) fn websocket_hello_permissions(
+        &self,
+        device: &str,
+    ) -> Result<(bool, bool), policy::Denied> {
+        self.with_phone_reader(|store| {
+            let (person, mode) = Self::phone_actor(store, device)?;
+            if mode == policy::Mode::Personal {
+                return Ok((true, true));
+            }
+            policy::authorize(mode, person.as_ref(), &policy::Action::Read)?;
+            let manage = policy::authorize(mode, person.as_ref(), &policy::Action::Manage).is_ok();
+            let shell = person
+                .as_ref()
+                .is_some_and(|actor| Self::may_open_team_shell(store, actor));
+            Ok((shell, manage))
+        })
+        .map_err(|_| policy::Denied::new("couldn't open the phone database"))?
+    }
+
+    fn verified_device(store: &Store, id: &str, secret: &str) -> Result<Option<String>> {
+        Ok(store
+            .device(id)?
+            .filter(|dev| !dev.revoked && crate::auth::secret_matches(secret, &dev.secret_hash))
+            .map(|dev| dev.id))
     }
 
     fn devices_with_token(&self) -> Vec<String> {
@@ -5160,6 +5194,33 @@ impl Daemon {
         Self::check_phone_targets_in(&self.lock(), device, checks, cwd)
     }
 
+    fn phone_actor(
+        store: &Store,
+        device: &str,
+    ) -> Result<(Option<policy::Person>, policy::Mode), policy::Denied> {
+        use policy::{Denied, Mode};
+        let mode = store
+            .team_mode()
+            .map_err(|_| Denied::new("couldn't read team mode"))?;
+        let person = store
+            .active_phone_person(device)
+            .map_err(|_| Denied::new("couldn't look up person for this device"))?
+            .ok_or_else(|| Denied::new("this device is no longer active"))?;
+        if mode == Mode::Team
+            && store
+                .reauth_required(device)
+                .map_err(|_| Denied::new("couldn't check device sign-in"))?
+        {
+            return Err(Denied::new("sign-in required; reauthenticate this device"));
+        }
+        Ok((person, mode))
+    }
+
+    fn may_open_team_shell(store: &Store, actor: &policy::Person) -> bool {
+        actor.role == policy::Role::Owner
+            || (actor.role == policy::Role::Approver && Self::team_shell_allowed_in(store))
+    }
+
     fn check_phone_targets_in<'a>(
         g: &Inner,
         device: &str,
@@ -5174,43 +5235,10 @@ impl Daemon {
 
         let mut checks = checks.into_iter().peekable();
         let first = checks.peek().copied().unwrap_or((Need::Read, None));
-        let mode = g
-            .store
-            .team_mode()
-            .map_err(|_| (first.0, first.1, Denied::new("couldn't read team mode")))?;
-        let person = g
-            .store
-            .active_phone_person(device)
-            .map_err(|_| {
-                (
-                    first.0,
-                    first.1,
-                    Denied::new("couldn't look up person for this device"),
-                )
-            })?
-            .ok_or_else(|| {
-                (
-                    first.0,
-                    first.1,
-                    Denied::new("this device is no longer active"),
-                )
-            })?;
+        let (person, mode) =
+            Self::phone_actor(&g.store, device).map_err(|denied| (first.0, first.1, denied))?;
         if mode == policy::Mode::Personal {
             return Ok((person, mode));
-        }
-
-        if g.store.reauth_required(device).map_err(|_| {
-            (
-                first.0,
-                first.1,
-                Denied::new("couldn't check device sign-in"),
-            )
-        })? {
-            return Err((
-                first.0,
-                first.1,
-                Denied::new("sign-in required; reauthenticate this device"),
-            ));
         }
 
         for (need, session) in checks {
@@ -5225,10 +5253,7 @@ impl Daemon {
                 // A terminal can do anything you can: the owner's, and approvers'
                 // only when the owner allows it (`styr team terminals allow`).
                 Need::Shell => {
-                    let allowed = actor.role == policy::Role::Owner
-                        || (actor.role == policy::Role::Approver
-                            && Self::team_shell_allowed_in(&g.store));
-                    if !allowed {
+                    if !Self::may_open_team_shell(&g.store, actor) {
                         return Err(denied(Denied::new(
                             "only the owner can open a terminal on this machine",
                         )));

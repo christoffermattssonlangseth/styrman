@@ -731,18 +731,26 @@ impl Gate {
         pid: Option<u32>,
         token: Option<String>,
     ) -> TurnStatus {
-        // Joining again with the same token (a reply was lost) is the same place.
-        if let Some(token) = &token {
-            let existing = self
-                .turns
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .iter()
-                .find(|(_, l)| l.token.as_ref() == Some(token) && l.pid == pid)
-                .map(|(id, _)| id.clone());
-            if let Some(status) = existing.and_then(|id| self.turn_status(&id)) {
-                return status;
-            }
+        // Check and insert under the same lock: a retry can reach IPC while the
+        // original join is still running.
+        let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(token) = &token
+            && let Some(id) = turns.iter_mut().find_map(|(id, lease)| {
+                (lease.token.as_ref() == Some(token) && lease.pid == pid).then(|| {
+                    lease.seen = std::time::Instant::now();
+                    id.clone()
+                })
+            })
+        {
+            drop(turns);
+            return self.turn_status(&id).unwrap_or(TurnStatus {
+                id,
+                state: TurnState::Canceled,
+                ahead: 0,
+                waiting_on: None,
+                held: None,
+                queued_ms: 0,
+            });
         }
         let label: String = label.chars().take(80).collect();
         let command = styr_core::workload::safe_command_label(&command);
@@ -771,7 +779,6 @@ impl Gate {
             None,
             Some(command),
         );
-        let mut turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
         turns.insert(
             id.clone(),
             Lease {
@@ -796,7 +803,8 @@ impl Gate {
                 }
                 (Ok(permit), None) => Some(permit),
                 (Err(_), lease) => {
-                    // Canceled (or shutting down): the caller is told, once, not to run.
+                    // Remember a cancel until the caller leaves or its lease
+                    // expires, so a lost poll reply cannot start canceled work.
                     if let Some(lease) = lease {
                         lease.canceled = true;
                     }
@@ -910,11 +918,7 @@ impl Gate {
                 return Some(quiet_turn(id.to_owned(), until));
             }
             let status = self.turn_status(id)?;
-            if status.state == TurnState::Canceled {
-                self.turn_release(id);
-                return Some(status);
-            }
-            if status.state == TurnState::Running || Instant::now() >= deadline {
+            if status.state != TurnState::Queued || Instant::now() >= deadline {
                 return Some(status);
             }
             tokio::select! {
@@ -1623,13 +1627,25 @@ mod tests {
         gate.turn_leave(&b.id, owner(&gate, &b.id));
         gate.turn_leave(&a.id, owner(&gate, &a.id));
         assert!(running(&gate, &c.id).await);
-        // `styr workload cancel` of a waiting turn makes its next poll report it gone.
+        // A caller whose cancel reply was lost must still see it on retry.
         let d = gate.turn_enter("d".into(), "d".into(), None, None, None);
         gate.apply(WorkloadAction::Cancel { id: d.id.clone() }).unwrap();
         tokio::task::yield_now().await;
         let status = gate.turn_poll(&d.id, owner(&gate, &d.id)).await.unwrap();
         assert_eq!(status.state, TurnState::Canceled, "a cancel is terminal, not a lost place");
-        assert!(gate.turn_status(&d.id).is_none(), "reported once, then gone");
+        assert_eq!(
+            status.state,
+            TurnState::Canceled,
+            "a cancel is terminal, not a lost place"
+        );
+        assert_eq!(
+            gate.turn_poll(&d.id, owner(&gate, &d.id))
+                .await
+                .unwrap()
+                .state,
+            TurnState::Canceled
+        );
+        assert!(gate.turn_leave(&d.id, owner(&gate, &d.id)));
     }
 
     #[tokio::test(start_paused = true)]
