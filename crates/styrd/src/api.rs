@@ -2985,6 +2985,9 @@ impl Connection {
                         send(tx, &self.daemon.ideas_message()?).await?;
                         self.send_notes_refresh(tx).await?;
                         send(tx, &self.daemon.done_message_for(&self.device)?).await?;
+                        if self.daemon.sees_recovery(&self.device) {
+                            send(tx, &ServerMsg::Recovery { report: self.daemon.recovery_card() }).await?;
+                        }
                         for (shell, owner) in std::mem::take(&mut self.shells) {
                             if self.can_view_shell(&owner) {
                                 if self.daemon.shells.attach(&shell, &owner).is_ok() {
@@ -4729,8 +4732,14 @@ impl Connection {
                 Ok(())
             }
             ClientMsg::DismissRecovery { id } => {
-                if self.daemon.sees_recovery(&self.device) {
-                    self.daemon.dismiss_recovery(&id)?;
+                if self.daemon.sees_recovery(&self.device)
+                    && let Err(e) = self.daemon.dismiss_recovery(&id)
+                {
+                    return send(tx, &ServerMsg::Error {
+                        message: format!("Couldn't put the Recovery card away: {e:#}"),
+                        id: None,
+                    })
+                    .await;
                 }
                 Ok(())
             }

@@ -560,6 +560,9 @@ impl Daemon {
             .into_iter()
             .collect();
         let mut relink = Vec::new();
+        // Status as the history left it, before the requests below are closed:
+        // what the recovery report shows (recovery.rs).
+        let mut status_before_start = std::collections::HashMap::new();
         inner.deferred_ended = inner.store.completed_sessions()?;
         // Ended sessions skip the replay below, so close their unanswered
         // requests here (older daemons left them open; the app keeps showing them).
@@ -611,6 +614,7 @@ impl Daemon {
                 }
             }
             dangling.extend(unanswered);
+            status_before_start.insert(rec.id.clone(), tracker.status());
             for request in dangling {
                 let resolved = inner.store.permission_resolved(&rec.id, &request)?;
                 let key = (rec.id.clone(), request.clone());
@@ -690,7 +694,7 @@ impl Daemon {
             budget: Default::default(),
             checks: Default::default(),
             workload: Default::default(),
-            recovery: Default::default(),
+            recovery: recovery::Recovery::with_start_statuses(status_before_start),
             builds: Default::default(),
             ship: Default::default(),
             checkpoint_revert: Default::default(),
@@ -2475,6 +2479,7 @@ impl Daemon {
         )?;
         if !shared {
             self.clear_long_session(&id);
+            self.recovery_forget(&id);
         }
         Ok(id)
     }
@@ -3108,6 +3113,7 @@ impl Daemon {
         self.prompts.clear(id);
         self.clear_long_session(id);
         self.forget_shown(id);
+        self.recovery_forget(id);
         drop(_gate);
         if !review_roots.is_empty() {
             self.sweep_review_refs(review_roots);

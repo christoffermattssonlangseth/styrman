@@ -128,11 +128,13 @@ struct RecoveryCard: View {
     @ViewBuilder
     private func trailing(_ item: RecoveryReport.Session) -> some View {
         let live = connection.session(item.session).map { $0.inTerminalWrapper && $0.status != .done } ?? false
+        // Listed as running, but it has ended since: the daemon decides on the tap.
+        let endedSince = !item.agentGone && connection.session(item.session)?.status == .done
         if live {
             Text(item.agentGone ? "Resumed" : "Running")
                 .font(.caption)
                 .foregroundStyle(Theme.textSecondary)
-        } else if item.canResume {
+        } else if item.canResume || endedSince {
             Button("Resume") { connection.resumeRecovered(item.session) }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

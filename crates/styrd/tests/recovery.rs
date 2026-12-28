@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use styr_core::event::{EventKind, EventSource, Origin, StartKind, now_ms};
+use styr_core::event::{EventKind, EventSource, Origin, StartKind, ToolInfo, ToolKind, now_ms};
+use styr_core::ids::RequestId;
 use styr_core::ids::{AgentKind, NativeSessionRef, SessionId};
 use styr_core::ipc::{Request, Response, SessionUpdate};
 use styr_core::recovery::{RecoveryReport, RecoverySuggestion, StopKind};
@@ -23,6 +24,15 @@ fn dead_pid() -> u32 {
 
 /// A shared session whose last turn never ended (working when the stop came).
 fn seed_working(db: &Path, agent: AgentKind, native: &str, cwd: &Path, pid: u32) -> SessionId {
+    seed(db, agent, native, cwd, pid, true)
+}
+
+/// A shared session that asked a question between turns (waiting on an answer).
+fn seed_asking(db: &Path, native: &str, cwd: &Path, pid: u32) -> SessionId {
+    seed(db, AgentKind::Codex, native, cwd, pid, false)
+}
+
+fn seed(db: &Path, agent: AgentKind, native: &str, cwd: &Path, pid: u32, working: bool) -> SessionId {
     let mut store = Store::open(db).unwrap();
     let at = now_ms();
     let native_ref = NativeSessionRef::new(agent, native);
@@ -41,14 +51,33 @@ fn seed_working(db: &Path, agent: AgentKind, native: &str, cwd: &Path, pid: u32)
             title: Some(format!("{native} title")),
             start: StartKind::New,
         },
+    ] {
+        store.append(&rec.id, EventSource::Hook, kind, at).unwrap();
+    }
+    let next = if working {
         EventKind::UserMessage {
             text: "Make the parser fast".into(),
             origin: Origin::Terminal,
             prompt_id: None,
-        },
-    ] {
-        store.append(&rec.id, EventSource::Hook, kind, at).unwrap();
-    }
+        }
+    } else {
+        EventKind::PermissionRequested {
+            request: RequestId(format!("{native}-question")),
+            call: None,
+            tool: ToolInfo {
+                name: "Bash".into(),
+                kind: ToolKind::Execute,
+                title: "Run `make`".into(),
+                input: serde_json::json!({}),
+                locations: vec![],
+            },
+            reason: None,
+            options: vec![],
+            expires_at_ms: None,
+            decided_by: None,
+        }
+    };
+    store.append(&rec.id, EventSource::Hook, next, at).unwrap();
     rec.id
 }
 
@@ -115,17 +144,23 @@ fn an_unclean_stop_lists_what_was_working_and_a_clean_one_adds_nothing() {
     assert!(report_over_ipc(&daemon).is_none());
     let folder = tempfile::tempdir().unwrap();
     let mut seeded = None;
+    let mut asking = None;
     daemon.while_stopped(|paths| {
         let id = seed_working(&paths.db, AgentKind::Codex, "crash-a", folder.path(), dead_pid());
         seeded = Some(id);
+        asking = Some(seed_asking(&paths.db, "crash-b", folder.path(), dead_pid()));
         simulate_unclean_stop(&paths.data_dir);
         queued_turn(&paths.data_dir);
     });
     let id = seeded.unwrap();
+    let asking = asking.unwrap();
     let report = wait_for_report(&daemon, None);
     assert_eq!(report.stop, StopKind::DaemonCrash);
-    assert_eq!(report.sessions.len(), 1, "{report:?}");
-    let s = &report.sessions[0];
+    assert_eq!(report.sessions.len(), 2, "{report:?}");
+    // Startup closes the question it left open; the report still says it was asked.
+    let asked = report.sessions.iter().find(|s| s.session == asking).unwrap();
+    assert_eq!(asked.status, styr_core::SessionStatus::NeedsApproval);
+    let s = report.sessions.iter().find(|s| s.session == id).unwrap();
     assert_eq!(s.session, id);
     assert!(s.agent_gone, "its pid is dead");
     assert_eq!(s.suggestion, RecoverySuggestion::Resume);
@@ -148,7 +183,7 @@ fn an_unclean_stop_lists_what_was_working_and_a_clean_one_adds_nothing() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(report_over_ipc(&daemon).unwrap().sessions.len(), 1);
+    assert_eq!(report_over_ipc(&daemon).unwrap().sessions.len(), 2);
 
     // A clean restart makes no new report, and nothing is re-run or re-listed.
     daemon.restart();
@@ -215,12 +250,14 @@ async fn the_next_lead_gets_the_list_once_and_resume_opens_the_same_conversation
         (OWNER_LOGIN, 1, "login", false),
     ]);
     let pending = daemon.recovery_start(&data).expect("an unclean stop");
+    // Saved before the git facts are in, so a second stop can't lose it.
+    assert_eq!(daemon.recovery_report().unwrap().sessions[0].session, id);
     let report = daemon.recovery_finish(pending).unwrap();
     assert_eq!(report.sessions[0].session, id);
     assert_eq!(report.sessions[0].suggestion, RecoverySuggestion::Resume);
     assert!(daemon.recovery_card().is_some());
 
-    // The next Lead's first prompt carries the list; the report says it was told.
+    // The next Lead's first prompt carries the list; told once it has arrived.
     let response = daemon
         .handle_from_test_peer(
             Request::StartLead {
@@ -257,6 +294,22 @@ async fn the_next_lead_gets_the_list_once_and_resume_opens_the_same_conversation
     assert!(text.contains("Styrman: Styrman restarted after a crash"), "{text}");
     assert!(text.contains(&format!("{id} claude")), "{text}");
     assert!(text.contains("→ suggest resume"), "{text}");
+    daemon.recovery_check_lead();
+    assert_eq!(daemon.recovery_report().unwrap().lead_told, None, "typed, not yet read");
+    Store::open(&fixture.paths.db)
+        .unwrap()
+        .append(
+            &lead,
+            EventSource::Hook,
+            EventKind::UserMessage {
+                text,
+                origin: Origin::Terminal,
+                prompt_id: None,
+            },
+            now_ms(),
+        )
+        .unwrap();
+    daemon.recovery_check_lead();
     assert_eq!(daemon.recovery_report().unwrap().lead_told, Some(lead.clone()));
 
     // Resume: the same conversation in a new terminal, once.
@@ -275,5 +328,11 @@ async fn the_next_lead_gets_the_list_once_and_resume_opens_the_same_conversation
     daemon.dismiss_recovery(&report.id).unwrap();
     assert!(daemon.recovery_card().is_none());
     assert!(daemon.recovery_report().unwrap().dismissed);
+
+    // A forgotten session leaves the report, on disk too.
+    daemon.forget_session(&id).unwrap();
+    assert!(daemon.recovery_report().unwrap().sessions.is_empty());
+    let saved = std::fs::read_to_string(recovery_dir(&data).join("report.json")).unwrap();
+    assert!(!saved.contains("Make the parser fast"), "{saved}");
     let _: Arc<Daemon> = daemon;
 }

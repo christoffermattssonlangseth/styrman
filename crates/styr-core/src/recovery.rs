@@ -87,6 +87,10 @@ pub struct RecoveredSession {
     pub last_reply: Option<String>,
     /// Its agent's process is gone (the Mac restarted, or the pid is dead).
     pub agent_gone: bool,
+    /// The agent's process id at the stop: after a reboot only this one is stale,
+    /// a different live one means the conversation was picked up since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_pid: Option<u32>,
     pub suggestion: RecoverySuggestion,
     /// Why that suggestion, in a few words.
     pub why: String,
@@ -132,14 +136,21 @@ impl RecoveryReport {
     /// "Mac restarted after a crash: 3 sessions were interrupted".
     pub fn summary(&self) -> String {
         let n = self.sessions.len();
+        let w = self.work.len();
+        if n == 0 && w > 0 {
+            return format!(
+                "{}: {w} queued build{} interrupted",
+                self.stop.headline(),
+                if w == 1 { " was" } else { "s were" },
+            );
+        }
         let mut text = format!(
             "{}: {n} session{} {} interrupted",
             self.stop.headline(),
             if n == 1 { "" } else { "s" },
             if n == 1 { "was" } else { "were" },
         );
-        if !self.work.is_empty() {
-            let w = self.work.len();
+        if w > 0 {
             text.push_str(&format!(
                 ", {w} queued build{}",
                 if w == 1 { "" } else { "s" }

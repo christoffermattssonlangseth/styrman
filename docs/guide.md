@@ -138,11 +138,11 @@ If a Mac stops answering while agents are working (asleep, frozen, offline or wi
 If Styrman, or the whole Mac, stops without shutting down (a crash, a forced power-off, a restart under running work), the next start lists what was under way, so you don't have to check every terminal and branch:
 
 - **Sessions** that were working or waiting on an answer. Each shows its repo, worktree, branch, uncommitted files, last commit, goal (or last message), whether its agent is gone, and a suggestion: **resume** the same conversation, start fresh with a **handoff** (`styr handoff <session>`), or **nothing** (its agent still runs, or its folder is gone).
-- **Build-queue items** (`styr turn`, checks) that were running or waiting. They are marked interrupted and never run again by themselves.
+- **Build-queue items** (`styr turn`, checks) that were running or waiting. They are marked interrupted and never run again by themselves. When only Styrman restarted, a `styr turn` that joins the queue again by itself is left off the list.
 
 Where the list goes:
 
-- **The Lead.** The live Lead gets the list once, as a message. If no Lead is running, the next `styr lead` gets it in its first prompt. The Lead decides what to pick up.
+- **The Lead.** The live Lead gets the list once, as a message. If no Lead is running, the next `styr lead` gets it in its first prompt. It counts as delivered only when it arrives: if that Lead ends first, the next one gets it. The Lead decides what to pick up.
 - **Your phone.** You get one push, for example "Mac restarted after a crash: 3 sessions were interrupted", and a Recovery card at the top of the session list. The card has a **Resume** button for each session that can be resumed, and it goes away when you close it.
 - **`styr recover`** prints the list; `styr recover --json` prints it as JSON.
 
