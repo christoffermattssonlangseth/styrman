@@ -1059,6 +1059,68 @@ fn same_commit(a: &str, b: &str) -> bool {
     n >= 4 && a[..n].eq_ignore_ascii_case(&b[..n])
 }
 
+// ---- for the builds' health scores (`build_health.rs`) ----
+
+/// One crash, for its build's health score.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCrash {
+    /// "iPhone", "iPad" or "Mac".
+    pub app: String,
+    pub crashed_ms: i64,
+    /// The app's own binaries in the crashed thread.
+    pub uuids: Vec<String>,
+    /// The build's commit: by its kept symbols, or (a phone's) by the install notes.
+    pub commit: Option<String>,
+}
+
+/// Every crash in the reports with the build it was in. Nothing is symbolicated
+/// here: a kept build is known by its binaries' UUIDs alone.
+pub fn build_crashes(data_dir: &Path, mac_dir: Option<&Path>) -> Vec<BuildCrash> {
+    let kept = kept_symbols(data_dir);
+    let notes = installs(data_dir);
+    occurrences(data_dir, mac_dir)
+        .into_iter()
+        .map(|o| {
+            let mut uuids: Vec<String> = vec![];
+            for uuid in o.frames.iter().filter(|f| f.own()).filter_map(|f| f.uuid.as_ref()) {
+                if !uuids.contains(uuid) {
+                    uuids.push(uuid.clone());
+                }
+            }
+            let commit = uuids
+                .iter()
+                .find_map(|u| kept.get(u))
+                .map(|(commit, _)| commit.clone())
+                .or_else(|| (o.app != "Mac").then(|| installed_at(&notes, o.crashed_ms)).flatten());
+            BuildCrash {
+                app: o.app,
+                crashed_ms: o.crashed_ms,
+                uuids,
+                commit,
+            }
+        })
+        .collect()
+}
+
+/// The commit whose kept symbols hold one of these binaries.
+pub fn commit_of(data_dir: &Path, uuids: &[String]) -> Option<String> {
+    let kept = kept_symbols(data_dir);
+    uuids
+        .iter()
+        .find_map(|u| kept.get(&u.to_uppercase()))
+        .map(|(commit, _)| commit.clone())
+}
+
+/// The build the install notes say was on the phone at `at_ms`.
+pub fn installed_commit_at(data_dir: &Path, at_ms: i64) -> Option<String> {
+    installed_at(&installs(data_dir), at_ms)
+}
+
+/// Two commits, one perhaps shortened, name the same build.
+pub fn same_build(a: &str, b: &str) -> bool {
+    same_commit(a, b)
+}
+
 /// Mark `keys` Done: hidden until that place crashes after `newest_ms`.
 pub fn mark_done(data_dir: &Path, keys: &[&str], newest_ms: i64) -> Result<()> {
     let _one = lock_state(data_dir);

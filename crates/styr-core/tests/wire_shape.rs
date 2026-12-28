@@ -2583,3 +2583,35 @@ fn app_api_wire_shape() {
     let msg: ServerMsg = serde_json::from_value(apps.clone()).unwrap();
     assert_eq!(serde_json::to_value(msg).unwrap(), apps);
 }
+
+#[test]
+fn app_health_wire_shape() {
+    use styr_core::builds::AppBuild;
+    use styr_core::phone::ClientMsg;
+    // The app writes these names; every field may be left out.
+    let wire = json!({
+        "type": "app_health",
+        "build": {
+            "version": "0.1.0", "number": "1",
+            "uuids": ["1A2B3C4D-0000-0000-0000-000000000000"],
+            "built": "2026-12-27T10:00:00Z", "platform": "iPhone"
+        },
+        "foreground": true,
+        "launch": true,
+        "reconnect_ms": 1500,
+        "heartbeat_misses": 2,
+        "launch_failures": 1
+    });
+    let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(&msg, ClientMsg::AppHealth { build: Some(AppBuild { commit: None, .. }), launch: true, .. }));
+    assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    let bare = json!({"type": "app_health"});
+    let msg: ClientMsg = serde_json::from_value(bare.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), bare);
+    // An older Mac's hello says nothing: the app doesn't send it.
+    let hello: ServerMsg = serde_json::from_str(
+        r#"{"type":"hello","protocol":1,"daemon_version":"old","device_id":"d","host":"h"}"#,
+    )
+    .unwrap();
+    assert!(matches!(hello, ServerMsg::Hello { build_health_supported: false, .. }));
+}

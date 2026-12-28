@@ -833,6 +833,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "TASK"
             | "TASK_DUE"
             | "MAC_QUIET"
+            | "BUILD_HEALTH"
             | "HANDOFF"
             | "BRIEF"
             | "BUDGET"
@@ -925,7 +926,8 @@ impl Daemon {
     /// Whether `n` is for the person this phone belongs to.
     pub(crate) async fn can_receive_push(self: &Arc<Self>, device: &str, n: &Notification) -> bool {
         // An agent update is about this Mac: for its owner's phones, like admin news.
-        if n.category == Some("MAC_QUIET") {
+        if matches!(n.category, Some("MAC_QUIET" | "BUILD_HEALTH")) {
+            // A worse build of the app is for those who manage this Mac, too.
             self.sees_quiet_report(device)
         } else if n.category == Some("BRIEF") {
             self.can_receive_brief_push(device).unwrap_or(false)
