@@ -122,7 +122,14 @@ pub fn default_adapters() -> Vec<Arc<dyn styr_core::adapter::AgentAdapter>> {
 
 /// Run the daemon until `shutdown` resolves, with the phone API configured from the environment.
 pub async fn run(paths: Paths, shutdown: impl Future<Output = ()>) -> Result<()> {
-    run_with(paths, api::ApiConfig::from_env(), shutdown).await
+    let data_dir = paths.data_dir.clone();
+    run_daemon(paths, api::ApiConfig::from_env(), default_adapters(), shutdown, |daemon| {
+        daemon.workload.configure(&data_dir);
+        // Only here: tests run a daemon through the functions below, and must not
+        // depend on how busy the machine they run on is.
+        daemon.machine.configure(&data_dir);
+    })
+    .await
 }
 
 pub async fn run_with(
@@ -339,6 +346,7 @@ async fn run_daemon(
                 tokio::spawn(daemon::night_shift::run(daemon.clone(), stop_rx.clone()));
             let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
             let workload = tokio::spawn(workload::refresh(daemon.clone(), stop_rx.clone()));
+            let machine = tokio::spawn(daemon::machine_watch::run(daemon.clone(), stop_rx.clone()));
             let builds = tokio::spawn(daemon::build_folders::run(daemon.clone(), stop_rx.clone()));
             let reaper = {
                 let d = daemon.clone();
@@ -369,6 +377,7 @@ async fn run_daemon(
             let _ = brief_push.await;
             let _ = jobs.await;
             let _ = workload.await;
+            let _ = machine.await;
             let _ = builds.await;
             let _ = usage.await;
             let _ = lead_waits.await;

@@ -577,7 +577,8 @@ struct SessionListView: View {
                 case .nights: showNights = true
                 }
             }
-            ConnectionNoticeRows(connections: machines.all) { show($0) }
+            ConnectionNoticeRows(connections: machines.all, several: machines.several,
+                                 openWorkload: { workloadMachine = machines.workloadDestination($0) }) { show($0) }
             // Macs with the task queue list their decks among their tasks (below); older
             // ones list their decks here as before.
             DeckRows(
@@ -2769,10 +2770,16 @@ private struct WorkSection: View {
 
 private struct ConnectionNoticeRows: View {
     let connections: [DaemonConnection]
+    let several: Bool
+    let openWorkload: (String) -> Void
     let open: (String) -> Void
 
     var body: some View {
         ForEach(connections, id: \.credentials?.deviceId) { conn in
+            if conn.machine.critical, let id = conn.credentials?.deviceId {
+                MachineStrainBanner(host: several ? conn.host : nil) { openWorkload(id) }
+                    .plainRow(top: 4, bottom: 4)
+            }
             if let report = conn.quietReport {
                 QuietCard(report: report, connection: conn, open: open)
                     .plainRow(top: 4, bottom: 4)

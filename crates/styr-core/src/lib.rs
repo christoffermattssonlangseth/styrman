@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod looks_wrong;
 pub mod branches;
 pub mod lead_wait;
+pub mod machine;
 pub mod mail;
 pub mod morning;
 pub mod night;

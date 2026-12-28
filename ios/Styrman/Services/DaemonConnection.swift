@@ -352,6 +352,7 @@ final class DaemonConnection {
     /// Requests already reported to the Mac: once each.
     @ObservationIgnored private var reportedShown: Set<String> = []
     let workload = WorkloadModel()
+    let machine = MachineModel()
     /// This phone may ship here (an owner's, on a Mac that knows how).
     private(set) var shipSupported = false
     let ship = ShipModel()
@@ -1590,6 +1591,7 @@ final class DaemonConnection {
             ship.reset()
             if ship.isOpen && shipSupported { send(.shipSubscribe) }
             workload.reset()
+            machine.reset() // sent again right after, unless the Mac is fine
             if workload.isOpen && workloadSupported { subscribeWorkload() }
             for key in Array(pendingRecalls.keys) { transmitRecall(key) }
             // Re-subscribe once the list (sent right after hello) says what's still
@@ -1810,6 +1812,10 @@ final class DaemonConnection {
             formRequests.removeValue(forKey: id)?.resume(returning: reply)
         case .workload(let snapshot):
             workload.receive(snapshot)
+        case .machine(let health):
+            machine.receive(health)
+        case .machineDone(let message):
+            machine.finished(message)
         case .ship(let repos):
             ship.receive(repos)
         case .jobs(let snapshot):
@@ -1959,6 +1965,7 @@ final class DaemonConnection {
             }
             if id == "workload" {
                 if workload.isOpen { workload.error = message }
+                machine.finished(nil)
                 if TeamAPIError.isReauthMessage(message) { needsReauth = true }
                 break
             }
@@ -2295,6 +2302,15 @@ final class DaemonConnection {
         workload.error = nil
         send(action) { [weak self] in
             self?.workload.error = "The workload request didn't reach the Mac."
+        }
+    }
+
+    /// End idle helpers or shut down idle simulators, once the owner confirmed.
+    func sendMachineAction(_ action: ClientMsg) {
+        guard workloadSupported, state == .connected, !machine.pending else { return }
+        machine.began()
+        send(action) { [weak self] in
+            self?.machine.finished("The request didn't reach the Mac. Try again.")
         }
     }
 

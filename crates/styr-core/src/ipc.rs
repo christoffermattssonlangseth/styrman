@@ -74,6 +74,8 @@ pub enum Request {
     Workload {
         action: crate::workload::WorkloadAction,
     },
+    /// `styr machine`: how strained this Mac is, and why.
+    Machine,
     /// `styr turn`: a place in the workload queue for one command run outside the daemon.
     Turn {
         action: crate::workload::TurnAction,
@@ -929,6 +931,11 @@ fn default_limit() -> u32 {
 pub enum Response {
     Workload {
         workload: crate::workload::Workload,
+    },
+    /// `None` when the machine watchdog is off.
+    Machine {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<Box<crate::machine::MachineHealth>>,
     },
     Turn {
         turn: crate::workload::TurnStatus,

@@ -542,6 +542,58 @@ min_free_gb = 10.0           # hold below this much free space on the data volum
 critical_memory_pressure = 4 # hold at or above this macOS pressure level, when available
 ```
 
+### When the Mac is strained
+
+Every 15 seconds the daemon samples the Mac's load, memory pressure, swap and free
+disk space, and acts before the connection to your phone suffers:
+
+- **Strained** (more than 8 GB of swap, less than 20 GB of free disk, or a load
+  above 3 per CPU core): the queue starts nothing new until the Mac has recovered.
+  What already runs goes on. Claude and Codex sessions are told, in their next hook,
+  to start nothing heavy, and told again when it is over.
+- **Critical** (more than 16 GB of swap, less than 10 GB of free disk, a load above
+  6 per core, or critical memory pressure): you also get one push with the top
+  causes: "Mac strained: swap 22 GB, disk 6 GB free. Holding builds. Top causes: 84
+  sessions idle over 1 h, 3 idle simulators, 41 GB of build folders." The session
+  list shows a banner that opens Workload.
+
+macOS leaves swap in place long after a shortage, so swap only counts while memory
+is short now: memory pressure above normal, or swap that grew by more than 0.5 GB in
+the last ten minutes.
+
+The hold ends once every value has been clearly better than its limit for a minute,
+so with the default limits a full disk needs about 23.5 GB free again.
+
+Workload shows the level and the causes under **This Mac**, and offers two things.
+Both ask first, and the Mac checks each one again right before:
+
+- **End idle helpers** ends helper sessions that have been idle for over an hour.
+  Only ones whose folder has nothing uncommitted or untracked, with no build, queued
+  work or message of their own, and that nobody waits for. They stay in the list as
+  finished sessions.
+- **Shut down idle simulators** shuts down booted simulators that no running or
+  queued `xcodebuild` may be using. If a build doesn't say which simulator it uses,
+  none is offered.
+
+By itself Styrman never ends a session, stops a build, shuts down a simulator or
+deletes a file; the largest build folders are only listed. `styr machine` prints the
+same in the terminal. In team mode all of this is for the machine's owner.
+
+To change a limit, create `machine.toml` in the daemon's data directory with the
+lines you want to change, and restart the daemon:
+
+```toml
+enabled = true
+strained_swap_gb = 8.0
+strained_free_gb = 20.0
+strained_load_per_core = 3.0   # x CPU cores (one-minute load)
+critical_swap_gb = 16.0
+critical_free_gb = 10.0
+critical_load_per_core = 6.0
+critical_memory_pressure = 4   # the macOS pressure level
+idle_hours = 1.0               # when a session counts as idle
+```
+
 ### One line for every heavy build
 
 Run a build or test through the same queue so agents stop freezing the Mac by

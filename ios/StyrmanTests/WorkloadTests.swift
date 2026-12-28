@@ -79,6 +79,94 @@ struct WorkloadTests {
         #expect(snapshot.items.last?.command == nil)
     }
 
+    private let strained = """
+        {"type":"machine","machine":{"level":"critical","summary":"swap 22 GB, disk 6 GB free","since_ms":5,
+         "holding":true,"load":400.5,"cores":10,"swap_bytes":22000000000,"free_bytes":6000000000,
+         "sessions":145,"idle_sessions":120,
+         "idle_helpers":[{"session":"s1","name":"fixer","idle_since_ms":1},{"session":"s2","name":"reviewer","idle_since_ms":2}],
+         "simulators":[{"udid":"u1","name":"iPhone 17"},{"udid":"u2","name":"iPad","in_use":true}],
+         "build_folders":[{"path":"/private/tmp/x-target","bytes":9000000000}],
+         "log":[{"at_ms":5,"text":"Mac critical"}]}}
+        """
+
+    private func health(_ json: String) throws -> MachineHealth {
+        guard case .machine(let health) = try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        return health
+    }
+
+    @Test func machineHealthDecodesWithItsCauses() throws {
+        let bad = try health(strained)
+        #expect(bad.level == .critical)
+        #expect(bad.holding)
+        #expect(bad.title == "Mac critically strained")
+        #expect(bad.numbers == "Load 401, swap 22.0 GB, disk 6.0 GB free")
+        #expect(bad.idleHelpers.map(\.session) == ["s1", "s2"])
+        #expect(bad.idleSimulators.map(\.udid) == ["u1"])
+        #expect(bad.buildFolders.first?.bytes == 9_000_000_000)
+        #expect(bad.log.first?.text == "Mac critical")
+
+        // The least a Mac sends, and a level this app doesn't know yet.
+        let fine = try health(#"{"type":"machine","machine":{"level":"ok"}}"#)
+        #expect(fine.level == .ok)
+        #expect(!fine.holding && fine.idleHelpers.isEmpty && fine.numbers.isEmpty)
+        #expect(try health(#"{"type":"machine","machine":{"level":"on_fire"}}"#).level == .strained)
+    }
+
+    @Test func machineActionsNameWhatTheOwnerConfirmed() throws {
+        func fields(_ message: ClientMsg) throws -> [String: Any] {
+            try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(message)) as? [String: Any])
+        }
+        let end = try fields(.machineEndIdleHelpers(sessions: ["s1", "s2"]))
+        #expect(end["type"] as? String == "machine_end_idle_helpers")
+        #expect(end["sessions"] as? [String] == ["s1", "s2"])
+        let down = try fields(.machineShutdownSimulators(simulators: ["u1"]))
+        #expect(down["type"] as? String == "machine_shutdown_simulators")
+        #expect(down["simulators"] as? [String] == ["u1"])
+        #expect(MachineHealth.listed(["a", "b"]) == "a, b")
+        #expect(MachineHealth.listed(["a", "b", "c"], limit: 2) == "a, b and 1 more")
+    }
+
+    @Test func machineStrainShowsWithoutWorkloadOpenAndActionsAnswerOnce() throws {
+        let peer = WorkloadTestPeer()
+        let connection = DaemonConnection(local: peer)
+        func receive(_ json: String) throws {
+            connection.receiveLocal(try JSONDecoder().decode(ServerMsg.self, from: Data(json.utf8)))
+        }
+        let supportedHello = hello.dropLast() + #","workload_supported":true}"#
+        try receive(String(supportedHello))
+        #expect(!connection.machine.critical)
+        #expect(connection.machine.health == nil)
+
+        // The banner needs no subscription.
+        try receive(strained)
+        #expect(connection.machine.critical)
+        #expect(!connection.workload.isOpen)
+
+        connection.sendMachineAction(.machineEndIdleHelpers(sessions: ["s1"]))
+        connection.sendMachineAction(.machineEndIdleHelpers(sessions: ["s1"]))
+        #expect(peer.messages.filter { $0 == "machine_end_idle_helpers" }.count == 1)
+        #expect(connection.machine.pending)
+        try receive(#"{"type":"machine_done","ok":true,"message":"Ended 1 idle helper."}"#)
+        #expect(!connection.machine.pending)
+        #expect(connection.machine.outcome == "Ended 1 idle helper.")
+
+        // A refusal ends the wait too.
+        connection.sendMachineAction(.machineShutdownSimulators(simulators: ["u1"]))
+        try receive(#"{"type":"error","id":"workload","message":"Not allowed: only an owner."}"#)
+        #expect(!connection.machine.pending)
+
+        try receive(#"{"type":"machine","machine":{"level":"strained","holding":true}}"#)
+        #expect(!connection.machine.critical)
+        #expect(connection.machine.health?.holding == true)
+        // A Mac that is fine says nothing after hello.
+        try receive(strained)
+        try receive(String(supportedHello))
+        #expect(!connection.machine.critical)
+        #expect(connection.machine.health == nil)
+    }
+
     @Test func connectionSubscribesWhileOpenAndAfterReconnect() throws {
         let peer = WorkloadTestPeer()
         let connection = DaemonConnection(local: peer)

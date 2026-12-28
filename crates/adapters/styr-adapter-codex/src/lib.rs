@@ -262,6 +262,9 @@ impl AgentAdapter for CodexAdapter {
             ("SessionStart", HookDecision::SessionContext(text)) => Some(json!({
                 "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
             })),
+            ("UserPromptSubmit", HookDecision::ToolHint(text)) => Some(json!({
+                "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}
+            })),
             ("UserPromptSubmit", HookDecision::Consume { message }) => {
                 Some(json!({"decision": "block", "reason": message}))
             }

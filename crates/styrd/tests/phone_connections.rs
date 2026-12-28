@@ -7352,6 +7352,147 @@ async fn workload_is_owner_only_in_team_mode() {
     server.stop().await;
 }
 
+/// A Mac in trouble: 22 GB of swap, 6 GB free, and one simulator nobody uses.
+struct StrainedMac {
+    swap: std::sync::atomic::AtomicU64,
+    down: std::sync::Mutex<Vec<String>>,
+}
+
+impl styrd::daemon::machine_watch::Sampler for StrainedMac {
+    fn vitals(&self) -> styrd::daemon::machine_watch::Vitals {
+        styrd::daemon::machine_watch::Vitals {
+            swap_bytes: Some(self.swap.load(std::sync::atomic::Ordering::SeqCst)),
+            ..Default::default()
+        }
+    }
+    fn processes(&self) -> Option<Vec<styrd::daemon::machine_watch::Process>> {
+        Some(vec![styrd::daemon::machine_watch::Process {
+            pid: 7,
+            parent: 1,
+            program: "launchd_sim".into(),
+            args: String::new(),
+        }])
+    }
+    fn booted_simulators(&self) -> Option<Vec<(String, String)>> {
+        Some(vec![("U1".into(), "iPhone 17".into())])
+    }
+    fn shut_down_simulator(&self, udid: &str) -> anyhow::Result<()> {
+        self.down.lock().unwrap().push(udid.into());
+        Ok(())
+    }
+    fn is_clean(&self, _: &Path) -> bool {
+        true
+    }
+    fn build_folders(&self) -> Vec<styr_core::machine::BuildFolderSize> {
+        vec![]
+    }
+}
+
+#[tokio::test]
+async fn the_owners_phone_hears_of_strain_and_can_shut_simulators_down() {
+    use styr_core::machine::{MachineHealth, MachineLevel};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::open(&dir.path().join("db"));
+    let mac = Arc::new(StrainedMac {
+        swap: 22_000_000_000.into(),
+        down: Default::default(),
+    });
+    server.daemon.set_machine_sampler(mac.clone());
+    let watch = async |at: i64| {
+        let d = server.daemon.clone();
+        tokio::task::spawn_blocking(move || d.watch_machine_at(at).unwrap())
+            .await
+            .unwrap();
+    };
+    async fn next(phone: &mut Phone) -> MachineHealth {
+        loop {
+            if let ServerMsg::Machine { machine } = phone.recv().await {
+                return *machine;
+            }
+        }
+    }
+    watch(0).await;
+    watch(15_000).await;
+
+    // Told as it connects, without asking.
+    let mut phone = server.connect().await;
+    let health = next(&mut phone).await;
+    assert_eq!(health.level, MachineLevel::Critical);
+    assert_eq!(health.summary, "swap 22 GB");
+    // The same level again is only for a phone that shows the workload.
+    mac.swap.store(23_000_000_000, std::sync::atomic::Ordering::SeqCst);
+    watch(30_000).await;
+    phone.send(json!({"type":"workload_subscribe"})).await;
+    let health = next(&mut phone).await;
+    assert_eq!(health.summary, "swap 23 GB");
+    assert_eq!(health.simulators.len(), 1);
+
+    phone
+        .send(json!({"type":"machine_shutdown_simulators","simulators":["U1","unknown"]}))
+        .await;
+    let message = loop {
+        if let ServerMsg::MachineDone { ok, message } = phone.recv().await {
+            assert!(ok);
+            break message;
+        }
+    };
+    assert_eq!(message, "Shut down 1 simulator.");
+    assert_eq!(*mac.down.lock().unwrap(), ["U1"]);
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn machine_strain_is_the_owners_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let server = Server::open(&db);
+    let mut store = Store::open(&db).unwrap();
+    store
+        .add_person("approver", "Approver", styrd::policy::Role::Approver, now_ms())
+        .unwrap();
+    store
+        .link_device_to_person(DEVICE, Some("approver"))
+        .unwrap();
+    store.set_team_mode(styrd::policy::Mode::Team).unwrap();
+    drop(store);
+    let mac = Arc::new(StrainedMac {
+        swap: 22_000_000_000.into(),
+        down: Default::default(),
+    });
+    server.daemon.set_machine_sampler(mac.clone());
+    let d = server.daemon.clone();
+    tokio::task::spawn_blocking(move || {
+        d.watch_machine_at(0).unwrap();
+        d.watch_machine_at(15_000).unwrap();
+    })
+    .await
+    .unwrap();
+    let mut phone = server.connect().await;
+    for msg in [
+        json!({"type":"machine_shutdown_simulators","simulators":["U1"]}),
+        json!({"type":"machine_end_idle_helpers","sessions":["S1"]}),
+    ] {
+        phone.send(msg).await;
+        loop {
+            match phone.recv().await {
+                ServerMsg::Error { id, message } => {
+                    assert_eq!(id.as_deref(), Some("workload"));
+                    assert!(message.contains("only an owner"), "{message}");
+                    break;
+                }
+                ServerMsg::Machine { .. } | ServerMsg::MachineDone { .. } => {
+                    panic!("told someone who isn't the owner")
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(mac.down.lock().unwrap().is_empty());
+    drop(phone);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn workload_cancels_a_night_before_creating_checkouts() {
     use styr_core::{

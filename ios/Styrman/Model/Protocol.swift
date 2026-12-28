@@ -1432,6 +1432,9 @@ enum ServerMsg: Decodable, Sendable {
     case forms(id: String, reply: RunFormReply)
     case jobs(JobsSnapshot)
     case workload(WorkloadSnapshot)
+    /// How strained the Mac is: when its level changes, and live while Workload is open.
+    case machine(MachineHealth)
+    case machineDone(message: String)
     case jobRunReviewed(run: JobRun, message: String)
     case jobRunRechecked(run: JobRun, message: String)
     case jobRunDiff(JobRunDiff)
@@ -1484,7 +1487,7 @@ enum ServerMsg: Decodable, Sendable {
         case promptRecallSupported = "prompt_recall_supported", atMs = "at_ms", recalled, reason, retryable
         case state, recallable
         case windowFrom = "window_from_seq", beforeSeq = "before_seq", nextBeforeSeq = "next_before_seq", complete
-        case type, `protocol`, host, heads, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
+        case machine, type, `protocol`, host, heads, sessions, session, id, events, event, message, text, position, warnings, listing, cols, branch, diff, truncated, ahead, commit, pushed, models, status
         case review, pendingRequests = "pending_requests"
         case resumeSupported = "resume_supported", shellSupported = "shell_supported"
         case shell, shells, code
@@ -1649,6 +1652,8 @@ enum ServerMsg: Decodable, Sendable {
                                     reply: try c.decode(RunFormReply.self, forKey: .reply))
         case "jobs": self = .jobs(try JobsSnapshot(from: decoder))
         case "workload": self = .workload(try WorkloadSnapshot(from: decoder))
+        case "machine": self = .machine(try c.decode(MachineHealth.self, forKey: .machine))
+        case "machine_done": self = .machineDone(message: try c.decode(String.self, forKey: .message))
         case "job_run_reviewed":
             self = .jobRunReviewed(run: try c.decode(JobRun.self, forKey: .run),
                                    message: try c.decode(String.self, forKey: .message))
@@ -1842,6 +1847,10 @@ enum ClientMsg: Encodable, Sendable {
     case workloadPause(paused: Bool)
     case workloadStop(id: String)
     case workloadKeepWaiting(id: String)
+    /// End these helpers, if the Mac still finds them idle with nothing uncommitted.
+    case machineEndIdleHelpers(sessions: [String])
+    /// Shut down these simulators (UDIDs), if no build uses them.
+    case machineShutdownSimulators(simulators: [String])
     case runJobNow(repo: String, job: String)
     case pauseJob(repo: String, job: String, paused: Bool)
     case approveJobRun(run: String)
@@ -1927,7 +1936,7 @@ enum ClientMsg: Encodable, Sendable {
     private enum K: String, CodingKey {
         case batch, retry, promptIDs = "prompt_ids"
         case type, id, on, finished, kind, session, item, condition, undo, commit, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
-        case tail, background, beforeSeq = "before_seq", limit, sessions
+        case tail, background, beforeSeq = "before_seq", limit, sessions, simulators
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case limitCents = "limit_cents", reservePercent = "reserve_percent"
         case confirmedMenu = "confirmed_menu"
@@ -2296,6 +2305,12 @@ enum ClientMsg: Encodable, Sendable {
         case .workloadKeepWaiting(let id):
             try c.encode("workload_keep_waiting", forKey: .type)
             try c.encode(id, forKey: .id)
+        case .machineEndIdleHelpers(let sessions):
+            try c.encode("machine_end_idle_helpers", forKey: .type)
+            try c.encode(sessions, forKey: .sessions)
+        case .machineShutdownSimulators(let simulators):
+            try c.encode("machine_shutdown_simulators", forKey: .type)
+            try c.encode(simulators, forKey: .simulators)
         case .getJobs(let repo):
             try c.encode("get_jobs", forKey: .type)
             try c.encodeIfPresent(repo, forKey: .repo)

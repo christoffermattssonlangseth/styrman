@@ -87,7 +87,7 @@ impl Settings {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy)]
 pub struct Pressure {
     pub load: Option<f64>,
     pub cores: u32,
@@ -104,7 +104,7 @@ pub trait Probe: Send + Sync {
     }
 }
 
-struct SystemProbe(PathBuf);
+pub(crate) struct SystemProbe(pub(crate) PathBuf);
 
 impl Probe for SystemProbe {
     fn pressure(&self) -> Pressure {
@@ -187,6 +187,8 @@ struct State {
     stopped: bool,
     sampling: bool,
     hold: Option<(String, Instant)>,
+    /// Set by the machine watchdog while the Mac is strained: nothing new starts.
+    machine_hold: Option<String>,
     other_heavy: u32,
     settings: Settings,
     probe: Option<Arc<dyn Probe>>,
@@ -307,7 +309,7 @@ impl Gate {
 
     pub(crate) fn snapshot(&self) -> Workload {
         let state = self.lock();
-        let held = state.paused || state.hold.is_some();
+        let held = state.paused || state.machine_hold.is_some() || state.hold.is_some();
         let running = state.running.iter().map(|run| run.item.clone());
         let waiting = state.waiting.iter().map(|entry| {
             let mut item = entry.item.clone();
@@ -319,7 +321,7 @@ impl Gate {
         Workload {
             items: running.chain(waiting).collect(),
             paused: state.paused,
-            auto_hold: state.hold.as_ref().map(|(reason, _)| reason.clone()),
+            auto_hold: hold_reason(&state),
             other_heavy: state.other_heavy,
             build_bytes: None,
         }
@@ -362,6 +364,18 @@ impl Gate {
         }
         self.wake();
         Ok(())
+    }
+
+    /// Hold every new start while the Mac is strained (`None` lets them go again).
+    /// Running work is never touched.
+    pub(crate) fn set_machine_hold(&self, reason: Option<String>) {
+        let mut state = self.lock();
+        let changed = state.machine_hold.is_some() != reason.is_some();
+        state.machine_hold = reason;
+        drop(state);
+        if changed {
+            self.wake();
+        }
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -657,7 +671,7 @@ impl Gate {
         let held = if state.paused {
             Some("Workload paused".to_owned())
         } else {
-            state.hold.as_ref().map(|(reason, _)| reason.clone())
+            hold_reason(&state)
         };
         // Between admission and the lease taking its permit the item is already running.
         if index.is_none() && state.running.iter().any(|run| run.item.id == id) {
@@ -948,8 +962,17 @@ fn check_waiting(state: &State, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why nothing new starts, apart from a pause.
+fn hold_reason(state: &State) -> Option<String> {
+    state
+        .machine_hold
+        .clone()
+        .or_else(|| state.hold.as_ref().map(|(reason, _)| reason.clone()))
+}
+
 fn is_next(state: &State, id: &str) -> bool {
     !state.paused
+        && state.machine_hold.is_none()
         && state.running.is_empty()
         && state
             .waiting

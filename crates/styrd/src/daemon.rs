@@ -112,6 +112,8 @@ pub(crate) mod work_items;
 pub(crate) mod lead_wait;
 #[path = "learn.rs"]
 pub(crate) mod learn;
+#[path = "machine_watch.rs"]
+pub mod machine_watch;
 #[path = "mail.rs"]
 mod mail;
 #[path = "morning.rs"]
@@ -267,6 +269,8 @@ pub struct Daemon {
     /// The project's checks after turns that changed it (`daemon/checks.rs`).
     pub(crate) checks: checks::Checks,
     pub(crate) workload: Arc<crate::workload::Gate>,
+    /// How strained this Mac is (`machine_watch.rs`).
+    pub(crate) machine: machine_watch::Machine,
     pub(crate) builds: build_folders::BuildFolders,
     /// Landing ready work by the repository's own steps (`daemon/ship.rs`).
     ship: ship::Ship,
@@ -682,6 +686,7 @@ impl Daemon {
             budget: Default::default(),
             checks: Default::default(),
             workload: Default::default(),
+            machine: Default::default(),
             builds: Default::default(),
             ship: Default::default(),
             checkpoint_revert: Default::default(),
@@ -821,6 +826,7 @@ impl Daemon {
                 HookDecision::PassThrough
             }
         };
+        let decision = self.with_machine_notice(adapter.as_ref(), &hook, decision);
         if decision == HookDecision::PassThrough {
             return Default::default();
         }
@@ -6899,6 +6905,9 @@ impl Daemon {
                 action: styr_core::workload::WorkloadAction::Show,
             } => Ok(Response::Workload {
                 workload: self.workload_snapshot(),
+            }),
+            Request::Machine => Ok(Response::Machine {
+                machine: self.machine.health().map(|h| Box::new((*h).clone())),
             }),
             Request::Turn { action } => {
                 use styr_core::workload::TurnAction;

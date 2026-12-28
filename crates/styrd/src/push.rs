@@ -828,6 +828,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "ADMIN"
             | "AGENT_UPDATE"
             | "STUCK_RUN"
+            | "MACHINE"
             | "SHIP"
             | "DECK"
             | "TASK"
@@ -934,7 +935,7 @@ impl Daemon {
         } else if matches!(n.category, Some("AGENT_UPDATE" | "SHIP")) {
             // A ship is about this Mac too.
             self.can_receive_admin(device)
-        } else if n.category == Some("STUCK_RUN") {
+        } else if matches!(n.category, Some("STUCK_RUN" | "MACHINE")) {
             self.can_receive_stuck(device, n.session.as_ref())
         } else if matches!(n.category, Some("USAGE_DECISION" | "USAGE_RESULT")) {
             self.can_receive_usage(device, n.request.as_deref())
