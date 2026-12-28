@@ -26,6 +26,23 @@ CREATE TABLE IF NOT EXISTS allow_rules (
     worktrees  INTEGER NOT NULL DEFAULT 0,
     UNIQUE (repo, kind, key)
 );
+CREATE TABLE IF NOT EXISTS saved_answers (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo         TEXT NOT NULL,
+    question_key TEXT NOT NULL,
+    options_key  TEXT NOT NULL,
+    question     TEXT NOT NULL,
+    picks        TEXT NOT NULL,
+    answer       TEXT NOT NULL,
+    created_ms   INTEGER NOT NULL,
+    UNIQUE (repo, question_key)
+);
+CREATE TABLE IF NOT EXISTS saved_answer_uses (
+    session   TEXT NOT NULL,
+    request   TEXT NOT NULL,
+    answer_id INTEGER NOT NULL,
+    PRIMARY KEY (session, request, answer_id)
+);
 "#;
 
 pub(crate) fn init(conn: &rusqlite::Connection) -> Result<()> {
@@ -62,7 +79,158 @@ pub(crate) struct StoredAllowRule {
     pub worktrees: bool,
 }
 
+/// The owner's kept answer to a question in a repo ("Don't ask me this again").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredAnswer {
+    pub id: i64,
+    pub repo: String,
+    /// The question, normalized: what the next ask is matched on.
+    pub question_key: String,
+    /// The options it was asked with: other options, no answer.
+    pub options_key: String,
+    pub question: String,
+    /// The chosen options (normalized labels), one per line.
+    pub picks: String,
+    /// The answer in words, as it was given.
+    pub answer: String,
+    pub created_ms: i64,
+}
+
+const ANSWER_COLUMNS: &str =
+    "id, repo, question_key, options_key, question, picks, answer, created_ms";
+
+fn answer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAnswer> {
+    Ok(StoredAnswer {
+        id: r.get(0)?,
+        repo: r.get(1)?,
+        question_key: r.get(2)?,
+        options_key: r.get(3)?,
+        question: r.get(4)?,
+        picks: r.get(5)?,
+        answer: r.get(6)?,
+        created_ms: r.get(7)?,
+    })
+}
+
 impl Store {
+    /// Keep an answer; its id. A question already answered in the repo gets the
+    /// new answer (and options) under a new id: an id names one saved revision, so
+    /// forgetting an old one (Undo on an earlier card) never forgets its replacement.
+    pub(crate) fn save_answer(&mut self, answer: &StoredAnswer) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM saved_answers WHERE repo = ?1 AND question_key = ?2",
+            params![answer.repo, answer.question_key],
+        )?;
+        tx.execute(
+            "INSERT INTO saved_answers
+                (repo, question_key, options_key, question, picks, answer, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                answer.repo,
+                answer.question_key,
+                answer.options_key,
+                answer.question,
+                answer.picks,
+                answer.answer,
+                answer.created_ms
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// The saved answers (their ids) an automatic answer to `request` used.
+    pub(crate) fn record_saved_answer_uses(
+        &self,
+        session: &str,
+        request: &str,
+        ids: &[i64],
+    ) -> Result<()> {
+        for id in ids {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO saved_answer_uses (session, request, answer_id)
+                 VALUES (?1, ?2, ?3)",
+                params![session, request, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn saved_answer_uses(&self, session: &str, request: &str) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT answer_id FROM saved_answer_uses
+             WHERE session = ?1 AND request = ?2 ORDER BY answer_id",
+        )?;
+        Ok(stmt
+            .query_map(params![session, request], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One page for the app, newest first: at most `limit` answers with an id
+    /// below `before`.
+    pub(crate) fn saved_answers_page(
+        &self,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<StoredAnswer>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ANSWER_COLUMNS} FROM saved_answers
+             WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
+        Ok(stmt
+            .query_map(
+                params![before.unwrap_or(i64::MAX), limit as i64],
+                answer_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn saved_answers(&self) -> Result<Vec<StoredAnswer>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ANSWER_COLUMNS} FROM saved_answers ORDER BY repo, created_ms, id"
+        ))?;
+        Ok(stmt
+            .query_map([], answer_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn saved_answer(
+        &self,
+        repo: &str,
+        question_key: &str,
+    ) -> Result<Option<StoredAnswer>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {ANSWER_COLUMNS} FROM saved_answers
+                     WHERE repo = ?1 AND question_key = ?2"
+                ),
+                params![repo, question_key],
+                answer_row,
+            )
+            .optional()?)
+    }
+
+    /// Forget an answer; the forgotten one, if it existed.
+    pub(crate) fn delete_saved_answer(&mut self, id: i64) -> Result<Option<StoredAnswer>> {
+        let answer = self
+            .conn
+            .query_row(
+                &format!("SELECT {ANSWER_COLUMNS} FROM saved_answers WHERE id = ?1"),
+                [id],
+                answer_row,
+            )
+            .optional()?;
+        if answer.is_some() {
+            self.conn
+                .execute("DELETE FROM saved_answers WHERE id = ?1", [id])?;
+        }
+        Ok(answer)
+    }
+
     /// Count one answer the user gave, and return the new totals.
     pub(crate) fn record_decision(
         &mut self,
@@ -278,6 +446,53 @@ mod tests {
         assert!(store.set_allow_rule_worktrees(1, true).unwrap());
         let store = Store::init(store.conn).unwrap();
         assert!(store.allow_rules().unwrap()[0].worktrees);
+    }
+
+    #[test]
+    fn saved_answers_replace_per_question_list_and_delete() {
+        let mut s = Store::open_in_memory().unwrap();
+        let answer = |picks: &str, at| StoredAnswer {
+            id: 0,
+            repo: "/r".into(),
+            question_key: "which test runner".into(),
+            options_key: "0\ncargo test\nnextest".into(),
+            question: "Which test runner?".into(),
+            picks: picks.into(),
+            answer: picks.into(),
+            created_ms: at,
+        };
+        let id = s.save_answer(&answer("nextest", 1)).unwrap();
+        // The same question again: one row, the new answer, under a new id.
+        let first = id;
+        let id = s.save_answer(&answer("cargo test", 2)).unwrap();
+        assert!(id > first);
+        assert!(s.delete_saved_answer(first).unwrap().is_none());
+        s.record_saved_answer_uses("S", "R", &[id, id]).unwrap();
+        assert_eq!(s.saved_answer_uses("S", "R").unwrap(), vec![id]);
+        assert!(s.saved_answer_uses("S", "other").unwrap().is_empty());
+        assert_eq!(s.saved_answers_page(None, 10).unwrap().len(), 1);
+        assert!(s.saved_answers_page(Some(id), 10).unwrap().is_empty());
+        let all = s.saved_answers().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            (all[0].picks.as_str(), all[0].created_ms),
+            ("cargo test", 2)
+        );
+        assert_eq!(
+            s.saved_answer("/r", "which test runner")
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        assert!(
+            s.saved_answer("/other", "which test runner")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(s.delete_saved_answer(id).unwrap().unwrap().id, id);
+        assert!(s.delete_saved_answer(id).unwrap().is_none());
+        assert!(s.saved_answers().unwrap().is_empty());
     }
 
     #[test]

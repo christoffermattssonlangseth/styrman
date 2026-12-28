@@ -58,6 +58,18 @@ struct AgentQuestion: Hashable {
         return option([question.question: typed])
     }
 
+    /// The questions answered only by picking offered options (`picked`: option
+    /// indices per question; `typed`: the "Something else" text per question).
+    /// Only those can be kept "Always for this repo": what was typed is never
+    /// kept, even when it reads like an option.
+    static func pickedOnly(_ questions: [AgentQuestion], picked: [Int: Set<Int>], typed: [Int: String]) -> [String] {
+        questions.enumerated().compactMap { i, q in
+            let chosen = picked[i, default: []].filter { q.options.indices.contains($0) }
+            let text = (typed[i] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !chosen.isEmpty && text.isEmpty ? q.question : nil
+        }
+    }
+
     /// The answers in a sent option, for showing what was picked.
     static func answers(in option: String) -> [String: String]? {
         guard option.hasPrefix("answer:"),
@@ -88,6 +100,8 @@ struct QuestionCard: View {
     @State private var sending = false
     /// Why the last answer was refused, shown on the card instead of nothing.
     @State private var failure: String?
+    /// "Always for this repo": the Mac keeps the picked answer for the next ask.
+    @State private var always = false
 
     private var questions: [AgentQuestion] { AgentQuestion.all(in: item.tool.input) }
 
@@ -99,8 +113,19 @@ struct QuestionCard: View {
     /// One question with one choice goes as soon as it's tapped, as in the terminal.
     private var oneTap: Bool { questions.count == 1 && !questions[0].multiSelect }
 
+    /// The Mac can keep this card's answer (not for questions about pushing,
+    /// deleting or installing, and not on a Mac that doesn't keep answers).
+    private var alwaysOffer: AlwaysOffer? {
+        guard let offer = connection.alwaysOffer(for: item.request), offer.answer else { return nil }
+        return offer
+    }
+
     var body: some View {
         card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
+            // Again once the Mac says it keeps answers (a card shown while reconnecting).
+            .task(id: item.isOpen && connection.savedAnswersSupported ? item.request : nil) {
+                if item.isOpen { connection.requestAlwaysOffer(session: sessionId, request: item.request) }
+            }
     }
 
     @ViewBuilder
@@ -130,6 +155,7 @@ struct QuestionCard: View {
                     ScrollView { allQuestions }.frame(maxHeight: 420)
                 }
                 .frame(maxHeight: pinned ? 420 : nil)
+                if canAnswer, let alwaysOffer { alwaysRow(alwaysOffer) }
                 if let failure {
                     Text(failure).font(.footnote).foregroundStyle(Theme.attention)
                 }
@@ -223,6 +249,45 @@ struct QuestionCard: View {
         }
     }
 
+    /// "Always for this repo", next to the answer: on before the pick, the Mac
+    /// answers the same question in this repo from then on.
+    private func alwaysRow(_ offer: AlwaysOffer) -> some View {
+        Button {
+            always.toggle()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if terminal {
+                    Text(always ? "[x]" : "[ ]").font(terminalFont)
+                } else {
+                    Image(systemName: always ? "checkmark.square.fill" : "square")
+                        .font(.callout).foregroundStyle(always ? Theme.accent : .secondary)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Always for this repo")
+                        .font(terminal ? terminalFont : .footnote.weight(.medium))
+                        .foregroundStyle(Theme.textPrimary)
+                    if always {
+                        Text("Styrman gives this answer when a new session in \(offer.repoName ?? "this repo") asks the same question. Not for an answer you type.")
+                            .font(terminal ? terminalFont : .caption)
+                            .foregroundStyle(Theme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .multilineTextAlignment(.leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(sending)
+        .accessibilityAddTraits(always ? .isSelected : [])
+    }
+
+    /// What "Always for this repo" keeps: the questions answered by picking.
+    private var pickedOnly: [String] {
+        AgentQuestion.pickedOnly(questions, picked: picked, typed: other)
+    }
+
     private func toggle(_ i: Int, _ j: Int, multi: Bool) {
         if multi {
             picked[i, default: []].formSymmetricDifference([j])
@@ -248,7 +313,10 @@ struct QuestionCard: View {
     private func send() {
         guard let option = AgentQuestion.option(answers), !sending else { return }
         failure = nil
+        // Kept by the Mac only once it has accepted this answer, in the same command.
+        let keep = always && alwaysOffer != nil && !pickedOnly.isEmpty ? pickedOnly : nil
         if connection.resolvePermission(session: sessionId, request: item.request, option: option,
+                                        alwaysPicked: keep,
                                         failed: {
                                             sending = false
                                             failure = "Your answer wasn't accepted. Try again, or answer in the terminal."
@@ -259,6 +327,27 @@ struct QuestionCard: View {
                 try? await Task.sleep(for: .seconds(10))
                 let open = connection.timeline(for: sessionId).openPermissions.contains { $0.request == item.request }
                 if open { sending = false }
+            }
+        }
+    }
+
+    /// The Mac answered from a saved answer: say so, with Undo (forgets it; the
+    /// agent already has this answer).
+    @ViewBuilder private var savedAnswerRow: some View {
+        if connection.undoneSavedAnswers.contains(item.request) {
+            Text("Forgotten: you'll be asked next time. Tell the agent if this answer was wrong.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            HStack(spacing: 8) {
+                Text("Answered from your earlier choice").font(.caption).foregroundStyle(.secondary)
+                if connection.savedAnswersSupported {
+                    Button("Undo") { connection.undoSavedAnswer(session: sessionId, request: item.request) }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderless)
+                        .disabled(connection.state != .connected)
+                        .accessibilityHint("Forgets the saved answer. The agent keeps this one.")
+                }
             }
         }
     }
@@ -274,7 +363,11 @@ struct QuestionCard: View {
                             .font(.callout.weight(.medium)).foregroundStyle(Theme.textPrimary)
                     }
                 }
-                Text("Answered on the phone").font(.caption).foregroundStyle(.tertiary)
+                if item.decision?.isSavedAnswer == true {
+                    savedAnswerRow
+                } else {
+                    Text("Answered on the phone").font(.caption).foregroundStyle(.tertiary)
+                }
             }
         } else {
             VStack(alignment: .leading, spacing: 4) {

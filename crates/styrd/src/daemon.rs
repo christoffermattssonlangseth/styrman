@@ -116,6 +116,8 @@ pub(crate) mod looks_wrong;
 pub(crate) mod work_items;
 #[path = "lead_wait.rs"]
 pub(crate) mod lead_wait;
+#[path = "answers.rs"]
+pub(crate) mod answers;
 #[path = "learn.rs"]
 pub(crate) mod learn;
 #[path = "mail.rs"]
@@ -338,6 +340,8 @@ struct Inner {
     /// The agent's texts this turn, per session: the same reply can come from the
     /// transcript (as it's written) and from the end-of-turn hook; keep the first.
     said: HashMap<SessionId, std::collections::HashSet<String>>,
+    /// What "Always for this repo" would keep for requests waiting for the owner.
+    always: HashMap<(SessionId, RequestId), answers::Pending>,
 }
 
 impl Inner {
@@ -555,6 +559,7 @@ impl Daemon {
             reopening: HashSet::new(),
             reopened_from: HashMap::new(),
             said: HashMap::new(),
+            always: HashMap::new(),
         };
         let now = now_ms();
         const AUDIT_RETENTION_MS: i64 = 180 * 24 * 60 * 60 * 1_000;
@@ -1078,13 +1083,29 @@ impl Daemon {
                     | EventKind::SessionEnded { .. }
             )
         });
+        // What "Always for this repo" would keep for a request asked here: found on
+        // disk before the lock is taken.
+        let always = match (&plan.wait, update.cwd.as_deref()) {
+            (Some(WaitFor::Permission { request, .. }), Some(cwd)) => {
+                events.iter().find_map(|event| match event {
+                    EventKind::PermissionRequested {
+                        request: r,
+                        tool,
+                        options,
+                        ..
+                    } if r == request => Some(answers::probe(cwd, tool, options)),
+                    _ => None,
+                })
+            }
+            _ => None,
+        };
         let (shared_now, gone, permission, (id, _, baseline)) = {
             let mut pending_shares = hook.launch_id.as_ref().map(|launch| {
                 (launch, self.pending_shares.lock().unwrap_or_else(|p| p.into_inner()))
             });
             // Match and record under the same lock so a concurrent hook cannot
             // change which requests are open between the lookup and resolution.
-            let g = self.lock();
+            let mut g = self.lock();
             let shared = g.store.session(&view.id)?.is_some_and(|s| s.shared);
             // A `/styr` caught by the terminal wrapper before this session existed.
             let pending = pending_shares.as_mut().and_then(|(launch, shares)| shares.remove(*launch));
@@ -1115,6 +1136,19 @@ impl Daemon {
                     tool,
                     options,
                 )? {
+                    if decision.decided_by.kind
+                        == styr_core::event::PermissionDecisionKind::SavedAnswer
+                    {
+                        // For the card's Undo: exactly the saved answers used.
+                        Self::note_saved_answer_use(
+                            &g.store,
+                            &view.id,
+                            request,
+                            update.cwd.as_deref(),
+                            tool,
+                            options,
+                        )?;
+                    }
                     events.push(EventKind::Notice {
                         level: if decision.warning {
                             styr_core::event::Level::Warning
@@ -1130,6 +1164,7 @@ impl Daemon {
                         committed: false,
                     });
                 } else if shared_now {
+                    answers::note_request(&mut g, &view.id, request, always);
                     // A phone can answer as soon as the event reaches its socket.
                     permission = Some(self.wait_for_permission(
                         view.id.clone(),
@@ -5533,8 +5568,12 @@ impl Daemon {
         if let Some(decision) = self.night_decision(store, session, tool, options)? {
             return Ok(Some(decision));
         }
-        if !shared || Self::permission_is_question(tool, options) {
+        if !shared {
             return Ok(None);
+        }
+        // A question: only the owner's saved answer to the same one answers it.
+        if Self::permission_is_question(tool, options) {
+            return Self::saved_answer_decision(store, session, cwd, tool, options);
         }
         if store.team_mode()? != policy::Mode::Team {
             // Personal mode: the goal's permit, else the user's own always-allow rules.
@@ -6471,6 +6510,12 @@ impl Daemon {
             }
             Request::SetLearnApprovals { on } => {
                 self.set_learn_approvals(on).map(|()| Response::Ok)
+            }
+            Request::SavedAnswers => self
+                .saved_answers()
+                .map(|answers| Response::SavedAnswers { answers }),
+            Request::ForgetSavedAnswer { id } => {
+                self.forget_saved_answer(id).map(|()| Response::Ok)
             }
             Request::IdeasFor { cwd } => {
                 self.ideas_for(&cwd).map(|ideas| Response::Ideas { ideas })

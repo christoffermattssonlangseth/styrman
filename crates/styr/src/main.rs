@@ -249,6 +249,13 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<AllowCmd>,
     },
+    /// Your saved answers ("Always for this repo" on a question): `list` them or
+    /// `forget <n>` one. A new session asking the same question in that repo, with
+    /// the same options, is answered with your choice.
+    Answers {
+        #[command(subcommand)]
+        action: Option<AnswersCmd>,
+    },
     /// This session's work items (the app's Work strip): list them, add one, or
     /// set one's stage, note, title or commit.
     Work {
@@ -846,6 +853,14 @@ enum AllowCmd {
     Off,
     /// Answer requests by your rules again.
     On,
+}
+
+#[derive(Subcommand)]
+enum AnswersCmd {
+    /// List your saved answers (the default).
+    List,
+    /// Forget a saved answer by its number in `styr answers list`.
+    Forget { number: usize },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -1661,6 +1676,37 @@ fn main() -> Result<()> {
                 Some(AllowCmd::On) => {
                     expect_ok(call(Request::SetLearnApprovals { on: true })?)?;
                     println!("Always-allow rules are on.");
+                }
+            }
+        }
+        Cmd::Answers { action } => {
+            let Response::SavedAnswers { answers } = call(Request::SavedAnswers)? else {
+                bail!("unexpected response from styrd");
+            };
+            match action {
+                None | Some(AnswersCmd::List) => {
+                    if answers.is_empty() {
+                        println!(
+                            "No saved answers. Turn on \"Always for this repo\" when you answer a question in the app."
+                        );
+                    }
+                    for (n, answer) in answers.iter().enumerate() {
+                        println!(
+                            "{:>3}. {} → {}  (in {}, {})",
+                            n + 1,
+                            answer.question,
+                            answer.answer,
+                            answer.repo_name,
+                            answer.repo
+                        );
+                    }
+                }
+                Some(AnswersCmd::Forget { number }) => {
+                    let Some(answer) = number.checked_sub(1).and_then(|i| answers.get(i)) else {
+                        bail!("no saved answer {number} (see `styr answers list`)");
+                    };
+                    expect_ok(call(Request::ForgetSavedAnswer { id: answer.id })?)?;
+                    println!("Forgotten: {} (in {})", answer.question, answer.repo_name);
                 }
             }
         }
@@ -4551,6 +4597,23 @@ mod tests {
             assert!(Cli::try_parse_from(args).is_ok(), "{args:?}");
         }
         assert!(Cli::try_parse_from(["styr", "night", "confirm", "01J", "x"]).is_err());
+    }
+
+    #[test]
+    fn answers_cli_lists_and_forgets() {
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "answers"]).unwrap().cmd,
+            Cmd::Answers { action: None }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "answers", "list"]).unwrap().cmd,
+            Cmd::Answers { action: Some(AnswersCmd::List) }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["styr", "answers", "forget", "2"]).unwrap().cmd,
+            Cmd::Answers { action: Some(AnswersCmd::Forget { number: 2 }) }
+        ));
+        assert!(Cli::try_parse_from(["styr", "answers", "forget"]).is_err());
     }
 
     #[test]

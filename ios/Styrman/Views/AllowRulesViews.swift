@@ -112,3 +112,55 @@ struct AllowRulesSection: View {
         .onAppear { connection.getAllowRules() }
     }
 }
+
+/// "Don't ask me this again": the answers kept with "Always for this repo" on a
+/// question, for the Rules sheet. Swipe to forget one.
+struct SavedAnswersSection: View {
+    let connection: DaemonConnection
+
+    var body: some View {
+        Section {
+            if !connection.savedAnswersSupported {
+                Text("Saved answers are kept by the owner of \(connection.host.isEmpty ? "this Mac" : connection.host). If that's you, update Styrman there.")
+                    .font(.callout)
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                if connection.savedAnswers.isEmpty {
+                    Text(connection.savedAnswersLoaded ? "No saved answers yet." : "Loading…")
+                        .font(.callout)
+                        .foregroundStyle(Theme.textSecondary)
+                }
+                ForEach(connection.savedAnswers) { answer in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(answer.question)
+                            .font(.callout)
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(3)
+                        Text("\(answer.answer) · in \(answer.repoName)")
+                            .font(.caption)
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .swipeActions {
+                        Button("Forget", role: .destructive) { connection.forgetSavedAnswer(answer) }.tint(.red)
+                    }
+                    .contextMenu {
+                        Button("Forget", systemImage: "trash", role: .destructive) { connection.forgetSavedAnswer(answer) }
+                    }
+                }
+                .onDelete { offsets in
+                    for answer in offsets.map({ connection.savedAnswers[$0] }) { connection.forgetSavedAnswer(answer) }
+                }
+                if connection.savedAnswersNext != nil {
+                    Button("Show more") { connection.getMoreSavedAnswers() }
+                        .disabled(connection.state != .connected)
+                }
+            }
+        } header: {
+            Text("Saved answers")
+        } footer: {
+            Text("Turn on \u{201C}Always for this repo\u{201D} when you answer a question, and Styrman gives the same answer when a new session in that repo asks it again, with a line in the session and an Undo. Never for yes/no confirmations, for questions about pushing, deleting, installing or sending, for typed answers, or when the options have changed.")
+        }
+        .onAppear { connection.getSavedAnswers() }
+    }
+}

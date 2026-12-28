@@ -66,6 +66,7 @@ struct RulesView: View {
                 // Personal mode: always-allow rules learned from your approvals.
                 if !connection.teamModeSupported {
                     AllowRulesSection(connection: connection)
+                    SavedAnswersSection(connection: connection)
                 }
 
                 if connection.teamModeSupported {

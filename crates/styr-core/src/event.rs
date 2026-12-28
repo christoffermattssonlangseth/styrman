@@ -210,6 +210,8 @@ pub enum PermissionDecisionKind {
     NightGuard,
     NightPlan,
     GoalPermit,
+    /// A question answered from the owner's saved answer.
+    SavedAnswer,
     #[serde(other)]
     Unknown,
 }
@@ -230,6 +232,7 @@ pub enum PermissionDecisionScope {
 pub enum PermissionDecisionDestination {
     AlwaysAllow,
     WorkspaceRules,
+    SavedAnswers,
     #[serde(other)]
     Unknown,
 }

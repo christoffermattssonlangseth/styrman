@@ -598,6 +598,7 @@ final class PermissionDecision: Decodable, Sendable, Hashable {
     enum Destination: String {
         case alwaysAllow = "always_allow"
         case workspaceRules = "workspace_rules"
+        case savedAnswers = "saved_answers"
     }
 
     let kind: String
@@ -634,6 +635,9 @@ final class PermissionDecision: Decodable, Sendable, Hashable {
     }
 
     var destination: Destination? { destinationKey.flatMap(Destination.init(rawValue:)) }
+
+    /// A question the Mac answered with your saved answer ("Always for this repo").
+    var isSavedAnswer: Bool { kind == "saved_answer" }
 
     var displayText: String {
         let location = scope == "team" ? "" : " in \(scopeName)"
@@ -1457,6 +1461,13 @@ enum ServerMsg: Decodable, Sendable {
     case screenGlance(requestId: String, ok: Bool, image: String?, error: String?)
     /// After you allowed `request`: the offer to always allow its kind.
     case allowSuggestion(session: String, request: String, suggestion: AllowSuggestion)
+    /// What "Always for this repo" would do on an open request's card (answers `getAlwaysOffer`).
+    case alwaysOffer(session: String, request: String, offer: AlwaysOffer)
+    /// One page of your saved question answers on this machine, newest first;
+    /// `next`: more to fetch (`getSavedAnswers(before:)`).
+    case savedAnswers([SavedAnswer], next: Int64?)
+    /// The Mac forgot these saved answers (a Forget, or `request`'s Undo).
+    case savedAnswersForgotten(ids: [Int64], request: String?)
     /// The task pipeline for this machine, and whether dispatch is paused.
     case tasks([PipelineTask], paused: Bool)
     /// The people-task queue (`GET /v1/tasks`) changed on this machine: refetch it.
@@ -1510,6 +1521,7 @@ enum ServerMsg: Decodable, Sendable {
         case data, full, rows
         case checkpoints, seq, undoSeq = "undo_seq"
         case requestId = "request_id", ok, image, error
+        case rule, answer, answers, repoName = "repo_name", next
     }
 
     init(from decoder: Decoder) throws {
@@ -1699,6 +1711,19 @@ enum ServerMsg: Decodable, Sendable {
             self = .allowSuggestion(session: try c.decode(String.self, forKey: .session),
                                     request: try c.decode(String.self, forKey: .request),
                                     suggestion: try c.decode(AllowSuggestion.self, forKey: .suggestion))
+        case "always_offer":
+            self = .alwaysOffer(session: try c.decode(String.self, forKey: .session),
+                                request: try c.decode(String.self, forKey: .request),
+                                offer: AlwaysOffer(
+                                    rule: (try? c.decodeIfPresent(AlwaysRuleOffer.self, forKey: .rule)) ?? nil,
+                                    answer: (try? c.decodeIfPresent(Bool.self, forKey: .answer)) ?? false,
+                                    repoName: (try? c.decodeIfPresent(String.self, forKey: .repoName)) ?? nil))
+        case "saved_answers":
+            self = .savedAnswers(try c.decode(Lossy<SavedAnswer>.self, forKey: .answers).values,
+                                 next: (try? c.decodeIfPresent(Int64.self, forKey: .next)) ?? nil)
+        case "saved_answers_forgotten":
+            self = .savedAnswersForgotten(ids: try c.decode([Int64].self, forKey: .ids),
+                                          request: (try? c.decodeIfPresent(String.self, forKey: .request)) ?? nil)
         case "mac_watch":
             self = .macWatch(MacWatchInfo(
                 id: try c.decode(String.self, forKey: .id),
@@ -1904,6 +1929,18 @@ enum ClientMsg: Encodable, Sendable {
     case snoozeAllowSuggestion(repo: String, kind: String, key: String)
     /// Always-allow rules (and their offers) on or off on this machine.
     case setLearnApprovals(on: Bool)
+    /// What "Always for this repo" would do for an open request (answered with `always_offer`).
+    /// Only for a Mac whose `hello` says `saved_answers_supported`.
+    case getAlwaysOffer(session: String, request: String)
+    case getSavedAnswers(before: Int64?)
+    /// Answer an open request with "Always for this repo" on: once the Mac accepts
+    /// the answer it makes the request's always-allow rule (an approval's allow) or
+    /// keeps the answer (a question). `picked`: the questions answered by picking
+    /// offered options, not by typing.
+    case answerAlways(session: String, request: String, option: String, picked: [String])
+    case forgetSavedAnswer(id: Int64)
+    /// "Undo" on a question answered from a saved answer: forget what answered it.
+    case undoSavedAnswer(session: String, request: String)
     case getIdeas
     case saveIdea(RemoteIdea)
     case deleteIdea(id: String)
@@ -1970,6 +2007,7 @@ enum ClientMsg: Encodable, Sendable {
         case batch, retry, promptIDs = "prompt_ids"
         case type, id, on, finished, kind, session, item, condition, undo, commit, command, request, option, text, token, env, shared, path, agent, cwd, prompt, parent, name, mode, message, push, model, effort, sinceSeq = "since_seq", keys
         case tail, background, beforeSeq = "before_seq", limit, sessions
+        case before, picked
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case limitCents = "limit_cents", reservePercent = "reserve_percent"
         case confirmedMenu = "confirmed_menu"
@@ -2414,6 +2452,23 @@ enum ClientMsg: Encodable, Sendable {
         case .setLearnApprovals(let on):
             try c.encode("set_learn_approvals", forKey: .type)
             try c.encode(on, forKey: .on)
+        case .getAlwaysOffer(let session, let request):
+            try c.encode("get_always_offer", forKey: .type)
+            try c.encode(session, forKey: .session); try c.encode(request, forKey: .request)
+        case .getSavedAnswers(let before):
+            try c.encode("get_saved_answers", forKey: .type)
+            try c.encodeIfPresent(before, forKey: .before)
+        case .answerAlways(let session, let request, let option, let picked):
+            try c.encode("answer_always", forKey: .type)
+            try c.encode(session, forKey: .session); try c.encode(request, forKey: .request)
+            try c.encode(option, forKey: .option)
+            if !picked.isEmpty { try c.encode(picked, forKey: .picked) }
+        case .forgetSavedAnswer(let id):
+            try c.encode("forget_saved_answer", forKey: .type)
+            try c.encode(id, forKey: .id)
+        case .undoSavedAnswer(let session, let request):
+            try c.encode("undo_saved_answer", forKey: .type)
+            try c.encode(session, forKey: .session); try c.encode(request, forKey: .request)
         case .getIdeas:
             try c.encode("get_ideas", forKey: .type)
         case .saveIdea(let idea):

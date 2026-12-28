@@ -988,6 +988,20 @@ Always-allow rules are for personal mode. In [team mode](#team-mode), workspace 
 
 On a rule for a repo's main checkout, turn on **Also in this repo's worktrees** to apply it in verified linked worktrees, including those outside the main checkout folder. This is off by default for each rule. Once it is on, the rule also covers any worktree an agent creates itself with `git worktree add`, wherever it puts it. Nights that opt into workspace rules also use this setting when their plan folder is a linked worktree. File approvals stay inside the active checkout.
 
+### Don't ask me this again
+
+**Always for this repo** on a card answers it and stops it coming back from every new helper (personal mode, the owner's devices).
+
+- **On an approval** it makes the same always-allow rule as above right away, without waiting for five approvals, and allows this request once. It is only offered where a rule could be offered at all (never for the risky commands listed above). The rule is made for the repo's main checkout with **Also in this repo's worktrees** on, wherever it was asked, so the next helper in its own worktree is covered too. On the Mac apps it is under **More**. See and remove the rule under *Always allow*. The rule is only made once the Mac has accepted your allow: if the request was already answered in the terminal, nothing is kept.
+- **On a multiple-choice question** (Claude's AskUserQuestion), turn it on before you pick. Styrman keeps your pick for the repo the question was asked in, and for its linked worktrees, once the Mac has accepted the answer (an answer that came too late keeps nothing). When a new shared session there asks the same question (compared without case, spacing, Markdown emphasis and closing punctuation) with the same options, Styrman answers with your choice. The conversation says *Answered from your earlier choice*, and the question's card has **Undo**, which forgets exactly the saved answer that card used (not one you saved since) so you're asked next time. The agent has already received that answer, so tell it if the answer was wrong. A card with several questions is answered only when every one of them has a saved answer.
+- **Never kept, never answered for you:** an answer you typed (even the same text as an option); a question whose options changed (one added, removed or renamed, a description that says something else, or pick-one became pick-any); a yes/no confirmation (an option starting with yes, no, OK, proceed, cancel and the like), because that asks leave for an action; and anything that reads as destructive or outward. That is a question, option or description mentioning pushing, deleting, removing, installing, deploying, publishing, releasing, merging, committing, resetting, reverting, overwriting, discarding, sending, emailing, posting, notifying, paying and the like, or a risky command in backticks. Those ask you every time. The word list can't know every action, so keep **Always for this repo** for questions about how you like things done, not for leave to do something.
+- **See and forget them** in Settings › Notes & rules › *Saved answers* (swipe to forget), or on the Mac:
+
+```sh
+styr answers list      # your saved answers, numbered
+styr answers forget 2  # forget answer 2
+```
+
 ### Review a change
 
 A session's **Changes** (from its menu) lists the folder's uncommitted changes, file by file. Open a file and review it as you would a pull request:
