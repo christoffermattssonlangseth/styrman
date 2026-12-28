@@ -94,3 +94,36 @@ struct LongSessionBanner: View {
         }
     }
 }
+
+/// "Kapten answered: …" with Undo, in a helper's session while the Lead's answer
+/// waits to reach the helper. Shared by both conversation views.
+struct LeadAnswerRow: View {
+    let session: String
+    let answer: LeadAnswerShown
+    let connection: DaemonConnection
+
+    /// The row's words (tested).
+    static func line(_ answer: LeadAnswerShown) -> String {
+        "\(answer.leadName) answered: \(answer.answer)"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.bubble")
+                .foregroundStyle(.secondary)
+            Text(Self.line(answer))
+                .font(.footnote)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .help(answer.question)
+            Button("Undo") { connection.undoLeadAnswer(session, id: answer.id) }
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.borderless)
+                .accessibilityHint("The question waits for you instead")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .accessibilityIdentifier("leadAnswerRow")
+    }
+}

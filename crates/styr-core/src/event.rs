@@ -204,6 +204,8 @@ pub enum PermissionDecisionKind {
     NightGuard,
     NightPlan,
     GoalPermit,
+    /// The Lead answered its helper's question (`styr answer`).
+    LeadAnswer,
     #[serde(other)]
     Unknown,
 }

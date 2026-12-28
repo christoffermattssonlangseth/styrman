@@ -1012,6 +1012,17 @@ pub enum ClientMsg {
         enabled: bool,
     },
     GetAutoFreshDefault,
+    /// "Kapten answers helper questions" (daemon meta `lead_answers`, default off).
+    SetLeadAnswers {
+        enabled: bool,
+    },
+    GetLeadAnswers,
+    /// Take back the Lead's answer before the helper got it: the question waits
+    /// for the owner again.
+    UndoLeadAnswer {
+        session: SessionId,
+        id: String,
+    },
     /// One still picture of this Mac's screen, for the owner. Answered with
     /// `ScreenGlance`.
     RequestScreenGlance {
@@ -1441,6 +1452,13 @@ pub enum ServerMsg {
         /// Finished turns are being bundled until then.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bundle_until_ms: Option<TimestampMs>,
+    },
+    /// Reply to `GetLeadAnswers` and after `SetLeadAnswers`.
+    LeadAnswers {
+        enabled: bool,
+        /// This device may change it (owner only).
+        #[serde(default)]
+        can_edit: bool,
     },
     /// Reply to `GetAutoFreshDefault` and after `SetAutoFreshDefault`.
     AutoFreshDefault {

@@ -581,6 +581,17 @@ enum Cmd {
         #[command(flatten)]
         sized: SizeArgs,
     },
+    /// Answer a question your helper asked (for a Lead, when Styrman sends you one),
+    /// or pass it on to the owner with --owner.
+    Answer {
+        /// The helper's session id, as the question named it.
+        session: String,
+        /// The answer: an option's number or label, or your own words.
+        text: Vec<String>,
+        /// Don't answer: the owner is asked now.
+        #[arg(long, conflicts_with = "text")]
+        owner: bool,
+    },
     /// Show files on the phone, in this agent session: figures, screenshots, PDFs.
     /// Meant for agents, for something the user would want to see.
     /// With --session and no files, show that session's summary.
@@ -2064,6 +2075,24 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Cmd::Answer {
+            session,
+            text,
+            owner,
+        } => {
+            let text = text.join(" ");
+            anyhow::ensure!(owner || !text.trim().is_empty(), "give an answer, or pass it on with --owner");
+            let Response::LeadAnswered { message } = call(Request::LeadAnswer {
+                session: SessionId::from(session.as_str()),
+                answer: (!owner).then_some(text),
+                owner,
+                launch_id: launch_id(),
+            })?
+            else {
+                anyhow::bail!("unexpected response");
+            };
+            println!("{message}");
         }
         Cmd::Ask {
             to,

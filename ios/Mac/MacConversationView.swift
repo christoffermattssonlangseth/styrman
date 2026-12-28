@@ -79,6 +79,9 @@ struct MacConversationView: View {
                     else { appState.selection = .session(target) }
                 }
             }
+            if let answer = sum?.leadAnswer {
+                LeadAnswerRow(session: sessionId, answer: answer, connection: connection)
+            }
             WorkStrip(session: sessionId, work: connection.work(for: sessionId), connection: connection) { target in
                 if let openInFamily { openInFamily(target) }
                 else { appState.selection = .session(target) }

@@ -387,6 +387,11 @@ final class DaemonConnection {
     private(set) var allowRulesSupported = true
     /// Whether sessions with no setting of their own hand off when context gets full (daemon-side).
     private(set) var autoFreshDefault = false
+    /// "Kapten answers helper questions" on that Mac (daemon-side, off unless the owner turns it on).
+    private(set) var leadAnswersEnabled = false
+    private(set) var leadAnswersCanEdit = false
+    /// The Mac answered `get_lead_answers` (older ones don't know it).
+    private(set) var leadAnswersConfirmed = false
     /// This device's push levels, as the Mac last confirmed them; nil when it doesn't have them.
     private(set) var pushPlan: PushPlan?
     /// Levels chosen here that the Mac hasn't confirmed: a connection can drop at any
@@ -1550,6 +1555,9 @@ final class DaemonConnection {
             autoFreshCanEdit = false
             autoFreshSettingsSupported = true
             send(.getAutoFreshDefault)
+            leadAnswersConfirmed = false
+            leadAnswersCanEdit = false
+            send(.getLeadAnswers)
             self.historyWindowsSupported = historyWindowsSupported
             self.promptRecallSupported = promptRecallSupported
             self.typeNowSupported = typeNowSupported
@@ -1847,6 +1855,10 @@ final class DaemonConnection {
         case .pushPlan(let plan):
             pushPlan = plan
             if let edit = unconfirmedPushPlan, plan.keeps(edit) { unconfirmedPushPlan = nil }
+        case .leadAnswers(let enabled, let canEdit):
+            leadAnswersEnabled = enabled
+            leadAnswersCanEdit = canEdit
+            leadAnswersConfirmed = true
         case .autoFreshDefault(let enabled, let percent, let canEdit):
             autoFreshDefault = enabled
             autoFreshContextPercent = percent
@@ -2031,6 +2043,11 @@ final class DaemonConnection {
                 // The answer to `openShell` (refused, or the folder is gone).
                 openingShell = false
                 shellError = message
+                break
+            }
+            // A Mac without Lead answers: the setting just stays hidden.
+            if Self.leadAnswerMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
+                leadAnswersConfirmed = false
                 break
             }
             if Self.autoFreshMessages.contains(where: { message.contains("unknown variant `\($0)`") }) {
@@ -2222,6 +2239,7 @@ final class DaemonConnection {
                                             "snooze_allow_suggestion", "set_learn_approvals"]
 
     private static let autoFreshMessages = ["get_auto_fresh_default", "set_auto_fresh_default"]
+    private static let leadAnswerMessages = ["get_lead_answers", "set_lead_answers", "undo_lead_answer"]
 
     private static let jobMessages = ["get_jobs", "run_job_now", "pause_job", "approve_job_run",
                                       "discard_job_run", "get_job_run_diff"]
@@ -3485,6 +3503,18 @@ final class DaemonConnection {
     func getAutoFreshDefault() {
         guard state == .connected else { return }
         send(.getAutoFreshDefault)
+    }
+
+    /// Asks the Mac; the switch shows the value it confirms, not the tap.
+    func setLeadAnswers(_ on: Bool) {
+        guard state == .connected, leadAnswersCanEdit else { return }
+        send(.setLeadAnswers(enabled: on))
+    }
+
+    /// Take back the Lead's answer before the helper gets it: the question is yours again.
+    func undoLeadAnswer(_ session: String, id: String) {
+        guard state == .connected else { lastError = "Not connected to your Mac."; return }
+        send(.undoLeadAnswer(session: session, id: id))
     }
 
     /// Asks the Mac; the switch shows the value it confirms, not the tap.

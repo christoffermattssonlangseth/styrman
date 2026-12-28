@@ -1376,6 +1376,8 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             }
         }
         let d = daemon.clone();
+        // A helper's question its Lead looks at first: pushed only if it comes to you.
+        let hold = daemon.lead_answer_hold(&ev);
         if let EventKind::PermissionRequested { request, .. } = &ev.kind {
             if !events.schedule(&daemon, &ev.session, request) {
                 continue;
@@ -1383,6 +1385,11 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             let request = request.clone();
             let session = ev.session.clone();
             tokio::spawn(async move {
+                if let Some(hold) = hold
+                    && !crate::daemon::lead_answers::owner_gets_it(hold).await
+                {
+                    return;
+                }
                 let started = tokio::time::Instant::now();
                 tokio::time::sleep(PERMISSION_PUSH_DELAY).await;
                 // Still unanswered? Hook approvals (Claude) and menus read off the
@@ -1444,6 +1451,11 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
             let notify_slack =
                 !quiet && (!notify_every_reply || took.is_some_and(|d| d >= MIN_TURN_FOR_PUSH));
             tokio::spawn(async move {
+                if let Some(hold) = hold
+                    && !crate::daemon::lead_answers::owner_gets_it(hold).await
+                {
+                    return;
+                }
                 if matches!(n.category, Some("TURN" | "TURN_FAILED")) {
                     d.summarize_finished_turn(&ev, &mut n, detailed.as_mut());
                 }

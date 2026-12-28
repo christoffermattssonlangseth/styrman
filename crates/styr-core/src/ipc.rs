@@ -413,6 +413,17 @@ pub enum Request {
         #[serde(default)]
         end: bool,
     },
+    /// `styr answer`: the caller's Lead answers a question its helper asked, or
+    /// (`owner`) passes it on to the owner.
+    LeadAnswer {
+        session: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        owner: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<String>,
+    },
     /// `styr lead wait`: the caller's own Lead session (the owner may name one).
     LeadWait {
         action: crate::lead_wait::LeadWaitAction,
@@ -1200,6 +1211,10 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait: Option<crate::lead_wait::LeadWait>,
     },
+    /// What happened to a `LeadAnswer`, in a line for the Lead.
+    LeadAnswered {
+        message: String,
+    },
     HandedOff {
         session: SessionId,
         agent: AgentKind,
@@ -1614,6 +1629,9 @@ pub struct SessionSummary {
     pub auto_fresh_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh_state_folder: Option<PathBuf>,
+    /// The Lead answered this session's question; the owner can undo it until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_answer: Option<crate::lead_answer::LeadAnswerShown>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

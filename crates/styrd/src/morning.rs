@@ -727,6 +727,7 @@ mod tests {
             auto_fresh: false,
             auto_fresh_locked: false,
             fresh_state_folder: None,
+            lead_answer: None,
             size: None,
         }
     }
