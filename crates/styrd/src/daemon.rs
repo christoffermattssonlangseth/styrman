@@ -21,7 +21,7 @@ use styr_core::event::{
 use styr_core::ids::{AgentKind, NativeSessionRef, RequestId, SessionId};
 use styr_core::ipc::{Request, Response, SessionSummary, SessionUpdate};
 use styr_core::phone::PendingRequest;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// What the phone API listens to.
 #[derive(Debug, Clone)]
@@ -145,6 +145,11 @@ pub(crate) enum PhoneDisconnect {
     Replaced { device: String, keep: u64 },
 }
 
+struct PhoneSnapshotRequest {
+    full: bool,
+    reply: oneshot::Sender<Result<Vec<SessionSummary>>>,
+}
+
 #[path = "coverage.rs"]
 pub(crate) mod coverage;
 
@@ -228,6 +233,7 @@ pub struct Daemon {
     pub(crate) phone_disconnect: broadcast::Sender<PhoneDisconnect>,
     pub(crate) phone_presence: phone_presence::PhonePresence,
     phone_db: Option<std::path::PathBuf>,
+    phone_snapshots: OnceLock<std::io::Result<mpsc::Sender<PhoneSnapshotRequest>>>,
     /// Requests an app said it has on screen, newest last.
     shown_requests: Mutex<std::collections::VecDeque<(SessionId, RequestId)>>,
     adapters: HashMap<AgentKind, Arc<dyn AgentAdapter>>,
@@ -654,6 +660,7 @@ impl Daemon {
             phone_disconnect: broadcast::channel(64).0,
             phone_presence,
             phone_db,
+            phone_snapshots: OnceLock::new(),
             shown_requests: Mutex::default(),
             api_urls: Mutex::new(Vec::new()),
             lan: Mutex::new((Vec::new(), None)),
@@ -2621,8 +2628,37 @@ impl Daemon {
         self.summary_list(false, full, true)
     }
 
-    pub(crate) fn phone_sessions(&self, full: bool) -> Result<Vec<SessionSummary>> {
-        Ok(self.summary_list(false, full, false)?.0)
+    /// Once the current app has its hello, load the initial list off both the
+    /// socket runtime and the shared blocking pool used for catch-up and git.
+    pub(crate) async fn initial_phone_sessions(&self, full: bool) -> Result<Vec<SessionSummary>> {
+        let worker = self
+            .phone_snapshots
+            .get_or_init(|| {
+                let (send, mut receive) = mpsc::channel::<PhoneSnapshotRequest>(8);
+                let daemon = self.weak_self.clone();
+                std::thread::Builder::new()
+                    .name("phone-snapshot".into())
+                    .spawn(move || {
+                        while let Some(request) = receive.blocking_recv() {
+                            let Some(daemon) = daemon.upgrade() else { break };
+                            if !request.reply.is_closed() {
+                                let sessions = daemon
+                                    .summary_list(false, request.full, false)
+                                    .map(|(sessions, _)| sessions);
+                                let _ = request.reply.send(sessions);
+                            }
+                        }
+                    })?;
+                Ok(send)
+            })
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("could not start phone snapshot worker: {error}"))?;
+        let (reply, result) = oneshot::channel();
+        worker
+            .send(PhoneSnapshotRequest { full, reply })
+            .await
+            .context("phone snapshot worker stopped")?;
+        result.await.context("phone snapshot worker stopped")?
     }
 
     fn summary_list(

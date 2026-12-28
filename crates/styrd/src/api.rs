@@ -2037,7 +2037,9 @@ async fn ws(
     // handshake must still close the connection.
     let disconnect = st.daemon.phone_disconnect.subscribe();
     let token = bearer(&headers).unwrap_or_default().to_owned();
-    let device = match websocket_device(&st.daemon, &token).await {
+    // This uses a short WAL read with its own connection. Waiting for the
+    // shared blocking pool here would delay even the HTTP upgrade.
+    let device = match st.daemon.authenticate_websocket(&token) {
         Ok(Some(device)) => device,
         Ok(None) => {
             st.daemon.auth_throttle.failed();
@@ -2120,12 +2122,6 @@ async fn ws(
         })
 }
 
-async fn websocket_device(daemon: &Arc<Daemon>, token: &str) -> anyhow::Result<Option<String>> {
-    let daemon = daemon.clone();
-    let token = token.to_owned();
-    tokio::task::spawn_blocking(move || daemon.authenticate_websocket(&token)).await?
-}
-
 /// How long a route probe may wait for the app to claim it.
 const ROUTE_PROBE_CLAIM: Duration = Duration::from_secs(10);
 
@@ -2139,7 +2135,7 @@ static PHONE_ROUTE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// timed out, revoked or the daemon is stopping; the socket is dropped. A device
 /// revoked while its probe waited is told so (`RouteRefused`) before the close.
 async fn hold_route_probe(
-    daemon: &Arc<Daemon>,
+    daemon: &Daemon,
     device: &str,
     token: &str,
     mut socket: WebSocket,
@@ -2206,7 +2202,7 @@ async fn hold_route_probe(
         return None;
     }
     // Revoked between the upgrade and the claim: never serve it.
-    match websocket_device(daemon, token).await {
+    match daemon.authenticate_websocket(token) {
         Ok(Some(id)) if id == device => {}
         Ok(_) => {
             close(socket, true).await;
@@ -2813,20 +2809,20 @@ impl Connection {
         let mut bus = self.daemon.subscribe();
         let mut done = self.done.take().expect("run once");
         let mut work_rx = self.work_rx.take().expect("run once");
-        let daemon = self.daemon.clone();
-        let device = self.device.clone();
-        let (shell_supported, manage_supported) = match tokio::task::spawn_blocking(move || {
-            let result = daemon.websocket_hello_permissions(&device);
-            if let Err(denied) = &result {
-                audit_denial(&daemon, &device, Need::Read, None, denied);
-            }
-            result
-        })
-        .await?
-        {
-            Ok(permissions) => permissions,
-            Err(denied) => return send(tx, &denial_message(&denied)).await,
-        };
+        let (shell_supported, manage_supported) =
+            match self.daemon.websocket_hello_permissions(&self.device) {
+                Ok(permissions) => permissions,
+                Err(denied) => {
+                    let reply = denial_message(&denied);
+                    let daemon = self.daemon.clone();
+                    let device = self.device.clone();
+                    self.spawn_job(move || {
+                        audit_denial(&daemon, &device, Need::Read, None, &denied);
+                        vec![]
+                    });
+                    return send(tx, &reply).await;
+                }
+            };
         let connected_at = now_ms();
         let mut pending =
             self.daemon
@@ -2858,15 +2854,13 @@ impl Connection {
         };
         let catch_up_since_ms = initial_gap.map(|gap| gap.since_ms());
         let (lan_urls, lan_cert) = self.daemon.lan();
-        // Legacy clients read pending requests in hello. The current app gets
-        // them with its subscriptions, letting it greet before the snapshot.
-        let daemon = self.daemon.clone();
+        // Legacy clients get pending requests in hello, from the same snapshot
+        // as their initial list. The current app gets them with subscriptions.
         let full = !self.session_enrichment;
         let (legacy_sessions, pending_requests) = if fast_hello {
             (None, vec![])
         } else {
-            let (sessions, pending_requests) =
-                tokio::task::spawn_blocking(move || daemon.phone_snapshot(full)).await??;
+            let (sessions, pending_requests) = self.daemon.phone_snapshot(full)?;
             (Some(sessions), pending_requests)
         };
         send(
@@ -2915,10 +2909,7 @@ impl Connection {
         }
         let sessions = match legacy_sessions {
             Some(sessions) => sessions,
-            None => {
-                let daemon = self.daemon.clone();
-                tokio::task::spawn_blocking(move || daemon.phone_sessions(full)).await??
-            }
+            None => self.daemon.initial_phone_sessions(full).await?,
         };
         if self.mac_watch && self.daemon.sees_quiet_report(&self.device) {
             send(tx, &self.daemon.mac_watch_message()?).await?;
