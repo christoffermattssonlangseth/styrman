@@ -909,6 +909,12 @@ Styrman calls the wait off, with a line in the Lead's conversation and without w
 
 While a Lead waits, its Work strip says for how many results; open the strip to see which.
 
+### Let Kapten answer the crew's questions first
+
+Turn on **Kapten answers helper questions** in Settings (off by default). Then a question from a helper the Lead started (a question card, or a reply that ends with a question) goes to the live Lead first: it gets the helper's name, the goal, the question and its options, and two minutes to answer with `styr answer <session> --offer <id> <option number or text>` or pass it on with `--owner` (a card that times out sooner gets less, so you keep a minute after it). Your push waits until the Lead's answer reaches the helper, and comes after all if the Lead passes, runs out of time or the answer can't be delivered; the card is in the app all along, and you can answer it first. Questions about push, merge, install, delete, settings or money, cards with several questions, and every approval come straight to you as before.
+
+When the Lead answers, the helper's session shows "Kapten answered: …" with **Undo** for 30 seconds before the helper gets it; Undo leaves the question to you. The answer then stays in the conversation as a line. Turning the setting off gives every open question to you. Open questions are kept in memory only: after a restart of Styrman they are yours.
+
 ### Goal report
 
 When a goal ends, the Lead files one report instead of a long reply. It shows in the Lead's session as one card: the outcome in one line, up to three bullets, checks, cost against the goal's limit, optional before and after pictures, and at most one decision with a button for each answer. Tapping a button sends that answer to the Lead as your message. The Mac takes one answer, only from an owner, and only for the newest report while the goal is unchanged; otherwise the card says why. The push shows the outcome line (with push details off, only that a report is ready), and replaces the "finished" push for that turn unless the session notifies on every reply.

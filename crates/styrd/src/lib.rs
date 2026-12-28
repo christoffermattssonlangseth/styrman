@@ -341,6 +341,8 @@ async fn run_daemon(
             let brief_push = tokio::spawn(daemon::morning::run(daemon.clone(), stop_rx.clone()));
             let usage = tokio::spawn(daemon::usage_queue::run(daemon.clone(), stop_rx.clone()));
             let lead_waits = tokio::spawn(daemon::lead_wait::run(daemon.clone(), stop_rx.clone()));
+            let lead_answers =
+                tokio::spawn(daemon::lead_answers::run(daemon.clone(), stop_rx.clone()));
             let night_shift =
                 tokio::spawn(daemon::night_shift::run(daemon.clone(), stop_rx.clone()));
             let jobs = tokio::spawn(daemon::jobs::run(daemon.clone(), stop_rx.clone()));
@@ -378,6 +380,7 @@ async fn run_daemon(
             let _ = builds.await;
             let _ = usage.await;
             let _ = lead_waits.await;
+            let _ = lead_answers.await;
             let _ = night_shift.await;
             let _ = reaper.await;
         };

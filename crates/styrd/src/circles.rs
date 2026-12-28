@@ -521,6 +521,13 @@ impl Daemon {
         let Some(paused) = state.paused.clone() else {
             return Ok(None);
         };
+        if device.as_str() == super::lead_answers::DEVICE {
+            // An answer Kapten gave on its own never resumes a paused helper.
+            bail!(
+                "this helper is paused ({}). Only its Lead or the owner can resume it.",
+                paused.reason
+            );
+        }
         if let Some(sender) = device.as_str().strip_prefix(peers::AGENT_DEVICE_PREFIX) {
             let sender = self.fresh_successor(&SessionId::from(sender));
             if paused.lead.as_ref() != Some(&sender) {

@@ -298,6 +298,12 @@ private struct MachineSettings: View {
                     set: { connection.setAutoFreshDefault($0) }))
                     .disabled(!connection.autoFreshCanEdit)
             }
+            if connection.leadAnswersConfirmed {
+                Toggle("Kapten answers helper questions", isOn: Binding(
+                    get: { connection.leadAnswersEnabled },
+                    set: { connection.setLeadAnswers($0) }))
+                    .disabled(!connection.leadAnswersCanEdit)
+            }
             Button(several ? "Forget \(connection.host)" : "Forget this Mac", role: .destructive) {
                 confirmForget = true
             }

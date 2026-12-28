@@ -287,6 +287,9 @@ struct SessionDetailView: View {
                         else { machines.open(session: target) }
                     }
                 }
+                if let answer = summary?.leadAnswer {
+                    LeadAnswerRow(session: sessionId, answer: answer, connection: connection)
+                }
                 WorkStrip(session: sessionId, work: connection.work(for: sessionId), connection: connection) { target in
                     if let openInFamily { openInFamily(target) }
                     else { machines.open(session: target) }

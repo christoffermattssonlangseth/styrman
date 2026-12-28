@@ -4100,6 +4100,13 @@ impl Connection {
         send(tx, &reply).await
     }
 
+    fn lead_answers_msg(&self) -> ServerMsg {
+        ServerMsg::LeadAnswers {
+            enabled: self.daemon.lead_answers_enabled(),
+            can_edit: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
+        }
+    }
+
     fn auto_fresh_default_msg(&self) -> ServerMsg {
         ServerMsg::AutoFreshDefault {
             enabled: self.daemon.auto_fresh_default(),
@@ -5425,6 +5432,31 @@ impl Connection {
                 self.orchestration_reply(tx, Ok(self.auto_fresh_default_msg()))
                     .await
             }
+            ClientMsg::SetLeadAnswers { enabled } => {
+                let reply = self
+                    .daemon
+                    .set_lead_answers_enabled(enabled)
+                    .map(|()| self.lead_answers_msg());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::GetLeadAnswers => {
+                self.orchestration_reply(tx, Ok(self.lead_answers_msg())).await
+            }
+            ClientMsg::UndoLeadAnswer { session, id } => {
+                match self.daemon.undo_lead_answer(&session, &id) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        send(
+                            tx,
+                            &ServerMsg::Error {
+                                message: e.to_string(),
+                                id: Some(format!("lead-answer-{id}")),
+                            },
+                        )
+                        .await
+                    }
+                }
+            }
             ClientMsg::FreshSession { session } => {
                 let (daemon, jobs) = (self.daemon.clone(), self.jobs.clone());
                 tokio::spawn(async move {
@@ -6395,6 +6427,7 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::GetIdeas
         | ClientMsg::GetBriefs
         | ClientMsg::GetAutoFreshDefault
+        | ClientMsg::GetLeadAnswers
         | ClientMsg::GetDigest { .. }
         | ClientMsg::GetMorningBrief { .. }
         | ClientMsg::MarkBriefSeen { .. }
@@ -6482,6 +6515,12 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // Applies to every session started afterwards: owner only (team: Manage; a
         // personal-mode device is the owner's own).
         ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),
+        // Lets Leads answer helpers' questions: owner only.
+        ClientMsg::SetLeadAnswers { .. } => (Need::Manage, None, ""),
+        // The question waits for whoever may answer its session's questions.
+        // The owner's call, like the setting: a team approver outside the helper's
+        // workspace must not take a question back.
+        ClientMsg::UndoLeadAnswer { session, .. } => (Need::Manage, Some(session), ""),
         // The screen shows everything on the Mac: owner only.
         ClientMsg::RequestScreenGlance { .. } => (Need::Manage, None, ""),
         // Lets another app run agents in a folder: owner only.
@@ -6742,6 +6781,16 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
             AuditKind::Prompt,
             format!("auto fresh default: {enabled}"),
             None,
+        ),
+        ClientMsg::SetLeadAnswers { enabled } => (
+            AuditKind::Prompt,
+            format!("Kapten answers helper questions: {enabled}"),
+            None,
+        ),
+        ClientMsg::UndoLeadAnswer { session, .. } => (
+            AuditKind::Prompt,
+            "undid the Lead's answer".into(),
+            Some(session),
         ),
         ClientMsg::FreshSession { session } => (
             AuditKind::StartSession,

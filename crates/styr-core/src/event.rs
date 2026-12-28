@@ -212,6 +212,8 @@ pub enum PermissionDecisionKind {
     GoalPermit,
     /// A question answered from the owner's saved answer.
     SavedAnswer,
+    /// The Lead answered its helper's question (`styr answer`).
+    LeadAnswer,
     #[serde(other)]
     Unknown,
 }

@@ -2780,3 +2780,44 @@ fn app_health_wire_shape() {
     .unwrap();
     assert!(matches!(hello, ServerMsg::Hello { build_health_supported: false, .. }));
 }
+
+#[test]
+fn lead_answers_are_additive() {
+    use styr_core::phone::{ClientMsg, ServerMsg};
+    for (msg, shape) in [
+        (ClientMsg::SetLeadAnswers { enabled: true }, json!({"type":"set_lead_answers","enabled":true})),
+        (ClientMsg::GetLeadAnswers, json!({"type":"get_lead_answers"})),
+        (
+            ClientMsg::UndoLeadAnswer { session: "S".into(), id: "a1".into() },
+            json!({"type":"undo_lead_answer","session":"S","id":"a1"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(msg).unwrap(), shape);
+        assert!(serde_json::from_value::<ClientMsg>(shape).is_ok());
+    }
+    assert_eq!(
+        serde_json::to_value(ServerMsg::LeadAnswers { enabled: true, can_edit: false }).unwrap(),
+        json!({"type":"lead_answers","enabled":true,"can_edit":false})
+    );
+    let shown = json!({"id":"S","agent":"claude","native_id":"n","shared":true,
+        "status":"waiting","created_ms":1,"updated_ms":2,"last_seq":3,
+        "lead_answer":{"id":"a1","lead_name":"Kapten","question":"List or grid?",
+            "answer":"Use a grid","undo_until_ms":5}});
+    let summary: styr_core::ipc::SessionSummary = serde_json::from_value(shown).unwrap();
+    assert_eq!(summary.lead_answer.unwrap().answer, "Use a grid");
+    // An old daemon's decision kinds still parse, and an old reader takes the new one.
+    let kind: styr_core::event::PermissionDecisionKind =
+        serde_json::from_value(json!("lead_answer")).unwrap();
+    assert_eq!(kind, styr_core::event::PermissionDecisionKind::LeadAnswer);
+    let ipc = styr_core::ipc::Request::LeadAnswer {
+        session: "S".into(),
+        offer: Some("a1".into()),
+        answer: None,
+        owner: true,
+        launch_id: None,
+    };
+    let v = serde_json::to_value(&ipc).unwrap();
+    assert_eq!(v["owner"], true);
+    assert_eq!(v["offer"], "a1");
+    assert!(v.get("answer").is_none());
+}

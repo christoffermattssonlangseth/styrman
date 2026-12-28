@@ -114,6 +114,8 @@ pub mod crashes;
 pub(crate) mod looks_wrong;
 #[path = "work_items.rs"]
 pub(crate) mod work_items;
+#[path = "lead_answers.rs"]
+pub(crate) mod lead_answers;
 #[path = "lead_wait.rs"]
 pub(crate) mod lead_wait;
 #[path = "answers.rs"]
@@ -307,6 +309,8 @@ pub struct Daemon {
         Mutex<HashMap<(String, String), tokio::sync::watch::Sender<context_packs::PackResult>>>,
     handoff_in_flight: Mutex<HashSet<SessionId>>,
     long_sessions: long_sessions::LongSessions,
+    /// Helpers' questions offered to their Lead first (`lead_answers.rs`).
+    pub(crate) lead_answers: lead_answers::LeadAnswers,
     branch_creation: Mutex<()>,
     branch_operation: Mutex<()>,
     pub(crate) lead_start: Mutex<()>,
@@ -730,6 +734,7 @@ impl Daemon {
             pack_in_flight: Default::default(),
             handoff_in_flight: Default::default(),
             long_sessions: Default::default(),
+            lead_answers: Default::default(),
             branch_creation: Mutex::new(()),
             branch_operation: Mutex::new(()),
             lead_start: Mutex::new(()),
@@ -2626,6 +2631,7 @@ impl Daemon {
             auto_fresh: false,
             auto_fresh_locked: false,
             fresh_state_folder: None,
+            lead_answer: None,
             size: None,
         }
     }
@@ -2660,6 +2666,7 @@ impl Daemon {
         s.auto_fresh = auto.enabled;
         s.auto_fresh_locked = self.started_by_agent(&s.id).is_some();
         s.fresh_state_folder = auto.state_folder;
+        s.lead_answer = self.lead_answer_shown(&s.id);
         // Claude can also take prompts through its background Stop hook.
         s.accepts_prompts = s.in_terminal_wrapper || s.agent == AgentKind::Claude;
         s
@@ -6531,6 +6538,16 @@ impl Daemon {
             } => {
                 let caller = self.local_caller(peer_pid, launch_id.as_deref());
                 self.handle_work(caller, session, action)
+            }
+            Request::LeadAnswer {
+                session,
+                offer,
+                answer,
+                owner,
+                launch_id,
+            } => {
+                let caller = self.local_caller(peer_pid, launch_id.as_deref());
+                self.handle_lead_answer(caller, &session, offer.as_deref(), answer, owner)
             }
             Request::LeadWait {
                 action,

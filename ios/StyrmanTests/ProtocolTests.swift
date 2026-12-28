@@ -1941,3 +1941,39 @@ struct QuietReportProtocolTests {
         #expect(json == ["type": "answer_goal_report", "session": "S", "report_id": "r1", "choice": "Not yet"])
     }
 }
+
+@Suite struct LeadAnswerTests {
+    private func summary(_ extra: String = "") throws -> SessionSummary {
+        let json = #"{"id":"S","agent":"claude","native_id":"n","shared":true,"status":"waiting","created_ms":1,"updated_ms":2,"last_seq":3\#(extra)}"#
+        return try JSONDecoder().decode(SessionSummary.self, from: Data(json.utf8))
+    }
+
+    @Test func aHelpersSessionCarriesTheLeadsAnswerForTheRow() throws {
+        #expect(try summary().leadAnswer == nil)
+        let s = try summary(#","lead_answer":{"id":"a1","lead_name":"Kapten","question":"List or grid?","answer":"Use a grid","undo_until_ms":5}"#)
+        let answer = try #require(s.leadAnswer)
+        #expect(answer.id == "a1")
+        #expect(answer.undoUntilMs == 5)
+        #expect(LeadAnswerRow.line(answer) == "Kapten answered: Use a grid")
+        // A malformed one hides the row, never the session.
+        #expect(try summary(#","lead_answer":{"id":1}"#).leadAnswer == nil)
+    }
+
+    @Test func settingAndUndoMessagesEncodeAndDecode() throws {
+        let set = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.setLeadAnswers(enabled: true))) as! [String: Any]
+        #expect(set["type"] as? String == "set_lead_answers")
+        #expect(set["enabled"] as? Bool == true)
+        let get = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ClientMsg.getLeadAnswers)) as! [String: Any]
+        #expect(get["type"] as? String == "get_lead_answers")
+        let undo = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.undoLeadAnswer(session: "S", id: "a1"))) as! [String: Any]
+        #expect(undo["type"] as? String == "undo_lead_answer")
+        #expect(undo["session"] as? String == "S")
+        #expect(undo["id"] as? String == "a1")
+        let msg = try JSONDecoder().decode(ServerMsg.self, from: Data(#"{"type":"lead_answers","enabled":true,"can_edit":true}"#.utf8))
+        guard case .leadAnswers(let enabled, let canEdit) = msg else { Issue.record("wrong case"); return }
+        #expect(enabled)
+        #expect(canEdit)
+    }
+}

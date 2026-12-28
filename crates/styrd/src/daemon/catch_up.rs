@@ -357,6 +357,7 @@ impl CatchUpRequest {
                         PermissionDecisionKind::NightPlan => "Night plan",
                         PermissionDecisionKind::GoalPermit => "Goal permit",
                         PermissionDecisionKind::SavedAnswer => "Saved answer",
+                        PermissionDecisionKind::LeadAnswer => "Kapten",
                         PermissionDecisionKind::PolicyMode | PermissionDecisionKind::Unknown => {
                             "Styrman"
                         }

@@ -58,6 +58,19 @@ enum JSONValue: Codable, Hashable, Sendable {
 
 // MARK: - Sessions
 
+/// The Lead's answer to this helper's question, shown while the owner can undo it
+/// (`lead_answer` on a session; `styr answer`).
+struct LeadAnswerShown: Codable, Hashable, Sendable {
+    let id: String
+    let leadName: String
+    let question: String
+    let answer: String
+    let undoUntilMs: Int64
+    enum CodingKeys: String, CodingKey {
+        case id, leadName = "lead_name", question, answer, undoUntilMs = "undo_until_ms"
+    }
+}
+
 struct LongSessionState: Codable, Hashable, Sendable {
     struct CacheOffer: Codable, Hashable, Sendable {
         let id: String
@@ -157,6 +170,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     /// An agent started this session: it always hands off.
     var autoFreshLocked = false
     var freshStateFolder: String? = nil
+    /// The Lead answered this helper's question; Undo until the helper gets it.
+    var leadAnswer: LeadAnswerShown? = nil
     /// "lead" for the master lead session (`styr lead`); nil for every other session.
     var role: String? = nil
 
@@ -187,6 +202,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         case ladder
         case longSession = "long_session"
         case autoFresh = "auto_fresh", autoFreshLocked = "auto_fresh_locked", freshStateFolder = "fresh_state_folder"
+        case leadAnswer = "lead_answer"
     }
 
     init(from decoder: Decoder) throws {
@@ -233,6 +249,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         autoFresh = (try? c.decodeIfPresent(Bool.self, forKey: .autoFresh)) ?? false
         autoFreshLocked = (try? c.decodeIfPresent(Bool.self, forKey: .autoFreshLocked)) ?? false
         freshStateFolder = try? c.decodeIfPresent(String.self, forKey: .freshStateFolder)
+        leadAnswer = (try? c.decodeIfPresent(LeadAnswerShown.self, forKey: .leadAnswer)) ?? nil
         role = (try? c.decodeIfPresent(String.self, forKey: .role)) ?? nil
         size = (try? c.decodeIfPresent(SizeChoice.self, forKey: .size)) ?? nil
         tokenUsage = (try? c.decodeIfPresent(TokenUsage.self, forKey: .tokenUsage)) ?? nil
@@ -1455,6 +1472,8 @@ enum ServerMsg: Decodable, Sendable {
     case allowRules([AllowRule], enabled: Bool)
     /// Whether sessions without their own setting hand off when context gets full, and at what percent.
     case autoFreshDefault(enabled: Bool, contextPercent: Double, canEdit: Bool)
+    /// Whether the Lead answers its helpers' questions first ("Kapten answers helper questions").
+    case leadAnswers(enabled: Bool, canEdit: Bool)
     /// This device's push levels on that machine.
     case pushPlan(PushPlan)
     /// The answer to `requestScreenGlance`; `image` fetches the JPEG once.
@@ -1692,6 +1711,9 @@ enum ServerMsg: Decodable, Sendable {
         case "allow_rules": self = .allowRules(try c.decode(Lossy<AllowRule>.self, forKey: .rules).values,
                                                enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true)
         case "push_plan": self = .pushPlan(try PushPlan(from: decoder))
+        case "lead_answers":
+            self = .leadAnswers(enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false,
+                                canEdit: (try? c.decodeIfPresent(Bool.self, forKey: .canEdit)) ?? false)
         case "auto_fresh_default":
             self = .autoFreshDefault(enabled: (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false,
                                      contextPercent: (try? c.decodeIfPresent(Double.self, forKey: .contextPercent)) ?? 60,
@@ -1973,6 +1995,9 @@ enum ClientMsg: Encodable, Sendable {
     case freshSession(session: String)
     case setAutoFreshDefault(enabled: Bool)
     case getAutoFreshDefault
+    case setLeadAnswers(enabled: Bool)
+    case getLeadAnswers
+    case undoLeadAnswer(session: String, id: String)
     case getPushPlan
     case setPushLevels(levels: [String: PushLevel], times: [String])
     /// Hold finished turns that long, then one push; 0 ends it now.
@@ -2123,6 +2148,13 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("set_auto_fresh_default", forKey: .type); try c.encode(enabled, forKey: .enabled)
         case .getAutoFreshDefault:
             try c.encode("get_auto_fresh_default", forKey: .type)
+        case .setLeadAnswers(let enabled):
+            try c.encode("set_lead_answers", forKey: .type); try c.encode(enabled, forKey: .enabled)
+        case .getLeadAnswers:
+            try c.encode("get_lead_answers", forKey: .type)
+        case .undoLeadAnswer(let session, let id):
+            try c.encode("undo_lead_answer", forKey: .type); try c.encode(session, forKey: .session)
+            try c.encode(id, forKey: .id)
         case .getPushPlan:
             try c.encode("get_push_plan", forKey: .type)
         case .setPushLevels(let levels, let times):

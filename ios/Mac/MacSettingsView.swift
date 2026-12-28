@@ -98,6 +98,15 @@ struct MacSettingsView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            if conn.state == .connected, conn.leadAnswersConfirmed {
+                                Toggle("Kapten answers helper questions", isOn: Binding(
+                                    get: { conn.leadAnswersEnabled },
+                                    set: { conn.setLeadAnswers($0) }))
+                                    .disabled(!conn.leadAnswersCanEdit)
+                                Text("A helper's question goes to its Lead for two minutes first. Push, install, delete, settings and money questions, and approvals, always come to you.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
