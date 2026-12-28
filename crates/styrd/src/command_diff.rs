@@ -1,5 +1,7 @@
 //! Display-only comparison of shell approvals. Never used to grant permission.
 
+use styr_core::event::CommandComparison;
+
 // Bound the work done while recording a request. Don't compare truncated scripts.
 pub(crate) const MAX_BYTES: usize = 4096;
 const MAX_WORDS: usize = 128;
@@ -8,7 +10,7 @@ const MAX_WORDS: usize = 128;
 /// '$HOME' and "$HOME", or '*' and *, must not look like the same command.
 /// Split adjacent shell operators too, so e.g. adding "&&rm" exposes "rm".
 fn words(command: &str) -> Option<Vec<&str>> {
-    if command.len() > MAX_BYTES || command.contains('\0') {
+    if command.len() > MAX_BYTES || command.contains('\0') || command.contains("<<") {
         return None;
     }
     let mut words = Vec::new();
@@ -56,7 +58,7 @@ fn words(command: &str) -> Option<Vec<&str>> {
 
 /// Longest common subsequence. Matching occurrences in order keeps duplicates
 /// and moved arguments visible. Use the same alignment for ranking and display.
-fn additions<'a>(old: &[&str], new: &[&'a str]) -> Vec<&'a str> {
+fn changes<'a>(old: &[&str], new: &[&'a str]) -> (Vec<&'a str>, bool) {
     let mut lengths = vec![[0u8; MAX_WORDS + 1]; old.len() + 1];
     for (i, a) in old.iter().enumerate() {
         for (j, b) in new.iter().enumerate() {
@@ -69,64 +71,205 @@ fn additions<'a>(old: &[&str], new: &[&'a str]) -> Vec<&'a str> {
     }
     let (mut i, mut j) = (old.len(), new.len());
     let mut added = Vec::new();
-    while j > 0 {
-        if i > 0 && old[i - 1] == new[j - 1] {
+    let mut flags_removed = false;
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && old[i - 1] == new[j - 1] {
             i -= 1;
             j -= 1;
-        } else if i > 0 && lengths[i - 1][j] > lengths[i][j - 1] {
+        } else if j == 0 || (i > 0 && lengths[i - 1][j] > lengths[i][j - 1]) {
             i -= 1;
+            flags_removed |= old[i]
+                .trim_start_matches(['\'', '"', '\\'])
+                .starts_with('-');
         } else {
             j -= 1;
             added.push(new[j]);
         }
     }
     added.reverse();
-    added
+    (added, flags_removed)
 }
 
-/// Candidates are newest first. Rank by the fraction of both commands shared
-/// in order, keeping the more recent answer on ties.
-pub(crate) fn compare<'a>(
-    command: &str,
-    approved: impl IntoIterator<Item = &'a str>,
-) -> Option<Vec<String>> {
-    let new = words(command)?;
-    let mut best = None;
-    let mut score = (0, 1);
-    for command in approved {
-        let Some(old) = words(command) else { continue };
-        if old == new {
-            return Some(vec![]);
-        }
-        let added = additions(&old, &new);
-        let shared = new.len() - added.len();
-        let total = old.len() + new.len();
-        // One common operand or option alone does not make two tools alike.
-        if old[0] != new[0] && (shared < 2 || 4 * shared < total) {
-            continue;
-        }
-        if shared * score.1 > score.0 * total {
-            score = (shared, total);
-            best = Some(added);
+/// A shared launcher or change of directory says nothing about the actual
+/// command. Exclude these from the score, but keep them in the displayed diff.
+fn action<'a>(mut words: &'a [&'a str]) -> &'a [&'a str] {
+    while let Some(first) = words.first() {
+        let name = first.rsplit('/').next().unwrap_or(first);
+        match name {
+            "cd" => {
+                let Some(i) = words.iter().position(|w| matches!(*w, "&&" | ";" | "\n")) else {
+                    break;
+                };
+                words = &words[i + 1..];
+            }
+            "sudo" | "env" => {
+                words = &words[1..];
+                while let Some(option) = words.first().filter(|w| w.starts_with('-')) {
+                    let takes_value = matches!(
+                        *option,
+                        "-u" | "-g" | "-C" | "--user" | "--group" | "--chdir" | "--unset"
+                    );
+                    words = words
+                        .get(1 + usize::from(takes_value)..)
+                        .unwrap_or_default();
+                }
+            }
+            "bash" | "sh" | "zsh" | "dash"
+                if words
+                    .get(1)
+                    .is_some_and(|s| s.starts_with('-') && s.contains('c')) =>
+            {
+                words = &words[2..];
+            }
+            _ if first.split_once('=').is_some_and(|(key, _)| {
+                !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            }) =>
+            {
+                words = &words[1..]
+            }
+            _ => break,
         }
     }
-    // A deletion alone (e.g. dropping --dry-run) isn't a repeat and has
-    // no current token to highlight.
-    let added = best.filter(|a| !a.is_empty())?;
-    Some(
-        added
-            .into_iter()
-            .map(|word| match word {
-                "\n" => r"\n".to_owned(),
-                other => other.to_owned(),
-            })
-            .collect(),
-    )
+    words
+}
+
+/// Candidates are newest first, paired with whether the working folder
+/// matches. Prefer that folder on a tie, then the more recent answer.
+pub(crate) fn compare<'a>(
+    command: &str,
+    approved: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Option<CommandComparison> {
+    let new = words(command)?;
+    let target = action(&new);
+    let mut best = None;
+    let mut score = (0, 1, false);
+    for (command, same_folder) in approved {
+        let Some(old) = words(command) else { continue };
+        if old == new && same_folder {
+            return Some(CommandComparison::default());
+        }
+        let source = action(&old);
+        if source.is_empty() || target.is_empty() {
+            continue;
+        }
+        let shared = target.len() - changes(source, target).0.len();
+        let total = source.len() + target.len();
+        // Require at least half the words in common (Dice coefficient),
+        // including more than a generic executable such as git or cargo.
+        if 4 * shared < total
+            || (shared < 2
+                && (source[0] != target[0]
+                    || crate::daemon::learn::needs_subcommand(source[0]) && source != target))
+        {
+            continue;
+        }
+        let rank = shared * score.1;
+        let prior = score.0 * total;
+        if rank > prior || (rank == prior && same_folder && !score.2) {
+            score = (shared, total, same_folder);
+            let (added, flags_removed) = changes(&old, &new);
+            // Never call a deletion-only edit a repeat.
+            best = if added.is_empty() && old != new && !flags_removed {
+                None
+            } else {
+                Some(CommandComparison {
+                    new_command_tokens: added
+                        .into_iter()
+                        .map(|word| match word {
+                            "\n" => r"\n".to_owned(),
+                            other => other.to_owned(),
+                        })
+                        .collect(),
+                    command_folder_changed: !same_folder,
+                    command_flags_removed: flags_removed,
+                })
+            };
+        }
+    }
+    best
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compare<'a>(
+        command: &str,
+        approved: impl IntoIterator<Item = &'a str>,
+    ) -> Option<Vec<String>> {
+        super::compare(command, approved.into_iter().map(|s| (s, true)))
+            .map(|diff| diff.new_command_tokens)
+    }
+
+    #[test]
+    fn wrappers_do_not_make_unrelated_actions_familiar() {
+        for prefix in [
+            "",
+            "sudo ",
+            "sudo -u root ",
+            "env X=1 ",
+            "cd repo && ",
+            "cd repo && sudo ",
+        ] {
+            assert_eq!(
+                compare(
+                    &format!("{prefix}git push --force origin prod"),
+                    [&*format!("{prefix}git status")]
+                ),
+                None
+            );
+            assert_eq!(
+                compare(&format!("{prefix}rm file"), [&*format!("{prefix}ls dir")]),
+                None
+            );
+        }
+        assert_eq!(compare("bash -c 'rm file'", ["bash -c 'ls dir'"]), None);
+        assert_eq!(compare("git push", ["git status"]), None);
+        assert_eq!(
+            compare(
+                "cd repo && git push --force origin main",
+                ["cd repo && git push origin main"]
+            )
+            .unwrap(),
+            ["--force"]
+        );
+    }
+
+    #[test]
+    fn no_heredoc_comparisons_and_no_silent_flag_removals() {
+        let script = "python3 <<EOF\nif dry:\n    delete()\nEOF";
+        assert_eq!(compare(script, [script]), None);
+        assert_eq!(compare(&script.replace("    ", ""), [script]), None);
+        let diff = super::compare(
+            "git push origin prod",
+            [("git push --dry-run origin main", true)],
+        )
+        .unwrap();
+        assert_eq!(diff.new_command_tokens, ["prod"]);
+        assert!(diff.command_flags_removed);
+        assert!(
+            super::compare(
+                "git push origin main",
+                [("git push --dry-run origin main", true)]
+            )
+            .unwrap()
+            .command_flags_removed
+        );
+    }
+
+    #[test]
+    fn same_words_only_repeat_in_the_same_folder() {
+        let command = "rm -rf .";
+        assert!(
+            super::compare(command, [(command, false)])
+                .unwrap()
+                .command_folder_changed
+        );
+        assert_eq!(
+            super::compare(command, [(command, false), (command, true)]),
+            Some(CommandComparison::default())
+        );
+    }
 
     #[test]
     fn closest_match_wins_even_if_older() {
@@ -146,7 +289,10 @@ mod tests {
 
     #[test]
     fn flags_subcommands_hosts_and_chains() {
-        assert_eq!(compare("git push", ["git pull"]).unwrap(), ["push"]);
+        assert_eq!(
+            compare("git push origin", ["git fetch origin"]).unwrap(),
+            ["push"]
+        );
         assert_eq!(compare("ssh prod", ["ssh test"]).unwrap(), ["prod"]);
         assert_eq!(
             compare("cargo test&&rm -rf build", ["cargo test"]).unwrap(),
@@ -154,9 +300,12 @@ mod tests {
         );
         assert_eq!(compare("ls -l -l", ["ls -l"]).unwrap(), ["-l"]);
         assert_eq!(compare("ls 2>log", ["ls 2 >log"]).unwrap(), ["2>"]);
-        assert_eq!(compare("ls\nrm log", ["ls"]).unwrap(), [r"\n", "rm", "log"]);
+        assert_eq!(
+            compare("ls dir\nrm log", ["ls dir"]).unwrap(),
+            [r"\n", "rm", "log"]
+        );
         assert_eq!(compare("cp a b", ["cp b a"]).unwrap(), ["b"]);
-        assert_eq!(compare("git push", ["git push --dry-run"]), None);
+        assert_eq!(compare("ls", ["ls dir"]), None);
     }
 
     #[test]

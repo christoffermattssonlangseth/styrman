@@ -901,22 +901,27 @@ async fn command_comparison_follows_manual_allows_in_the_original_repo() {
         (&other, changed, None, "allow"),
         (&root, changed, Some(vec!["--force", "prod"]), "deny"),
         (&root, original, Some(vec![]), "deny"),
+        (&sub, original, Some(vec![]), "deny"),
     ] {
         let pending = spawn_hook(&d, command_hook("compare", folder, command));
-        let (request, tokens) = loop {
+        let (request, comparison) = loop {
             if let ServerMsg::Event { event } = recv(&mut ws).await
                 && let EventKind::PermissionRequested {
                     request,
-                    new_command_tokens,
+                    command_comparison,
                     ..
                 } = event.kind
             {
-                break (request, new_command_tokens);
+                break (request, command_comparison);
             }
         };
         assert_eq!(
-            tokens,
-            expected.map(|v| v.into_iter().map(String::from).collect())
+            comparison,
+            expected.map(|v| CommandComparison {
+                new_command_tokens: v.into_iter().map(String::from).collect(),
+                command_folder_changed: folder != &sub,
+                command_flags_removed: false,
+            })
         );
         answer(&mut ws, &sid, request.as_str(), option).await;
         pending.await.unwrap().expect("hook reply");

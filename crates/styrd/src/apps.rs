@@ -1191,7 +1191,7 @@ mod tests {
             options,
             expires_at_ms: None,
             decided_by: None,
-            new_command_tokens: None,
+            command_comparison: None,
         }))
         .unwrap();
         let json = serde_json::to_value(&asked).unwrap();

@@ -4461,7 +4461,7 @@ fn fake_request(name: &str, tool: &str) -> EventKind {
         }],
         expires_at_ms: None,
         decided_by: None,
-        new_command_tokens: None,
+        command_comparison: None,
     }
 }
 

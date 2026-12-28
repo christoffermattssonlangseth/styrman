@@ -1978,7 +1978,7 @@ impl Daemon {
                         tool,
                         options,
                         decided_by,
-                        new_command_tokens,
+                        command_comparison,
                         ..
                     } = &mut kind
                     && decided_by.is_none()
@@ -1988,7 +1988,7 @@ impl Daemon {
                         && let Some(cwd) = rec.current_cwd.as_deref().or(rec.cwd.as_deref())
                         && cwd.is_absolute()
                     {
-                        *new_command_tokens = inner.store.command_changes(cwd, command)
+                        *command_comparison = inner.store.command_changes(cwd, command)
                             .unwrap_or_else(|error| {
                                 tracing::warn!(%error, session = %rec.id, "comparing command approvals");
                                 None
@@ -5943,7 +5943,7 @@ impl Daemon {
             matches!(
                 &event.kind,
                 EventKind::PermissionRequested { decided_by: Some(_), .. }
-                    | EventKind::PermissionRequested { new_command_tokens: Some(_), .. }
+                    | EventKind::PermissionRequested { command_comparison: Some(_), .. }
                     | EventKind::PermissionResolved { decided_by: Some(_), .. }
                     | EventKind::Notice { .. }
             )
@@ -5983,7 +5983,7 @@ impl Daemon {
         }
 
         if !events.iter_mut().any(|event| {
-            matches!(&event.kind, EventKind::PermissionRequested { new_command_tokens: Some(_), .. })
+            matches!(&event.kind, EventKind::PermissionRequested { command_comparison: Some(_), .. })
                 || decision(&mut event.kind).is_some_and(|explanation| explanation.is_some())
                 || private_notice(&event.kind).is_some()
         }) {
@@ -6006,9 +6006,9 @@ impl Daemon {
         let mut workspaces = None;
         for event in events {
             if !personal_device
-                && let EventKind::PermissionRequested { new_command_tokens, .. } = &mut event.kind
+                && let EventKind::PermissionRequested { command_comparison, .. } = &mut event.kind
             {
-                *new_command_tokens = None;
+                *command_comparison = None;
             }
             if let Some(explanation) = decision(&mut event.kind)
                 && let Some(details) = explanation
@@ -8135,7 +8135,7 @@ mod tests {
                             locations: vec![],
                         },
                         decided_by: None,
-                        new_command_tokens: None,
+                        command_comparison: None,
                     }],
                 )
                 .unwrap();

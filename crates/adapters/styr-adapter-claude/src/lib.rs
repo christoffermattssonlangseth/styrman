@@ -459,7 +459,7 @@ impl AgentAdapter for ClaudeAdapter {
                     options: permission_options(p),
                     expires_at_ms: Some(now_ms() + timeout.as_millis() as i64),
                     decided_by: None,
-                    new_command_tokens: None,
+                    command_comparison: None,
                 });
                 plan.wait = Some(WaitFor::Permission { request, timeout });
             }

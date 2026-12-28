@@ -2260,7 +2260,12 @@ impl Store {
                 |r| r.get(0),
             )?;
             let mut body = serde_json::to_value(&event.kind)?;
-            body["command_cwd"] = cwd.into();
+            // Resolve once at request time. A worktree or symlink may be
+            // gone or point somewhere else by the time history is read.
+            if let Some(folder) = cwd.as_deref().and_then(learn_store::command_folder) {
+                body["command_cwd"] = folder.cwd.into();
+                body["command_repo"] = folder.repo.into();
+            }
             body.to_string()
         } else {
             serde_json::to_string(&event.kind)?

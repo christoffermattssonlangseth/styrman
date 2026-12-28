@@ -336,7 +336,7 @@ mod tests {
             options: vec![],
             expires_at_ms: None,
             decided_by: None,
-            new_command_tokens: None,
+            command_comparison: None,
         });
         assert_eq!(t.status(), SessionStatus::NeedsApproval);
         t.apply(&EventKind::PermissionResolved {
@@ -360,7 +360,7 @@ mod tests {
             options: vec![],
             expires_at_ms: None,
             decided_by: None,
-            new_command_tokens: None,
+            command_comparison: None,
         });
         t.apply(&EventKind::PermissionResolved {
             request: RequestId("q".into()),
@@ -453,7 +453,7 @@ mod tests {
             options: vec![],
             expires_at_ms: None,
             decided_by: None,
-            new_command_tokens: None,
+            command_comparison: None,
         });
         assert_eq!(t.activity().as_deref(), Some("Run `rm -rf build`"));
         t.apply(&EventKind::PermissionResolved {

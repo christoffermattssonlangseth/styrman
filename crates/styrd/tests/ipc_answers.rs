@@ -218,7 +218,7 @@ async fn owner_mail_approval_still_requires_the_phone() {
                 }],
                 expires_at_ms: None,
                 decided_by: None,
-                new_command_tokens: None,
+                command_comparison: None,
             }],
         )
         .unwrap();

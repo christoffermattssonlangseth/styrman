@@ -103,7 +103,7 @@ fn approval(id: &str, title: &str) -> EventKind {
         options: vec![],
         expires_at_ms: None,
         decided_by: None,
-        new_command_tokens: None,
+        command_comparison: None,
     }
 }
 

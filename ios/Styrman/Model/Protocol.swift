@@ -638,6 +638,27 @@ final class PermissionDecision: Decodable, Sendable, Hashable {
     }
 }
 
+/// Decode the optional comparison as a unit so malformed context never
+/// turns into a reassuring "Same as before".
+struct CommandComparison: Decodable, Hashable, Sendable {
+    let tokens: [String]
+    let folderChanged: Bool
+    let flagsRemoved: Bool
+
+    private enum K: String, CodingKey {
+        case tokens = "new_command_tokens"
+        case folderChanged = "command_folder_changed"
+        case flagsRemoved = "command_flags_removed"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: K.self)
+        tokens = try c.decode([String].self, forKey: .tokens)
+        folderChanged = try c.decodeIfPresent(Bool.self, forKey: .folderChanged) ?? false
+        flagsRemoved = try c.decodeIfPresent(Bool.self, forKey: .flagsRemoved) ?? false
+    }
+}
+
 enum EventKind: Sendable, Hashable {
     case sessionStarted(cwd: String?, model: String?, start: String)
     case sessionEnded(reason: String?)
@@ -649,7 +670,7 @@ enum EventKind: Sendable, Hashable {
     case reasoning(id: String, text: String, delta: Bool)
     case plan([PlanEntry])
     case toolCall(call: String, tool: ToolInfo, status: ToolStatus, output: ToolOutput?)
-    case permissionRequested(request: String, tool: ToolInfo, reason: String?, options: [PermissionOption], expiresAtMs: Int64?, decidedBy: PermissionDecision? = nil, newCommandTokens: [String]? = nil)
+    case permissionRequested(request: String, tool: ToolInfo, reason: String?, options: [PermissionOption], expiresAtMs: Int64?, decidedBy: PermissionDecision? = nil, commandComparison: CommandComparison? = nil)
     case permissionResolved(request: String, outcome: PermissionOutcome, by: Resolver, decidedBy: PermissionDecision? = nil)
     case turnEnded(reason: String, lastMessage: String?)
     case notice(text: String, warning: Bool)
@@ -675,7 +696,7 @@ extension EventKind: Decodable {
         case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary, shell
         case file, name, mime, bytes, caption
         case expiresAtMs = "expires_at_ms", lastMessage = "last_message", promptId = "prompt_id"
-        case decidedBy = "decided_by", newCommandTokens = "new_command_tokens"
+        case decidedBy = "decided_by"
     }
 
     init(from decoder: Decoder) throws {
@@ -717,7 +738,7 @@ extension EventKind: Decodable {
                 options: try c.decode([PermissionOption].self, forKey: .options),
                 expiresAtMs: try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs),
                 decidedBy: try? c.decodeIfPresent(PermissionDecision.self, forKey: .decidedBy),
-                newCommandTokens: try? c.decodeIfPresent([String].self, forKey: .newCommandTokens))
+                commandComparison: try? CommandComparison(from: decoder))
         case "permission_resolved":
             let o = try c.nestedContainer(keyedBy: K.self, forKey: .outcome)
             let outcome: PermissionOutcome

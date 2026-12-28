@@ -552,7 +552,7 @@ mod tests {
                             locations: vec![],
                         },
                         decided_by: None,
-                        new_command_tokens: None,
+                        command_comparison: None,
                     },
                     at_ms,
                 )
@@ -661,7 +661,7 @@ mod tests {
                     locations: vec![],
                 },
                 decided_by: None,
-                new_command_tokens: None,
+                command_comparison: None,
             },
             resolved(PermissionOutcome::Cancelled, Resolver::Terminal),
             resolved(

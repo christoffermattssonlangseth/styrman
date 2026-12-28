@@ -31,6 +31,17 @@ pub struct Event {
     pub kind: EventKind,
 }
 
+/// A repeat has no added words and no changes in context. No earlier
+/// command or path leaves the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct CommandComparison {
+    pub new_command_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_folder_changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_flags_removed: bool,
+}
+
 /// Where the daemon learned about an event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,10 +115,9 @@ pub enum EventKind {
         expires_at_ms: Option<TimestampMs>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decided_by: Option<PermissionDecision>,
-        /// Current shell words added since a similar manual approval in this repo.
-        /// Empty means a repeat. Omitted when there is no comparison.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        new_command_tokens: Option<Vec<String>>,
+        /// Display only. Flattened to preserve the original new_command_tokens key.
+        #[serde(default, flatten)]
+        command_comparison: Option<CommandComparison>,
     },
     PermissionResolved {
         request: RequestId,

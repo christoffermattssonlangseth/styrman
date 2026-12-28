@@ -702,8 +702,20 @@ private final class RecallTestDaemon: LocalDaemon {
                 #"{"type":"permission_requested","request":"r","tool":\#(tool),"options":[],"new_command_tokens":\#(field)}"#
             ]))
             let item = try #require(timeline.openPermissions.first)
-            #expect(item.newCommandTokens == expected)
+            #expect(item.commandComparison?.tokens == expected)
         }
+    }
+
+    @Test func changedCommandContextAndLongPreviews() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        timeline.apply(try events([
+            #"{"type":"permission_requested","request":"r","tool":{"name":"Bash","kind":"execute","title":"Run","input":{}},"options":[],"new_command_tokens":[],"command_folder_changed":true,"command_flags_removed":true}"#
+        ]))
+        let diff = try #require(timeline.openPermissions.first?.commandComparison)
+        #expect(diff.tokens.isEmpty && diff.folderChanged && diff.flagsRemoved)
+        let preview = CommandComparisonLine.preview(Array(repeating: "first\nsecond", count: 80))
+        #expect(preview.more == 77)
+        #expect(!preview.text.contains("\n"))
     }
 
     @Test func permissionDecisionMovesFromOpenCardToResolution() throws {

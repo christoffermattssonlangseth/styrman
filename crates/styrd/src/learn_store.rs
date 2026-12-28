@@ -6,6 +6,7 @@ use super::Store;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::Path;
+use styr_core::event::CommandComparison;
 
 const SCHEMA_LEARN: &str = r#"
 CREATE TABLE IF NOT EXISTS approval_history (
@@ -63,37 +64,63 @@ pub(crate) struct StoredAllowRule {
     pub worktrees: bool,
 }
 
+pub(super) struct CommandFolder {
+    pub cwd: String,
+    pub repo: String,
+}
+
+pub(super) fn command_folder(path: &str) -> Option<CommandFolder> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let cwd = path.canonicalize().ok()?;
+    let repo = crate::daemon::tokens::main_checkout(&cwd);
+    Some(CommandFolder {
+        cwd: cwd.to_str()?.to_owned(),
+        repo: repo.to_str()?.to_owned(),
+    })
+}
+
 impl Store {
     /// Full commands live only in the event store. The learning keys deliberately
     /// omit arguments and risky operations, both of which matter here.
-    pub(crate) fn command_changes(&self, cwd: &Path, command: &str) -> Result<Option<Vec<String>>> {
-        use crate::{command_diff, daemon::learn::repo_root, policy};
-        use styr_core::event::{EventKind, ToolKind};
+    pub(crate) fn command_changes(
+        &self,
+        cwd: &Path,
+        command: &str,
+    ) -> Result<Option<CommandComparison>> {
+        use crate::{command_diff, policy};
+        use styr_core::event::EventKind;
 
         if command.len() > command_diff::MAX_BYTES {
             return Ok(None);
         }
-        let repo = repo_root(cwd);
+        let Some(folder) = cwd.to_str().and_then(command_folder) else {
+            return Ok(None);
+        };
         let personal = self.team_mode()? == policy::Mode::Personal;
-        // Walk only resolutions, newest first, then use events_request_id to
-        // find the corresponding request in that session. Never count rules,
-        // Slack, app tokens, unconfirmed dispatches or another team member.
-        // "mac" is the owner-only local IPC answer. Older requests predate
-        // command_cwd, so fall back to their session's folder.
+        // Bound the index walk *before* any JSON reads or repo filters, even
+        // on a first visit. CROSS JOIN keeps the small recent set outermost.
+        // "mac" is the owner-only local IPC answer. Skip requests with no
+        // captured folder: today's session folder cannot establish it.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT q.body, CASE WHEN json_type(q.body, '$.command_cwd') IS NULL
-                         THEN s.cwd ELSE json_extract(q.body, '$.command_cwd') END AS folder
-             FROM events a INDEXED BY events_catch_up_time
+            "WITH recent AS MATERIALIZED (
+                 SELECT rowid AS id FROM events INDEXED BY events_catch_up_time
+                 WHERE kind = 'permission_resolved'
+                 ORDER BY at_ms DESC, session_id DESC, seq DESC LIMIT 512
+             )
+             SELECT q.body, json_extract(q.body, '$.command_cwd') = ?3
+             FROM recent CROSS JOIN events a ON a.rowid = recent.id
              LEFT JOIN devices d ON d.id = json_extract(a.body, '$.by.device')
              LEFT JOIN people p ON p.id = d.person_id AND p.removed = 0
-             JOIN sessions s ON s.id = a.session_id
-             JOIN events q ON q.rowid = (
+             CROSS JOIN events q ON q.rowid = (
                  SELECT r.rowid FROM events r WHERE r.session_id = a.session_id
                    AND r.kind = 'permission_requested' AND r.seq < a.seq
                    AND (CASE WHEN json_valid(r.body) THEN json_extract(r.body, '$.request') END)
                        = json_extract(a.body, '$.request')
                  ORDER BY r.seq DESC LIMIT 1)
-             WHERE a.kind = 'permission_resolved' AND json_valid(a.body) AND json_valid(q.body)
+             WHERE json_valid(a.body) AND json_valid(q.body)
                AND json_extract(a.body, '$.by.by') = 'phone'
                AND json_extract(a.body, '$.decided_by') IS NULL
                AND json_extract(a.body, '$.outcome.outcome') = 'selected'
@@ -101,42 +128,28 @@ impl Store {
                AND (json_extract(a.body, '$.by.device') = 'mac' OR p.role = 'owner'
                     OR (?1 AND d.id IS NOT NULL AND d.person_id IS NULL))
                AND json_extract(q.body, '$.tool.kind') = 'execute'
-               AND (folder = ?2 OR folder = ?3 OR substr(folder, 1, length(?2)+1) = ?2 || '/')
-             ORDER BY a.at_ms DESC, a.session_id DESC, a.seq DESC LIMIT 512",
+               AND json_extract(q.body, '$.command_cwd') IS NOT NULL
+               AND (json_extract(q.body, '$.command_repo') = ?2
+                    OR (json_extract(q.body, '$.command_repo') IS NULL
+                        AND json_extract(q.body, '$.command_cwd') = ?3))
+             ORDER BY a.at_ms DESC, a.session_id DESC, a.seq DESC LIMIT 128",
         )?;
-        let mut rows = stmt.query(params![
-            personal,
-            repo.to_string_lossy(),
-            cwd.to_string_lossy()
-        ])?;
+        let mut rows = stmt.query(params![personal, folder.repo, folder.cwd])?;
         let mut commands = Vec::new();
-        let mut folders = std::collections::HashMap::new();
-        folders.insert(cwd.to_owned(), true);
-        folders.insert(repo.clone(), true);
         while let Some(row) = rows.next()? {
-            // A nested checkout is a different repo, even under the same prefix.
-            let folder = row.get::<_, String>(1)?;
-            if !*folders
-                .entry(folder.into())
-                .or_insert_with_key(|path| repo_root(path) == repo)
-            {
-                continue;
-            }
             let body = row.get_ref(0)?.as_str()?;
             if let Ok(EventKind::PermissionRequested { tool, .. }) = serde_json::from_str(body)
-                && tool.kind == ToolKind::Execute
                 && let Some(previous) = policy::extract_command(&tool)
                 && previous.len() <= command_diff::MAX_BYTES
             {
-                commands.push(previous.to_owned());
-                if commands.len() == 128 {
-                    break;
-                }
+                commands.push((previous.to_owned(), row.get::<_, bool>(1)?));
             }
         }
         Ok(command_diff::compare(
             command,
-            commands.iter().map(String::as_str),
+            commands
+                .iter()
+                .map(|(command, same)| (command.as_str(), *same)),
         ))
     }
 
@@ -278,6 +291,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_history_tracks_worktrees_and_bounds_the_resolution_scan() -> Result<()> {
+        use std::fs;
+        use styr_core::event::{EventKind, EventSource};
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let repo = root.join("repo");
+        let alias = root.join("alias");
+        let nested = repo.join("nested");
+        fs::create_dir_all(nested.join(".git"))?;
+        for name in ["one", "two"] {
+            let tree = root.join(name);
+            let meta = repo.join(".git/worktrees").join(name);
+            fs::create_dir_all(&meta)?;
+            fs::create_dir(&tree)?;
+            fs::write(tree.join(".git"), format!("gitdir: {}\n", meta.display()))?;
+            fs::write(meta.join("commondir"), "../..\n")?;
+            fs::write(meta.join("gitdir"), format!("{}/.git\n", tree.display()))?;
+        }
+        let one = root.join("one");
+        std::os::unix::fs::symlink(&one, &alias)?;
+        let mut store = Store::open_in_memory()?;
+        let (session, _) = store.upsert_session(
+            &SessionUpdate {
+                native: Some(NativeSessionRef::new(AgentKind::Claude, "tree")),
+                cwd: Some(alias),
+                ..Default::default()
+            },
+            0,
+        )?;
+        let command = "rm -rf .";
+        let request = serde_json::from_value(serde_json::json!({
+            "type":"permission_requested", "request":"r", "options":[],
+            "tool":{"name":"Bash","kind":"execute","title":"Run","input":{"command":command}}
+        }))?;
+        let answer: EventKind = serde_json::from_value(serde_json::json!({
+            "type":"permission_resolved","request":"r","by":{"by":"phone","device":"mac"},
+            "outcome":{"outcome":"selected","option":"allow","kind":"allow_once"}
+        }))?;
+        store.append(&session.id, EventSource::Hook, request, 1)?;
+        store.append(&session.id, EventSource::Daemon, answer, 2)?;
+        assert_eq!(
+            store.command_changes(&one, command)?,
+            Some(CommandComparison::default())
+        );
+        for cwd in [repo, root.join("two")] {
+            let diff = store.command_changes(&cwd, command)?.unwrap();
+            assert!(diff.command_folder_changed && diff.new_command_tokens.is_empty());
+        }
+        assert_eq!(store.command_changes(&nested, command)?, None);
+
+        // A missing historical folder must not borrow the session's current cwd.
+        store.conn.execute(
+            "UPDATE events SET body = json_remove(body, '$.command_cwd') WHERE seq = 1",
+            [],
+        )?;
+        assert_eq!(store.command_changes(&one, command)?, None);
+        store.conn.execute(
+            "UPDATE events SET body = json_set(body, '$.command_cwd', ?1) WHERE seq = 1",
+            [one.to_str().unwrap()],
+        )?;
+        assert!(store.command_changes(&one, command)?.is_some());
+        // Newer unrelated resolutions consume the scan budget before filtering.
+        store.conn.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i < 514)
+             INSERT INTO events(session_id, seq, at_ms, source, kind, body)
+             SELECT ?1, i, i, 'daemon', 'permission_resolved', '{}' FROM n",
+            [session.id.as_str()],
+        )?;
+        assert_eq!(store.command_changes(&one, command)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn command_comparison_only_uses_the_owners_confirmed_answers() -> Result<()> {
         use crate::policy::{Mode, Role};
         use styr_core::event::*;
@@ -314,7 +403,15 @@ mod tests {
                 },
                 None,
             ),
-            ("owner", phone, allow, Some(vec!["prod".to_owned()])),
+            (
+                "owner",
+                phone,
+                allow,
+                Some(CommandComparison {
+                    new_command_tokens: vec!["prod".to_owned()],
+                    ..Default::default()
+                }),
+            ),
         ] {
             store.append(
                 &session,
@@ -333,7 +430,7 @@ mod tests {
                     },
                     expires_at_ms: None,
                     decided_by: None,
-                    new_command_tokens: None,
+                    command_comparison: None,
                 },
                 2,
             )?;
@@ -355,7 +452,10 @@ mod tests {
         store.set_team_mode(Mode::Team)?;
         assert_eq!(store.command_changes(&cwd, "ssh test")?, None);
         store.set_person_role("p", Role::Owner)?;
-        assert_eq!(store.command_changes(&cwd, "ssh test")?, Some(vec![]));
+        assert_eq!(
+            store.command_changes(&cwd, "ssh test")?,
+            Some(CommandComparison::default())
+        );
 
         // A new session in that repo gets the comparison on its request,
         // including after replay. Unscoped readers don't get owner history.
@@ -370,15 +470,24 @@ mod tests {
                      "input": {"command": "ssh prod"}}
         }))?;
         daemon.ingest(&update, EventSource::Hook, vec![request])?;
-        for (viewer, expected) in [(Some("phone"), Some(vec!["prod".to_owned()])), (None, None)] {
+        for (viewer, expected) in [
+            (
+                Some("phone"),
+                Some(CommandComparison {
+                    new_command_tokens: vec!["prod".to_owned()],
+                    ..Default::default()
+                }),
+            ),
+            (None, None),
+        ] {
             let events = daemon.phone_events(viewer, &session, 0, 10)?.unwrap();
             let EventKind::PermissionRequested {
-                new_command_tokens, ..
+                command_comparison, ..
             } = &events.last().unwrap().kind
             else {
                 panic!("missing approval")
             };
-            assert_eq!(new_command_tokens, &expected);
+            assert_eq!(command_comparison, &expected);
         }
         Ok(())
     }

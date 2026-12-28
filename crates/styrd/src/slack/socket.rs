@@ -715,7 +715,7 @@ mod tests {
                         locations: vec![],
                     },
                     decided_by: None,
-                    new_command_tokens: None,
+                    command_comparison: None,
                 }],
             )
             .unwrap();
@@ -813,7 +813,7 @@ mod tests {
                         locations: vec![],
                     },
                     decided_by: None,
-                    new_command_tokens: None,
+                    command_comparison: None,
                 }],
             )
             .unwrap();
