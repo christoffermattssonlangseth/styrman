@@ -43,6 +43,11 @@ final class CrashRehearsalTests: XCTestCase {
     private var reached: Set<Root> = []
     /// Taps after which a sheet, popover, menu or alert was up.
     private var opened = 0
+    /// Nesting of `reading { }`; the flag file is up while it is above zero.
+    private var readingDepth = 0
+    /// `STYR_HANG_QUIET` (set by crash-rehearsal.sh): the flag file the app's hang
+    /// watch reads. Nil: no flag, as before.
+    private let quietPath = ProcessInfo.processInfo.environment["STYR_HANG_QUIET"].flatMap { $0.isEmpty ? nil : $0 }
 
     func testRandomTapsWhileTheStreamMisbehaves() throws {
         let env = ProcessInfo.processInfo.environment
@@ -57,12 +62,18 @@ final class CrashRehearsalTests: XCTestCase {
         app = XCUIApplication()
         app.launchEnvironment = ["STYR_AUTOPAIR": link, "STYR_NO_PUSH": "1", "STYR_NO_BANNER": "1",
                                  "STYR_HANG_WATCH": env["STYR_HANG_WATCH"] ?? "2"]
+        if let quietPath { app.launchEnvironment["STYR_HANG_QUIET"] = quietPath }
         app.launch()
         // Paired once the chaos sessions are listed (the Lead row, or a turn of one).
         guard paired(timeout: 60) else {
             XCTFail("REHEARSAL BROKEN seed=\(seed): the app didn't pair with the chaos daemon in 60 s "
                     + "(still on its setup screen?)")
             return
+        }
+
+        // Paired: tell the chaos daemon, which holds its restarts until it hears this.
+        if let pairedFlag = env["STYR_PAIRED_FLAG"], !pairedFlag.isEmpty {
+            FileManager.default.createFile(atPath: pairedFlag, contents: nil)
         }
 
         let end = Date().addingTimeInterval(seconds)
@@ -102,16 +113,31 @@ final class CrashRehearsalTests: XCTestCase {
     private func paired(timeout: TimeInterval) -> Bool {
         let listed = NSPredicate(format: "label CONTAINS[c] 'turn' OR label CONTAINS[c] 'probe' OR identifier == 'lead-row'")
         let any = app.descendants(matching: .any).matching(listed).firstMatch
-        if any.exists { return true }
+        if reading({ any.exists }) { return true }
         for _ in 0..<3 { back() }
         return any.waitForExistence(timeout: timeout)
     }
 
     /// A sheet, popover, menu or alert is up.
     private func somethingOpen() -> Bool {
-        app.sheets.count > 0 || app.popovers.count > 0 || app.menus.count > 0 || app.alerts.count > 0
-            || first(app.buttons, label: "Close") != nil || first(app.buttons, label: "Done") != nil
-            || first(app.buttons, label: "Cancel") != nil
+        reading {
+            app.sheets.count > 0 || app.popovers.count > 0 || app.menus.count > 0 || app.alerts.count > 0
+                || first(app.buttons, label: "Close") != nil || first(app.buttons, label: "Done") != nil
+                || first(app.buttons, label: "Cancel") != nil
+        }
+    }
+
+    /// Runs `body` with the hang watch told the test is reading the tree (see
+    /// `HangWatch` in the app). Only accessibility queries go in here, never a tap.
+    private func reading<T>(_ body: () -> T) -> T {
+        guard let quietPath else { return body() }
+        if readingDepth == 0 { FileManager.default.createFile(atPath: quietPath, contents: nil) }
+        readingDepth += 1
+        defer {
+            readingDepth -= 1
+            if readingDepth == 0 { try? FileManager.default.removeItem(atPath: quietPath) }
+        }
+        return body()
     }
 
     private func note(_ what: String) {
@@ -134,8 +160,10 @@ final class CrashRehearsalTests: XCTestCase {
     }
 
     private func first(_ query: XCUIElementQuery, label: String) -> XCUIElement? {
-        let match = query.matching(NSPredicate(format: "label BEGINSWITH[c] %@", label)).firstMatch
-        return match.exists ? match : nil
+        reading {
+            let match = query.matching(NSPredicate(format: "label BEGINSWITH[c] %@", label)).firstMatch
+            return match.exists ? match : nil
+        }
     }
 
     private func go(to root: Root) {
@@ -173,7 +201,7 @@ final class CrashRehearsalTests: XCTestCase {
 
     @discardableResult
     private func tapIfThere(_ element: XCUIElement) -> Bool {
-        guard element.waitForExistence(timeout: 2), element.isHittable else { return false }
+        guard element.waitForExistence(timeout: 2), reading({ element.isHittable }) else { return false }
         element.tap()
         return true
     }
@@ -182,12 +210,14 @@ final class CrashRehearsalTests: XCTestCase {
     private func back() {
         note("back")
         let bars = app.navigationBars
-        if let close = first(app.buttons, label: "Close") ?? first(app.buttons, label: "Done")
-            ?? first(app.buttons, label: "Cancel"), close.isHittable {
+        let close = reading { first(app.buttons, label: "Close") ?? first(app.buttons, label: "Done")
+            ?? first(app.buttons, label: "Cancel") }
+        let barButton = reading { bars.count > 0 && bars.firstMatch.buttons.count > 0
+            && bars.firstMatch.buttons.firstMatch.isHittable ? bars.firstMatch.buttons.firstMatch : nil }
+        if let close, reading({ close.isHittable }) {
             close.tap()
-        } else if bars.count > 0, bars.firstMatch.buttons.count > 0, bars.firstMatch.buttons.firstMatch.isHittable,
-                  !avoid(bars.firstMatch.buttons.firstMatch.label) {
-            bars.firstMatch.buttons.firstMatch.tap()
+        } else if let barButton, !avoid(reading { barButton.label }) {
+            barButton.tap()
         } else {
             // A popover or menu closes on a tap outside it.
             app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.04)).tap()
@@ -207,9 +237,9 @@ final class CrashRehearsalTests: XCTestCase {
 
     /// Tap one control on screen, picked at random from one snapshot of the window.
     private func tapSomething() {
-        guard let snapshot = try? app.snapshot() else { return }
         let screen = app.windows.firstMatch.frame
         var found: [(label: String, frame: CGRect)] = []
+        guard let snapshot = reading({ try? app.snapshot() }) else { return }
         func walk(_ s: XCUIElementSnapshot) {
             switch s.elementType {
             case .button, .cell, .menuItem, .switch, .segmentedControl, .tab, .link, .disclosureTriangle,
@@ -222,7 +252,7 @@ final class CrashRehearsalTests: XCTestCase {
             }
             for child in s.children { walk(child) }
         }
-        walk(snapshot)
+        reading { walk(snapshot) }
         guard !found.isEmpty else { back(); return }
         let target = found[rng.below(found.count)]
         note("tap \"\(target.label.prefix(60))\"")

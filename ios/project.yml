@@ -386,6 +386,19 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).mactests
+  StyrmanUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    supportedDestinations: [iOS, macCatalyst]
+    sources:
+      - path: StyrmanUITests
+    dependencies:
+      - target: Styrman
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(STYRMAN_BUNDLE_ID).uitests
+        TEST_TARGET_NAME: Styrman
 schemes:
   Styrman:
     build:
@@ -393,7 +406,7 @@ schemes:
         Styrman: all
         StyrmanTests: [test]
     test:
-      targets: [StyrmanTests]
+      targets: [StyrmanTests, StyrmanUITests]
   StyrmanWatch:
     build:
       targets:

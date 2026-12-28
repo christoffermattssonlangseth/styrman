@@ -84,14 +84,38 @@ enum HangWatch {
 
     private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
+    /// The UI test's flag file (`STYR_HANG_QUIET`): while it exists, the test is
+    /// reading the accessibility tree, which XCTest does on the app's main thread.
+    /// A stall then is the test's, not the app's, and isn't counted. Taps are never
+    /// flagged, so a hang the app causes while being tapped still ends the run.
+    static func quietFlagPath(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        environment["STYR_HANG_QUIET"].flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    static func quietFlagExists(at path: String?) -> Bool {
+        guard let path else { return false }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
+    /// Whether a silence of `silent` seconds is a hang the watch ends the app for.
+    static func isHang(silent: TimeInterval, limit: TimeInterval, quiet: Bool) -> Bool {
+        !quiet && silent > limit
+    }
+
     private static func watch(limit: TimeInterval) {
         Thread.sleep(forTimeInterval: grace)
         lock.withLock { lastBeat = now() }
+        let quietPath = quietFlagPath()
         while true {
             DispatchQueue.main.async { lock.withLock { lastBeat = now() } }
             Thread.sleep(forTimeInterval: 0.25)
             let silent = now() - lock.withLock { lastBeat }
-            if silent > limit {
+            if quietFlagExists(at: quietPath) {
+                // The test is reading the tree: don't let its silence age into a hang.
+                lock.withLock { lastBeat = now() }
+                continue
+            }
+            if isHang(silent: silent, limit: limit, quiet: false) {
                 let line = String(format: "HANG main thread silent for %.1f s (limit %.1f s)\n", silent, limit)
                 FileHandle.standardError.write(Data(line.utf8))
                 if let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
