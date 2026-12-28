@@ -866,9 +866,9 @@ While a Lead waits, its Work strip says for how many results; open the strip to 
 
 ### Let Kapten answer the crew's questions first
 
-Turn on **Kapten answers helper questions** in Settings (off by default). Then a question from a helper the Lead started (a question card, or a reply that ends with a question) goes to the live Lead first: it gets the helper's name, the goal, the question and its options, and two minutes to answer with `styr answer <session> <option number or text>` or pass it on with `styr answer <session> --owner`. Your push waits for those two minutes; the card is in the app all along, and you can answer it first. Questions about push, merge, install, delete, settings or money, cards with several questions, and every approval come straight to you as before.
+Turn on **Kapten answers helper questions** in Settings (off by default). Then a question from a helper the Lead started (a question card, or a reply that ends with a question) goes to the live Lead first: it gets the helper's name, the goal, the question and its options, and two minutes to answer with `styr answer <session> --offer <id> <option number or text>` or pass it on with `--owner` (a card that times out sooner gets less, so you keep a minute after it). Your push waits until the Lead's answer reaches the helper, and comes after all if the Lead passes, runs out of time or the answer can't be delivered; the card is in the app all along, and you can answer it first. Questions about push, merge, install, delete, settings or money, cards with several questions, and every approval come straight to you as before.
 
-When the Lead answers, the helper's session shows "Kapten answered: …" with **Undo** for 30 seconds before the helper gets it; Undo leaves the question to you. The answer then stays in the conversation as a line. Open questions are kept in memory only: after a restart of Styrman they are yours.
+When the Lead answers, the helper's session shows "Kapten answered: …" with **Undo** for 30 seconds before the helper gets it; Undo leaves the question to you. The answer then stays in the conversation as a line. Turning the setting off gives every open question to you. Open questions are kept in memory only: after a restart of Styrman they are yours.
 
 ### Goal report
 

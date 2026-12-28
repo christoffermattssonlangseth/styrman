@@ -6401,12 +6401,13 @@ impl Daemon {
             }
             Request::LeadAnswer {
                 session,
+                offer,
                 answer,
                 owner,
                 launch_id,
             } => {
                 let caller = self.local_caller(peer_pid, launch_id.as_deref());
-                self.handle_lead_answer(caller, &session, answer, owner)
+                self.handle_lead_answer(caller, &session, offer.as_deref(), answer, owner)
             }
             Request::LeadWait {
                 action,

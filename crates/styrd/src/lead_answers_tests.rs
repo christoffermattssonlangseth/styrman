@@ -151,6 +151,19 @@ impl Crew {
         RequestId,
         impl std::future::Future<Output = PermissionOutcome> + use<>,
     ) {
+        self.card_until(tool, input, None)
+    }
+
+    fn card_until(
+        &self,
+        tool: &str,
+        input: serde_json::Value,
+        expires_at_ms: Option<i64>,
+    ) -> (
+        Event,
+        RequestId,
+        impl std::future::Future<Output = PermissionOutcome> + use<>,
+    ) {
         let request = RequestId::generate();
         let options = vec![PermissionOption {
             id: ANSWER_OPTION.into(),
@@ -178,7 +191,7 @@ impl Crew {
                 },
                 reason: None,
                 options,
-                expires_at_ms: None,
+                expires_at_ms,
                 decided_by: None,
             },
         );
@@ -198,6 +211,22 @@ impl Crew {
     }
 
     async fn answer_as(&self, pid: u32, answer: Option<&str>, owner: bool) -> Response {
+        let offer = self
+            .d
+            .lead_answers
+            .lock()
+            .get(&self.helper)
+            .map(|o| o.id.clone());
+        self.answer_offer(pid, offer, answer, owner).await
+    }
+
+    async fn answer_offer(
+        &self,
+        pid: u32,
+        offer: Option<String>,
+        answer: Option<&str>,
+        owner: bool,
+    ) -> Response {
         let launch = match pid {
             AGENT => Some("lead".to_owned()),
             HELPER_AGENT => Some("helper".to_owned()),
@@ -207,6 +236,7 @@ impl Crew {
             .handle_from_test_peer(
                 Request::LeadAnswer {
                     session: self.helper.clone(),
+                    offer,
                     answer: answer.map(str::to_owned),
                     owner,
                     launch_id: launch,
@@ -341,9 +371,14 @@ async fn the_lead_answers_a_card_and_the_owner_is_not_pushed() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     let text = &sent[0];
     assert!(
-        text.contains(&format!("styr answer {}", c.helper)),
+        text.contains(&format!(
+            "styr answer {} --offer {}",
+            c.helper,
+            c.offer_id()
+        )),
         "{text}"
     );
+    assert!(text.contains("Header: <<Layout>>"), "{text}");
     assert!(text.contains("<<Keep the list or use a grid?>>"), "{text}");
     assert!(text.contains("1. <<Keep the list>>: As today"), "{text}");
     assert!(
@@ -355,7 +390,8 @@ async fn the_lead_answers_a_card_and_the_owner_is_not_pushed() {
 
     let reply = c.answer("2").await;
     assert!(reply.contains("Use a grid"), "{reply}");
-    assert!(!owner_gets_it(hold).await, "no push once the Lead answered");
+    // The push still waits: it goes out if the answer can't be delivered.
+    assert_eq!(*hold.borrow(), Settled::Open);
     let shown = c.shown().expect("the owner sees it, with Undo");
     assert_eq!(shown.answer, "Use a grid");
     assert_eq!(shown.lead_name, "Kapten");
@@ -369,6 +405,10 @@ async fn the_lead_answers_a_card_and_the_owner_is_not_pushed() {
     };
     let answers = styr_core::event::answers_of(&option).unwrap();
     assert_eq!(answers["Keep the list or use a grid?"], "Use a grid");
+    assert!(
+        !owner_gets_it(hold).await,
+        "no push once the helper has the answer"
+    );
     assert!(c.shown().is_none());
     let resolved =
         c.d.lock()
@@ -482,9 +522,9 @@ async fn a_plain_question_at_turn_end_gets_the_leads_answer_as_a_prompt() {
         "{sent:?}"
     );
     c.answer("Export, as in the brief").await;
-    assert!(!owner_gets_it(hold).await);
     let id = c.shown().unwrap().id;
     c.d.deliver_lead_answer(&c.helper, &id).await;
+    assert!(!owner_gets_it(hold).await);
     let to_helper: Vec<_> =
         c.d.prompts
             .snapshot(&c.helper)
@@ -513,4 +553,151 @@ async fn the_owner_typing_first_closes_a_plain_offer() {
     c.d.lead_answers_saw(&typed);
     assert!(!owner_gets_it(hold).await, "no push: the owner answered");
     assert!(refused(c.answer_as(AGENT, Some("Export"), false).await).contains("no question"));
+}
+
+#[test]
+fn a_markdown_next_header_is_left_out_too() {
+    assert_eq!(
+        plain_question("Which name do you prefer?\n\n**Next:**\n- Use `Export`\n- Use `Share`"),
+        Some("Which name do you prefer?".into())
+    );
+    assert_eq!(
+        plain_question("Which name?\n\n## Next:\n1. Export"),
+        Some("Which name?".into())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_names_its_question() {
+    let c = crew();
+    let (ev, _r, _w) = c.card(card_input("Keep the list or use a grid?"));
+    let _hold = c.d.lead_answer_hold(&ev).unwrap();
+    let first = c.offer_id();
+    c.d.offer_expired(&c.helper, &first);
+    let (ev, _r, _w) = c.card(card_input("Bold or regular titles?"));
+    let _hold = c.d.lead_answer_hold(&ev).unwrap();
+    // A late answer (or pass) meant for the first question doesn't land on this one.
+    let why = refused(
+        c.answer_offer(AGENT, Some(first.clone()), Some("1"), false)
+            .await,
+    );
+    assert!(why.contains("no longer waiting"), "{why}");
+    let why = refused(c.answer_offer(AGENT, Some(first), None, true).await);
+    assert!(why.contains("no longer waiting"), "{why}");
+    assert!(refused(c.answer_offer(AGENT, None, Some("1"), false).await).contains("--offer"));
+    assert!(c.shown().is_none());
+    assert!(
+        c.d.lead_answers.lock().contains_key(&c.helper),
+        "still open"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_offer_leaves_no_queued_copy() {
+    let c = crew();
+    let (ev, _r, _w) = c.card(card_input("Keep the list or use a grid?"));
+    let _hold = c.d.lead_answer_hold(&ev).unwrap();
+    let ask = format!("{ASK_PREFIX}{}", c.offer_id());
+    assert!(c.d.lock().store.has_queued_prompt(&c.lead, &ask).unwrap());
+    c.d.offer_expired(&c.helper, &c.offer_id());
+    assert!(!c.d.lock().store.has_queued_prompt(&c.lead, &ask).unwrap());
+    assert!(c.offers_to_lead().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owners_reply_first_wins_over_a_staged_answer() {
+    let c = crew();
+    let ev = c.turn_ends("Should the button say Export or Share?");
+    let hold = c.d.lead_answer_hold(&ev).unwrap();
+    c.answer("Export").await;
+    let id = c.shown().unwrap().id;
+    // Accepted, not yet picked up: no UserMessage so far.
+    c.d.send_prompt(&c.helper, "Share", "phone-1".into(), None)
+        .unwrap();
+    c.d.deliver_lead_answer(&c.helper, &id).await;
+    let from_kapten =
+        c.d.prompts
+            .snapshot(&c.helper)
+            .into_iter()
+            .filter(|p| p.device.as_str() == DEVICE)
+            .count();
+    assert_eq!(from_kapten, 0, "no second reply after the owner's");
+    assert!(!owner_gets_it(hold).await, "the owner answered; no push");
+    assert!(c.notices().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undeliverable_answer_goes_to_the_owner() {
+    let c = crew();
+    let (ev, request, _wait) = c.card(card_input("Keep the list or use a grid?"));
+    let hold = c.d.lead_answer_hold(&ev).unwrap();
+    c.answer("2").await;
+    let id = c.shown().unwrap().id;
+    // The hook stopped waiting, unseen by the offer.
+    c.d.broker.close(&c.helper, &request);
+    c.d.deliver_lead_answer(&c.helper, &id).await;
+    assert!(owner_gets_it(hold).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_about_to_time_out_is_the_owners() {
+    let c = crew();
+    let soon = Some(now_ms() + 90_000);
+    let (ev, _r, _w) = c.card_until(
+        "AskUserQuestion",
+        card_input("Keep the list or use a grid?"),
+        soon,
+    );
+    assert!(
+        c.d.lead_answer_hold(&ev).is_none(),
+        "no time left for the owner after the Lead"
+    );
+    let later = Some(now_ms() + 180_500);
+    let (ev, _r, _w) = c.card_until(
+        "AskUserQuestion",
+        card_input("Bold or regular titles?"),
+        later,
+    );
+    assert!(c.d.lead_answer_hold(&ev).is_some());
+    let sent = c.offers_to_lead();
+    assert!(
+        sent.iter().any(|t| t.contains("You have 90 seconds")),
+        "{sent:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_about_deleting_is_the_owners() {
+    let c = crew();
+    let mut input = card_input("Proceed?");
+    input["questions"][0]["header"] = json!("Delete old backups");
+    let (ev, _r, _w) = c.card(input);
+    assert!(c.d.lead_answer_hold(&ev).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_keeps_the_cards_own_question_key() {
+    let c = crew();
+    let (ev, _r, wait) = c.card(card_input("Keep the list or use a grid? "));
+    let _hold = c.d.lead_answer_hold(&ev).unwrap();
+    c.answer("1").await;
+    let id = c.shown().unwrap().id;
+    c.d.deliver_lead_answer(&c.helper, &id).await;
+    let PermissionOutcome::Selected { option, .. } = wait.await else {
+        panic!("the card was answered");
+    };
+    let answers = styr_core::event::answers_of(&option).unwrap();
+    assert_eq!(answers["Keep the list or use a grid? "], "Keep the list");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_the_setting_off_gives_open_questions_to_the_owner() {
+    let c = crew();
+    let (ev, _r, _w) = c.card(card_input("Keep the list or use a grid?"));
+    let hold = c.d.lead_answer_hold(&ev).unwrap();
+    c.answer("1").await;
+    c.d.set_lead_answers_enabled(false).unwrap();
+    assert!(owner_gets_it(hold).await);
+    assert!(c.shown().is_none());
+    assert!(refused(c.answer_as(AGENT, Some("2"), false).await).contains("no question"));
 }

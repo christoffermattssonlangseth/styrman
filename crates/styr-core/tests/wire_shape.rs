@@ -2614,11 +2614,13 @@ fn lead_answers_are_additive() {
     assert_eq!(kind, styr_core::event::PermissionDecisionKind::LeadAnswer);
     let ipc = styr_core::ipc::Request::LeadAnswer {
         session: "S".into(),
+        offer: Some("a1".into()),
         answer: None,
         owner: true,
         launch_id: None,
     };
     let v = serde_json::to_value(&ipc).unwrap();
     assert_eq!(v["owner"], true);
+    assert_eq!(v["offer"], "a1");
     assert!(v.get("answer").is_none());
 }

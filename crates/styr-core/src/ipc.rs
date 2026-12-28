@@ -417,6 +417,10 @@ pub enum Request {
     /// (`owner`) passes it on to the owner.
     LeadAnswer {
         session: SessionId,
+        /// The offer's id, as the question named it: an answer meant for an
+        /// earlier question never lands on a newer one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answer: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

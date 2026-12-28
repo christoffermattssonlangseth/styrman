@@ -1352,7 +1352,19 @@ pub async fn run_notifier(daemon: Arc<Daemon>, mut stop: watch::Receiver<bool>) 
                 notification_for_event(&ev.kind, &ev.session, agent, &repo, false, took, true);
             if let Some(mut n) = short.filter(|n| n.category == Some("TURN")) {
                 n.request = Some(format!("turn-{}", ev.seq));
-                daemon.bundle_short_finish(&n).await;
+                // A helper's question its Lead looks at first: nothing is bundled
+                // before it decides, and a question that comes to you is a push of
+                // its own.
+                if let Some(hold) = daemon.lead_answer_hold(&ev) {
+                    let d = daemon.clone();
+                    tokio::spawn(async move {
+                        if crate::daemon::lead_answers::owner_gets_it(hold).await {
+                            d.push_to_devices(&n, false).await;
+                        }
+                    });
+                } else {
+                    daemon.bundle_short_finish(&n).await;
+                }
             }
             continue;
         };

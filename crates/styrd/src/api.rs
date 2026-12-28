@@ -6140,7 +6140,9 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         // Lets Leads answer helpers' questions: owner only.
         ClientMsg::SetLeadAnswers { .. } => (Need::Manage, None, ""),
         // The question waits for whoever may answer its session's questions.
-        ClientMsg::UndoLeadAnswer { session, .. } => (Need::Approve, Some(session), ""),
+        // The owner's call, like the setting: a team approver outside the helper's
+        // workspace must not take a question back.
+        ClientMsg::UndoLeadAnswer { session, .. } => (Need::Manage, Some(session), ""),
         // The screen shows everything on the Mac: owner only.
         ClientMsg::RequestScreenGlance { .. } => (Need::Manage, None, ""),
         // Lets another app run agents in a folder: owner only.

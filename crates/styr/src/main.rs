@@ -586,6 +586,9 @@ enum Cmd {
     Answer {
         /// The helper's session id, as the question named it.
         session: String,
+        /// The question's id, as the question named it.
+        #[arg(long)]
+        offer: String,
         /// The answer: an option's number or label, or your own words.
         text: Vec<String>,
         /// Don't answer: the owner is asked now.
@@ -2078,6 +2081,7 @@ fn main() -> Result<()> {
         }
         Cmd::Answer {
             session,
+            offer,
             text,
             owner,
         } => {
@@ -2085,6 +2089,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(owner || !text.trim().is_empty(), "give an answer, or pass it on with --owner");
             let Response::LeadAnswered { message } = call(Request::LeadAnswer {
                 session: SessionId::from(session.as_str()),
+                offer: Some(offer),
                 answer: (!owner).then_some(text),
                 owner,
                 launch_id: launch_id(),
