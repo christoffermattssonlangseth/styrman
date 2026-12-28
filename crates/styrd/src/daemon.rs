@@ -2047,10 +2047,22 @@ impl Daemon {
                         tool,
                         options,
                         decided_by,
+                        command_comparison,
                         ..
                     } = &mut kind
                     && decided_by.is_none()
                 {
+                    if tool.kind == styr_core::event::ToolKind::Execute
+                        && let Some(command) = policy::extract_command(tool)
+                        && let Some(cwd) = rec.current_cwd.as_deref().or(rec.cwd.as_deref())
+                        && cwd.is_absolute()
+                    {
+                        *command_comparison = inner.store.command_changes(cwd, command)
+                            .unwrap_or_else(|error| {
+                                tracing::warn!(%error, session = %rec.id, "comparing command approvals");
+                                None
+                            });
+                    }
                     // This is display metadata. Failure to resolve the scope must
                     // leave the original request and permission flow intact.
                     *decided_by = Self::open_permission_decision(&inner.store, &rec.id, tool, options)
@@ -6072,6 +6084,7 @@ impl Daemon {
             matches!(
                 &event.kind,
                 EventKind::PermissionRequested { decided_by: Some(_), .. }
+                    | EventKind::PermissionRequested { command_comparison: Some(_), .. }
                     | EventKind::PermissionResolved { decided_by: Some(_), .. }
                     | EventKind::Notice { .. }
             )
@@ -6111,7 +6124,8 @@ impl Daemon {
         }
 
         if !events.iter_mut().any(|event| {
-            decision(&mut event.kind).is_some_and(|explanation| explanation.is_some())
+            matches!(&event.kind, EventKind::PermissionRequested { command_comparison: Some(_), .. })
+                || decision(&mut event.kind).is_some_and(|explanation| explanation.is_some())
                 || private_notice(&event.kind).is_some()
         }) {
             return;
@@ -6132,6 +6146,11 @@ impl Daemon {
         let person = access.and_then(|(person, _)| person);
         let mut workspaces = None;
         for event in events {
+            if !personal_device
+                && let EventKind::PermissionRequested { command_comparison, .. } = &mut event.kind
+            {
+                *command_comparison = None;
+            }
             if let Some(explanation) = decision(&mut event.kind)
                 && let Some(details) = explanation
             {
@@ -8307,6 +8326,7 @@ mod tests {
                             locations: vec![],
                         },
                         decided_by: None,
+                        command_comparison: None,
                     }],
                 )
                 .unwrap();

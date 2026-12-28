@@ -5,6 +5,56 @@
 
 import SwiftUI
 
+/// Shared by the chat and terminal approval cards on iOS, Catalyst and macOS.
+struct CommandComparisonLine: View {
+    let item: PermissionItem
+
+    /// Keep a separate count visible even when the first token alone
+    /// fills the two lines available above a pinned card's buttons.
+    static func preview(_ tokens: [String]) -> (text: String, more: Int) {
+        let visible = tokens.prefix(3)
+        let text = visible.joined(separator: " ")
+            .replacingOccurrences(of: "\n", with: #"\n"#)
+            .replacingOccurrences(of: "\t", with: #"\t"#)
+        return (text, tokens.count - visible.count)
+    }
+
+    @ViewBuilder var body: some View {
+        if item.isOpen, item.tool.kind == .execute, let diff = item.commandComparison {
+            VStack(alignment: .leading, spacing: 2) {
+                if diff.folderChanged || diff.flagsRemoved {
+                    Text([diff.folderChanged ? "Different working folder" : nil,
+                          diff.flagsRemoved ? "Flag removed" : nil].compactMap { $0 }.joined(separator: " · "))
+                        .foregroundStyle(Theme.attention)
+                        .fontWeight(.semibold)
+                        .lineLimit(2)
+                } else if diff.tokens.isEmpty {
+                    Text("Same as before")
+                }
+                if !diff.tokens.isEmpty {
+                    let preview = Self.preview(diff.tokens)
+                    let changes = Text(verbatim: preview.text)
+                        .font(.system(.footnote, design: .monospaced).weight(.semibold))
+                        .foregroundColor(Theme.attention)
+                    HStack(alignment: .lastTextBaseline, spacing: 4) {
+                        Text("Like one you allowed before, except: \(changes)")
+                            .lineLimit(2)
+                        if preview.more > 0 {
+                            Text("and \(preview.more) more")
+                                .lineLimit(1)
+                                .layoutPriority(1)
+                                .foregroundStyle(Theme.attention)
+                        }
+                    }
+                    .textSelection(.enabled)
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(Theme.textSecondary)
+        }
+    }
+}
+
 struct AgentQuestion: Hashable {
     struct Option: Hashable {
         let label: String

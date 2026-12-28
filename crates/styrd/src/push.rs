@@ -1585,6 +1585,7 @@ mod tests {
             options: vec![],
             expires_at_ms: None,
             decided_by: None,
+            command_comparison: None,
         }
     }
 
@@ -1823,6 +1824,7 @@ mod tests {
             options: vec![],
             expires_at_ms: None,
             decided_by: None,
+            command_comparison: None,
         };
         let n = notification_for(&ev, &s, "Claude", "repo", false, None).unwrap();
         assert_eq!(n.body, "Is waiting: Claude asks to trust the folder");
@@ -1853,6 +1855,7 @@ mod tests {
             options: vec![],
             expires_at_ms: None,
             decided_by: None,
+            command_comparison: None,
         };
         let n = notification_for(&ev, &s, "Claude", "reCORD", true, None).unwrap();
         assert_eq!(

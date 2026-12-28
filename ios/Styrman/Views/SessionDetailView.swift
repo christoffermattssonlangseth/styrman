@@ -1806,6 +1806,7 @@ struct PermissionCard: View {
     private var card: some View {
         if terminal {
             VStack(alignment: .leading, spacing: 4) {
+                CommandComparisonLine(item: item)
                 Text("? Allow: " + title).foregroundStyle(Theme.attention).textSelection(.enabled)
                 if let reason { Text(reason).foregroundStyle(Theme.textSecondary) }
                 if !item.isOpen {
@@ -1898,6 +1899,7 @@ struct PermissionCard: View {
                 }
             }
 
+            CommandComparisonLine(item: item)
             // What it's about, compact: commands in a small monospaced well, edits as a diff.
             if let diffs = connection.existingTimeline(for: sessionId)?.diffs(for: item) {
                 DiffPreview(diffs: diffs, cwd: cwd, maxLines: pinned ? 8 : 24)

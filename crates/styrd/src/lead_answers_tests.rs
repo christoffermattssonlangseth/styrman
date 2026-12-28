@@ -193,6 +193,7 @@ impl Crew {
                 options,
                 expires_at_ms,
                 decided_by: None,
+                command_comparison: None,
             },
         );
         (ev, request, wait)

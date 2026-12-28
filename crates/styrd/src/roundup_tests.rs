@@ -148,6 +148,7 @@ fn ask(d: &Daemon, session: &SessionId, request: &str, expires_at_ms: Option<i64
             options: vec![],
             expires_at_ms,
             decided_by: None,
+            command_comparison: None,
         }],
     );
     note("PERMISSION", Some(session.clone()), request, "perm")

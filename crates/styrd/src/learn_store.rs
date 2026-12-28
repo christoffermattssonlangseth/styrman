@@ -5,6 +5,8 @@
 use super::Store;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::path::Path;
+use styr_core::event::CommandComparison;
 
 const SCHEMA_LEARN: &str = r#"
 CREATE TABLE IF NOT EXISTS approval_history (
@@ -109,6 +111,24 @@ fn answer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAnswer> {
         picks: r.get(5)?,
         answer: r.get(6)?,
         created_ms: r.get(7)?,
+    })
+}
+
+pub(super) struct CommandFolder {
+    pub cwd: String,
+    pub repo: String,
+}
+
+pub(super) fn command_folder(path: &str) -> Option<CommandFolder> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let cwd = path.canonicalize().ok()?;
+    let repo = crate::daemon::tokens::main_checkout(&cwd);
+    Some(CommandFolder {
+        cwd: cwd.to_str()?.to_owned(),
+        repo: repo.to_str()?.to_owned(),
     })
 }
 
@@ -229,6 +249,76 @@ impl Store {
                 .execute("DELETE FROM saved_answers WHERE id = ?1", [id])?;
         }
         Ok(answer)
+    }
+
+    /// Full commands live only in the event store. The learning keys deliberately
+    /// omit arguments and risky operations, both of which matter here.
+    pub(crate) fn command_changes(
+        &self,
+        cwd: &Path,
+        command: &str,
+    ) -> Result<Option<CommandComparison>> {
+        use crate::{command_diff, policy};
+        use styr_core::event::EventKind;
+
+        if command.len() > command_diff::MAX_BYTES {
+            return Ok(None);
+        }
+        let Some(folder) = cwd.to_str().and_then(command_folder) else {
+            return Ok(None);
+        };
+        let personal = self.team_mode()? == policy::Mode::Personal;
+        // Bound the index walk *before* any JSON reads or repo filters, even
+        // on a first visit. CROSS JOIN keeps the small recent set outermost.
+        // "mac" is the owner-only local IPC answer. Skip requests with no
+        // captured folder: today's session folder cannot establish it.
+        let mut stmt = self.conn.prepare_cached(
+            "WITH recent AS MATERIALIZED (
+                 SELECT rowid AS id FROM events INDEXED BY events_catch_up_time
+                 WHERE kind = 'permission_resolved'
+                 ORDER BY at_ms DESC, session_id DESC, seq DESC LIMIT 512
+             )
+             SELECT q.body, json_extract(q.body, '$.command_cwd') = ?3
+             FROM recent CROSS JOIN events a ON a.rowid = recent.id
+             LEFT JOIN devices d ON d.id = json_extract(a.body, '$.by.device')
+             LEFT JOIN people p ON p.id = d.person_id AND p.removed = 0
+             CROSS JOIN events q ON q.rowid = (
+                 SELECT r.rowid FROM events r WHERE r.session_id = a.session_id
+                   AND r.kind = 'permission_requested' AND r.seq < a.seq
+                   AND (CASE WHEN json_valid(r.body) THEN json_extract(r.body, '$.request') END)
+                       = json_extract(a.body, '$.request')
+                 ORDER BY r.seq DESC LIMIT 1)
+             WHERE json_valid(a.body) AND json_valid(q.body)
+               AND json_extract(a.body, '$.by.by') = 'phone'
+               AND json_extract(a.body, '$.decided_by') IS NULL
+               AND json_extract(a.body, '$.outcome.outcome') = 'selected'
+               AND json_extract(a.body, '$.outcome.kind') IN ('allow_once', 'allow_always')
+               AND (json_extract(a.body, '$.by.device') = 'mac' OR p.role = 'owner'
+                    OR (?1 AND d.id IS NOT NULL AND d.person_id IS NULL))
+               AND json_extract(q.body, '$.tool.kind') = 'execute'
+               AND json_extract(q.body, '$.command_cwd') IS NOT NULL
+               AND (json_extract(q.body, '$.command_repo') = ?2
+                    OR (json_extract(q.body, '$.command_repo') IS NULL
+                        AND json_extract(q.body, '$.command_cwd') = ?3))
+             ORDER BY a.at_ms DESC, a.session_id DESC, a.seq DESC LIMIT 128",
+        )?;
+        let mut rows = stmt.query(params![personal, folder.repo, folder.cwd])?;
+        let mut commands = Vec::new();
+        while let Some(row) = rows.next()? {
+            let body = row.get_ref(0)?.as_str()?;
+            if let Ok(EventKind::PermissionRequested { tool, .. }) = serde_json::from_str(body)
+                && let Some(previous) = policy::extract_command(&tool)
+                && previous.len() <= command_diff::MAX_BYTES
+            {
+                commands.push((previous.to_owned(), row.get::<_, bool>(1)?));
+            }
+        }
+        Ok(command_diff::compare(
+            command,
+            commands
+                .iter()
+                .map(|(command, same)| (command.as_str(), *same)),
+        ))
     }
 
     /// Count one answer the user gave, and return the new totals.
@@ -367,6 +457,208 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_history_tracks_worktrees_and_bounds_the_resolution_scan() -> Result<()> {
+        use std::fs;
+        use styr_core::event::{EventKind, EventSource};
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let repo = root.join("repo");
+        let alias = root.join("alias");
+        let nested = repo.join("nested");
+        fs::create_dir_all(nested.join(".git"))?;
+        for name in ["one", "two"] {
+            let tree = root.join(name);
+            let meta = repo.join(".git/worktrees").join(name);
+            fs::create_dir_all(&meta)?;
+            fs::create_dir(&tree)?;
+            fs::write(tree.join(".git"), format!("gitdir: {}\n", meta.display()))?;
+            fs::write(meta.join("commondir"), "../..\n")?;
+            fs::write(meta.join("gitdir"), format!("{}/.git\n", tree.display()))?;
+        }
+        let one = root.join("one");
+        std::os::unix::fs::symlink(&one, &alias)?;
+        let mut store = Store::open_in_memory()?;
+        let (session, _) = store.upsert_session(
+            &SessionUpdate {
+                native: Some(NativeSessionRef::new(AgentKind::Claude, "tree")),
+                cwd: Some(alias),
+                ..Default::default()
+            },
+            0,
+        )?;
+        let command = "rm -rf .";
+        let request = serde_json::from_value(serde_json::json!({
+            "type":"permission_requested", "request":"r", "options":[],
+            "tool":{"name":"Bash","kind":"execute","title":"Run","input":{"command":command}}
+        }))?;
+        let answer: EventKind = serde_json::from_value(serde_json::json!({
+            "type":"permission_resolved","request":"r","by":{"by":"phone","device":"mac"},
+            "outcome":{"outcome":"selected","option":"allow","kind":"allow_once"}
+        }))?;
+        store.append(&session.id, EventSource::Hook, request, 1)?;
+        store.append(&session.id, EventSource::Daemon, answer, 2)?;
+        assert_eq!(
+            store.command_changes(&one, command)?,
+            Some(CommandComparison::default())
+        );
+        for cwd in [repo, root.join("two")] {
+            let diff = store.command_changes(&cwd, command)?.unwrap();
+            assert!(diff.command_folder_changed && diff.new_command_tokens.is_empty());
+        }
+        assert_eq!(store.command_changes(&nested, command)?, None);
+
+        // A missing historical folder must not borrow the session's current cwd.
+        store.conn.execute(
+            "UPDATE events SET body = json_remove(body, '$.command_cwd') WHERE seq = 1",
+            [],
+        )?;
+        assert_eq!(store.command_changes(&one, command)?, None);
+        store.conn.execute(
+            "UPDATE events SET body = json_set(body, '$.command_cwd', ?1) WHERE seq = 1",
+            [one.to_str().unwrap()],
+        )?;
+        assert!(store.command_changes(&one, command)?.is_some());
+        // Newer unrelated resolutions consume the scan budget before filtering.
+        store.conn.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM n WHERE i < 514)
+             INSERT INTO events(session_id, seq, at_ms, source, kind, body)
+             SELECT ?1, i, i, 'daemon', 'permission_resolved', '{}' FROM n",
+            [session.id.as_str()],
+        )?;
+        assert_eq!(store.command_changes(&one, command)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn command_comparison_only_uses_the_owners_confirmed_answers() -> Result<()> {
+        use crate::policy::{Mode, Role};
+        use styr_core::event::*;
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+
+        let mut store = Store::open_in_memory()?;
+        store.insert_device("phone", "Phone", b"hash", 0)?;
+        let repo = tempfile::tempdir()?;
+        let cwd = repo.path().canonicalize()?;
+        let session = store
+            .upsert_session(
+                &SessionUpdate {
+                    native: Some(NativeSessionRef::new(AgentKind::Antigravity, "old")),
+                    cwd: Some(cwd.clone()),
+                    ..Default::default()
+                },
+                1,
+            )?
+            .0
+            .id;
+        let allow = PermissionOutcome::Selected {
+            option: "yes".into(),
+            kind: OptionKind::AllowAlways,
+        };
+        let phone = Resolver::Phone("phone".into());
+        for (request, by, outcome, expected) in [
+            ("auto", Resolver::Daemon, allow.clone(), None),
+            (
+                "sent",
+                phone.clone(),
+                PermissionOutcome::SentUnconfirmed {
+                    option: "yes".into(),
+                },
+                None,
+            ),
+            (
+                "owner",
+                phone,
+                allow,
+                Some(CommandComparison {
+                    new_command_tokens: vec!["prod".to_owned()],
+                    ..Default::default()
+                }),
+            ),
+        ] {
+            store.append(
+                &session,
+                EventSource::Pty,
+                EventKind::PermissionRequested {
+                    request: request.into(),
+                    call: None,
+                    reason: None,
+                    options: vec![],
+                    tool: ToolInfo {
+                        name: "run_command".into(),
+                        kind: ToolKind::Execute,
+                        title: "Run".into(),
+                        input: serde_json::json!({"CommandLine": "ssh test"}),
+                        locations: vec![],
+                    },
+                    expires_at_ms: None,
+                    decided_by: None,
+                    command_comparison: None,
+                },
+                2,
+            )?;
+            store.append(
+                &session,
+                EventSource::Daemon,
+                EventKind::PermissionResolved {
+                    request: request.into(),
+                    outcome,
+                    by,
+                    decided_by: None,
+                },
+                3,
+            )?;
+            assert_eq!(store.command_changes(&cwd, "ssh prod")?, expected);
+        }
+        store.add_person("p", "Paired", Role::Approver, 4)?;
+        store.link_device_to_person("phone", Some("p"))?;
+        store.set_team_mode(Mode::Team)?;
+        assert_eq!(store.command_changes(&cwd, "ssh test")?, None);
+        store.set_person_role("p", Role::Owner)?;
+        assert_eq!(
+            store.command_changes(&cwd, "ssh test")?,
+            Some(CommandComparison::default())
+        );
+
+        // A new session in that repo gets the comparison on its request,
+        // including after replay. Unscoped readers don't get owner history.
+        let daemon = crate::Daemon::open(store, vec![])?;
+        let native = NativeSessionRef::new(AgentKind::Claude, "new");
+        let session = daemon.set_sharing(&native, true)?;
+        let mut update = SessionUpdate::for_native(native);
+        update.cwd = Some(cwd);
+        let request: EventKind = serde_json::from_value(serde_json::json!({
+            "type": "permission_requested", "request": "new", "options": [],
+            "tool": {"name": "Bash", "kind": "execute", "title": "Run",
+                     "input": {"command": "ssh prod"}}
+        }))?;
+        daemon.ingest(&update, EventSource::Hook, vec![request])?;
+        for (viewer, expected) in [
+            (
+                Some("phone"),
+                Some(CommandComparison {
+                    new_command_tokens: vec!["prod".to_owned()],
+                    ..Default::default()
+                }),
+            ),
+            (None, None),
+        ] {
+            let events = daemon.phone_events(viewer, &session, 0, 10)?.unwrap();
+            let EventKind::PermissionRequested {
+                command_comparison, ..
+            } = &events.last().unwrap().kind
+            else {
+                panic!("missing approval")
+            };
+            assert_eq!(command_comparison, &expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_tables_appear_in_any_store_without_a_schema_version_of_their_own() {

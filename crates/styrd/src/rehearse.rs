@@ -640,6 +640,7 @@ impl Daemon {
                 options,
                 expires_at_ms: Some(now_ms() + APPROVAL_WAIT.as_millis() as i64),
                 decided_by: None,
+                command_comparison: None,
             }],
         )?;
         match wait.await {

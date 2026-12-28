@@ -419,6 +419,7 @@ mod tests {
                         locations: vec![],
                     },
                     decided_by: None,
+                    command_comparison: None,
                 }],
             )
             .unwrap();

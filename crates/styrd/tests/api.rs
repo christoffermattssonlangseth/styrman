@@ -1617,6 +1617,7 @@ async fn only_resolved_answers_are_audited() {
                 locations: vec![],
             },
             decided_by: None,
+            command_comparison: None,
         }],
     )
     .await;

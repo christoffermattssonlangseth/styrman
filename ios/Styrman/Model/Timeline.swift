@@ -56,9 +56,11 @@ struct PermissionItem: Hashable, Sendable {
     var requestedAt: Date? = nil
     var resolution: (outcome: PermissionOutcome, by: Resolver)?
     var decision: PermissionDecision? = nil
+    var commandComparison: CommandComparison? = nil
 
     static func == (a: Self, b: Self) -> Bool {
         a.request == b.request && a.isOpen == b.isOpen && a.decision == b.decision
+            && a.commandComparison == b.commandComparison
     }
     func hash(into h: inout Hasher) { h.combine(request) }
 
@@ -206,7 +208,7 @@ final class SessionTimeline {
     /// A card the Mac says is open but whose event was never applied: add it
     /// without reloading what's on screen.
     func restoreCard(_ event: Event) {
-        guard case .permissionRequested(let request, _, _, _, _, _) = event.kind,
+        guard case .permissionRequested(let request, _, _, _, _, _, _) = event.kind,
               !hasPermission(request), event.seq <= lastSeq else { return }
         var newItems = items
         var newPending = storedPending
@@ -1651,11 +1653,12 @@ final class SessionTimeline {
                 append(.tool(id: key, item), to: &items)
             }
             return true
-        case .permissionRequested(let request, let tool, let reason, let options, let expires, let decision):
+        case .permissionRequested(let request, let tool, let reason, let options, let expires, let decision, let commandComparison):
             permissionIndex[request] = items.count
             let exp = expires.map { Date(timeIntervalSince1970: Double($0) / 1000) }
             append(.permission(id: key, PermissionItem(request: request, tool: tool, reason: reason, options: options,
-                                                      expiresAt: exp, requestedAt: e.at, decision: decision)), to: &items)
+                                                      expiresAt: exp, requestedAt: e.at, decision: decision,
+                                                      commandComparison: commandComparison)), to: &items)
             return true
         case .permissionResolved(let request, let outcome, let by, let decision):
             if let i = permissionIndex[request], case .permission(let iid, var p) = items[i] {

@@ -481,6 +481,7 @@ impl Daemon {
             options,
             expires_at_ms: None,
             decided_by: None,
+            command_comparison: None,
         };
         let (_, seqs, _) = self.ingest_current(
             g,

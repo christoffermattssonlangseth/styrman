@@ -607,6 +607,7 @@ fn permission_decision_shapes() {
             options: vec![],
             expires_at_ms: None,
             decided_by: Some(decision.clone()),
+            command_comparison: None,
         },
         json!({
             "type": "permission_requested", "request": "r1", "call": null,
@@ -669,6 +670,50 @@ fn permission_decision_accepts_future_enum_values() {
 }
 
 #[test]
+fn command_comparison_is_optional_and_distinguishes_a_repeat() {
+    let changed = json!({
+        "type":"permission_requested", "request":"r", "call":null, "tool":bash_tool(),
+        "reason":null, "options":[], "expires_at_ms":null, "new_command_tokens":[],
+        "command_folder_changed":true, "command_flags_removed":true
+    });
+    let event: EventKind = serde_json::from_value(changed.clone()).unwrap();
+    assert!(matches!(
+        &event,
+        EventKind::PermissionRequested {
+            command_comparison: Some(CommandComparison {
+                command_folder_changed: true,
+                command_flags_removed: true,
+                ..
+            }),
+            ..
+        }
+    ));
+    assert_eq!(serde_json::to_value(event).unwrap(), changed);
+    for tokens in [vec![], vec!["--force", "prod"]] {
+        roundtrip(
+            &EventKind::PermissionRequested {
+                request: "r1".into(),
+                call: None,
+                tool: bash_tool(),
+                reason: None,
+                options: vec![],
+                expires_at_ms: None,
+                decided_by: None,
+                command_comparison: Some(CommandComparison {
+                    new_command_tokens: tokens.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                }),
+            },
+            json!({
+                "type": "permission_requested", "request": "r1", "call": null,
+                "tool": bash_tool(), "reason": null, "options": [], "expires_at_ms": null,
+                "new_command_tokens": tokens
+            }),
+        );
+    }
+}
+
+#[test]
 fn permission_shapes() {
     roundtrip(
         &EventKind::PermissionRequested {
@@ -690,6 +735,7 @@ fn permission_shapes() {
             ],
             expires_at_ms: Some(1000),
             decided_by: None,
+            command_comparison: None,
         },
         json!({
             "type": "permission_requested", "request": "r1", "call": "toolu_1",

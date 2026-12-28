@@ -75,6 +75,7 @@ fn seed(db: &Path, agent: AgentKind, native: &str, cwd: &Path, pid: u32, working
             options: vec![],
             expires_at_ms: None,
             decided_by: None,
+            command_comparison: None,
         }
     };
     store.append(&rec.id, EventSource::Hook, next, at).unwrap();

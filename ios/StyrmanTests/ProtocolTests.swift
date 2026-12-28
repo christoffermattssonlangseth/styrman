@@ -211,8 +211,9 @@ private func event(_ seq: UInt64, _ kind: String) -> String {
          "options":[{"id":"allow","kind":"allow_once","label":"Allow once"},{"id":"deny","kind":"reject_once","label":"Deny"}],
          "expires_at_ms":1000}
         """#)
-        guard case .permissionRequested(_, let tool, _, let options, let exp, let decidedBy) = req else { Issue.record("wrong kind"); return }
+        guard case .permissionRequested(_, let tool, _, let options, let exp, let decidedBy, let tokens) = req else { Issue.record("wrong kind"); return }
         #expect(decidedBy == nil)
+        #expect(tokens == nil)
         #expect(options.map(\.kind) == [.allowOnce, .rejectOnce])
         #expect(exp == 1000)
 
@@ -721,6 +722,30 @@ private final class RecallTestDaemon: LocalDaemon {
 @Suite @MainActor struct TimelineTests {
     private func events(_ kinds: [String]) throws -> [Event] {
         try kinds.enumerated().map { i, k in try decode(Event.self, event(UInt64(i + 1), k)) }
+    }
+
+    @Test func commandComparisonSurvivesReplay() throws {
+        let tool = #"{"name":"Bash","kind":"execute","title":"Run git push","input":{"command":"git push --force prod"}}"#
+        for (field, expected) in [(#"["--force","prod"]"#, ["--force", "prod"]), ("[]", []), ("42", nil)] as [(String, [String]?)] {
+            let timeline = SessionTimeline(sessionId: "S")
+            timeline.apply(try events([
+                #"{"type":"permission_requested","request":"r","tool":\#(tool),"options":[],"new_command_tokens":\#(field)}"#
+            ]))
+            let item = try #require(timeline.openPermissions.first)
+            #expect(item.commandComparison?.tokens == expected)
+        }
+    }
+
+    @Test func changedCommandContextAndLongPreviews() throws {
+        let timeline = SessionTimeline(sessionId: "S")
+        timeline.apply(try events([
+            #"{"type":"permission_requested","request":"r","tool":{"name":"Bash","kind":"execute","title":"Run","input":{}},"options":[],"new_command_tokens":[],"command_folder_changed":true,"command_flags_removed":true}"#
+        ]))
+        let diff = try #require(timeline.openPermissions.first?.commandComparison)
+        #expect(diff.tokens.isEmpty && diff.folderChanged && diff.flagsRemoved)
+        let preview = CommandComparisonLine.preview(Array(repeating: "first\nsecond", count: 80))
+        #expect(preview.more == 77)
+        #expect(!preview.text.contains("\n"))
     }
 
     @Test func permissionDecisionMovesFromOpenCardToResolution() throws {

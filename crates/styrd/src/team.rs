@@ -1836,6 +1836,7 @@ pub(crate) mod tests {
                     locations: vec![],
                 },
                 decided_by: None,
+                command_comparison: None,
             }],
         )
         .unwrap();
@@ -2102,6 +2103,7 @@ pub(crate) mod tests {
                     options: vec![],
                     expires_at_ms: None,
                     decided_by: None,
+                    command_comparison: None,
                 },
                 resolution.clone(),
             ],
@@ -2325,6 +2327,7 @@ pub(crate) mod tests {
                     locations: vec![],
                 },
                 decided_by: None,
+                command_comparison: None,
             }],
         )
         .unwrap();

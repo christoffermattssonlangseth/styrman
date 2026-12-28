@@ -760,7 +760,7 @@ fn normalize_remote(url: &str) -> Option<String> {
 
 /// The main checkout a session's folder belongs to: a linked worktree maps to the repo it
 /// was made from, so worktrees group under their repo.
-fn main_checkout(cwd: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn main_checkout(cwd: &std::path::Path) -> std::path::PathBuf {
     let root = super::learn::repo_root(cwd);
     super::learn::linked_worktree_of(&root).map_or(root, |(main, _)| main)
 }

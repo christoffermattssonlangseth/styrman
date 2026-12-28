@@ -24,6 +24,7 @@ fn asks(request: &str, name: &str, kind: ToolKind, input: Value) -> EventKind {
         options: vec![],
         expires_at_ms: None,
         decided_by: None,
+        command_comparison: None,
     }
 }
 

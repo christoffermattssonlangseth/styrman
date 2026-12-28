@@ -724,6 +724,7 @@ struct MacApprovalCard: View {
             QuestionCard(item: item, sessionId: sessionId)
         } else if terminal {
             VStack(alignment: .leading, spacing: 5) {
+                CommandComparisonLine(item: item)
                 Text("? Allow: " + title)
                     .foregroundStyle(Theme.attention)
                     .textSelection(.enabled)
@@ -832,6 +833,7 @@ struct MacApprovalCard: View {
                 }
             }
 
+            CommandComparisonLine(item: item)
             Text(title)
                 .font(item.tool.kind == .execute ? .system(.callout, design: .monospaced) : .callout)
                 .textSelection(.enabled)
