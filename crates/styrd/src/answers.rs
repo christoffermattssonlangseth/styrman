@@ -9,11 +9,16 @@
 //! and normalized question text. A later session in that repo (or one of its
 //! linked worktrees) asking the same question with the same options is answered
 //! with it, marked in the timeline and the audit log. Never kept or answered: a
-//! typed answer, a question about something destructive or outward (push,
-//! delete, install, …), and a question whose options changed.
+//! typed answer, a yes/no confirmation, a question that reads as destructive or
+//! outward (push, delete, install, email, …), and a question whose options (or
+//! what they say they do) changed.
+//!
+//! What "Always" would keep is worked out when the request is asked, from the
+//! checkout it was asked in, and kept only once the owner's answer to that
+//! request is accepted (`AnswerAlways`).
 
 use super::audit::{AuditEntry, AuditKind};
-use super::{AutomaticDecision, Daemon, learn};
+use super::{AutomaticDecision, Daemon, Inner, learn};
 use crate::policy;
 use crate::store::Store;
 use crate::store::learn_store::StoredAnswer;
@@ -29,9 +34,13 @@ use styr_core::phone::{AlwaysRuleOffer, SavedAnswer, ServerMsg};
 const QUESTION_TOOL: &str = "AskUserQuestion";
 /// Where the app lists them.
 const CHANGE_AT: &str = "Settings › Notes & rules › Saved answers";
+/// Saved answers per page for the app, and how much of a long text it lists.
+const PAGE: usize = 100;
+const LISTED_CHARS: usize = 300;
 
 /// Words (and what they start: "pushed", "deleting", "installs") that make a
-/// question the owner's to answer every time.
+/// question the owner's to answer every time. Wording can't catch every such
+/// question, so a yes/no confirmation is never kept either (`CONFIRMATIONS`).
 const DESTRUCTIVE_STEMS: &[&str] = &[
     "push",
     "force",
@@ -61,9 +70,47 @@ const DESTRUCTIVE_STEMS: &[&str] = &[
     "send",
     "purchas",
     "upload",
+    "email",
+    "mail",
+    "messag",
+    "notif",
+    "invit",
+    "submit",
+    "tweet",
+    "announc",
+    "forward",
+    "broadcast",
+    "charg",
+    "transfer",
+    "subscrib",
+    "migrat",
+    "commit",
+    "comment",
 ];
 /// The same, as whole words only.
-const DESTRUCTIVE_WORDS: &[&str] = &["rm", "sudo", "prod", "production", "buy", "pay"];
+const DESTRUCTIVE_WORDS: &[&str] = &[
+    "rm",
+    "sudo",
+    "prod",
+    "production",
+    "buy",
+    "pay",
+    "post",
+    "posts",
+    "posting",
+    "share",
+    "sharing",
+    "reply",
+    "dm",
+    "sms",
+    "pr",
+];
+/// An option that starts like this says "do it" or "don't": the card asks leave
+/// for an action, not which way the owner likes things. Never kept.
+const CONFIRMATIONS: &[&str] = &[
+    "yes", "no", "y", "n", "ok", "okay", "sure", "proceed", "continue", "confirm", "cancel",
+    "abort", "approve", "allow", "deny", "go", "do", "don't", "dont", "stop",
+];
 
 /// A question's text as it is matched: lowercase, single spaces, no Markdown
 /// emphasis, no closing punctuation.
@@ -110,9 +157,10 @@ pub(crate) struct Asked {
     pub key: String,
     /// The option labels, as shown.
     pub labels: Vec<String>,
-    /// Pick-any or pick-one, and the normalized labels, sorted.
+    /// Pick-any or pick-one, and each option's normalized label and description,
+    /// sorted: an option that says it does something else is another option.
     pub options_key: String,
-    /// Why it is never kept or answered, if so.
+    /// Why it is never kept or answered, if so ("things like ‘push’").
     pub destructive: Option<String>,
 }
 
@@ -146,12 +194,34 @@ pub(crate) fn asked(tool: &ToolInfo) -> Option<Vec<Asked>> {
         let multi = q.get("multiSelect").and_then(|m| m.as_bool()) == Some(true);
         let mut words = vec![question.clone()];
         words.extend(q.get("header").and_then(|h| h.as_str()).map(str::to_owned));
-        for option in options {
+        let mut meanings = Vec::new();
+        for (option, label) in options.iter().zip(&labels) {
             words.extend(labels_and_descriptions(option));
+            let says = option
+                .get("description")
+                .and_then(|d| d.as_str())
+                .map(normalize)
+                .unwrap_or_default();
+            meanings.push(if says.is_empty() {
+                normalize(label)
+            } else {
+                format!("{}\t{says}", normalize(label))
+            });
         }
+        meanings.sort();
+        let confirmation = keys.iter().any(|label| {
+            label
+                .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+                .next()
+                .is_some_and(|first| CONFIRMATIONS.contains(&first))
+        });
         out.push(Asked {
-            destructive: words.iter().find_map(|text| destructive(text)),
-            options_key: format!("{}\n{}", u8::from(multi), keys.join("\n")),
+            destructive: words
+                .iter()
+                .find_map(|text| destructive(text))
+                .map(|word| format!("things like ‘{word}’"))
+                .or_else(|| confirmation.then(|| "yes/no confirmations".to_owned())),
+            options_key: format!("{}\n{}", u8::from(multi), meanings.join("\n")),
             question,
             key,
             labels,
@@ -214,77 +284,143 @@ fn is_question(tool: &ToolInfo, options: &[PermissionOption]) -> bool {
 }
 
 fn one_line(text: &str) -> String {
+    shortened(text, 120)
+}
+
+fn shortened(text: &str, chars: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(120) {
+    match line.char_indices().nth(chars) {
         Some((at, _)) => format!("{}…", &line[..at]),
         None => line,
+    }
+}
+
+/// What "Always for this repo" would keep for one open request, worked out when
+/// it was asked from the checkout it was asked in.
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    /// The repo it is kept for (the main checkout of a linked worktree).
+    repo: String,
+    /// An approval: the rule.
+    rule: Option<AlwaysRuleOffer>,
+    /// A question whose picked answer can be kept.
+    answer: bool,
+}
+
+/// The filesystem half of `Pending`, found before the daemon's lock is taken.
+/// `folder`: where the request was asked (the hook's cwd).
+pub(crate) fn probe(folder: &Path, tool: &ToolInfo, options: &[PermissionOption]) -> Pending {
+    let answer = is_question(tool, options)
+        && asked(tool).is_some_and(|all| all.iter().all(|q| q.destructive.is_none()));
+    Pending {
+        repo: answer_repo(folder).to_string_lossy().into_owned(),
+        rule: if is_question(tool, options) {
+            None
+        } else {
+            rule_offer(tool, options, folder)
+        },
+        answer,
+    }
+}
+
+/// The rule `learn` would offer for this request after enough allows, now.
+fn rule_offer(
+    tool: &ToolInfo,
+    options: &[PermissionOption],
+    folder: &Path,
+) -> Option<AlwaysRuleOffer> {
+    if tool.name == super::briefs::RESERVE_TOOL || tool.name == "terminal" {
+        return None;
+    }
+    learn::allow_once(options)?;
+    let checkout = learn::repo_root(folder);
+    let (kind, key) = learn::decision_key(tool, &checkout)?;
+    if !learn::may_learn(&kind, &key) || !learn::rule_matches(&kind, &key, tool, &checkout) {
+        return None;
+    }
+    // "For this repo" is the main checkout and its linked worktrees, wherever it
+    // was asked: helpers work in their own worktree.
+    let repo = match learn::linked_worktree_of(&checkout) {
+        Some((main, _)) => main,
+        None => checkout,
+    };
+    let repo = repo.to_string_lossy().into_owned();
+    let repo_name = learn::repo_name(&repo);
+    Some(AlwaysRuleOffer {
+        label: learn::label(&kind, &key, &repo_name),
+        repo,
+        repo_name,
+        kind,
+        key,
+        worktrees: true,
+    })
+}
+
+/// A saved answer for every question of a card.
+struct Match {
+    repo_name: String,
+    /// The card's first question, as asked.
+    first: String,
+    answers: serde_json::Map<String, serde_json::Value>,
+    in_words: String,
+    /// The saved answers used.
+    ids: Vec<i64>,
+}
+
+/// Remember what "Always" would keep for a request that now waits for the owner
+/// (personal mode only). Called with the daemon locked; `probed` was found before.
+pub(super) fn note_request(
+    g: &mut Inner,
+    session: &SessionId,
+    request: &RequestId,
+    probed: Option<Pending>,
+) {
+    // Requests answered since: nothing to keep for them any more.
+    let store = &g.store;
+    g.always
+        .retain(|(s, r), _| !store.permission_resolved(s, r).unwrap_or(true));
+    let Some(mut pending) = probed else {
+        return;
+    };
+    if g.store.team_mode().ok() != Some(policy::Mode::Personal) {
+        return;
+    }
+    if !learn::enabled(&g.store).unwrap_or(false) {
+        pending.rule = None;
+    }
+    if pending.rule.is_some() || pending.answer {
+        g.always.insert((session.clone(), request.clone()), pending);
     }
 }
 
 impl Daemon {
     /// What "Always for this repo" would do on an open request's card: the
     /// always-allow rule for an approval, or that a question's answer can be kept.
+    /// From what was noted when the request was asked: no disk access here.
     pub(crate) fn always_offer(
         &self,
         session: &SessionId,
         request: &RequestId,
     ) -> Result<ServerMsg> {
-        let mut rule = None;
-        let mut answer = false;
-        let mut repo_name = None;
-        if let Some((tool, options)) = self.permission_record(session, request)? {
-            let g = self.lock();
-            if g.store.team_mode()? == policy::Mode::Personal
-                && let Some(folder) = learn::session_folder(&g.store, session)?
-            {
-                if is_question(&tool, &options) {
-                    answer =
-                        asked(&tool).is_some_and(|all| all.iter().all(|q| q.destructive.is_none()));
-                    repo_name =
-                        answer.then(|| learn::repo_name(&answer_repo(&folder).to_string_lossy()));
-                } else if learn::enabled(&g.store)? {
-                    rule = Self::rule_offer(&tool, &options, &folder);
-                }
-            }
-        }
+        let g = self.lock();
+        let pending = g
+            .always
+            .get(&(session.clone(), request.clone()))
+            .filter(|_| {
+                g.store.team_mode().ok() == Some(policy::Mode::Personal)
+                    && !g
+                        .store
+                        .permission_resolved(session, request)
+                        .unwrap_or(true)
+            });
         Ok(ServerMsg::AlwaysOffer {
             session: session.clone(),
             request: request.clone(),
-            rule,
-            answer,
-            repo_name,
-        })
-    }
-
-    /// The rule `learn` would offer for this request after enough allows, now.
-    fn rule_offer(
-        tool: &ToolInfo,
-        options: &[PermissionOption],
-        folder: &Path,
-    ) -> Option<AlwaysRuleOffer> {
-        if tool.name == super::briefs::RESERVE_TOOL || tool.name == "terminal" {
-            return None;
-        }
-        learn::allow_once(options)?;
-        let checkout = learn::repo_root(folder);
-        let (kind, key) = learn::decision_key(tool, &checkout)?;
-        if !learn::may_learn(&kind, &key) || !learn::rule_matches(&kind, &key, tool, &checkout) {
-            return None;
-        }
-        // Asked in a helper's worktree: the rule is the repo's, worktrees included.
-        let (repo, worktrees) = match learn::linked_worktree_of(&checkout) {
-            Some((main, _)) => (main, true),
-            None => (checkout, false),
-        };
-        let repo = repo.to_string_lossy().into_owned();
-        let repo_name = learn::repo_name(&repo);
-        Some(AlwaysRuleOffer {
-            label: learn::label(&kind, &key, &repo_name),
-            repo,
-            repo_name,
-            kind,
-            key,
-            worktrees,
+            rule: pending.and_then(|p| p.rule.clone()),
+            answer: pending.is_some_and(|p| p.answer),
+            repo_name: pending
+                .filter(|p| p.answer)
+                .map(|p| learn::repo_name(&p.repo)),
         })
     }
 
@@ -298,30 +434,61 @@ impl Daemon {
             .collect())
     }
 
-    pub(crate) fn saved_answers_message(&self) -> Result<ServerMsg> {
+    /// One page for the app, newest first, long texts shortened.
+    pub(crate) fn saved_answers_message(&self, before: Option<i64>) -> Result<ServerMsg> {
+        let mut page = self.lock().store.saved_answers_page(before, PAGE + 1)?;
+        let more = page.len() > PAGE;
+        page.truncate(PAGE);
+        let next = page.last().map(|last| last.id).filter(|_| more);
         Ok(ServerMsg::SavedAnswers {
-            answers: self.saved_answers()?,
+            answers: page
+                .into_iter()
+                .map(|mut answer| {
+                    answer.question = shortened(&answer.question, LISTED_CHARS);
+                    answer.answer = shortened(&answer.answer, LISTED_CHARS);
+                    answer_out(answer)
+                })
+                .collect(),
+            next,
         })
     }
 
-    /// Keep the picked options of a question card's answer (`answer:{…}`) for the
-    /// session's repo.
-    pub(crate) fn remember_answer(
+    /// After the owner's answer `option` to `request` was accepted with "Always
+    /// for this repo" on: make the request's always-allow rule, or keep the
+    /// answers to the questions in `picked` (those answered by picking offered
+    /// options). For the repo the request was asked in.
+    pub(crate) fn keep_always(
         &self,
         session: &SessionId,
         request: &RequestId,
         option: &str,
+        picked: &[String],
     ) -> Result<()> {
+        let Some((tool, options)) = self.permission_record(session, request)? else {
+            bail!("no such request");
+        };
+        let pending = self
+            .lock()
+            .always
+            .remove(&(session.clone(), request.clone()));
+        let Some(pending) = pending else {
+            bail!("Styrman has nothing to keep for that request. It was answered just this once.");
+        };
+        if let Some(rule) = &pending.rule {
+            let allow = learn::allow_once(&options);
+            ensure!(
+                matches!(&allow, Some(PermissionOutcome::Selected { option: id, .. }) if id == option),
+                "only an allow is kept for the repo"
+            );
+            return self.add_allow_rule(&rule.repo, &rule.kind, &rule.key, rule.worktrees);
+        }
+        ensure!(
+            pending.answer && is_question(&tool, &options),
+            "that request has nothing to keep"
+        );
         let Some(given) = styr_core::event::answers_of(option) else {
             bail!("that is not an answer to a question");
         };
-        let Some((tool, options)) = self.permission_record(session, request)? else {
-            bail!("no such question");
-        };
-        ensure!(
-            is_question(&tool, &options),
-            "that request is not a question"
-        );
         let Some(questions) = asked(&tool) else {
             bail!("only a question with options to pick can be answered for you");
         };
@@ -330,10 +497,7 @@ impl Daemon {
             g.store.team_mode()? == policy::Mode::Personal,
             "saved answers are for personal mode"
         );
-        let Some(folder) = learn::session_folder(&g.store, session)? else {
-            bail!("Styrman doesn't know which repo that session works in");
-        };
-        let repo = answer_repo(&folder).to_string_lossy().into_owned();
+        let repo = pending.repo;
         let repo_name = learn::repo_name(&repo);
         let mut kept = 0;
         let mut refused = None;
@@ -341,13 +505,16 @@ impl Daemon {
             let Some(answer) = given.get(&q.question).and_then(|a| a.as_str()) else {
                 continue;
             };
-            if let Some(word) = &q.destructive {
-                refused = Some(format!(
-                    "Styrman asks every time about things like ‘{word}’"
-                ));
+            if let Some(why) = &q.destructive {
+                refused = Some(format!("Styrman asks every time about {why}"));
                 continue;
             }
-            let Some(picked) = picks(answer, &q.labels) else {
+            // Typed in "Other" (even the same text as an option): not a pick.
+            let picked_labels = picked
+                .contains(&q.question)
+                .then(|| picks(answer, &q.labels))
+                .flatten();
+            let Some(picked_labels) = picked_labels else {
                 refused = Some("only a picked option can be kept, not a typed answer".into());
                 continue;
             };
@@ -357,7 +524,7 @@ impl Daemon {
                 question_key: q.key.clone(),
                 options_key: q.options_key.clone(),
                 question: q.question.clone(),
-                picks: picked
+                picks: picked_labels
                     .iter()
                     .map(|label| normalize(label))
                     .collect::<Vec<_>>()
@@ -400,60 +567,56 @@ impl Daemon {
         Ok(())
     }
 
-    /// "Undo" on a question answered from a saved answer: forget what answered
-    /// it. The agent keeps the answer it got.
-    pub(crate) fn undo_saved_answer(&self, session: &SessionId, request: &RequestId) -> Result<()> {
-        let Some((tool, _)) = self.permission_record(session, request)? else {
-            bail!("no such question");
-        };
-        let Some(questions) = asked(&tool) else {
-            bail!("that request is not a question");
-        };
+    /// "Undo" on a question answered from saved answers: forget exactly those
+    /// (not one saved since, nor another repo's); their ids. The agent keeps the
+    /// answer it got.
+    pub(crate) fn undo_saved_answer(
+        &self,
+        session: &SessionId,
+        request: &RequestId,
+    ) -> Result<Vec<i64>> {
         let mut g = self.lock();
-        let mut repos: Vec<String> = Vec::new();
-        for folder in g.store.session_folders(session)? {
-            let repo = answer_repo(&folder).to_string_lossy().into_owned();
-            if !repos.contains(&repo) {
-                repos.push(repo);
-            }
+        let used = g
+            .store
+            .saved_answer_uses(session.as_str(), request.as_str())?;
+        ensure!(
+            !used.is_empty(),
+            "that question wasn't answered from a saved answer"
+        );
+        let mut forgotten = Vec::new();
+        for id in used {
+            let Some(answer) = g.store.delete_saved_answer(id)? else {
+                continue;
+            };
+            g.store.insert_audit(
+                &AuditEntry::new(
+                    AuditKind::AllowRule,
+                    format!(
+                        "saved answer {id} removed in {} (undo): {}",
+                        learn::repo_name(&answer.repo),
+                        one_line(&answer.question)
+                    ),
+                )
+                .session(session.as_str()),
+            )?;
+            forgotten.push(id);
         }
-        let mut forgotten = 0;
-        for repo in &repos {
-            for q in &questions {
-                let Some(answer) = g.store.saved_answer(repo, &q.key)? else {
-                    continue;
-                };
-                g.store.delete_saved_answer(answer.id)?;
-                g.store.insert_audit(
-                    &AuditEntry::new(
-                        AuditKind::AllowRule,
-                        format!(
-                            "saved answer {} removed in {} (undo): {}",
-                            answer.id,
-                            learn::repo_name(repo),
-                            one_line(&answer.question)
-                        ),
-                    )
-                    .session(session.as_str()),
-                )?;
-                forgotten += 1;
-            }
-        }
-        ensure!(forgotten > 0, "that saved answer is already forgotten");
-        Ok(())
+        ensure!(
+            !forgotten.is_empty(),
+            "that saved answer is already forgotten or replaced"
+        );
+        Ok(forgotten)
     }
 
-    /// In personal mode, a shared session's question the owner answered before in
-    /// this repo, with the same options: answered with that choice. Every question
-    /// on the card must have one. Called with the store locked
-    /// (`auto_decide_permission`).
-    pub(crate) fn saved_answer_decision(
+    /// A saved answer, with the same options, for every question on a card asked
+    /// in `cwd` (else where the session last was).
+    fn saved_answer_match(
         store: &Store,
         session: &SessionId,
         cwd: Option<&Path>,
         tool: &ToolInfo,
         options: &[PermissionOption],
-    ) -> Result<Option<AutomaticDecision>> {
+    ) -> Result<Option<Match>> {
         if !is_question(tool, options) || store.team_mode()? != policy::Mode::Personal {
             return Ok(None);
         }
@@ -473,6 +636,7 @@ impl Daemon {
         let repo = answer_repo(&folder).to_string_lossy().into_owned();
         let mut answers = serde_json::Map::new();
         let mut in_words = Vec::new();
+        let mut ids = Vec::new();
         for q in &questions {
             let Some(saved) = store.saved_answer(&repo, &q.key)? else {
                 return Ok(None);
@@ -495,15 +659,60 @@ impl Daemon {
             let answer = picked.join(", ");
             in_words.push(answer.clone());
             answers.insert(q.question.clone(), serde_json::Value::String(answer));
+            ids.push(saved.id);
         }
-        let name = learn::repo_name(&repo);
-        let in_words = one_line(&in_words.join("; "));
+        Ok(Some(Match {
+            repo_name: learn::repo_name(&repo),
+            first: questions[0].question.clone(),
+            answers,
+            in_words: one_line(&in_words.join("; ")),
+            ids,
+        }))
+    }
+
+    /// Which saved answers answered `request`, for its Undo. Called with the store
+    /// locked, right after `saved_answer_decision` decided it.
+    pub(crate) fn note_saved_answer_use(
+        store: &Store,
+        session: &SessionId,
+        request: &RequestId,
+        cwd: Option<&Path>,
+        tool: &ToolInfo,
+        options: &[PermissionOption],
+    ) -> Result<()> {
+        if let Some(found) = Self::saved_answer_match(store, session, cwd, tool, options)? {
+            store.record_saved_answer_uses(session.as_str(), request.as_str(), &found.ids)?;
+        }
+        Ok(())
+    }
+
+    /// In personal mode, a shared session's question the owner answered before in
+    /// this repo, with the same options: answered with that choice. Every question
+    /// on the card must have one. Called with the store locked
+    /// (`auto_decide_permission`).
+    pub(crate) fn saved_answer_decision(
+        store: &Store,
+        session: &SessionId,
+        cwd: Option<&Path>,
+        tool: &ToolInfo,
+        options: &[PermissionOption],
+    ) -> Result<Option<AutomaticDecision>> {
+        let Some(found) = Self::saved_answer_match(store, session, cwd, tool, options)? else {
+            return Ok(None);
+        };
+        let Match {
+            repo_name: name,
+            first,
+            answers,
+            in_words,
+            ..
+        } = found;
         store.insert_audit(
             &AuditEntry::new(
                 AuditKind::Answer,
                 format!(
                     "answered from your saved answer in {name}: {} → {in_words}",
-                    one_line(&questions[0].question)
+                    one_line(&first)
                 ),
             )
             .session(session.as_str()),
@@ -584,6 +793,10 @@ mod tests {
             "Merge into main?",
             "Deploy to prod?",
             "Reinstall the app?",
+            "Email the report to the client?",
+            "Post it in the channel?",
+            "Open a PR for this?",
+            "Notify the team?",
         ] {
             assert!(destructive(text).is_some(), "{text}");
         }
@@ -621,6 +834,34 @@ mod tests {
             other(runner("Which runner?", &["Cargo test", "Nextest", "Both"])),
             all[0].options_key
         );
+        // The same labels, one saying it does something else: other options.
+        let described = |says: &str| {
+            let mut q = runner("Which data?", &["Use existing", "Make new"]);
+            q["options"][0]["description"] = json!(says);
+            asked(&card(json!([q]))).unwrap()[0].options_key.clone()
+        };
+        assert_eq!(
+            described("The staging fixture"),
+            described("the  staging fixture.")
+        );
+        assert_ne!(
+            described("The staging fixture"),
+            described("The shared customer dataset")
+        );
+        // Leave for an action, whatever its wording, is asked every time.
+        for labels in [
+            &["Yes", "No"][..],
+            &["Yes, go ahead", "Not yet"],
+            &["Proceed", "Wait"],
+            &["Do it", "Don't"],
+        ] {
+            let q = runner("Hand the report to the client?", labels);
+            assert_eq!(
+                asked(&card(json!([q]))).unwrap()[0].destructive.as_deref(),
+                Some("yes/no confirmations"),
+                "{labels:?}"
+            );
+        }
         // An option's description counts for what is destructive.
         let mut risky = runner("Old fixtures?", &["Keep", "Clean up"]);
         risky["options"][1]["description"] = json!("Deletes tests/fixtures/old");

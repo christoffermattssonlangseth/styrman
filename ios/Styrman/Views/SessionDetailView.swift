@@ -1784,16 +1784,17 @@ struct PermissionCard: View {
         return connection.alwaysOffer(for: item.request)?.rule
     }
 
-    /// Make the rule, then allow this request once as the plain button does.
+    /// Allow this request once as the plain button does; the Mac makes the rule
+    /// once it has accepted the answer.
     private func allowAlwaysHere(_ rule: AlwaysRuleOffer) {
         guard let allow = item.options.first(where: { $0.kind == .allowOnce }) else { return }
-        connection.addAllowRule(rule)
-        sendOption(allow)
+        sendOption(allow, always: true)
     }
 
     var body: some View {
         card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
-            .task(id: item.isOpen ? item.request : nil) {
+            // Again once the Mac says it keeps answers (a card shown while reconnecting).
+            .task(id: item.isOpen && connection.savedAnswersSupported ? item.request : nil) {
                 if item.isOpen { connection.requestAlwaysOffer(session: sessionId, request: item.request) }
             }
     }
@@ -2065,8 +2066,9 @@ struct PermissionCard: View {
         }
     }
 
-    private func sendOption(_ opt: PermissionOption) {
+    private func sendOption(_ opt: PermissionOption, always: Bool = false) {
         if connection.resolvePermission(session: sessionId, request: item.request, option: opt.id,
+                                        alwaysPicked: always ? [] : nil,
                                         failed: { sent = nil }) {
             sent = opt.id
             onAnswered?()

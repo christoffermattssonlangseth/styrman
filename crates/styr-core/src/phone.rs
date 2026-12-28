@@ -202,7 +202,7 @@ pub struct AllowSuggestion {
 }
 
 /// "Always for this repo" on an open approval card: the always-allow rule one
-/// tap would make (`AddAllowRule` with these values).
+/// tap would make (`AnswerAlways` with the card's allow-once option).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlwaysRuleOffer {
     /// The repo's root folder (the main checkout when asked from a linked worktree).
@@ -211,7 +211,7 @@ pub struct AlwaysRuleOffer {
     pub kind: String,
     pub key: String,
     pub label: String,
-    /// Asked from a linked worktree: the rule must cover the repo's worktrees.
+    /// The rule covers the repo's linked worktrees (helpers work in their own).
     #[serde(default)]
     pub worktrees: bool,
 }
@@ -828,21 +828,32 @@ pub enum ClientMsg {
         session: SessionId,
         request: crate::ids::RequestId,
     },
-    /// The saved question answers (answered with `SavedAnswers`).
-    GetSavedAnswers,
-    /// Keep the answer to a question for its repo. `option` is the `answer:{…}`
-    /// option the card is answered with; only picks among the offered options
-    /// are kept. Answered with `SavedAnswers`.
-    RememberAnswer {
+    /// One page of the saved question answers, newest first (answered with
+    /// `SavedAnswers`). `before`: the previous page's `next`.
+    GetSavedAnswers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<i64>,
+    },
+    /// Answer an open request (as `Command::ResolvePermission` does) with "Always
+    /// for this repo" on. Once the answer is accepted, the Mac makes the request's
+    /// always-allow rule (an approval answered with its allow-once option) or
+    /// keeps the answer (a question). `picked`: the questions answered by picking
+    /// offered options; a typed answer is never kept. A refused answer keeps
+    /// nothing.
+    AnswerAlways {
         session: SessionId,
         request: crate::ids::RequestId,
         option: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        picked: Vec<String>,
     },
+    /// Answered with `SavedAnswersForgotten`.
     ForgetSavedAnswer {
         id: i64,
     },
     /// "Undo" on a question answered from a saved answer: forget the answers that
-    /// request used. The agent already has its answer.
+    /// request used. The agent already has its answer. Answered with
+    /// `SavedAnswersForgotten`.
     UndoSavedAnswer {
         session: SessionId,
         request: crate::ids::RequestId,
@@ -1519,17 +1530,26 @@ pub enum ServerMsg {
         /// An approval: the rule it would make.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<AlwaysRuleOffer>,
-        /// A question whose answer can be kept (`RememberAnswer`).
+        /// A question whose answer can be kept (`AnswerAlways`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         answer: bool,
         /// The repo's name, for the question's label.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo_name: Option<String>,
     },
-    /// Reply to `GetSavedAnswers`, `RememberAnswer`, `ForgetSavedAnswer` and
-    /// `UndoSavedAnswer`.
+    /// Reply to `GetSavedAnswers`: one page, newest first, long texts shortened.
     SavedAnswers {
         answers: Vec<SavedAnswer>,
+        /// More to fetch: `GetSavedAnswers { before: next }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<i64>,
+    },
+    /// Reply to `ForgetSavedAnswer` and `UndoSavedAnswer`: these are gone.
+    SavedAnswersForgotten {
+        ids: Vec<i64>,
+        /// The question card whose Undo this answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<crate::ids::RequestId>,
     },
     /// After the phone allowed `request`: offer to always allow it.
     AllowSuggestion {

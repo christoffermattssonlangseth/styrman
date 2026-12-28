@@ -411,6 +411,10 @@ final class DaemonConnection {
     /// Your saved question answers on this machine.
     private(set) var savedAnswers: [SavedAnswer] = []
     private(set) var savedAnswersLoaded = false
+    /// More saved answers to fetch after the ones loaded (`getMoreSavedAnswers`).
+    private(set) var savedAnswersNext: Int64?
+    /// The page being fetched: nil for the first.
+    @ObservationIgnored private var savedAnswersAsked: Int64?
     /// Questions whose saved answer was undone here, by request id.
     private(set) var undoneSavedAnswers: Set<String> = []
     /// Pipeline tasks on this machine, and whether dispatch is paused.
@@ -731,6 +735,8 @@ final class DaemonConnection {
         askedAlwaysOffers = []
         savedAnswers = []
         savedAnswersLoaded = false
+        savedAnswersNext = nil
+        savedAnswersAsked = nil
         undoneSavedAnswers = []
         tasks = []
         tasksLoaded = false
@@ -777,6 +783,8 @@ final class DaemonConnection {
         askedAlwaysOffers = []
         savedAnswers = []
         savedAnswersLoaded = false
+        savedAnswersNext = nil
+        savedAnswersAsked = nil
         undoneSavedAnswers = []
         tasks = []
         tasksLoaded = false
@@ -1891,9 +1899,20 @@ final class DaemonConnection {
             allowSuggestions.append(PendingAllowSuggestion(session: session, request: request, suggestion: suggestion))
         case .alwaysOffer(_, let request, let offer):
             if alwaysOffers[request] != offer { alwaysOffers[request] = offer }
-        case .savedAnswers(let list):
-            savedAnswers = list
+        case .savedAnswers(let list, let next):
+            if let before = savedAnswersAsked {
+                // A later page: older ones, after those already shown.
+                savedAnswers += list.filter { $0.id < before && !savedAnswers.map(\.id).contains($0.id) }
+            } else {
+                savedAnswers = list
+            }
+            savedAnswersAsked = nil
+            savedAnswersNext = next
             savedAnswersLoaded = true
+        case .savedAnswersForgotten(let ids, let request):
+            // Only now: the Mac says they are gone.
+            savedAnswers.removeAll { ids.contains($0.id) }
+            if let request { undoneSavedAnswers.insert(request) }
         case .briefs(let list):
             briefs = Dictionary(list.map { ($0.session, $0) }, uniquingKeysWith: { $1 })
         case .briefResent(let session, let result):
@@ -2440,40 +2459,39 @@ final class DaemonConnection {
         savedAnswersSupported ? alwaysOffers[request] : nil
     }
 
-    /// "Always for this repo" on an approval: make the rule. The card then allows
-    /// this request once, as it would without it.
-    func addAllowRule(_ offer: AlwaysRuleOffer) {
-        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
-        send(.addAllowRule(repo: offer.repo, kind: offer.kind, key: offer.key, worktrees: offer.worktrees))
-    }
-
-    /// "Always for this repo" on a question: keep the picked answer.
-    func rememberAnswer(session: String, request: String, option: String) {
-        guard state == .connected else { return }
-        send(.rememberAnswer(session: session, request: request, option: option))
-    }
-
+    /// The first page of saved answers (the newest).
     func getSavedAnswers() {
         #if DEBUG
         if isFixture { return }
         #endif
         guard savedAnswersSupported, state == .connected else { return }
-        send(.getSavedAnswers)
+        savedAnswersAsked = nil
+        send(.getSavedAnswers(before: nil))
     }
 
+    /// The next page, when the Mac said there is one.
+    func getMoreSavedAnswers() {
+        guard savedAnswersSupported, state == .connected, let next = savedAnswersNext, savedAnswersAsked == nil else { return }
+        savedAnswersAsked = next
+        send(.getSavedAnswers(before: next)) { [weak self] in self?.savedAnswersAsked = nil }
+    }
+
+    /// The row goes when the Mac says it forgot it (`savedAnswersForgotten`); a
+    /// refusal is shown as an error and the row stays.
     func forgetSavedAnswer(_ answer: SavedAnswer) {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
-        savedAnswers.removeAll { $0.id == answer.id }
-        send(.forgetSavedAnswer(id: answer.id))
+        send(.forgetSavedAnswer(id: answer.id)) { [weak self] in
+            self?.lastError = "That didn't reach the Mac. The saved answer is still there."
+        }
     }
 
     /// "Undo" on a question the Mac answered from a saved answer: it asks again
-    /// next time. The agent keeps the answer it got.
+    /// next time. The agent keeps the answer it got. The card says "Forgotten"
+    /// once the Mac confirms (`savedAnswersForgotten`).
     func undoSavedAnswer(session: String, request: String) {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
-        undoneSavedAnswers.insert(request)
         send(.undoSavedAnswer(session: session, request: request)) { [weak self] in
-            self?.undoneSavedAnswers.remove(request)
+            self?.lastError = "Undo didn't reach the Mac. The saved answer is still there."
         }
     }
 
@@ -4139,7 +4157,11 @@ final class DaemonConnection {
 
     /// The card closes when the daemon's permission_resolved event arrives.
     @discardableResult
+    /// `alwaysPicked`: "Always for this repo" is on. The Mac keeps the answer (or
+    /// makes the approval's rule) once it has accepted it, in the same command;
+    /// for a question, these are the questions answered by picking, not typing.
     func resolvePermission(session: String, request: String, option: String,
+                           alwaysPicked: [String]? = nil,
                            failed: @escaping @MainActor () -> Void = {}) -> Bool {
         guard state == .connected, task != nil || isDemo else {
             lastError = "Your answer wasn't sent. Reconnect to your Mac and try again."
@@ -4148,7 +4170,12 @@ final class DaemonConnection {
         let key = PermissionAnswerKey(session: session, request: request)
         let answer = PermissionAnswer(failed: failed)
         if task != nil { permissionAnswers[key] = answer }
-        send(.resolvePermission(session: session, request: request, option: option)) { [weak self] in
+        let message: ClientMsg = if let alwaysPicked, savedAnswersSupported {
+            .answerAlways(session: session, request: request, option: option, picked: alwaysPicked)
+        } else {
+            .resolvePermission(session: session, request: request, option: option)
+        }
+        send(message) { [weak self] in
             guard let self else { return }
             if !self.isDemo {
                 guard self.permissionAnswers[key]?.id == answer.id else { return }

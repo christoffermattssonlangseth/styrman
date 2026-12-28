@@ -3945,7 +3945,14 @@ impl Connection {
         let (need, session, cwd) = need(&msg);
         let checks = [(need, session)]
             .into_iter()
-            .chain(matches!(msg, ClientMsg::TypePromptNow { .. }).then_some((Need::Manage, None)));
+            .chain(
+                // Keeping an answer for the repo is the owner's, on top of answering.
+                matches!(
+                    msg,
+                    ClientMsg::TypePromptNow { .. } | ClientMsg::AnswerAlways { .. }
+                )
+                .then_some((Need::Manage, None)),
+            );
         let (person, mode) = match self.daemon.check_phone_targets(&device, checks, cwd) {
             Ok(identity) => identity,
             Err((need, session, denied)) => {
@@ -3992,6 +3999,11 @@ impl Connection {
                     command: styr_core::Command::ResolvePermission { request, .. },
                     ..
                 } = &msg
+                    && let ServerMsg::Error { id, .. } = &mut reply
+                {
+                    *id = Some(format!("permission-{request}"));
+                }
+                if let ClientMsg::AnswerAlways { request, .. } = &msg
                     && let ServerMsg::Error { id, .. } = &mut reply
                 {
                     *id = Some(format!("permission-{request}"));
@@ -4588,33 +4600,83 @@ impl Connection {
                 self.orchestration_reply(tx, self.daemon.always_offer(&session, &request))
                     .await
             }
-            ClientMsg::GetSavedAnswers => {
-                self.orchestration_reply(tx, self.daemon.saved_answers_message())
+            ClientMsg::GetSavedAnswers { before } => {
+                self.orchestration_reply(tx, self.daemon.saved_answers_message(before))
                     .await
             }
-            ClientMsg::RememberAnswer {
+            ClientMsg::AnswerAlways {
                 session,
                 request,
                 option,
+                picked,
             } => {
-                let reply = self
-                    .daemon
-                    .remember_answer(&session, &request, &option)
-                    .and_then(|()| self.daemon.saved_answers_message());
-                self.orchestration_reply(tx, reply).await
+                let audit = audit_actor(
+                    &self.device,
+                    actor,
+                    permission_audit(&self.daemon, &session, &request, &option),
+                );
+                let (daemon, device, jobs) =
+                    (self.daemon.clone(), self.device.clone(), self.jobs.clone());
+                tokio::spawn(async move {
+                    let result = daemon
+                        .answer_permission_with_audit(
+                            &session,
+                            &request,
+                            &option,
+                            device.into(),
+                            Some(audit),
+                        )
+                        .await;
+                    let message = match result {
+                        // Kept only for an answer the agent got: a refused or
+                        // unconfirmed one keeps nothing.
+                        Ok(answer) if answer.confirmed => {
+                            let daemon = daemon.clone();
+                            let kept = tokio::task::spawn_blocking(move || {
+                                daemon.keep_always(&session, &request, &option, &picked)
+                            })
+                            .await;
+                            match kept {
+                                Ok(Ok(())) => return,
+                                Ok(Err(error)) => ServerMsg::Error {
+                                    message: format!(
+                                        "Answered, but not kept for the repo: {error}"
+                                    ),
+                                    id: None,
+                                },
+                                Err(_) => return,
+                            }
+                        }
+                        Ok(_) => ServerMsg::Error {
+                            message: "Answered, but not kept for the repo: the Mac couldn't confirm the answer in time.".into(),
+                            id: None,
+                        },
+                        Err(message) => ServerMsg::Error {
+                            message,
+                            id: Some(format!("permission-{request}")),
+                        },
+                    };
+                    let _ = jobs.send(vec![message]);
+                });
+                Ok(())
             }
             ClientMsg::ForgetSavedAnswer { id } => {
-                let reply = self
-                    .daemon
-                    .forget_saved_answer(id)
-                    .and_then(|()| self.daemon.saved_answers_message());
+                let reply = self.daemon.forget_saved_answer(id).map(|()| {
+                    ServerMsg::SavedAnswersForgotten {
+                        ids: vec![id],
+                        request: None,
+                    }
+                });
                 self.orchestration_reply(tx, reply).await
             }
             ClientMsg::UndoSavedAnswer { session, request } => {
                 let reply = self
                     .daemon
                     .undo_saved_answer(&session, &request)
-                    .and_then(|()| self.daemon.saved_answers_message());
+                    .map(|ids| ServerMsg::SavedAnswersForgotten {
+                        ids,
+                        request: Some(request),
+                    });
                 self.orchestration_reply(tx, reply).await
             }
             ClientMsg::SetLearnApprovals { on } => {
@@ -6137,10 +6199,14 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetLearnApprovals { .. } => (Need::Approve, None, ""),
         // Saved answers answer the owner's questions in every later session: owner only.
         ClientMsg::GetAlwaysOffer { .. }
-        | ClientMsg::GetSavedAnswers
-        | ClientMsg::RememberAnswer { .. }
+        | ClientMsg::GetSavedAnswers { .. }
         | ClientMsg::ForgetSavedAnswer { .. }
         | ClientMsg::UndoSavedAnswer { .. } => (Need::Manage, None, ""),
+        // An answer as any other; keeping it for the repo also needs Manage
+        // (`handle_client`).
+        ClientMsg::AnswerAlways {
+            session, request, ..
+        } => (Need::Permission(request), Some(session), ""),
         // Applies to every session started afterwards: owner only (team: Manage; a
         // personal-mode device is the owner's own).
         ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),

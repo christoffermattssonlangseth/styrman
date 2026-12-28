@@ -707,7 +707,8 @@ struct MacApprovalCard: View {
 
     var body: some View {
         card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
-            .task(id: item.isOpen ? item.request : nil) {
+            // Again once the Mac says it keeps answers (a card shown while reconnecting).
+            .task(id: item.isOpen && connection.savedAnswersSupported ? item.request : nil) {
                 if item.isOpen { connection.requestAlwaysOffer(session: sessionId, request: item.request) }
             }
     }
@@ -869,8 +870,7 @@ struct MacApprovalCard: View {
                             if let repoRule, let allow = item.options.first(where: { $0.kind == .allowOnce }) {
                                 if !otherOpts.isEmpty { Divider() }
                                 Button("Always for this repo") {
-                                    connection.addAllowRule(repoRule)
-                                    send(allow)
+                                    send(allow, always: true)
                                 }
                                 .disabled(sent != nil || !canAnswer)
                             }
@@ -942,8 +942,9 @@ struct MacApprovalCard: View {
         }
     }
 
-    private func send(_ opt: PermissionOption) {
-        if connection.resolvePermission(session: sessionId, request: item.request, option: opt.id, failed: { sent = nil }) {
+    private func send(_ opt: PermissionOption, always: Bool = false) {
+        if connection.resolvePermission(session: sessionId, request: item.request, option: opt.id,
+                                        alwaysPicked: always ? [] : nil, failed: { sent = nil }) {
             sent = opt.id
         }
     }

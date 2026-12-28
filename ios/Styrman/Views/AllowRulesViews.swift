@@ -121,7 +121,7 @@ struct SavedAnswersSection: View {
     var body: some View {
         Section {
             if !connection.savedAnswersSupported {
-                Text("Update Styrman on \(connection.host.isEmpty ? "this Mac" : connection.host) to keep answers to questions.")
+                Text("Saved answers are kept by the owner of \(connection.host.isEmpty ? "this Mac" : connection.host). If that's you, update Styrman there.")
                     .font(.callout)
                     .foregroundStyle(Theme.textSecondary)
             } else {
@@ -151,11 +151,15 @@ struct SavedAnswersSection: View {
                 .onDelete { offsets in
                     for answer in offsets.map({ connection.savedAnswers[$0] }) { connection.forgetSavedAnswer(answer) }
                 }
+                if connection.savedAnswersNext != nil {
+                    Button("Show more") { connection.getMoreSavedAnswers() }
+                        .disabled(connection.state != .connected)
+                }
             }
         } header: {
             Text("Saved answers")
         } footer: {
-            Text("Turn on \u{201C}Always for this repo\u{201D} when you answer a question, and Styrman gives the same answer when a new session in that repo asks it again, with a line in the session and an Undo. Never for questions about pushing, deleting or installing, for typed answers, or when the options have changed.")
+            Text("Turn on \u{201C}Always for this repo\u{201D} when you answer a question, and Styrman gives the same answer when a new session in that repo asks it again, with a line in the session and an Undo. Never for yes/no confirmations, for questions about pushing, deleting, installing or sending, for typed answers, or when the options have changed.")
         }
         .onAppear { connection.getSavedAnswers() }
     }

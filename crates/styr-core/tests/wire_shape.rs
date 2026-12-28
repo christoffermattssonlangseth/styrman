@@ -311,17 +311,31 @@ fn saved_answers_wire_shape() {
             json!({"type": "get_always_offer", "session": "S", "request": "R"}),
         ),
         (
-            ClientMsg::GetSavedAnswers,
+            ClientMsg::GetSavedAnswers { before: None },
             json!({"type": "get_saved_answers"}),
         ),
         (
-            ClientMsg::RememberAnswer {
+            ClientMsg::GetSavedAnswers { before: Some(7) },
+            json!({"type": "get_saved_answers", "before": 7}),
+        ),
+        (
+            ClientMsg::AnswerAlways {
                 session: "S".into(),
                 request: "R".into(),
                 option: "answer:{\"Which?\":\"A\"}".into(),
+                picked: vec!["Which?".into()],
             },
-            json!({"type": "remember_answer", "session": "S", "request": "R",
-                   "option": "answer:{\"Which?\":\"A\"}"}),
+            json!({"type": "answer_always", "session": "S", "request": "R",
+                   "option": "answer:{\"Which?\":\"A\"}", "picked": ["Which?"]}),
+        ),
+        (
+            ClientMsg::AnswerAlways {
+                session: "S".into(),
+                request: "R".into(),
+                option: "allow".into(),
+                picked: vec![],
+            },
+            json!({"type": "answer_always", "session": "S", "request": "R", "option": "allow"}),
         ),
         (
             ClientMsg::ForgetSavedAnswer { id: 4 },
@@ -386,12 +400,29 @@ fn saved_answers_wire_shape() {
             answer: "A".into(),
             created_ms: 9,
         }],
+        next: None,
     };
     assert_eq!(
         serde_json::to_value(&list).unwrap(),
         json!({"type": "saved_answers", "answers": [
             {"id": 4, "repo": "/r", "repo_name": "r", "question": "Which?", "answer": "A",
              "created_ms": 9}]})
+    );
+    assert!(matches!(
+        serde_json::from_value(json!({"type": "saved_answers", "answers": [], "next": 4})).unwrap(),
+        ServerMsg::SavedAnswers { next: Some(4), .. }
+    ));
+    let gone = ServerMsg::SavedAnswersForgotten {
+        ids: vec![4],
+        request: Some("R".into()),
+    };
+    let wire = json!({"type": "saved_answers_forgotten", "ids": [4], "request": "R"});
+    assert_eq!(serde_json::to_value(&gone).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), gone);
+    assert_eq!(
+        serde_json::to_value(ServerMsg::SavedAnswersForgotten { ids: vec![4], request: None })
+            .unwrap(),
+        json!({"type": "saved_answers_forgotten", "ids": [4]})
     );
     assert_eq!(
         serde_json::to_value(Request::ForgetSavedAnswer { id: 4 }).unwrap(),

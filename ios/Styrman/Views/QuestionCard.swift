@@ -58,15 +58,16 @@ struct AgentQuestion: Hashable {
         return option([question.question: typed])
     }
 
-    /// Whether an answer is one or more of the offered options (several joined with
-    /// ", "), not something typed: only those can be kept "Always for this repo".
-    func isPick(_ answer: String) -> Bool {
-        var rest = Substring(answer)
-        for label in options.map(\.label) {
-            if rest == label { return true }
-            if rest.hasPrefix(label + ", ") { rest = rest.dropFirst(label.count + 2) }
+    /// The questions answered only by picking offered options (`picked`: option
+    /// indices per question; `typed`: the "Something else" text per question).
+    /// Only those can be kept "Always for this repo": what was typed is never
+    /// kept, even when it reads like an option.
+    static func pickedOnly(_ questions: [AgentQuestion], picked: [Int: Set<Int>], typed: [Int: String]) -> [String] {
+        questions.enumerated().compactMap { i, q in
+            let chosen = picked[i, default: []].filter { q.options.indices.contains($0) }
+            let text = (typed[i] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !chosen.isEmpty && text.isEmpty ? q.question : nil
         }
-        return false
     }
 
     /// The answers in a sent option, for showing what was picked.
@@ -121,7 +122,8 @@ struct QuestionCard: View {
 
     var body: some View {
         card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
-            .task(id: item.isOpen ? item.request : nil) {
+            // Again once the Mac says it keeps answers (a card shown while reconnecting).
+            .task(id: item.isOpen && connection.savedAnswersSupported ? item.request : nil) {
                 if item.isOpen { connection.requestAlwaysOffer(session: sessionId, request: item.request) }
             }
     }
@@ -281,12 +283,9 @@ struct QuestionCard: View {
         .accessibilityAddTraits(always ? .isSelected : [])
     }
 
-    /// Every answer is a pick among the options: what "Always for this repo" keeps.
-    private var answersArePicks: Bool {
-        let given = answers
-        return !given.isEmpty && questions.allSatisfy { q in
-            given[q.question].map(q.isPick) ?? true
-        }
+    /// What "Always for this repo" keeps: the questions answered by picking.
+    private var pickedOnly: [String] {
+        AgentQuestion.pickedOnly(questions, picked: picked, typed: other)
     }
 
     private func toggle(_ i: Int, _ j: Int, multi: Bool) {
@@ -314,10 +313,10 @@ struct QuestionCard: View {
     private func send() {
         guard let option = AgentQuestion.option(answers), !sending else { return }
         failure = nil
-        if always, alwaysOffer != nil, answersArePicks {
-            connection.rememberAnswer(session: sessionId, request: item.request, option: option)
-        }
+        // Kept by the Mac only once it has accepted this answer, in the same command.
+        let keep = always && alwaysOffer != nil && !pickedOnly.isEmpty ? pickedOnly : nil
         if connection.resolvePermission(session: sessionId, request: item.request, option: option,
+                                        alwaysPicked: keep,
                                         failed: {
                                             sending = false
                                             failure = "Your answer wasn't accepted. Try again, or answer in the terminal."

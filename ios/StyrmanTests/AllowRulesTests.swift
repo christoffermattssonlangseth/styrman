@@ -90,7 +90,7 @@ struct AllowRulesTests {
     }
 
     @Test func savedAnswersDecodeAndSkipBrokenOnes() throws {
-        guard case .savedAnswers(let answers) = try decode(#"""
+        guard case .savedAnswers(let answers, _) = try decode(#"""
             {"type":"saved_answers","answers":[
               {"id":4,"repo":"/r/styrman","repo_name":"styrman","question":"Which test runner?","answer":"nextest","created_ms":9},
               {"id":"broken"}]}
@@ -105,11 +105,17 @@ struct AllowRulesTests {
         let offer = try encode(.getAlwaysOffer(session: "S", request: "R"))
         #expect(offer["type"] as? String == "get_always_offer")
         #expect(offer["session"] as? String == "S" && offer["request"] as? String == "R")
-        #expect(try encode(.getSavedAnswers)["type"] as? String == "get_saved_answers")
-        let keep = try encode(.rememberAnswer(session: "S", request: "R", option: #"answer:{"Which?":"A"}"#))
-        #expect(keep["type"] as? String == "remember_answer")
+        let first = try encode(.getSavedAnswers(before: nil))
+        #expect(first["type"] as? String == "get_saved_answers" && first["before"] == nil)
+        #expect(try encode(.getSavedAnswers(before: 7))["before"] as? Int == 7)
+        let keep = try encode(.answerAlways(session: "S", request: "R", option: #"answer:{"Which?":"A"}"#, picked: ["Which?"]))
+        #expect(keep["type"] as? String == "answer_always")
         #expect(keep["session"] as? String == "S" && keep["request"] as? String == "R")
         #expect(keep["option"] as? String == #"answer:{"Which?":"A"}"#)
+        #expect(keep["picked"] as? [String] == ["Which?"])
+        // An approval: the allow-once option, nothing picked.
+        let allow = try encode(.answerAlways(session: "S", request: "R", option: "allow", picked: []))
+        #expect(allow["option"] as? String == "allow" && allow["picked"] == nil)
         let forget = try encode(.forgetSavedAnswer(id: 4))
         #expect(forget["type"] as? String == "forget_saved_answer" && forget["id"] as? Int == 4)
         let undo = try encode(.undoSavedAnswer(session: "S", request: "R"))
@@ -123,12 +129,35 @@ struct AllowRulesTests {
             .init(label: "Lint", description: nil),
             .init(label: "Tests, in CI", description: nil),
         ])
-        #expect(q.isPick("Lint"))
-        #expect(q.isPick("Format, Tests, in CI"))
-        #expect(q.isPick("Tests, in CI"))
-        #expect(!q.isPick("Something typed"))
-        #expect(!q.isPick("Lint, and something typed"))
-        #expect(!q.isPick(""))
+        let other = AgentQuestion(question: "Which runner?", header: nil, multiSelect: false, options: [
+            .init(label: "Cargo test", description: nil),
+            .init(label: "Nextest", description: nil),
+        ])
+        let both = [q, other]
+        #expect(AgentQuestion.pickedOnly(both, picked: [0: [0, 2], 1: [1]], typed: [:]) == ["Which checks?", "Which runner?"])
+        // Typed, even the very text of an option, is not a pick; nor is a pick with more typed.
+        #expect(AgentQuestion.pickedOnly(both, picked: [:], typed: [1: "Nextest"]).isEmpty)
+        #expect(AgentQuestion.pickedOnly(both, picked: [0: [1], 1: [0]], typed: [0: " and docs "]) == ["Which runner?"])
+        #expect(AgentQuestion.pickedOnly(both, picked: [0: [9]], typed: [1: "  "]).isEmpty)
+    }
+
+    @Test func savedAnswersComeInPagesAndGoWhenTheMacSaysSo() throws {
+        guard case .savedAnswers(let page, let next) = try decode(#"""
+            {"type":"saved_answers","next":4,"answers":[
+              {"id":5,"repo":"/r/styrman","repo_name":"styrman","question":"Which?","answer":"A","created_ms":1}]}
+            """#)
+        else { Issue.record("not saved_answers"); return }
+        #expect(page.map(\.id) == [5] && next == 4)
+        guard case .savedAnswers(_, let last) = try decode(#"{"type":"saved_answers","answers":[]}"#)
+        else { Issue.record("not saved_answers"); return }
+        #expect(last == nil)
+        guard case .savedAnswersForgotten(let ids, let request) =
+            try decode(#"{"type":"saved_answers_forgotten","ids":[5],"request":"R"}"#)
+        else { Issue.record("not saved_answers_forgotten"); return }
+        #expect(ids == [5] && request == "R")
+        guard case .savedAnswersForgotten(_, let none) = try decode(#"{"type":"saved_answers_forgotten","ids":[5]}"#)
+        else { Issue.record("not saved_answers_forgotten"); return }
+        #expect(none == nil)
     }
 
     @Test func aSavedAnswerDecisionIsRecognisedAndOpensSavedAnswers() throws {

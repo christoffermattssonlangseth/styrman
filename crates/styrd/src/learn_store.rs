@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS saved_answers (
     created_ms   INTEGER NOT NULL,
     UNIQUE (repo, question_key)
 );
+CREATE TABLE IF NOT EXISTS saved_answer_uses (
+    session   TEXT NOT NULL,
+    request   TEXT NOT NULL,
+    answer_id INTEGER NOT NULL,
+    PRIMARY KEY (session, request, answer_id)
+);
 "#;
 
 pub(crate) fn init(conn: &rusqlite::Connection) -> Result<()> {
@@ -108,18 +114,18 @@ fn answer_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAnswer> {
 
 impl Store {
     /// Keep an answer; its id. A question already answered in the repo gets the
-    /// new answer (and options).
+    /// new answer (and options) under a new id: an id names one saved revision, so
+    /// forgetting an old one (Undo on an earlier card) never forgets its replacement.
     pub(crate) fn save_answer(&mut self, answer: &StoredAnswer) -> Result<i64> {
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM saved_answers WHERE repo = ?1 AND question_key = ?2",
+            params![answer.repo, answer.question_key],
+        )?;
+        tx.execute(
             "INSERT INTO saved_answers
                 (repo, question_key, options_key, question, picks, answer, created_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(repo, question_key) DO UPDATE SET
-                options_key = excluded.options_key,
-                question = excluded.question,
-                picks = excluded.picks,
-                answer = excluded.answer,
-                created_ms = excluded.created_ms",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 answer.repo,
                 answer.question_key,
@@ -130,11 +136,55 @@ impl Store {
                 answer.created_ms
             ],
         )?;
-        Ok(self.conn.query_row(
-            "SELECT id FROM saved_answers WHERE repo = ?1 AND question_key = ?2",
-            params![answer.repo, answer.question_key],
-            |r| r.get(0),
-        )?)
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// The saved answers (their ids) an automatic answer to `request` used.
+    pub(crate) fn record_saved_answer_uses(
+        &self,
+        session: &str,
+        request: &str,
+        ids: &[i64],
+    ) -> Result<()> {
+        for id in ids {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO saved_answer_uses (session, request, answer_id)
+                 VALUES (?1, ?2, ?3)",
+                params![session, request, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn saved_answer_uses(&self, session: &str, request: &str) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT answer_id FROM saved_answer_uses
+             WHERE session = ?1 AND request = ?2 ORDER BY answer_id",
+        )?;
+        Ok(stmt
+            .query_map(params![session, request], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One page for the app, newest first: at most `limit` answers with an id
+    /// below `before`.
+    pub(crate) fn saved_answers_page(
+        &self,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<StoredAnswer>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ANSWER_COLUMNS} FROM saved_answers
+             WHERE id < ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
+        Ok(stmt
+            .query_map(
+                params![before.unwrap_or(i64::MAX), limit as i64],
+                answer_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn saved_answers(&self) -> Result<Vec<StoredAnswer>> {
@@ -412,8 +462,16 @@ mod tests {
             created_ms: at,
         };
         let id = s.save_answer(&answer("nextest", 1)).unwrap();
-        // The same question again: one row, the new answer.
-        assert_eq!(s.save_answer(&answer("cargo test", 2)).unwrap(), id);
+        // The same question again: one row, the new answer, under a new id.
+        let first = id;
+        let id = s.save_answer(&answer("cargo test", 2)).unwrap();
+        assert!(id > first);
+        assert!(s.delete_saved_answer(first).unwrap().is_none());
+        s.record_saved_answer_uses("S", "R", &[id, id]).unwrap();
+        assert_eq!(s.saved_answer_uses("S", "R").unwrap(), vec![id]);
+        assert!(s.saved_answer_uses("S", "other").unwrap().is_empty());
+        assert_eq!(s.saved_answers_page(None, 10).unwrap().len(), 1);
+        assert!(s.saved_answers_page(Some(id), 10).unwrap().is_empty());
         let all = s.saved_answers().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(
