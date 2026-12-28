@@ -2777,6 +2777,10 @@ private struct ConnectionNoticeRows: View {
                 QuietCard(report: report, connection: conn, open: open)
                     .plainRow(top: 4, bottom: 4)
             }
+            if let report = conn.recoveryReport {
+                RecoveryCard(report: report, connection: conn, open: open)
+                    .plainRow(top: 4, bottom: 4)
+            }
             ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
                 RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
                     .plainRow(top: 4, bottom: 4)

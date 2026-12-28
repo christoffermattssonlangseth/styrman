@@ -406,8 +406,15 @@ impl Daemon {
             self.admit_goal_launch(&crate::daemon::goal_limits::current_origin(), true)?
         };
         let lead_name = lead_name.filter(|name| !name.is_empty()).unwrap_or("Lead");
+        // What a crash interrupted, when no Lead has been told yet (recovery.rs):
+        // held for this launch, told once the Lead has its first prompt.
+        let recovery_note = is_lead.then(|| self.recovery_claim_note()).flatten();
         let prompt = if is_lead {
-            Some(self.lead_prompt(Some(lead_name), prompt.as_deref())?)
+            let first = match (prompt.as_deref(), recovery_note.as_deref()) {
+                (Some(prompt), Some(note)) => Some(format!("{prompt}\n\n{note}")),
+                (prompt, note) => prompt.or(note).map(str::to_owned),
+            };
+            Some(self.lead_prompt(Some(lead_name), first.as_deref())?)
         } else {
             prompt
         };
@@ -553,6 +560,10 @@ impl Daemon {
             }
         };
         tracing::info!(%session, %agent, cwd = %cwd.display(), %opened, why = size.as_ref().map(|c| c.why.as_str()), "started from the phone");
+        // Opened with the note in its first prompt: told once it arrives.
+        if recovery_note.is_some() {
+            self.recovery_offered(&session);
+        }
         // If the agent never comes up (cmux closed, agent missing), say so.
         let d = self.clone();
         let s = session.clone();

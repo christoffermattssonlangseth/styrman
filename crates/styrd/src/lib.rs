@@ -248,6 +248,8 @@ async fn run_daemon(
         restrict_permissions(&paths);
         let (daemon, stale_checks) = Daemon::open_for_service(store, adapters)?;
         configure(&daemon);
+        // Before anything ends dead sessions: what an unclean stop interrupted.
+        let interrupted = daemon.recovery_start(&paths.data_dir);
         daemon.builds.configure(paths.build_root());
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         // Set the data directory and push configuration before exposing state.
@@ -277,6 +279,9 @@ async fn run_daemon(
         let notifier = tokio::spawn(push::run_notifier(daemon.clone(), stop_rx.clone()));
         let quiet = tokio::spawn(daemon::quiet::run(
             daemon.clone(), paths.data_dir.clone(), stop_rx.clone(),
+        ));
+        let recovery_watch = tokio::spawn(daemon::recovery::run(
+            daemon.clone(), interrupted, stop_rx.clone(),
         ));
         let roundups = tokio::spawn(daemon::roundup::run(daemon.clone(), stop_rx.clone()));
         let slack = tokio::spawn(daemon::slack::run(
@@ -384,12 +389,15 @@ async fn run_daemon(
         }
         let _ = notifier.await;
         let _ = quiet.await;
+        let _ = recovery_watch.await;
         let _ = roundups.await;
         let _ = slack.await;
         let _ = claim_coverage.await;
         let _ = task_deadlines.await;
         let _ = task_callbacks.await;
         daemon.shells.shutdown();
+        // Last: everything above stopped on purpose.
+        daemon.recovery_clean_stop();
         result
     }).await;
     let _ = std::fs::remove_file(&paths.socket);

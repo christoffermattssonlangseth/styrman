@@ -1813,6 +1813,32 @@ struct QuietReportProtocolTests {
             == ["type": "dismiss_quiet_report", "id": "Q"])
     }
 
+    @Test func recoveryReportDecodesAndItsActionsEncode() throws {
+        let frame = #"{"type":"recovery","report":{"id":"R","host":"Mac","stop":"mac_crash","last_seen_ms":1,"at_ms":2,"sessions":[{"session":"S","agent":"codex","name":"Fix it","status":"working","repo":"/r","worktree":"/r/wt","branch":"topic","uncommitted":3,"last_commit":"abc Add","goal":"Make it fast","agent_gone":true,"suggestion":"resume","why":"resume the same conversation"},{"session":"T","agent":"claude","status":"needs_approval","agent_gone":false,"suggestion":"nothing","why":"its agent is still running","future_field":1}],"work":[{"id":"W","kind":"checks","label":"tests","command":"cargo test","was":"running"}]}}"#
+        let decoder = JSONDecoder()
+        guard case .recovery(let report?) = try decoder.decode(ServerMsg.self, from: Data(frame.utf8)) else {
+            Issue.record("expected a recovery report")
+            return
+        }
+        #expect(report.headline == "Mac restarted after a crash")
+        #expect(report.sessions.map(\.canResume) == [true, false])
+        #expect(report.sessions[0].uncommitted == 3)
+        #expect(report.sessions[0].lastCommit == "abc Add")
+        #expect(report.sessions[1].status == .needsApproval)
+        #expect(report.work.first?.was == "running")
+        #expect(report.leadTold == nil)
+        guard case .recovery(nil) = try decoder.decode(ServerMsg.self, from: Data(#"{"type":"recovery"}"#.utf8)) else {
+            Issue.record("expected no report")
+            return
+        }
+        let dismiss = try JSONEncoder().encode(ClientMsg.dismissRecovery(id: "R"))
+        #expect(try JSONSerialization.jsonObject(with: dismiss) as? [String: String]
+            == ["type": "dismiss_recovery", "id": "R"])
+        let resume = try JSONEncoder().encode(ClientMsg.resumeRecovered(session: "S"))
+        #expect(try JSONSerialization.jsonObject(with: resume) as? [String: String]
+            == ["type": "resume_recovered", "session": "S"])
+    }
+
     @Test func macWatchDecodesAndEncodes() throws {
         let decoder = JSONDecoder()
         guard case .macWatch(let info) = try decoder.decode(ServerMsg.self, from: Data(#"{"type":"mac_watch","id":"A"}"#.utf8)) else {

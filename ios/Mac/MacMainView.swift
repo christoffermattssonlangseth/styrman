@@ -297,6 +297,9 @@ struct MacMainView: View {
                     if let report = conn.quietReport {
                         QuietCard(report: report, connection: conn) { appState.selection = .session($0) }
                     }
+                    if let report = conn.recoveryReport {
+                        RecoveryCard(report: report, connection: conn) { appState.selection = .session($0) }
+                    }
                     ForEach(conn.refusedRecalls.filter { conn.session($0.session) == nil }) { recall in
                         RefusedRecallRow(recall: recall) { conn.dismissPending(session: recall.session, recall.id) }
                     }

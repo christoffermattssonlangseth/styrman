@@ -52,6 +52,7 @@ mod voice;
 mod turn;
 mod workload;
 mod crashes;
+mod recover;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -285,6 +286,13 @@ enum Cmd {
     Workload {
         #[command(subcommand)]
         action: Option<workload::WorkloadCmd>,
+    },
+    /// What the last crash (of Styrman or the Mac) interrupted: sessions with their
+    /// repo, branch and uncommitted files, and the build queue. Only reports.
+    Recover {
+        /// The report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Overnight experiments: plan, check, start, and read the morning's verdict.
     Night {
@@ -1709,6 +1717,7 @@ fn main() -> Result<()> {
         Cmd::Jobs { action } => jobs::run(action)?,
         Cmd::Turn { label, command } => turn::run(label, command)?,
         Cmd::Workload { action } => workload::run(action)?,
+        Cmd::Recover { json } => recover::run(json)?,
         Cmd::Results {
             action,
             all,
