@@ -2785,6 +2785,7 @@ impl Connection {
                 workload_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 work_overview_supported: true,
                 request_shown_supported: true,
+                saved_answers_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
                 live_check_supported: true,
                 push_levels_supported: true,
                 ship_supported: self.daemon.check(&self.device, Need::Manage, None).is_ok(),
@@ -4583,6 +4584,39 @@ impl Connection {
             ClientMsg::SnoozeAllowSuggestion { repo, kind, key } => {
                 action_reply(tx, self.daemon.snooze_allow_suggestion(&repo, &kind, &key)).await
             }
+            ClientMsg::GetAlwaysOffer { session, request } => {
+                self.orchestration_reply(tx, self.daemon.always_offer(&session, &request))
+                    .await
+            }
+            ClientMsg::GetSavedAnswers => {
+                self.orchestration_reply(tx, self.daemon.saved_answers_message())
+                    .await
+            }
+            ClientMsg::RememberAnswer {
+                session,
+                request,
+                option,
+            } => {
+                let reply = self
+                    .daemon
+                    .remember_answer(&session, &request, &option)
+                    .and_then(|()| self.daemon.saved_answers_message());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::ForgetSavedAnswer { id } => {
+                let reply = self
+                    .daemon
+                    .forget_saved_answer(id)
+                    .and_then(|()| self.daemon.saved_answers_message());
+                self.orchestration_reply(tx, reply).await
+            }
+            ClientMsg::UndoSavedAnswer { session, request } => {
+                let reply = self
+                    .daemon
+                    .undo_saved_answer(&session, &request)
+                    .and_then(|()| self.daemon.saved_answers_message());
+                self.orchestration_reply(tx, reply).await
+            }
             ClientMsg::SetLearnApprovals { on } => {
                 let reply = self
                     .daemon
@@ -6101,6 +6135,12 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::SetAllowRuleWorktrees { .. }
         | ClientMsg::SnoozeAllowSuggestion { .. }
         | ClientMsg::SetLearnApprovals { .. } => (Need::Approve, None, ""),
+        // Saved answers answer the owner's questions in every later session: owner only.
+        ClientMsg::GetAlwaysOffer { .. }
+        | ClientMsg::GetSavedAnswers
+        | ClientMsg::RememberAnswer { .. }
+        | ClientMsg::ForgetSavedAnswer { .. }
+        | ClientMsg::UndoSavedAnswer { .. } => (Need::Manage, None, ""),
         // Applies to every session started afterwards: owner only (team: Manage; a
         // personal-mode device is the owner's own).
         ClientMsg::SetAutoFreshDefault { .. } => (Need::Manage, None, ""),

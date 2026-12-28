@@ -110,6 +110,8 @@ pub(crate) mod looks_wrong;
 pub(crate) mod work_items;
 #[path = "lead_wait.rs"]
 pub(crate) mod lead_wait;
+#[path = "answers.rs"]
+pub(crate) mod answers;
 #[path = "learn.rs"]
 pub(crate) mod learn;
 #[path = "mail.rs"]
@@ -5438,8 +5440,12 @@ impl Daemon {
         if let Some(decision) = self.night_decision(store, session, tool, options)? {
             return Ok(Some(decision));
         }
-        if !shared || Self::permission_is_question(tool, options) {
+        if !shared {
             return Ok(None);
+        }
+        // A question: only the owner's saved answer to the same one answers it.
+        if Self::permission_is_question(tool, options) {
+            return Self::saved_answer_decision(store, session, cwd, tool, options);
         }
         if store.team_mode()? != policy::Mode::Team {
             // Personal mode: the goal's permit, else the user's own always-allow rules.
@@ -6376,6 +6382,12 @@ impl Daemon {
             }
             Request::SetLearnApprovals { on } => {
                 self.set_learn_approvals(on).map(|()| Response::Ok)
+            }
+            Request::SavedAnswers => self
+                .saved_answers()
+                .map(|answers| Response::SavedAnswers { answers }),
+            Request::ForgetSavedAnswer { id } => {
+                self.forget_saved_answer(id).map(|()| Response::Ok)
             }
             Request::IdeasFor { cwd } => {
                 self.ideas_for(&cwd).map(|ideas| Response::Ideas { ideas })

@@ -300,6 +300,121 @@ fn task_posting_token_ipc() {
 }
 
 #[test]
+fn saved_answers_wire_shape() {
+    use styr_core::phone::{AlwaysRuleOffer, SavedAnswer};
+    for (msg, wire) in [
+        (
+            ClientMsg::GetAlwaysOffer {
+                session: "S".into(),
+                request: "R".into(),
+            },
+            json!({"type": "get_always_offer", "session": "S", "request": "R"}),
+        ),
+        (
+            ClientMsg::GetSavedAnswers,
+            json!({"type": "get_saved_answers"}),
+        ),
+        (
+            ClientMsg::RememberAnswer {
+                session: "S".into(),
+                request: "R".into(),
+                option: "answer:{\"Which?\":\"A\"}".into(),
+            },
+            json!({"type": "remember_answer", "session": "S", "request": "R",
+                   "option": "answer:{\"Which?\":\"A\"}"}),
+        ),
+        (
+            ClientMsg::ForgetSavedAnswer { id: 4 },
+            json!({"type": "forget_saved_answer", "id": 4}),
+        ),
+        (
+            ClientMsg::UndoSavedAnswer {
+                session: "S".into(),
+                request: "R".into(),
+            },
+            json!({"type": "undo_saved_answer", "session": "S", "request": "R"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&msg).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<ClientMsg>(wire).unwrap(), msg);
+    }
+
+    // An offer with nothing to offer is just the request.
+    let none = ServerMsg::AlwaysOffer {
+        session: "S".into(),
+        request: "R".into(),
+        rule: None,
+        answer: false,
+        repo_name: None,
+    };
+    let wire = json!({"type": "always_offer", "session": "S", "request": "R"});
+    assert_eq!(serde_json::to_value(&none).unwrap(), wire);
+    assert_eq!(serde_json::from_value::<ServerMsg>(wire).unwrap(), none);
+    let rule = ServerMsg::AlwaysOffer {
+        session: "S".into(),
+        request: "R".into(),
+        rule: Some(AlwaysRuleOffer {
+            repo: "/r".into(),
+            repo_name: "r".into(),
+            kind: "execute".into(),
+            key: "cargo test".into(),
+            label: "`cargo test`".into(),
+            worktrees: true,
+        }),
+        answer: false,
+        repo_name: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&rule).unwrap(),
+        json!({"type": "always_offer", "session": "S", "request": "R",
+               "rule": {"repo": "/r", "repo_name": "r", "kind": "execute", "key": "cargo test",
+                        "label": "`cargo test`", "worktrees": true}})
+    );
+    let question = json!({"type": "always_offer", "session": "S", "request": "R",
+                          "answer": true, "repo_name": "r"});
+    assert!(matches!(
+        serde_json::from_value(question).unwrap(),
+        ServerMsg::AlwaysOffer { rule: None, answer: true, repo_name: Some(name), .. } if name == "r"
+    ));
+
+    let list = ServerMsg::SavedAnswers {
+        answers: vec![SavedAnswer {
+            id: 4,
+            repo: "/r".into(),
+            repo_name: "r".into(),
+            question: "Which?".into(),
+            answer: "A".into(),
+            created_ms: 9,
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(&list).unwrap(),
+        json!({"type": "saved_answers", "answers": [
+            {"id": 4, "repo": "/r", "repo_name": "r", "question": "Which?", "answer": "A",
+             "created_ms": 9}]})
+    );
+    assert_eq!(
+        serde_json::to_value(Request::ForgetSavedAnswer { id: 4 }).unwrap(),
+        json!({"op": "forget_saved_answer", "id": 4})
+    );
+    assert_eq!(
+        serde_json::to_value(Request::SavedAnswers).unwrap(),
+        json!({"op": "saved_answers"})
+    );
+
+    // An older app or daemon reads the new decision kind and destination as unknown;
+    // this one writes them by name.
+    assert_eq!(
+        serde_json::to_value(PermissionDecisionKind::SavedAnswer).unwrap(),
+        json!("saved_answer")
+    );
+    assert_eq!(
+        serde_json::to_value(PermissionDecisionDestination::SavedAnswers).unwrap(),
+        json!("saved_answers")
+    );
+}
+
+#[test]
 fn allow_rule_worktrees_wire_shape() {
     let old = json!({
         "id": 3, "repo": "/r", "repo_name": "r", "kind": "execute",

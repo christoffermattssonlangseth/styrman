@@ -707,6 +707,9 @@ struct MacApprovalCard: View {
 
     var body: some View {
         card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
+            .task(id: item.isOpen ? item.request : nil) {
+                if item.isOpen { connection.requestAlwaysOffer(session: sessionId, request: item.request) }
+            }
     }
 
     @ViewBuilder
@@ -790,6 +793,9 @@ struct MacApprovalCard: View {
         let primaryOpt = item.options.first(where: { $0.kind == .allowOnce }) ?? item.options.first(where: { $0.kind.isAllow })
         let denyOpt = item.options.first(where: { $0.kind == .rejectOnce || $0.kind == .rejectAlways })
         let otherOpts = item.options.filter { $0.id != primaryOpt?.id && $0.id != denyOpt?.id }
+        // "Always for this repo": the always-allow rule the Mac would make (personal mode).
+        let repoRule: AlwaysRuleOffer? = item.tool.isGoalReserveApproval || !item.options.contains(where: { $0.kind == .allowOnce })
+            ? nil : connection.alwaysOffer(for: item.request)?.rule
 
         VStack(alignment: .leading, spacing: 10) {
             if let helper = helperBanner {
@@ -854,14 +860,22 @@ struct MacApprovalCard: View {
                         .disabled(sent != nil || !canAnswer)
                     }
 
-                    if !otherOpts.isEmpty || canSaveRule {
+                    if !otherOpts.isEmpty || canSaveRule || repoRule != nil {
                         Menu("More") {
                             ForEach(otherOpts) { opt in
                                 Button(opt.label) { send(opt) }
                                     .disabled(sent != nil || !canAnswer)
                             }
-                            if let ws, canSaveRule {
+                            if let repoRule, let allow = item.options.first(where: { $0.kind == .allowOnce }) {
                                 if !otherOpts.isEmpty { Divider() }
+                                Button("Always for this repo") {
+                                    connection.addAllowRule(repoRule)
+                                    send(allow)
+                                }
+                                .disabled(sent != nil || !canAnswer)
+                            }
+                            if let ws, canSaveRule {
+                                if !otherOpts.isEmpty || repoRule != nil { Divider() }
                                 Button("Always allow in \(ws.name)…") {
                                     showWorkspaceRule = true
                                 }

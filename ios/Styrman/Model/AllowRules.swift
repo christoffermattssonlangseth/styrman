@@ -71,6 +71,69 @@ struct PendingAllowSuggestion: Hashable, Sendable {
     let suggestion: AllowSuggestion
 }
 
+/// The always-allow rule "Always for this repo" makes on an approval card.
+struct AlwaysRuleOffer: Codable, Hashable, Sendable {
+    /// The repo's root folder (the main checkout when asked from a linked worktree).
+    let repo: String
+    let repoName: String
+    let kind: String
+    let key: String
+    let label: String
+    /// Asked from a linked worktree: the rule covers the repo's worktrees.
+    let worktrees: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case repo, kind, key, label, worktrees
+        case repoName = "repo_name"
+    }
+
+    init(repo: String, repoName: String, kind: String, key: String, label: String, worktrees: Bool = false) {
+        self.repo = repo
+        self.repoName = repoName
+        self.kind = kind
+        self.key = key
+        self.label = label
+        self.worktrees = worktrees
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try c.decode(String.self, forKey: .repo)
+        repoName = try c.decode(String.self, forKey: .repoName)
+        kind = try c.decode(String.self, forKey: .kind)
+        key = try c.decode(String.self, forKey: .key)
+        label = try c.decode(String.self, forKey: .label)
+        worktrees = try c.decodeIfPresent(Bool.self, forKey: .worktrees) ?? false
+    }
+}
+
+/// What "Always for this repo" would do on one open card; neither set, the card
+/// doesn't offer it (a risky command, a question about pushing, team mode, …).
+struct AlwaysOffer: Hashable, Sendable {
+    /// An approval: the rule it makes.
+    var rule: AlwaysRuleOffer? = nil
+    /// A question whose picked answer the Mac can keep.
+    var answer = false
+    var repoName: String? = nil
+}
+
+/// "Don't ask me this again": your answer to an agent's multiple-choice question,
+/// kept per repo. A new session there asking the same question with the same
+/// options is answered with it.
+struct SavedAnswer: Codable, Hashable, Identifiable, Sendable {
+    let id: Int64
+    let repo: String
+    let repoName: String
+    let question: String
+    let answer: String
+    let createdMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, repo, question, answer
+        case repoName = "repo_name", createdMs = "created_ms"
+    }
+}
+
 enum AllowRules {
     /// The Mac offers a rule after this many approvals (styrd's `SUGGEST_AFTER`).
     static let suggestAfter = 5

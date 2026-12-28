@@ -201,6 +201,37 @@ pub struct AllowSuggestion {
     pub count: u32,
 }
 
+/// "Always for this repo" on an open approval card: the always-allow rule one
+/// tap would make (`AddAllowRule` with these values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlwaysRuleOffer {
+    /// The repo's root folder (the main checkout when asked from a linked worktree).
+    pub repo: String,
+    pub repo_name: String,
+    pub kind: String,
+    pub key: String,
+    pub label: String,
+    /// Asked from a linked worktree: the rule must cover the repo's worktrees.
+    #[serde(default)]
+    pub worktrees: bool,
+}
+
+/// "Don't ask me this again": the owner's answer to an agent's multiple-choice
+/// question, kept per repo. A new session there asking the same question with
+/// the same options is answered with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAnswer {
+    pub id: i64,
+    /// The repo's root folder (linked worktrees share their main checkout's).
+    pub repo: String,
+    pub repo_name: String,
+    /// The question as it was asked.
+    pub question: String,
+    /// The chosen option (several joined with ", ").
+    pub answer: String,
+    pub created_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Idea {
     pub id: String,
@@ -790,6 +821,31 @@ pub enum ClientMsg {
     SetAllowRuleWorktrees {
         id: i64,
         on: bool,
+    },
+    /// What "Always for this repo" would do for an open request (only if `hello`
+    /// says `saved_answers_supported`; answered with `AlwaysOffer`).
+    GetAlwaysOffer {
+        session: SessionId,
+        request: crate::ids::RequestId,
+    },
+    /// The saved question answers (answered with `SavedAnswers`).
+    GetSavedAnswers,
+    /// Keep the answer to a question for its repo. `option` is the `answer:{…}`
+    /// option the card is answered with; only picks among the offered options
+    /// are kept. Answered with `SavedAnswers`.
+    RememberAnswer {
+        session: SessionId,
+        request: crate::ids::RequestId,
+        option: String,
+    },
+    ForgetSavedAnswer {
+        id: i64,
+    },
+    /// "Undo" on a question answered from a saved answer: forget the answers that
+    /// request used. The agent already has its answer.
+    UndoSavedAnswer {
+        session: SessionId,
+        request: crate::ids::RequestId,
     },
     /// "Not now": don't offer this one again for a while.
     SnoozeAllowSuggestion {
@@ -1456,6 +1512,25 @@ pub enum ServerMsg {
         /// Whether rules answer requests and suggestions are offered.
         enabled: bool,
     },
+    /// Reply to `GetAlwaysOffer`. Neither set: the card has no "Always for this repo".
+    AlwaysOffer {
+        session: SessionId,
+        request: crate::ids::RequestId,
+        /// An approval: the rule it would make.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<AlwaysRuleOffer>,
+        /// A question whose answer can be kept (`RememberAnswer`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        answer: bool,
+        /// The repo's name, for the question's label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_name: Option<String>,
+    },
+    /// Reply to `GetSavedAnswers`, `RememberAnswer`, `ForgetSavedAnswer` and
+    /// `UndoSavedAnswer`.
+    SavedAnswers {
+        answers: Vec<SavedAnswer>,
+    },
     /// After the phone allowed `request`: offer to always allow it.
     AllowSuggestion {
         session: SessionId,
@@ -1547,6 +1622,9 @@ pub enum ServerMsg {
         /// `request_shown` is understood.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         request_shown_supported: bool,
+        /// `get_always_offer` and the saved-answer messages are understood.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        saved_answers_supported: bool,
         /// `CheckLive` is answered.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         live_check_supported: bool,

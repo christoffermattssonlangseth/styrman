@@ -65,4 +65,81 @@ struct AllowRulesTests {
         #expect(off["type"] as? String == "set_learn_approvals" && off["on"] as? Bool == false)
         #expect(try encode(.getAllowRules)["type"] as? String == "get_allow_rules")
     }
+
+    // MARK: "Always for this repo" and saved answers
+
+    @Test func anOfferSaysWhatAlwaysForThisRepoWouldDo() throws {
+        guard case .alwaysOffer(let session, let request, let offer) = try decode(#"""
+            {"type":"always_offer","session":"S","request":"R",
+             "rule":{"repo":"/r/styrman","repo_name":"styrman","kind":"execute","key":"cargo test","label":"`cargo test`","worktrees":true}}
+            """#)
+        else { Issue.record("not always_offer"); return }
+        #expect(session == "S" && request == "R")
+        #expect(offer.rule?.key == "cargo test" && offer.rule?.worktrees == true)
+        #expect(!offer.answer)
+
+        guard case .alwaysOffer(_, _, let question) =
+            try decode(#"{"type":"always_offer","session":"S","request":"Q","answer":true,"repo_name":"styrman"}"#)
+        else { Issue.record("not always_offer"); return }
+        #expect(question.answer && question.rule == nil && question.repoName == "styrman")
+
+        // Nothing to offer (a risky command, a question about pushing): just the request.
+        guard case .alwaysOffer(_, _, let none) = try decode(#"{"type":"always_offer","session":"S","request":"N"}"#)
+        else { Issue.record("not always_offer"); return }
+        #expect(none == AlwaysOffer())
+    }
+
+    @Test func savedAnswersDecodeAndSkipBrokenOnes() throws {
+        guard case .savedAnswers(let answers) = try decode(#"""
+            {"type":"saved_answers","answers":[
+              {"id":4,"repo":"/r/styrman","repo_name":"styrman","question":"Which test runner?","answer":"nextest","created_ms":9},
+              {"id":"broken"}]}
+            """#)
+        else { Issue.record("not saved_answers"); return }
+        #expect(answers.map(\.id) == [4])
+        #expect(answers.first?.question == "Which test runner?" && answers.first?.answer == "nextest")
+        #expect(answers.first?.repoName == "styrman")
+    }
+
+    @Test func savedAnswerMessagesToTheMac() throws {
+        let offer = try encode(.getAlwaysOffer(session: "S", request: "R"))
+        #expect(offer["type"] as? String == "get_always_offer")
+        #expect(offer["session"] as? String == "S" && offer["request"] as? String == "R")
+        #expect(try encode(.getSavedAnswers)["type"] as? String == "get_saved_answers")
+        let keep = try encode(.rememberAnswer(session: "S", request: "R", option: #"answer:{"Which?":"A"}"#))
+        #expect(keep["type"] as? String == "remember_answer")
+        #expect(keep["session"] as? String == "S" && keep["request"] as? String == "R")
+        #expect(keep["option"] as? String == #"answer:{"Which?":"A"}"#)
+        let forget = try encode(.forgetSavedAnswer(id: 4))
+        #expect(forget["type"] as? String == "forget_saved_answer" && forget["id"] as? Int == 4)
+        let undo = try encode(.undoSavedAnswer(session: "S", request: "R"))
+        #expect(undo["type"] as? String == "undo_saved_answer")
+        #expect(undo["session"] as? String == "S" && undo["request"] as? String == "R")
+    }
+
+    @Test func onlyPicksAmongTheOptionsCanBeKept() {
+        let q = AgentQuestion(question: "Which checks?", header: nil, multiSelect: true, options: [
+            .init(label: "Format", description: nil),
+            .init(label: "Lint", description: nil),
+            .init(label: "Tests, in CI", description: nil),
+        ])
+        #expect(q.isPick("Lint"))
+        #expect(q.isPick("Format, Tests, in CI"))
+        #expect(q.isPick("Tests, in CI"))
+        #expect(!q.isPick("Something typed"))
+        #expect(!q.isPick("Lint, and something typed"))
+        #expect(!q.isPick(""))
+    }
+
+    @Test func aSavedAnswerDecisionIsRecognisedAndOpensSavedAnswers() throws {
+        let json = #"""
+            {"kind":"saved_answer","text":"Answered from your earlier choice","scope":"repo","scope_name":"styrman",
+             "change_at":"Settings › Notes & rules › Saved answers","changed_by":"the Mac owner","destination":"saved_answers"}
+            """#
+        let decision = try JSONDecoder().decode(PermissionDecision.self, from: Data(json.utf8))
+        #expect(decision.isSavedAnswer)
+        #expect(decision.destination == .savedAnswers)
+        let learned = try JSONDecoder().decode(PermissionDecision.self, from: Data(json.replacingOccurrences(of: "saved_answer\"", with: "learned_approval\"").utf8))
+        #expect(!learned.isSavedAnswer)
+    }
 }

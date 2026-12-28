@@ -402,6 +402,17 @@ final class DaemonConnection {
     private(set) var autoFreshSettingsSupported = true
     /// Offers to always allow what you just approved, newest last (one per kind).
     private(set) var allowSuggestions: [PendingAllowSuggestion] = []
+    /// The Mac keeps answers and says what "Always for this repo" would do (owner only).
+    private(set) var savedAnswersSupported = false
+    /// What "Always for this repo" would do, by open request id.
+    private(set) var alwaysOffers: [String: AlwaysOffer] = [:]
+    /// Requests whose offer was asked for on this connection.
+    @ObservationIgnored private var askedAlwaysOffers: Set<String> = []
+    /// Your saved question answers on this machine.
+    private(set) var savedAnswers: [SavedAnswer] = []
+    private(set) var savedAnswersLoaded = false
+    /// Questions whose saved answer was undone here, by request id.
+    private(set) var undoneSavedAnswers: Set<String> = []
     /// Pipeline tasks on this machine, and whether dispatch is paused.
     private(set) var tasks: [PipelineTask] = []
     private(set) var tasksLoaded = false
@@ -716,6 +727,11 @@ final class DaemonConnection {
         allowRules = []
         allowRulesLoaded = false
         allowSuggestions = []
+        alwaysOffers = [:]
+        askedAlwaysOffers = []
+        savedAnswers = []
+        savedAnswersLoaded = false
+        undoneSavedAnswers = []
         tasks = []
         tasksLoaded = false
         pipelinePaused = true
@@ -757,6 +773,11 @@ final class DaemonConnection {
         allowRules = []
         allowRulesLoaded = false
         allowSuggestions = []
+        alwaysOffers = [:]
+        askedAlwaysOffers = []
+        savedAnswers = []
+        savedAnswersLoaded = false
+        undoneSavedAnswers = []
         tasks = []
         tasksLoaded = false
         pipelinePaused = true
@@ -821,6 +842,8 @@ final class DaemonConnection {
         slowPings = 0
         task = nil
         requestShownSupported = false
+        savedAnswersSupported = false
+        askedAlwaysOffers = []
         for retry in recallRetries.values { retry.cancel() }
         recallRetries.removeAll()
         activeURL = nil
@@ -1571,6 +1594,7 @@ final class DaemonConnection {
             resetOlderClosedTasks()
             state = .connected
             requestShownSupported = Self.helloSays("request_shown_supported", in: frame)
+            savedAnswersSupported = Self.helloSays("saved_answers_supported", in: frame)
             routeProbesSupported = Self.helloSays("route_probes_supported", in: frame)
             self.workloadSupported = workloadSupported
             if Self.helloSays("push_levels_supported", in: frame) {
@@ -1865,6 +1889,11 @@ final class DaemonConnection {
         case .allowSuggestion(let session, let request, let suggestion):
             allowSuggestions.removeAll { $0.suggestion.identity == suggestion.identity }
             allowSuggestions.append(PendingAllowSuggestion(session: session, request: request, suggestion: suggestion))
+        case .alwaysOffer(_, let request, let offer):
+            if alwaysOffers[request] != offer { alwaysOffers[request] = offer }
+        case .savedAnswers(let list):
+            savedAnswers = list
+            savedAnswersLoaded = true
         case .briefs(let list):
             briefs = Dictionary(list.map { ($0.session, $0) }, uniquingKeysWith: { $1 })
         case .briefResent(let session, let result):
@@ -2391,6 +2420,61 @@ final class DaemonConnection {
         guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
         learnApprovals = on
         send(.setLearnApprovals(on: on))
+    }
+
+    // MARK: Always for this repo, saved answers
+
+    /// Ask the Mac what "Always for this repo" would do for an open request: once
+    /// per request and connection. Nothing for a Mac that doesn't keep answers.
+    func requestAlwaysOffer(session: String, request: String) {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard savedAnswersSupported, state == .connected, askedAlwaysOffers.insert(request).inserted else { return }
+        send(.getAlwaysOffer(session: session, request: request)) { [weak self] in
+            self?.askedAlwaysOffers.remove(request)
+        }
+    }
+
+    func alwaysOffer(for request: String) -> AlwaysOffer? {
+        savedAnswersSupported ? alwaysOffers[request] : nil
+    }
+
+    /// "Always for this repo" on an approval: make the rule. The card then allows
+    /// this request once, as it would without it.
+    func addAllowRule(_ offer: AlwaysRuleOffer) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        send(.addAllowRule(repo: offer.repo, kind: offer.kind, key: offer.key, worktrees: offer.worktrees))
+    }
+
+    /// "Always for this repo" on a question: keep the picked answer.
+    func rememberAnswer(session: String, request: String, option: String) {
+        guard state == .connected else { return }
+        send(.rememberAnswer(session: session, request: request, option: option))
+    }
+
+    func getSavedAnswers() {
+        #if DEBUG
+        if isFixture { return }
+        #endif
+        guard savedAnswersSupported, state == .connected else { return }
+        send(.getSavedAnswers)
+    }
+
+    func forgetSavedAnswer(_ answer: SavedAnswer) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        savedAnswers.removeAll { $0.id == answer.id }
+        send(.forgetSavedAnswer(id: answer.id))
+    }
+
+    /// "Undo" on a question the Mac answered from a saved answer: it asks again
+    /// next time. The agent keeps the answer it got.
+    func undoSavedAnswer(session: String, request: String) {
+        guard state == .connected else { lastError = "Not connected to \(host.isEmpty ? "your Mac" : host)."; return }
+        undoneSavedAnswers.insert(request)
+        send(.undoSavedAnswer(session: session, request: request)) { [weak self] in
+            self?.undoneSavedAnswers.remove(request)
+        }
     }
 
     // MARK: Done marks

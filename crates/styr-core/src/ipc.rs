@@ -108,6 +108,12 @@ pub enum Request {
     SetLearnApprovals {
         on: bool,
     },
+    /// The saved question answers (`Response::SavedAnswers`).
+    SavedAnswers,
+    /// Forget a saved question answer by its id.
+    ForgetSavedAnswer {
+        id: i64,
+    },
     RulesFor {
         cwd: PathBuf,
     },
@@ -1027,6 +1033,9 @@ pub enum Response {
     AllowRules {
         rules: Vec<crate::phone::AllowRule>,
         enabled: bool,
+    },
+    SavedAnswers {
+        answers: Vec<crate::phone::SavedAnswer>,
     },
     ResultList {
         results: Vec<crate::results::ResultSummary>,

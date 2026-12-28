@@ -1776,8 +1776,26 @@ struct PermissionCard: View {
         return r
     }
 
+    /// "Always for this repo": the always-allow rule the Mac would make for this
+    /// request (none for risky commands, deletes, or outside personal mode).
+    private var repoRule: AlwaysRuleOffer? {
+        guard !item.tool.isGoalReserveApproval,
+              item.options.contains(where: { $0.kind == .allowOnce }) else { return nil }
+        return connection.alwaysOffer(for: item.request)?.rule
+    }
+
+    /// Make the rule, then allow this request once as the plain button does.
+    private func allowAlwaysHere(_ rule: AlwaysRuleOffer) {
+        guard let allow = item.options.first(where: { $0.kind == .allowOnce }) else { return }
+        connection.addAllowRule(rule)
+        sendOption(allow)
+    }
+
     var body: some View {
         card.reportsShown(item.isOpen ? item.request : nil, session: sessionId, on: connection)
+            .task(id: item.isOpen ? item.request : nil) {
+                if item.isOpen { connection.requestAlwaysOffer(session: sessionId, request: item.request) }
+            }
     }
 
     @ViewBuilder
@@ -1933,7 +1951,7 @@ struct PermissionCard: View {
                         if let denyOpt {
                             macOption(denyOpt, shortcutHint: "⌘⌫")
                         }
-                        if !otherOpts.isEmpty || canSaveRule {
+                        if !otherOpts.isEmpty || canSaveRule || repoRule != nil {
                             Menu {
                                 ForEach(otherOpts) { opt in
                                     Button {
@@ -1943,8 +1961,17 @@ struct PermissionCard: View {
                                     }
                                     .disabled(sent != nil || !canAnswer)
                                 }
-                                if let ws, canSaveRule {
+                                if let repoRule {
                                     if !otherOpts.isEmpty { Divider() }
+                                    Button {
+                                        allowAlwaysHere(repoRule)
+                                    } label: {
+                                        Label("Always for this repo", systemImage: "checkmark.shield")
+                                    }
+                                    .disabled(sent != nil || !canAnswer)
+                                }
+                                if let ws, canSaveRule {
+                                    if !otherOpts.isEmpty || repoRule != nil { Divider() }
                                     Button {
                                         showWorkspaceRule = true
                                     } label: {
@@ -1969,6 +1996,16 @@ struct PermissionCard: View {
                     #else
                     VStack(spacing: Theme.Spacing.sm) {
                         ForEach(item.options) { opt in option(opt) }
+                        if let repoRule {
+                            Button {
+                                allowAlwaysHere(repoRule)
+                            } label: {
+                                Label("Always for this repo", systemImage: "checkmark.shield")
+                            }
+                            .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: true))
+                            .disabled(sent != nil || !canAnswer)
+                            .accessibilityHint(Text("Allows this, and \(repoRule.label.replacingOccurrences(of: "`", with: "")) in \(repoRule.repoName) from now on"))
+                        }
                         if !item.tool.isGoalReserveApproval, let ws = connection.workspace(for: cwd),
                            connection.canManageWorkspaceRules(for: cwd),
                            item.options.contains(where: { $0.kind.isAllow }) {
@@ -2183,6 +2220,7 @@ struct PermissionDecisionLine: View {
         settings = switch decision.destination {
         case .alwaysAllow: .alwaysAllow
         case .workspaceRules: .workspaceRules(decision.workspaceID)
+        case .savedAnswers: .savedAnswers
         case nil: nil
         }
     }
@@ -2212,6 +2250,7 @@ struct PermissionDecisionLine: View {
 
 private enum PermissionRulesDestination: Hashable, Identifiable {
     case alwaysAllow
+    case savedAnswers
     case workspaceRules(String?)
 
     var id: Self { self }
@@ -2230,6 +2269,9 @@ private struct PermissionRuleSettingsSheet: View {
                 case .alwaysAllow:
                     Form { AllowRulesSection(connection: connection) }
                         .navigationTitle("Always allow")
+                case .savedAnswers:
+                    Form { SavedAnswersSection(connection: connection) }
+                        .navigationTitle("Saved answers")
                 case .workspaceRules(let workspaceID):
                     WorkspaceRulesView(connection: connection, workspaceID: workspaceID)
                 }

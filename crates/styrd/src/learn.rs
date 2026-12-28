@@ -697,7 +697,7 @@ pub(crate) fn allow_once(options: &[PermissionOption]) -> Option<PermissionOutco
 }
 
 /// The folder a session works in now (where its agent last was).
-fn session_folder(store: &Store, session: &SessionId) -> Result<Option<PathBuf>> {
+pub(crate) fn session_folder(store: &Store, session: &SessionId) -> Result<Option<PathBuf>> {
     Ok(store.session_folders(session)?.pop())
 }
 
