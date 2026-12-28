@@ -903,6 +903,7 @@ impl Daemon {
                 options,
                 expires_at_ms: Some(super::now_ms() + APPROVAL_WAIT.as_millis() as i64),
                 decided_by: None,
+                new_command_tokens: None,
             }],
         )?;
         match wait.await {

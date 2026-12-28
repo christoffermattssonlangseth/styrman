@@ -1772,6 +1772,7 @@ impl Daemon {
                         options,
                         expires_at_ms: None,
                         decided_by: None,
+                        new_command_tokens: None,
                     },
                 );
                 if !matches!(recorded, Ok(true)) {

@@ -104,6 +104,10 @@ pub enum EventKind {
         expires_at_ms: Option<TimestampMs>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decided_by: Option<PermissionDecision>,
+        /// Current shell words added since a similar manual approval in this repo.
+        /// Empty means a repeat. Omitted when there is no comparison.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_command_tokens: Option<Vec<String>>,
     },
     PermissionResolved {
         request: RequestId,

@@ -137,7 +137,7 @@ enum SafeBounds {
         var open: [SafeSnapshot.Request] = []
         for event in events.sorted(by: { $0.seq < $1.seq }) {
             switch event.kind {
-            case .permissionRequested(let id, let tool, _, let options, _, _):
+            case .permissionRequested(let id, let tool, _, let options, _, _, _):
                 open.removeAll { $0.id == id }
                 open.append(request(id: id, tool: tool, options: options))
             case .permissionResolved(let id, _, _, _):

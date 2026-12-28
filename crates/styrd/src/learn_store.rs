@@ -5,6 +5,7 @@
 use super::Store;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::path::Path;
 
 const SCHEMA_LEARN: &str = r#"
 CREATE TABLE IF NOT EXISTS approval_history (
@@ -63,6 +64,82 @@ pub(crate) struct StoredAllowRule {
 }
 
 impl Store {
+    /// Full commands live only in the event store. The learning keys deliberately
+    /// omit arguments and risky operations, both of which matter here.
+    pub(crate) fn command_changes(&self, cwd: &Path, command: &str) -> Result<Option<Vec<String>>> {
+        use crate::{command_diff, daemon::learn::repo_root, policy};
+        use styr_core::event::{EventKind, ToolKind};
+
+        if command.len() > command_diff::MAX_BYTES {
+            return Ok(None);
+        }
+        let repo = repo_root(cwd);
+        let personal = self.team_mode()? == policy::Mode::Personal;
+        // Walk only resolutions, newest first, then use events_request_id to
+        // find the corresponding request in that session. Never count rules,
+        // Slack, app tokens, unconfirmed dispatches or another team member.
+        // "mac" is the owner-only local IPC answer. Older requests predate
+        // command_cwd, so fall back to their session's folder.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT q.body, CASE WHEN json_type(q.body, '$.command_cwd') IS NULL
+                         THEN s.cwd ELSE json_extract(q.body, '$.command_cwd') END AS folder
+             FROM events a INDEXED BY events_catch_up_time
+             LEFT JOIN devices d ON d.id = json_extract(a.body, '$.by.device')
+             LEFT JOIN people p ON p.id = d.person_id AND p.removed = 0
+             JOIN sessions s ON s.id = a.session_id
+             JOIN events q ON q.rowid = (
+                 SELECT r.rowid FROM events r WHERE r.session_id = a.session_id
+                   AND r.kind = 'permission_requested' AND r.seq < a.seq
+                   AND (CASE WHEN json_valid(r.body) THEN json_extract(r.body, '$.request') END)
+                       = json_extract(a.body, '$.request')
+                 ORDER BY r.seq DESC LIMIT 1)
+             WHERE a.kind = 'permission_resolved' AND json_valid(a.body) AND json_valid(q.body)
+               AND json_extract(a.body, '$.by.by') = 'phone'
+               AND json_extract(a.body, '$.decided_by') IS NULL
+               AND json_extract(a.body, '$.outcome.outcome') = 'selected'
+               AND json_extract(a.body, '$.outcome.kind') IN ('allow_once', 'allow_always')
+               AND (json_extract(a.body, '$.by.device') = 'mac' OR p.role = 'owner'
+                    OR (?1 AND d.id IS NOT NULL AND d.person_id IS NULL))
+               AND json_extract(q.body, '$.tool.kind') = 'execute'
+               AND (folder = ?2 OR folder = ?3 OR substr(folder, 1, length(?2)+1) = ?2 || '/')
+             ORDER BY a.at_ms DESC, a.session_id DESC, a.seq DESC LIMIT 512",
+        )?;
+        let mut rows = stmt.query(params![
+            personal,
+            repo.to_string_lossy(),
+            cwd.to_string_lossy()
+        ])?;
+        let mut commands = Vec::new();
+        let mut folders = std::collections::HashMap::new();
+        folders.insert(cwd.to_owned(), true);
+        folders.insert(repo.clone(), true);
+        while let Some(row) = rows.next()? {
+            // A nested checkout is a different repo, even under the same prefix.
+            let folder = row.get::<_, String>(1)?;
+            if !*folders
+                .entry(folder.into())
+                .or_insert_with_key(|path| repo_root(path) == repo)
+            {
+                continue;
+            }
+            let body = row.get_ref(0)?.as_str()?;
+            if let Ok(EventKind::PermissionRequested { tool, .. }) = serde_json::from_str(body)
+                && tool.kind == ToolKind::Execute
+                && let Some(previous) = policy::extract_command(&tool)
+                && previous.len() <= command_diff::MAX_BYTES
+            {
+                commands.push(previous.to_owned());
+                if commands.len() == 128 {
+                    break;
+                }
+            }
+        }
+        Ok(command_diff::compare(
+            command,
+            commands.iter().map(String::as_str),
+        ))
+    }
+
     /// Count one answer the user gave, and return the new totals.
     pub(crate) fn record_decision(
         &mut self,
@@ -199,6 +276,112 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_comparison_only_uses_the_owners_confirmed_answers() -> Result<()> {
+        use crate::policy::{Mode, Role};
+        use styr_core::event::*;
+        use styr_core::ids::{AgentKind, NativeSessionRef};
+        use styr_core::ipc::SessionUpdate;
+
+        let mut store = Store::open_in_memory()?;
+        store.insert_device("phone", "Phone", b"hash", 0)?;
+        let repo = tempfile::tempdir()?;
+        let cwd = repo.path().canonicalize()?;
+        let session = store
+            .upsert_session(
+                &SessionUpdate {
+                    native: Some(NativeSessionRef::new(AgentKind::Antigravity, "old")),
+                    cwd: Some(cwd.clone()),
+                    ..Default::default()
+                },
+                1,
+            )?
+            .0
+            .id;
+        let allow = PermissionOutcome::Selected {
+            option: "yes".into(),
+            kind: OptionKind::AllowAlways,
+        };
+        let phone = Resolver::Phone("phone".into());
+        for (request, by, outcome, expected) in [
+            ("auto", Resolver::Daemon, allow.clone(), None),
+            (
+                "sent",
+                phone.clone(),
+                PermissionOutcome::SentUnconfirmed {
+                    option: "yes".into(),
+                },
+                None,
+            ),
+            ("owner", phone, allow, Some(vec!["prod".to_owned()])),
+        ] {
+            store.append(
+                &session,
+                EventSource::Pty,
+                EventKind::PermissionRequested {
+                    request: request.into(),
+                    call: None,
+                    reason: None,
+                    options: vec![],
+                    tool: ToolInfo {
+                        name: "run_command".into(),
+                        kind: ToolKind::Execute,
+                        title: "Run".into(),
+                        input: serde_json::json!({"CommandLine": "ssh test"}),
+                        locations: vec![],
+                    },
+                    expires_at_ms: None,
+                    decided_by: None,
+                    new_command_tokens: None,
+                },
+                2,
+            )?;
+            store.append(
+                &session,
+                EventSource::Daemon,
+                EventKind::PermissionResolved {
+                    request: request.into(),
+                    outcome,
+                    by,
+                    decided_by: None,
+                },
+                3,
+            )?;
+            assert_eq!(store.command_changes(&cwd, "ssh prod")?, expected);
+        }
+        store.add_person("p", "Paired", Role::Approver, 4)?;
+        store.link_device_to_person("phone", Some("p"))?;
+        store.set_team_mode(Mode::Team)?;
+        assert_eq!(store.command_changes(&cwd, "ssh test")?, None);
+        store.set_person_role("p", Role::Owner)?;
+        assert_eq!(store.command_changes(&cwd, "ssh test")?, Some(vec![]));
+
+        // A new session in that repo gets the comparison on its request,
+        // including after replay. Unscoped readers don't get owner history.
+        let daemon = crate::Daemon::open(store, vec![])?;
+        let native = NativeSessionRef::new(AgentKind::Claude, "new");
+        let session = daemon.set_sharing(&native, true)?;
+        let mut update = SessionUpdate::for_native(native);
+        update.cwd = Some(cwd);
+        let request: EventKind = serde_json::from_value(serde_json::json!({
+            "type": "permission_requested", "request": "new", "options": [],
+            "tool": {"name": "Bash", "kind": "execute", "title": "Run",
+                     "input": {"command": "ssh prod"}}
+        }))?;
+        daemon.ingest(&update, EventSource::Hook, vec![request])?;
+        for (viewer, expected) in [(Some("phone"), Some(vec!["prod".to_owned()])), (None, None)] {
+            let events = daemon.phone_events(viewer, &session, 0, 10)?.unwrap();
+            let EventKind::PermissionRequested {
+                new_command_tokens, ..
+            } = &events.last().unwrap().kind
+            else {
+                panic!("missing approval")
+            };
+            assert_eq!(new_command_tokens, &expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_tables_appear_in_any_store_without_a_schema_version_of_their_own() {

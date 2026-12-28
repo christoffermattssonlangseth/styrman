@@ -649,7 +649,7 @@ enum EventKind: Sendable, Hashable {
     case reasoning(id: String, text: String, delta: Bool)
     case plan([PlanEntry])
     case toolCall(call: String, tool: ToolInfo, status: ToolStatus, output: ToolOutput?)
-    case permissionRequested(request: String, tool: ToolInfo, reason: String?, options: [PermissionOption], expiresAtMs: Int64?, decidedBy: PermissionDecision? = nil)
+    case permissionRequested(request: String, tool: ToolInfo, reason: String?, options: [PermissionOption], expiresAtMs: Int64?, decidedBy: PermissionDecision? = nil, newCommandTokens: [String]? = nil)
     case permissionResolved(request: String, outcome: PermissionOutcome, by: Resolver, decidedBy: PermissionDecision? = nil)
     case turnEnded(reason: String, lastMessage: String?)
     case notice(text: String, warning: Bool)
@@ -675,7 +675,7 @@ extension EventKind: Decodable {
         case call, tool, status, output, request, options, outcome, option, kind, by, level, fatal, summary, shell
         case file, name, mime, bytes, caption
         case expiresAtMs = "expires_at_ms", lastMessage = "last_message", promptId = "prompt_id"
-        case decidedBy = "decided_by"
+        case decidedBy = "decided_by", newCommandTokens = "new_command_tokens"
     }
 
     init(from decoder: Decoder) throws {
@@ -716,7 +716,8 @@ extension EventKind: Decodable {
                 reason: s(.reason),
                 options: try c.decode([PermissionOption].self, forKey: .options),
                 expiresAtMs: try c.decodeIfPresent(Int64.self, forKey: .expiresAtMs),
-                decidedBy: try? c.decodeIfPresent(PermissionDecision.self, forKey: .decidedBy))
+                decidedBy: try? c.decodeIfPresent(PermissionDecision.self, forKey: .decidedBy),
+                newCommandTokens: try? c.decodeIfPresent([String].self, forKey: .newCommandTokens))
         case "permission_resolved":
             let o = try c.nestedContainer(keyedBy: K.self, forKey: .outcome)
             let outcome: PermissionOutcome

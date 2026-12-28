@@ -129,6 +129,7 @@ async fn ask(daemon: &Daemon) {
                     locations: vec![],
                 },
                 decided_by: None,
+                new_command_tokens: None,
             }],
         )
         .await;

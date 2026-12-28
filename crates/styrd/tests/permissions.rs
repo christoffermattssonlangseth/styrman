@@ -882,6 +882,50 @@ fn command_hook(session: &str, cwd: &std::path::Path, command: &str) -> RawHook 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_comparison_follows_manual_allows_in_the_original_repo() {
+    let d = daemon(60).await;
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path().canonicalize().unwrap();
+    let sub = root.join("src");
+    let other = root.join("nested");
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    share(&d, "compare").await;
+    let (mut ws, sid) = phone_on_session(&d, "compare").await;
+    let original = "git push origin main";
+    let changed = "git push --force origin prod";
+    for (folder, command, expected, option) in [
+        (&root, changed, None, "deny"),
+        (&sub, original, None, "allow"),
+        (&other, changed, None, "allow"),
+        (&root, changed, Some(vec!["--force", "prod"]), "deny"),
+        (&root, original, Some(vec![]), "deny"),
+    ] {
+        let pending = spawn_hook(&d, command_hook("compare", folder, command));
+        let (request, tokens) = loop {
+            if let ServerMsg::Event { event } = recv(&mut ws).await
+                && let EventKind::PermissionRequested {
+                    request,
+                    new_command_tokens,
+                    ..
+                } = event.kind
+            {
+                break (request, new_command_tokens);
+            }
+        };
+        assert_eq!(
+            tokens,
+            expected.map(|v| v.into_iter().map(String::from).collect())
+        );
+        answer(&mut ws, &sid, request.as_str(), option).await;
+        pending.await.unwrap().expect("hook reply");
+        next_resolution(&mut ws).await;
+    }
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn allowed_often_it_offers_a_rule_that_then_answers_for_you() {
     let d = daemon(60).await;
     let repo = tempfile::tempdir().unwrap();

@@ -5,6 +5,7 @@ pub mod auth;
 mod budget;
 pub mod changes;
 pub mod checkpoints;
+mod command_diff;
 pub mod daemon;
 pub mod diagnostics;
 mod fcm;

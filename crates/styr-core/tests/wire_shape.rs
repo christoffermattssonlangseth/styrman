@@ -444,6 +444,7 @@ fn permission_decision_shapes() {
             options: vec![],
             expires_at_ms: None,
             decided_by: Some(decision.clone()),
+            new_command_tokens: None,
         },
         json!({
             "type": "permission_requested", "request": "r1", "call": null,
@@ -506,6 +507,29 @@ fn permission_decision_accepts_future_enum_values() {
 }
 
 #[test]
+fn command_comparison_is_optional_and_distinguishes_a_repeat() {
+    for tokens in [vec![], vec!["--force", "prod"]] {
+        roundtrip(
+            &EventKind::PermissionRequested {
+                request: "r1".into(),
+                call: None,
+                tool: bash_tool(),
+                reason: None,
+                options: vec![],
+                expires_at_ms: None,
+                decided_by: None,
+                new_command_tokens: Some(tokens.iter().map(|s| s.to_string()).collect()),
+            },
+            json!({
+                "type": "permission_requested", "request": "r1", "call": null,
+                "tool": bash_tool(), "reason": null, "options": [], "expires_at_ms": null,
+                "new_command_tokens": tokens
+            }),
+        );
+    }
+}
+
+#[test]
 fn permission_shapes() {
     roundtrip(
         &EventKind::PermissionRequested {
@@ -527,6 +551,7 @@ fn permission_shapes() {
             ],
             expires_at_ms: Some(1000),
             decided_by: None,
+            new_command_tokens: None,
         },
         json!({
             "type": "permission_requested", "request": "r1", "call": "toolu_1",

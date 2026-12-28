@@ -2249,6 +2249,19 @@ impl Store {
             let mut body = serde_json::to_value(&event.kind)?;
             body["app_prompt_read"] = true.into();
             body.to_string()
+        } else if let EventKind::PermissionRequested { tool, .. } = &event.kind
+            && tool.kind == styr_core::event::ToolKind::Execute
+        {
+            // A session can move to another repo. Keep the original folder
+            // private to the store, alongside the request it belongs to.
+            let cwd: Option<String> = conn.query_row(
+                "SELECT COALESCE(current_cwd, cwd) FROM sessions WHERE id = ?1",
+                [session.as_str()],
+                |r| r.get(0),
+            )?;
+            let mut body = serde_json::to_value(&event.kind)?;
+            body["command_cwd"] = cwd.into();
+            body.to_string()
         } else {
             serde_json::to_string(&event.kind)?
         };

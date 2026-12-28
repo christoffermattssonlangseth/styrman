@@ -432,6 +432,7 @@ fn listed_people_can_reply_and_answer_once_in_their_session_threads() {
                     tool: ToolInfo { name: name.into(), title: name.into(), kind: ToolKind::Other, input: json!({}), locations: vec![] },
                     options: vec![], expires_at_ms: None,
                     decided_by: None,
+                    new_command_tokens: None,
                 }]).await;
             }
             for _ in 0..2 {

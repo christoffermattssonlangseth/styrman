@@ -5,6 +5,29 @@
 
 import SwiftUI
 
+/// Shared by the chat and terminal approval cards on iOS, Catalyst and macOS.
+struct CommandComparisonLine: View {
+    let item: PermissionItem
+
+    @ViewBuilder var body: some View {
+        if item.isOpen, item.tool.kind == .execute, let tokens = item.newCommandTokens {
+            if tokens.isEmpty {
+                Text("Same as before")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                let changes = Text(verbatim: tokens.joined(separator: " "))
+                    .font(.system(.footnote, design: .monospaced).weight(.semibold))
+                    .foregroundColor(Theme.attention)
+                Text("Like one you allowed before, except: \(changes)")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.textSecondary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+}
+
 struct AgentQuestion: Hashable {
     struct Option: Hashable {
         let label: String
