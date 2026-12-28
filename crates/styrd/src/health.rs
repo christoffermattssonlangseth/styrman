@@ -3,7 +3,7 @@ use super::Daemon;
 use crate::push::{Notification, SendResult};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use styr_core::event::now_ms;
@@ -16,6 +16,9 @@ mod process;
 pub(super) const BUS_CAPACITY: usize = 1024;
 const INTERVAL: Duration = Duration::from_secs(30);
 const PUSH_INTERVAL_MS: i64 = 3_600_000;
+// Six consecutive samples span 150 seconds, longer than the 120 second
+// phone write timeout. One stalled receiver can fill the entire ring.
+const BUS_OVER_SAMPLES: usize = 6;
 const FAILURE_WINDOW: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
@@ -26,8 +29,13 @@ pub(crate) struct Monitor {
     pub(crate) websockets: Gauge,
     pub(crate) replies: Gauge,
     pub(crate) failures: Arc<Failures>,
-    lagged: AtomicBool,
-    last_attempt: Mutex<BTreeMap<String, i64>>,
+    high_bus_samples: AtomicUsize,
+    pushes: Mutex<BTreeMap<String, PushState>>,
+}
+
+enum PushState {
+    Sending,
+    Sent(i64),
 }
 
 // A dropped socket, cancelled send, or discarded queue also releases its count.
@@ -58,7 +66,7 @@ pub(crate) struct Failures(Mutex<VecDeque<(Instant, u64)>>);
 
 impl Failures {
     pub(crate) fn record(&self, result: &SendResult) {
-        if !matches!(result, SendResult::Sent) {
+        if matches!(result, SendResult::Failed(_)) {
             self.update(Instant::now(), true);
         }
     }
@@ -103,13 +111,14 @@ fn reading(
     value: Result<u64, String>,
     limit: Option<u64>,
     error: Option<String>,
+    ceiling: HealthLevel,
 ) -> HealthMetric {
     let (value, error) = match value {
         Ok(v) => (Some(v), error),
         Err(e) => (None, Some(e)),
     };
     let level = match (value, &error) {
-        (Some(v), None) => level(v, limit),
+        (Some(v), None) => level(v, limit).min(ceiling),
         _ => HealthLevel::Over,
     };
     let mut message = format!("styrd · {label}");
@@ -172,8 +181,20 @@ impl Monitor {
             .collect()
     }
 
-    pub(crate) fn bus_lagged(&self) {
-        self.lagged.store(true, Ordering::Relaxed);
+    fn bus_reading(&self, depth: usize) -> HealthMetric {
+        let limit = Some(BUS_CAPACITY as u64);
+        let streak = if level(depth as u64, limit) == HealthLevel::Over {
+            self.high_bus_samples.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.high_bus_samples.store(0, Ordering::Relaxed);
+            0
+        };
+        let ceiling = if streak >= BUS_OVER_SAMPLES {
+            HealthLevel::Over
+        } else {
+            HealthLevel::Near
+        };
+        reading("event bus", Ok(depth as u64), limit, None, ceiling)
     }
 
     fn collect(
@@ -183,8 +204,12 @@ impl Monitor {
         limit: std::io::Result<Option<u64>>,
     ) -> DaemonHealth {
         let mut metrics = BTreeMap::new();
+        metrics.insert("event_bus_depth".to_owned(), self.bus_reading(bus));
         let mut add = |name: &str, label, value, limit, error| {
-            metrics.insert(name.to_owned(), reading(label, value, limit, error));
+            metrics.insert(
+                name.to_owned(),
+                reading(label, value, limit, error, HealthLevel::Over),
+            );
         };
         let (limit, err) = match limit {
             Ok(l) => (l, None),
@@ -215,17 +240,9 @@ impl Monitor {
         };
         add("db_bytes", "SQLite bytes", db, None, None);
         add("wal_bytes", "SQLite WAL bytes", wal, None, None);
-        let lagged = self.lagged.swap(false, Ordering::Relaxed);
-        add(
-            "event_bus_depth",
-            "event bus",
-            Ok(bus as u64),
-            Some(BUS_CAPACITY as u64),
-            lagged.then(|| "receiver fell behind".into()),
-        );
         add(
             "phone_send_queue_depth",
-            "queued phone replies",
+            "phone replies and writes pending",
             Ok(self.replies.value()),
             None,
             None,
@@ -243,7 +260,7 @@ impl Monitor {
             "push failures in 10 min",
             Ok(failures),
             None,
-            (failures > 0).then(|| "delivery failed".into()),
+            (failures >= 2).then(|| "repeated delivery failures".into()),
         );
         let level = metrics
             .values()
@@ -294,9 +311,10 @@ impl Daemon {
         let sample = self.health.collect(self.bus.len(), files, limit);
         let now = sample.sampled_ms;
         let over = self.health.publish(sample);
-        if over.is_empty() || self.pusher().is_none() {
+        if over.is_empty() {
             return;
         }
+        let Some(pusher) = self.pusher() else { return };
         // A missing token must not consume the first hour of alerts when a
         // phone registers during an incident. Delivery rechecks permissions.
         let eligible = self.lock_store_devices().is_ok_and(|devices| {
@@ -304,6 +322,7 @@ impl Daemon {
                 !d.revoked
                     && d.notify
                     && d.push_token.is_some()
+                    && pusher.supports_platform(d.push_platform)
                     && self.check(&d.id, crate::api::Need::Manage, None).is_ok()
             })
         });
@@ -311,7 +330,7 @@ impl Daemon {
             return;
         }
         for (cause, body) in over {
-            // Reserve before sending so a slow provider or a restart can't duplicate an alert.
+            // Keep a slow delivery from overlapping the next sample.
             if !self.reserve_health_push(&cause, now) {
                 continue;
             }
@@ -325,41 +344,56 @@ impl Daemon {
                     session: None,
                     request: None,
                 };
-                daemon
+                let results = daemon
                     .push_to_devices_filtered(&note, None, true, |_| true)
                     .await;
+                let sent = results
+                    .iter()
+                    .any(|(_, result)| *result == SendResult::Sent);
+                daemon.finish_health_push(&cause, sent);
             });
         }
     }
 
     fn reserve_health_push(&self, cause: &str, now: i64) -> bool {
-        // Keep throttling in memory even if SQLite itself is in trouble.
-        let mut attempts = self
-            .health
-            .last_attempt
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if !due(attempts.get(cause).copied(), now) {
-            return false;
+        let mut pushes = self.health.pushes.lock().unwrap_or_else(|p| p.into_inner());
+        match pushes.get(cause) {
+            Some(PushState::Sending) => return false,
+            Some(PushState::Sent(last)) if !due(Some(*last), now) => return false,
+            None => {
+                let key = format!("daemon_health_push:{cause}");
+                if let Some(last) = self
+                    .lock()
+                    .store
+                    .meta(&key)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.parse().ok())
+                    && !due(Some(last), now)
+                {
+                    pushes.insert(cause.to_owned(), PushState::Sent(last));
+                    return false;
+                }
+            }
+            _ => {}
         }
+        pushes.insert(cause.to_owned(), PushState::Sending);
+        true
+    }
+
+    fn finish_health_push(&self, cause: &str, sent: bool) {
+        let mut pushes = self.health.pushes.lock().unwrap_or_else(|p| p.into_inner());
+        if !sent {
+            // No owner received it. Retry on the next sample if still critical.
+            pushes.remove(cause);
+            return;
+        }
+        let now = now_ms();
+        pushes.insert(cause.to_owned(), PushState::Sent(now));
         let key = format!("daemon_health_push:{cause}");
-        let mut g = self.lock();
-        if let Some(last) = g
-            .store
-            .meta(&key)
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse().ok())
-            && !due(Some(last), now)
-        {
-            attempts.insert(cause.to_owned(), last);
-            return false;
-        }
-        attempts.insert(cause.to_owned(), now);
-        if let Err(error) = g.store.set_meta(&key, &now.to_string()) {
+        if let Err(error) = self.lock().store.set_meta(&key, &now.to_string()) {
             tracing::warn!(%error, "could not save daemon health push time");
         }
-        true
     }
 
     /// Drive the same sampler without changing RLIMIT_NOFILE for the test runner.
@@ -455,10 +489,28 @@ mod tests {
     }
 
     #[test]
+    fn a_full_bus_must_outlast_a_stalled_socket_before_alerting() {
+        let monitor = Monitor::default();
+        let sample =
+            |bus| monitor.publish(monitor.collect(bus, Result::Ok(1), Result::Ok(Some(10))));
+        for _ in 0..5 {
+            assert!(sample(BUS_CAPACITY).is_empty());
+        }
+        assert_eq!(monitor.latest().unwrap().level, Near);
+        assert!(sample(921).is_empty()); // Below 90% resets the streak.
+        for _ in 0..5 {
+            assert!(sample(922).is_empty());
+        }
+        assert_eq!(sample(922)[0].0, "event_bus_depth");
+        assert_eq!(monitor.latest().unwrap().level, Over);
+        assert!(sample(0).is_empty());
+        assert!(monitor.banner.borrow().is_empty());
+    }
+
+    #[test]
     fn errors_and_queue_pressure_are_independent() {
         let monitor = Monitor::default();
         let reply = monitor.replies.enter();
-        monitor.bus_lagged();
         monitor
             .failures
             .record(&SendResult::BadToken("expired".into()));
@@ -470,8 +522,9 @@ mod tests {
         assert_eq!(snapshot.metrics["open_files"].level, Over);
         assert_eq!(snapshot.metrics["open_files"].value, None);
         assert_eq!(snapshot.metrics["phone_send_queue_depth"].value, Some(1));
-        assert_eq!(snapshot.metrics["event_bus_depth"].level, Over);
-        assert_eq!(snapshot.metrics["push_failures_10m"].level, Over);
+        assert_eq!(snapshot.metrics["event_bus_depth"].level, Ok);
+        assert_eq!(snapshot.metrics["push_failures_10m"].level, Ok);
+        assert_eq!(snapshot.metrics["push_failures_10m"].value, Some(0));
         drop(reply);
         let snapshot = monitor.collect(800, Result::Ok(1), Result::Ok(Some(10)));
         assert_eq!(snapshot.metrics["phone_send_queue_depth"].value, Some(0));

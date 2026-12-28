@@ -8689,6 +8689,37 @@ fn health_server(db: &Path) -> Server {
     server
 }
 
+fn configure_health_relay(server: &Server, dir: &Path) {
+    std::fs::write(
+        dir.join(styrd::push::RELAY_FILE),
+        json!({
+            "url": "https://relay.invalid", "install_id": "test", "secret": "fake"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(server.daemon.reload_push(Some(dir)).unwrap());
+}
+
+async fn sample_health(daemon: &Arc<Daemon>, used: u64) -> styr_core::ipc::DaemonHealth {
+    daemon.test_sample_health(used, 10);
+    let Response::Health { health } = daemon.handle(Request::Health).await else {
+        panic!("expected health");
+    };
+    health
+}
+
+fn assert_no_brief_health(daemon: &Daemon) {
+    for device in [DEVICE, "viewer"] {
+        let brief = daemon.morning_brief(None, Some(device)).unwrap();
+        assert!(!brief.broke.iter().any(|item| {
+            item.detail
+                .as_deref()
+                .is_some_and(|text| text.contains("open files"))
+        }));
+    }
+}
+
 #[tokio::test]
 async fn daemon_health_warns_locally_then_shows_and_clears_an_owner_banner() {
     use styr_core::ipc::HealthLevel;
@@ -8697,6 +8728,7 @@ async fn daemon_health_warns_locally_then_shows_and_clears_an_owner_banner() {
     let server = health_server(&fixture.paths.db);
     let daemon = &server.daemon;
     daemon.test_sample_health(7, 10);
+    assert_no_brief_health(daemon);
     let mut owner = server
         .connect_with_headers(DEVICE, false, false, false, true)
         .await;
@@ -8734,6 +8766,7 @@ async fn daemon_health_warns_locally_then_shows_and_clears_an_owner_banner() {
         }
     }
     daemon.test_sample_health(9, 10);
+    assert_no_brief_health(daemon);
     let warnings = banner(&mut owner).await;
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("open files 9/10"));
@@ -8755,7 +8788,10 @@ async fn daemon_health_warns_locally_then_shows_and_clears_an_owner_banner() {
     assert_eq!(banner(&mut owner).await, warnings);
     daemon.test_sample_health(6, 10);
     assert!(banner(&mut owner).await.is_empty());
-    assert!(!daemon.warnings().iter().any(|w| w.contains("open files")));
+    let Response::Diagnostics { warnings, .. } = daemon.handle(Request::Diagnostics).await else {
+        panic!("expected diagnostics");
+    };
+    assert!(!warnings.iter().any(|w| w.contains("open files")));
     owner.disconnect().await;
     server.stop().await;
 }
@@ -8766,15 +8802,7 @@ async fn daemon_health_pushes_once_to_the_owner_even_across_recovery_and_restart
     let server = health_server(&fixture.paths.db);
     let (tx, mut alerts) = mpsc::unbounded_channel();
     let dir = &fixture.paths.data_dir;
-    std::fs::write(
-        dir.join(styrd::push::RELAY_FILE),
-        json!({
-            "url": "https://relay.invalid", "install_id": "test", "secret": "fake"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    assert!(server.daemon.reload_push(Some(dir)).unwrap());
+    configure_health_relay(&server, dir);
     server.daemon.pusher().unwrap().use_test_relay(tx.clone());
     server.daemon.test_sample_health(7, 10);
     server.daemon.test_sample_health(9, 10);
@@ -8797,5 +8825,193 @@ async fn daemon_health_pushes_once_to_the_owner_even_across_recovery_and_restart
             .await
             .is_err()
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_health_does_not_page_for_a_stalled_phone_that_resyncs() {
+    use styr_core::ipc::HealthLevel;
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let server = Server::open(&fixture.paths.db);
+    let daemon = &server.daemon;
+    let session = daemon.set_sharing(&native("stall"), true).unwrap();
+    append(daemon, "stall", 40);
+    let mut phone = server
+        .connect_with_headers(DEVICE, false, false, false, true)
+        .await;
+    phone.hello().await;
+    phone.subscribe(&session, 0).await;
+    // The initial history page exceeds the in-memory socket's 16 KiB buffer.
+    timeout(Duration::from_secs(5), async {
+        while sample_health(daemon, 1).await.metrics["phone_send_queue_depth"].value == Some(0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("phone write should be pending");
+    let head = append(daemon, "stall", 1100);
+    let full = sample_health(daemon, 1).await;
+    assert_eq!(full.metrics["event_bus_depth"].level, HealthLevel::Near);
+    loop {
+        match phone.recv().await {
+            ServerMsg::Sessions { .. } => break, // Lagged, resyncing
+            ServerMsg::DaemonHealth { warnings } => panic!("unexpected alert: {warnings:?}"),
+            _ => {}
+        }
+    }
+    // Sessions starts resync. The ring may still be full until the phone
+    // consumes the history pages and the daemon resumes live delivery.
+    assert_ne!(sample_health(daemon, 1).await.level, HealthLevel::Over);
+    loop {
+        match phone.recv().await {
+            ServerMsg::Events { events, .. } if events.last().is_some_and(|e| e.seq == head) => {
+                break;
+            }
+            ServerMsg::Event { event } if event.seq == head => break,
+            ServerMsg::DaemonHealth { warnings } => panic!("unexpected alert: {warnings:?}"),
+            _ => {}
+        }
+    }
+    let live = append(daemon, "stall", 1);
+    loop {
+        match phone.recv().await {
+            ServerMsg::Event { event } if event.seq == live => break,
+            ServerMsg::DaemonHealth { warnings } => panic!("unexpected alert: {warnings:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(sample_health(daemon, 1).await.level, HealthLevel::Ok);
+    drop(phone);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_health_retries_after_failed_delivery_without_counting_its_own_alerts() {
+    use styrd::push::SendResult;
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let server = health_server(&fixture.paths.db);
+    configure_health_relay(&server, &fixture.paths.data_dir);
+    let daemon = &server.daemon;
+    let (tx, mut alerts) = mpsc::unbounded_channel();
+    daemon
+        .pusher()
+        .unwrap()
+        .use_test_relay_result(tx.clone(), SendResult::Failed("offline".into()));
+    daemon.test_sample_health(9, 10);
+    timeout(Duration::from_secs(5), alerts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(daemon.reload_push(None).unwrap());
+    daemon.pusher().unwrap().use_test_relay(tx);
+    let retry = sample_health(daemon, 10).await;
+    assert_eq!(retry.metrics["push_failures_10m"].value, Some(0));
+    let alert = timeout(Duration::from_secs(5), alerts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(alert["body"].as_str().unwrap().contains("10/10"));
+    daemon.test_sample_health(10, 10);
+    assert!(
+        timeout(Duration::from_millis(100), alerts.recv())
+            .await
+            .is_err()
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_health_ignores_bad_tokens_and_alerts_only_on_repeated_failures() {
+    use styr_core::ipc::HealthLevel;
+    use styrd::push::{Notification, SendResult};
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let server = health_server(&fixture.paths.db);
+    configure_health_relay(&server, &fixture.paths.data_dir);
+    let daemon = &server.daemon;
+    let note = Notification {
+        title: "Test".into(),
+        body: "Test".into(),
+        session: None,
+        category: Some("MAC_QUIET"),
+        collapse_id: None,
+        request: None,
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    daemon
+        .pusher()
+        .unwrap()
+        .use_test_relay_result(tx.clone(), SendResult::BadToken("expired".into()));
+    let results = daemon.push_to_devices(&note, true).await;
+    assert!(matches!(results.as_slice(), [(_, SendResult::BadToken(_))]));
+    let sample = sample_health(daemon, 1).await;
+    assert_eq!(sample.metrics["push_failures_10m"].value, Some(0));
+    assert_eq!(sample.level, HealthLevel::Ok);
+    daemon
+        .set_push_token(
+            DEVICE,
+            "new",
+            "sandbox",
+            styr_core::phone::PushPlatform::Apns,
+        )
+        .unwrap();
+    assert!(daemon.reload_push(None).unwrap());
+    daemon
+        .pusher()
+        .unwrap()
+        .use_test_relay_result(tx, SendResult::Failed("offline".into()));
+    for (count, level) in [(1, HealthLevel::Ok), (2, HealthLevel::Over)] {
+        daemon.push_to_devices(&note, true).await;
+        let sample = sample_health(daemon, 1).await;
+        assert_eq!(sample.metrics["push_failures_10m"].value, Some(count));
+        assert_eq!(sample.level, level);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn daemon_health_ignores_fcm_on_an_apns_only_daemon() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use styrd::push::{CONFIG_FILE, KEY_FILE, Notification, SendResult};
+    let fixture = styr_testkit::TestDaemon::stopped();
+    let dir = &fixture.paths.data_dir;
+    let server = Server::open(&fixture.paths.db);
+    let daemon = &server.daemon;
+    daemon
+        .set_push_token(
+            DEVICE,
+            "android",
+            "production",
+            styr_core::phone::PushPlatform::Fcm,
+        )
+        .unwrap();
+    // Only the Android device is paired, so the throwaway APNs key is never used.
+    let der = rcgen::KeyPair::generate().unwrap().serialize_der();
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        STANDARD.encode(der)
+    );
+    std::fs::write(dir.join(KEY_FILE), pem).unwrap();
+    std::fs::write(
+        dir.join(CONFIG_FILE),
+        r#"{"key_id":"test","team_id":"test","topic":"test"}"#,
+    )
+    .unwrap();
+    assert!(daemon.reload_push(Some(dir)).unwrap());
+    let note = Notification {
+        title: "Test".into(),
+        body: "Test".into(),
+        session: None,
+        category: None,
+        collapse_id: None,
+        request: None,
+    };
+    for _ in 0..2 {
+        let results = daemon.push_to_devices(&note, true).await;
+        assert!(
+            matches!(results.as_slice(), [(_, SendResult::Failed(reason))] if reason.contains("FCM is not configured"))
+        );
+    }
+    let sample = sample_health(daemon, 1).await;
+    assert_eq!(sample.metrics["push_failures_10m"].value, Some(0));
     server.stop().await;
 }

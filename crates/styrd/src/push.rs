@@ -148,7 +148,7 @@ pub enum SendResult {
 pub struct Pusher {
     pub(crate) failures: Arc<crate::daemon::health::Failures>,
     #[cfg(feature = "testkit")]
-    test_relay: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
+    test_relay: std::sync::OnceLock<(tokio::sync::mpsc::UnboundedSender<serde_json::Value>, SendResult)>,
     pub cfg: PushConfig,
     apns_key: Option<jsonwebtoken::EncodingKey>,
     fcm: Option<crate::fcm::Fcm>,
@@ -221,6 +221,13 @@ impl Pusher {
 
     pub fn supports_apns(&self) -> bool {
         self.apns_key.is_some() || self.relay.is_some()
+    }
+
+    pub(crate) fn supports_platform(&self, platform: PushPlatform) -> bool {
+        match platform {
+            PushPlatform::Apns => self.supports_apns(),
+            PushPlatform::Fcm => self.fcm.is_some() || self.relay.is_some(),
+        }
     }
 
     pub(crate) fn apns_details(&self) -> bool {
@@ -299,7 +306,7 @@ impl Pusher {
             )
             .await
         } else {
-            SendResult::Failed("APNs is not configured".into())
+            return SendResult::Failed("APNs is not configured".into());
         };
         self.failures.record(&result);
         result
@@ -324,7 +331,11 @@ impl Pusher {
             }
             PushPlatform::Fcm => self.send_fcm(token, n, &Daemon::host_name()).await,
         };
-        self.failures.record(&result);
+        // A missing provider is a configuration choice. A failed health
+        // notification must not keep its own failure window open forever.
+        if self.supports_platform(device.push_platform) && n.category != Some("DAEMON_HEALTH") {
+            self.failures.record(&result);
+        }
         result
     }
 
@@ -420,7 +431,17 @@ impl Pusher {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn use_test_relay(&self, tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>) {
-        self.test_relay.set(tx).expect("one relay per test pusher");
+        self.use_test_relay_result(tx, SendResult::Sent);
+    }
+
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn use_test_relay_result(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+        result: SendResult,
+    ) {
+        self.test_relay.set((tx, result)).expect("one relay per test pusher");
     }
 
     async fn relay_post(
@@ -430,9 +451,9 @@ impl Pusher {
         body: &serde_json::Value,
     ) -> SendResult {
         #[cfg(feature = "testkit")]
-        if let Some(tx) = self.test_relay.get() {
+        if let Some((tx, result)) = self.test_relay.get() {
             return match tx.send(body.clone()) {
-                Ok(()) => SendResult::Sent,
+                Ok(()) => result.clone(),
                 Err(_) => SendResult::Failed("test relay disconnected".into()),
             };
         }
@@ -1226,12 +1247,10 @@ impl NotifierEvents {
                     });
                 }
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    daemon.health.bus_lagged();
-                    if self.reconcile_at.is_none() {
-                        self.reconcile(daemon);
-                    }
+                Err(broadcast::error::RecvError::Lagged(_)) if self.reconcile_at.is_none() => {
+                    self.reconcile(daemon);
                 }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }

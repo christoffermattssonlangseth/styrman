@@ -2481,12 +2481,14 @@ impl PagedHistory {
 }
 
 struct Tx {
+    pending: crate::daemon::health::Gauge,
     sink: futures_util::stream::SplitSink<WebSocket, Message>,
     next_ping: tokio::time::Instant,
 }
 
 impl Tx {
     async fn write(&mut self, frame: Message) -> anyhow::Result<()> {
+        let _writing = self.pending.enter();
         tokio::time::timeout(PHONE_WRITE_TIMEOUT, self.sink.send(frame))
             .await
             .context("phone stopped reading")??;
@@ -2711,6 +2713,7 @@ impl Connection {
     ) -> anyhow::Result<()> {
         let (sink, rx) = socket.split();
         let mut tx = Tx {
+            pending: self.daemon.health.replies.clone(),
             sink,
             next_ping: tokio::time::Instant::now() + HEARTBEAT,
         };
@@ -3009,7 +3012,6 @@ impl Connection {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        self.daemon.health.bus_lagged();
                         tracing::warn!(device = %self.device, "phone lagged {n} messages; resyncing");
                         self.send_sessions(tx, true).await?;
                         send(tx, &self.daemon.tasks_message()?).await?;

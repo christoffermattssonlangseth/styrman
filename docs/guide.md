@@ -37,8 +37,10 @@ Each helper agent holds a few connections to the daemon. macOS gives background 
 Run `styr health` for the latest sample or `styr health --json` for the timestamp, overall level and individual readings. The daemon samples itself at startup and every 30 seconds.
 
 - **Near** starts at 70% of the current soft open-file limit or the event bus capacity. The daemon logs one warning per cause until it recovers. Both `styr status` and `styr doctor` show active warnings.
-- **Over** starts at 90%. A failed measurement, a lagged event receiver or a push failure in the last ten minutes also counts as over. The owner gets a push if notifications are enabled, at most once an hour per cause, and a warning under the machine in Settings. The warning clears on recovery.
-- Threads, resident memory, SQLite database and WAL sizes, WebSockets and queued phone replies have no fixed daemon limit. They appear as counts or bytes with a null limit. Queue depth counts batches waiting across phones' background reply queues. A missing WAL is zero bytes.
+- **Over** starts at 90% of the open-file limit. The event bus must stay at or above 90% for six consecutive samples (150 seconds), so a sleeping phone has time to reconnect or catch up. A failed measurement also counts as over.
+- Push delivery becomes **Over** after two failures in ten minutes. Expired tokens, unconfigured providers and the monitor's own notifications are excluded.
+- When a reading is **Over**, the owner sees a warning under the machine in Settings and gets a push if notifications are enabled. If no owner device accepts the push, the daemon tries again at the next sample while the problem persists. A successful delivery starts an hour's cooldown for that cause. The warning clears on recovery.
+- Threads, resident memory, SQLite database and WAL sizes, WebSockets and pending phone sends have no fixed daemon limit. They appear as counts or bytes with a null limit. Phone send depth includes queued background reply batches and socket writes in progress. Events waiting on the shared bus count toward bus depth. A missing WAL is zero bytes.
 
 The monitor never restarts the daemon or stops a session.
 

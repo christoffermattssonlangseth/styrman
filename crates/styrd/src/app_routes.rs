@@ -294,7 +294,6 @@ impl AppConn {
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        self.daemon.health.bus_lagged();
                         let subs: Vec<_> = self.subs.iter().map(|(s, n)| (s.clone(), *n)).collect();
                         for (session, last) in subs {
                             self.replay(socket, &session, last).await?;

@@ -1368,8 +1368,9 @@ enum ServerMsg: Decodable, Sendable {
     case sessionUpdated(SessionSummary)
     case checkoutPeers(id: String, peers: [CheckoutPeer])
     case sessionRemoved(id: String)
-    /// The card for a Mac that stopped answering; nil takes it away.
+    /// Current daemon warnings for Settings. An empty list clears the banner.
     case daemonHealth([String])
+    /// The card for a Mac that stopped answering; nil takes it away.
     case quietReport(QuietReport?)
     case macWatch(MacWatchInfo)
     case macWatchGrant(MacWatchGrant)

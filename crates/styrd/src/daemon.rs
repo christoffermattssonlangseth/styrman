@@ -3299,7 +3299,6 @@ impl Daemon {
         self.agent_warnings()
             .into_iter()
             .chain(crate::gatekeeper::codex_warning())
-            .chain(self.health.warnings())
             .collect()
     }
 
@@ -7530,7 +7529,7 @@ impl Daemon {
                 push_configured: self.pusher().is_some(),
                 devices,
                 agents: self.agent_versions(),
-                warnings: self.warnings(),
+                warnings: self.warnings().into_iter().chain(self.health.warnings()).collect(),
             }),
             Request::MarkVerified { agent, version } => {
                 self.mark_verified(agent, &version).map(|()| Response::Ok)
