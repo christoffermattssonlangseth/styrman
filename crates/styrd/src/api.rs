@@ -2394,6 +2394,11 @@ struct Connection {
     last_brief_save: Option<oneshot::Receiver<()>>,
     workload_subscribed: bool,
     last_workload: Option<Workload>,
+    /// The machine level this phone was last told.
+    machine_level: styr_core::machine::MachineLevel,
+    /// The machine's health is to be read and sent (a phone that doesn't show the
+    /// workload only hears of a new level).
+    machine_due: bool,
     next_workload: tokio::time::Instant,
     /// Subscribed sessions → last seq delivered.
     subs: HashMap<SessionId, u64>,
@@ -2708,6 +2713,8 @@ impl Connection {
             last_brief_save: None,
             workload_subscribed: false,
             last_workload: None,
+            machine_level: Default::default(),
+            machine_due: false,
             next_workload: tokio::time::Instant::now(),
             subs: HashMap::new(),
             shown_prompt_reviews: HashSet::new(),
@@ -3023,7 +3030,15 @@ impl Connection {
         };
         let mut catch_up = catch_up_since_ms.map(|_| start_catch_up(&self));
         let mut retry_catch_up = true;
+        let mut machine = self.daemon.machine.subscribe();
+        machine.mark_changed(); // how it is now, unless that is OK
+        let mut machine_read = None;
         loop {
+            // One at a time, so an older answer never follows a newer one.
+            if self.machine_due && machine_read.is_none() {
+                self.machine_due = false;
+                machine_read = Some(self.read_machine());
+            }
             let history = self
                 .paged
                 .iter()
@@ -3268,6 +3283,19 @@ impl Connection {
                     if strips_due.is_some() => self.read_work_strips(),
                 _ = tokio::time::sleep_until(ship_due.unwrap_or_else(tokio::time::Instant::now)),
                     if ship_due.is_some() => self.read_ship_feed(),
+                Ok(()) = machine.changed() => {
+                    let level = machine.borrow_and_update().level;
+                    self.machine_due |= self.workload_subscribed || level != self.machine_level;
+                }
+                found = async { machine_read.as_mut().expect("reading").await }, if machine_read.is_some() => {
+                    machine_read = None;
+                    if let Ok(Some(health)) = found
+                        && (self.workload_subscribed || health.level != self.machine_level)
+                    {
+                        self.machine_level = health.level;
+                        send(tx, &ServerMsg::Machine { machine: Box::new((*health).clone()) }).await?;
+                    }
+                }
                 _ = tokio::time::sleep_until(self.next_workload), if self.workload_subscribed => {
                     self.next_workload = tokio::time::Instant::now() + Duration::from_secs(1);
                     if self.daemon.check(&self.device, Need::Manage, None).is_err() {
@@ -3295,6 +3323,17 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// The machine's health, as the watchdog left it, if this phone may see it. Asking
+    /// that waits for the daemon's lock, so it happens apart from the connection,
+    /// which must keep answering and sending pings.
+    fn read_machine(&self) -> tokio::task::JoinHandle<Option<Arc<styr_core::machine::MachineHealth>>> {
+        let (d, device) = (self.daemon.clone(), self.device.clone());
+        tokio::task::spawn_blocking(move || {
+            d.check(&device, Need::Manage, None).ok()?;
+            d.machine.health()
+        })
     }
 
     async fn send_sessions(&mut self, tx: &mut Tx, with_projects: bool) -> anyhow::Result<()> {
@@ -4186,7 +4225,13 @@ impl Connection {
                     )
                     .await;
                 }
-                if matches!(msg, ClientMsg::WorkloadSubscribe) || workload_action(&msg).is_some() {
+                if matches!(
+                    msg,
+                    ClientMsg::WorkloadSubscribe
+                        | ClientMsg::MachineEndIdleHelpers { .. }
+                        | ClientMsg::MachineShutdownSimulators { .. }
+                ) || workload_action(&msg).is_some()
+                {
                     return send(tx, &workload_error(format!("Not allowed: {denied}."))).await;
                 }
                 if is_ship(&msg) {
@@ -4275,6 +4320,29 @@ impl Connection {
                 // Whatever it refused over, the phone's card is out of date.
                 d.ship_changed();
             }
+        });
+    }
+
+    fn machine_action(
+        &self,
+        act: impl FnOnce(&Arc<Daemon>, &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<String>
+        + Send
+        + 'static,
+    ) {
+        let (d, device) = (self.daemon.clone(), self.device.clone());
+        self.spawn_job(move || {
+            // Asked again before each target: it can wait behind another action, and
+            // the phone may be revoked meanwhile.
+            let allowed = || {
+                d.check(&device, Need::Manage, None)
+                    .map(drop)
+                    .map_err(|denied| anyhow::anyhow!("not allowed: {denied}"))
+            };
+            let (ok, message) = match act(&d, &allowed) {
+                Ok(message) => (true, message),
+                Err(error) => (false, format!("{error:#}")),
+            };
+            vec![ServerMsg::MachineDone { ok, message }]
         });
     }
 
@@ -4454,6 +4522,7 @@ impl Connection {
             ClientMsg::WorkloadSubscribe => {
                 self.workload_subscribed = true;
                 self.last_workload = None;
+                self.machine_due = true;
                 Ok(())
             }
             ClientMsg::WorkloadUnsubscribe => {
@@ -4467,6 +4536,19 @@ impl Connection {
             | ClientMsg::WorkloadPause { .. }
             | ClientMsg::WorkloadStop { .. }
             | ClientMsg::WorkloadKeepWaiting { .. } => unreachable!("handled as a workload action"),
+            // Both take a while (git, simctl): apart from this connection.
+            ClientMsg::MachineEndIdleHelpers { sessions } => {
+                self.machine_action(move |d, allowed| {
+                    d.end_idle_helpers(&sessions, now_ms(), allowed)
+                });
+                Ok(())
+            }
+            ClientMsg::MachineShutdownSimulators { simulators } => {
+                self.machine_action(move |d, allowed| {
+                    d.shut_down_simulators(&simulators, now_ms(), allowed)
+                });
+                Ok(())
+            }
             ClientMsg::GetRules => {
                 let reply = self.daemon.rules_snapshot().map(|rules| {
                     self.last_rules = Some(rules.clone());
@@ -6430,6 +6512,7 @@ pub(crate) fn need(msg: &ClientMsg) -> (Need<'_>, Option<&SessionId>, &str) {
         | ClientMsg::WorkloadCancel { .. } | ClientMsg::WorkloadPause { .. }
         | ClientMsg::WorkloadRunNow { .. }
         | ClientMsg::WorkloadStop { .. } | ClientMsg::WorkloadKeepWaiting { .. }
+        | ClientMsg::MachineEndIdleHelpers { .. } | ClientMsg::MachineShutdownSimulators { .. }
         | ClientMsg::DismissQuietReport { .. } | ClientMsg::CreateMacWatch { .. }
         | ClientMsg::AddMacWatcher { .. } | ClientMsg::ForgetMacWatch { .. } => (Need::Manage, None, ""),
         // And the owner only, checked again where they are handled.
@@ -6717,6 +6800,19 @@ fn audit_entry(msg: &ClientMsg) -> Option<AuditEntry> {
     }
     if let Some(detail) = workload_action(msg).and_then(|action| action.audit_detail()) {
         return Some(AuditEntry::new(AuditKind::Workload, detail));
+    }
+    if let ClientMsg::MachineEndIdleHelpers { sessions } = msg {
+        let ids: Vec<&str> = sessions.iter().map(|s| s.as_str()).collect();
+        return Some(AuditEntry::new(
+            AuditKind::Workload,
+            format!("end idle helpers: {}", ids.join(", ")),
+        ));
+    }
+    if let ClientMsg::MachineShutdownSimulators { simulators } = msg {
+        return Some(AuditEntry::new(
+            AuditKind::Workload,
+            format!("shut down simulators: {}", simulators.join(", ")),
+        ));
     }
     let (kind, detail, session) = match msg {
         ClientMsg::WorkConfirm {

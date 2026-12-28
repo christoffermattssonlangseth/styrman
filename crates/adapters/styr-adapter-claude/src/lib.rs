@@ -585,6 +585,9 @@ impl AgentAdapter for ClaudeAdapter {
             ("PreToolUse", HookDecision::ToolHint(text)) => Some(json!({
                 "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}
             })),
+            ("UserPromptSubmit", HookDecision::ToolHint(text)) => Some(json!({
+                "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}
+            })),
             ("UserPromptSubmit", HookDecision::Consume { message }) => {
                 Some(json!({"continue": false, "stopReason": message}))
             }

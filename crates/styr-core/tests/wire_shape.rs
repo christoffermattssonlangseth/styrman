@@ -1845,6 +1845,46 @@ fn workload_wire_shape() {
 }
 
 #[test]
+fn machine_wire_shape() {
+    use styr_core::ipc::Response;
+    use styr_core::machine::MachineLevel;
+    for wire in [
+        json!({"type":"machine_end_idle_helpers","sessions":["S1","S2"]}),
+        json!({"type":"machine_shutdown_simulators","simulators":["U1"]}),
+    ] {
+        let msg: ClientMsg = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    }
+    let health = json!({
+        "level":"critical","summary":"swap 22 GB, disk 6 GB free","since_ms":5,"holding":true,
+        "load":400.5,"cores":10,"memory_pressure":2,"swap_bytes":22000000000_u64,
+        "free_bytes":6000000000_u64,"processes":1500,"sessions":145,"idle_sessions":120,
+        "idle_helpers":[{"session":"S1","name":"fixer","idle_since_ms":1}],
+        "simulators":[{"udid":"U1","name":"iPhone 17"},{"udid":"U2","name":"iPad","in_use":true}],
+        "build_folders":[{"path":"/private/tmp/x-target","bytes":9000000000_u64}],
+        "log":[{"at_ms":5,"text":"Mac critical"}]
+    });
+    let wire = json!({"type":"machine","machine":health});
+    let msg: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(&msg, ServerMsg::Machine { machine }
+        if machine.level == MachineLevel::Critical && machine.idle_simulators().count() == 1));
+    assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+    let wire = json!({"type":"machine_done","ok":true,"message":"Ended 1 idle helper."});
+    let msg: ServerMsg = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(msg).unwrap(), wire);
+
+    // `styr machine`; everything but the level may be missing.
+    let request = json!({"op":"machine"});
+    let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    let reply = json!({"result":"machine","machine":{"level":"ok"}});
+    assert!(matches!(serde_json::from_value(reply).unwrap(),
+        Response::Machine { machine: Some(m) } if m.level == MachineLevel::Ok && !m.holding));
+    let off = json!({"result":"machine"});
+    assert_eq!(serde_json::to_value(Response::Machine { machine: None }).unwrap(), off);
+}
+
+#[test]
 fn work_items_wire_shape() {
     use styr_core::work::{WorkAction, WorkItem, WorkStage};
     let msg = ServerMsg::WorkItems {

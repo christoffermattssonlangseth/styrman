@@ -87,7 +87,7 @@ impl Settings {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone, Copy)]
 pub struct Pressure {
     pub load: Option<f64>,
     pub cores: u32,
@@ -104,7 +104,7 @@ pub trait Probe: Send + Sync {
     }
 }
 
-struct SystemProbe(PathBuf);
+pub(crate) struct SystemProbe(pub(crate) PathBuf);
 
 impl Probe for SystemProbe {
     fn pressure(&self) -> Pressure {
@@ -187,6 +187,10 @@ struct State {
     stopped: bool,
     sampling: bool,
     hold: Option<(String, Instant)>,
+    /// Set by the machine watchdog while the Mac is strained: nothing new starts.
+    machine_hold: Option<String>,
+    /// `StartsHeld` guards alive: nothing new starts while there is one.
+    starts_held: u32,
     other_heavy: u32,
     settings: Settings,
     probe: Option<Arc<dyn Probe>>,
@@ -483,7 +487,7 @@ impl Gate {
 
     pub(crate) fn snapshot(&self) -> Workload {
         let state = self.lock();
-        let held = state.paused || state.hold.is_some();
+        let held = state.paused || state.machine_hold.is_some() || state.hold.is_some();
         let quiet = state.quiet_at(now_ms());
         let quiet_held = state
             .waiting
@@ -501,15 +505,11 @@ impl Gate {
         Workload {
             items: running.chain(waiting).collect(),
             paused: state.paused,
-            auto_hold: state
-                .hold
-                .as_ref()
-                .map(|(reason, _)| reason.clone())
-                .or_else(|| {
-                    quiet
-                        .filter(|_| quiet_held > 0)
-                        .map(|w| format!("Quiet hours until {}", w.end_label()))
-                }),
+            auto_hold: hold_reason(&state).or_else(|| {
+                quiet
+                    .filter(|_| quiet_held > 0)
+                    .map(|w| format!("Quiet hours until {}", w.end_label()))
+            }),
             other_heavy: state.other_heavy,
             build_bytes: None,
             quiet_until: quiet.map(QuietWindow::end_label),
@@ -570,6 +570,32 @@ impl Gate {
         }
         self.wake();
         Ok(())
+    }
+
+    /// Hold every new start while the Mac is strained (`None` lets them go again).
+    /// Running work is never touched.
+    pub(crate) fn set_machine_hold(&self, reason: Option<String>) {
+        let mut state = self.lock();
+        let changed = state.machine_hold.is_some() != reason.is_some();
+        state.machine_hold = reason;
+        drop(state);
+        if changed {
+            self.wake();
+        }
+    }
+
+    /// Nothing new starts until the guard is dropped.
+    pub(crate) fn hold_starts(self: &Arc<Self>) -> StartsHeld {
+        self.lock().starts_held += 1;
+        StartsHeld(self.clone())
+    }
+
+    /// What runs now: the program and its subcommand, or `None` where the queue
+    /// doesn't know the command (jobs, nights, checks).
+    pub(crate) fn running_commands(&self) -> Vec<Option<String>> {
+        let state = self.lock();
+        let running = state.running.iter();
+        running.map(|run| run.item.command.clone()).collect()
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -882,8 +908,9 @@ impl Gate {
         });
         let held = if state.paused {
             Some("Workload paused".to_owned())
-        } else if let Some((reason, _)) = &state.hold {
-            Some(reason.clone())
+        } else if let Some(reason) = hold_reason(&state) {
+            // The machine watchdog's hold, else the load sampler's.
+            Some(reason)
         } else {
             state.quiet_reason(id)
         };
@@ -1199,8 +1226,28 @@ fn head(state: &State) -> Option<&Waiting> {
         .or_else(|| state.waiting.front())
 }
 
+/// See `Gate::hold_starts`.
+pub(crate) struct StartsHeld(Arc<Gate>);
+
+impl Drop for StartsHeld {
+    fn drop(&mut self) {
+        self.0.lock().starts_held -= 1;
+        self.0.wake();
+    }
+}
+
+/// Why nothing new starts, apart from a pause.
+fn hold_reason(state: &State) -> Option<String> {
+    state
+        .machine_hold
+        .clone()
+        .or_else(|| state.hold.as_ref().map(|(reason, _)| reason.clone()))
+}
+
 fn is_next(state: &State, id: &str) -> bool {
     !state.paused
+        && state.machine_hold.is_none()
+        && state.starts_held == 0
         && state.running.is_empty()
         && head(state).is_some_and(|entry| entry.item.id == id)
 }

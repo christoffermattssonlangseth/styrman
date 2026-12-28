@@ -76,6 +76,8 @@ pub enum Request {
     },
     /// `styr recover`: the latest recovery report (after an unclean stop).
     Recovery,
+    /// `styr machine`: how strained this Mac is, and why.
+    Machine,
     /// `styr turn`: a place in the workload queue for one command run outside the daemon.
     Turn {
         action: crate::workload::TurnAction,
@@ -986,6 +988,11 @@ pub enum Response {
     Recovery {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         report: Option<crate::recovery::RecoveryReport>,
+    },
+    /// `None` when the machine watchdog is off.
+    Machine {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<Box<crate::machine::MachineHealth>>,
     },
     Turn {
         turn: crate::workload::TurnStatus,

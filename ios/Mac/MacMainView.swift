@@ -294,6 +294,11 @@ struct MacMainView: View {
                 let pinnedLeadID = machines.leadIndex.row?.session.id
                 let leads = activeSessions.filter { $0.helperOf == nil || $0.helperOf == pinnedLeadID }
                 Section {
+                    if conn.machine.critical, let id = conn.credentials?.deviceId {
+                        MachineStrainBanner(host: machines.several ? conn.host : nil) {
+                            workloadMachine = machines.workloadDestination(id)
+                        }
+                    }
                     if let report = conn.quietReport {
                         QuietCard(report: report, connection: conn) { appState.selection = .session($0) }
                     }

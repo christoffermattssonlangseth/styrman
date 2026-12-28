@@ -122,6 +122,8 @@ pub(crate) mod lead_wait;
 pub(crate) mod answers;
 #[path = "learn.rs"]
 pub(crate) mod learn;
+#[path = "machine_watch.rs"]
+pub mod machine_watch;
 #[path = "mail.rs"]
 mod mail;
 #[path = "morning.rs"]
@@ -291,6 +293,8 @@ pub struct Daemon {
     pub(crate) workload: Arc<crate::workload::Gate>,
     /// What an unclean stop interrupted (recovery.rs).
     recovery: recovery::Recovery,
+    /// How strained this Mac is (`machine_watch.rs`).
+    pub(crate) machine: machine_watch::Machine,
     pub(crate) builds: build_folders::BuildFolders,
     /// Landing ready work by the repository's own steps (`daemon/ship.rs`).
     ship: ship::Ship,
@@ -721,6 +725,7 @@ impl Daemon {
             checks: Default::default(),
             workload: Default::default(),
             recovery: recovery::Recovery::with_start_statuses(status_before_start),
+            machine: Default::default(),
             builds: Default::default(),
             ship: Default::default(),
             checkpoint_revert: Default::default(),
@@ -862,6 +867,7 @@ impl Daemon {
                 HookDecision::PassThrough
             }
         };
+        let decision = self.with_machine_notice(adapter.as_ref(), &hook, decision);
         if decision == HookDecision::PassThrough {
             return Default::default();
         }
@@ -7120,6 +7126,19 @@ impl Daemon {
             Request::Recovery => Ok(Response::Recovery {
                 report: self.recovery_report(),
             }),
+            Request::Machine => {
+                let machine = self.machine.health().map(|h| (*h).clone());
+                // In team mode names and paths across sessions are the owner's.
+                let team = self.lock().store.team_mode()? == policy::Mode::Team;
+                let machine = if team && !self.caller_is_owner(peer_pid) {
+                    machine.map(styr_core::machine::MachineHealth::without_names)
+                } else {
+                    machine
+                };
+                Ok(Response::Machine {
+                    machine: machine.map(Box::new),
+                })
+            }
             Request::Turn { action } => {
                 use styr_core::workload::TurnAction;
                 let gone = || anyhow::anyhow!("That place in the queue is gone (canceled, or the daemon restarted). Run the command again.");

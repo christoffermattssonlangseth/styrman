@@ -50,6 +50,7 @@ mod unread_menus;
 mod usage_cli;
 mod voice;
 mod turn;
+mod machine;
 mod workload;
 mod builds;
 mod crashes;
@@ -280,6 +281,8 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<jobs::JobsCmd>,
     },
+    /// How strained this Mac is (load, swap, disk) and what causes it.
+    Machine,
     /// Run one heavy command (a build or test run) when the Mac's workload queue
     /// has room: `styr turn -- cargo test`. It waits for its place, runs, frees it.
     Turn {
@@ -1793,6 +1796,7 @@ fn main() -> Result<()> {
         Cmd::Turn { label, command } => turn::run(label, command)?,
         Cmd::Workload { action } => workload::run(action)?,
         Cmd::Recover { json } => recover::run(json)?,
+        Cmd::Machine => machine::run()?,
         Cmd::Results {
             action,
             all,

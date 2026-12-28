@@ -276,7 +276,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             }
             return
         }
-        if content.categoryIdentifier == "STUCK_RUN" {
+        if ["STUCK_RUN", "MACHINE"].contains(content.categoryIdentifier) {
             // Sessionless or not, it is about the Mac's workload.
             let run = info["request"] as? String
             await self.openStuckRun(machine: machine, run: run,

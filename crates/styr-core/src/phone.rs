@@ -637,6 +637,16 @@ pub enum ClientMsg {
     WorkloadKeepWaiting {
         id: String,
     },
+    /// End these helpers, which the owner just confirmed: only the ones that are
+    /// still idle with nothing uncommitted. Answered with `MachineDone`.
+    MachineEndIdleHelpers {
+        sessions: Vec<SessionId>,
+    },
+    /// Shut down these simulators: only the ones no build uses. Answered with
+    /// `MachineDone`.
+    MachineShutdownSimulators {
+        simulators: Vec<String>,
+    },
     RecallPrompt {
         session: SessionId,
         id: String,
@@ -1510,6 +1520,16 @@ pub enum ServerMsg {
     Workload {
         #[serde(flatten)]
         workload: crate::workload::Workload,
+    },
+    /// How the Mac is doing: to the owner's phones when its level changes, and
+    /// with every sample while they show the workload.
+    Machine {
+        machine: Box<crate::machine::MachineHealth>,
+    },
+    /// What came of `MachineEndIdleHelpers` or `MachineShutdownSimulators`.
+    MachineDone {
+        ok: bool,
+        message: String,
     },
     Projects {
         projects: Vec<crate::project::Project>,

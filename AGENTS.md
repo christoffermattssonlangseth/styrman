@@ -66,6 +66,7 @@ Honors an existing `CARGO_TARGET_DIR`. Run a single test with plain `cargo test 
 | Launcher, terminals | `launcher.rs` (start sessions from the phone), `terminals.rs` (agents inside `styr <agent>` wrapper), `shells.rs` (user's own shell), `prompts.rs` (phone prompts via wait hook), `quick.rs`, `models.rs` |
 | Permissions, policy, learning | `permissions.rs` (blocking broker), `gatekeeper.rs`, `policy.rs` (team modes/roles/actions), `learn.rs` + `learn_store.rs` (approvals that learn), `auth.rs`, `idp.rs` (OIDC) |
 | Jobs | `jobs.rs` (scheduler/runs), `jobs_config.rs` (`.styrman/jobs.toml`), `jobs_store.rs`, `jobs_watch.rs` |
+| Machine | `machine_watch.rs` (health levels, hold on the queue, idle helpers and simulators; limits in `machine.toml`), `workload.rs` + `workload/stuck.rs` (the queue, stuck runs) |
 | Nights | `night.rs`, `night_plan.rs`, `night_guard.rs`, `night_sandbox.rs`, `night_explore*.rs`, `night_store.rs`, `night_stats.rs`, `night_chart.rs`, `night_api.rs` |
 | Ship it | `ship.rs` (cards, the daemon's side), `ship/config.rs` (`.styrman/ship.toml`), `ship/runner.rs` (the detached runner), `ship_store.rs` |
 | Worktrees, branches | `worktrees.rs` (git ops for jobs/isolated sessions), `session_branches.rs` + `branch_store.rs`, `checkpoints.rs`, `changes.rs` |
