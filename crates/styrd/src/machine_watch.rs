@@ -69,9 +69,9 @@ const CRITICAL_SAMPLES: u32 = 2;
 const CALM_SAMPLES: u32 = 4;
 /// To go down, a value must be this much better than its limit.
 const EASE: f64 = 0.85;
-/// Swap counts while it grew this much (bytes) within this time (ms), or while
+/// Swap counts while it grew more than this (bytes) within this time (ms), or while
 /// memory pressure is above normal.
-const SWAP_GREW: u64 = 500_000_000;
+const SWAP_GREW: u64 = 1_000_000_000;
 const SWAP_WINDOW: i64 = 10 * 60_000;
 /// At most one push in this time, however often it gets critical (ms).
 const PUSH_EVERY: i64 = 30 * 60_000;

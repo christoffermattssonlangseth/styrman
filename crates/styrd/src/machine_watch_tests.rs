@@ -324,6 +324,103 @@ fn swap_left_over_from_an_earlier_shortage_holds_nothing() {
     assert_eq!(level(&d), Strained);
 }
 
+/// The level one minute after `before`: (swap, free, load, memory pressure) each.
+fn rated(before: (u64, u64, f64, u32), after: (u64, u64, f64, u32)) -> (MachineLevel, String) {
+    let (d, mac) = open();
+    let set = |(swap, free, load, memory): (u64, u64, f64, u32), at: i64| {
+        // In tenths of a GB, so that growth around the limit can be said.
+        let mut v = vitals(0, free, load, memory);
+        v.swap_bytes = Some(swap * G / 10);
+        *mac.vitals.lock().unwrap() = v;
+        // Twice: a single critical sample only strains.
+        d.machine_sample(at);
+        d.machine_sample(at + 15_000);
+    };
+    set(before, 0);
+    set(after, 60_000);
+    let health = d.machine.health().unwrap();
+    (health.level, health.summary.clone())
+}
+
+#[test]
+fn swap_counts_only_while_memory_is_short_or_it_grows_fast() {
+    // Swap in tenths of a GB.
+    for (name, before, after, want, why) in [
+        (
+            "much swap, normal pressure",
+            (200, 300, 8.0, 1),
+            (200, 300, 8.0, 1),
+            Fine,
+            "",
+        ),
+        (
+            "high swap, pressure warning",
+            (130, 300, 8.0, 2),
+            (130, 300, 8.0, 2),
+            Strained,
+            "swap 13 GB",
+        ),
+        (
+            "very high swap, pressure warning",
+            (170, 300, 8.0, 2),
+            (170, 300, 8.0, 2),
+            Critical,
+            "swap 17 GB",
+        ),
+        (
+            "swap grew 1 GB, not more",
+            (130, 300, 8.0, 1),
+            (140, 300, 8.0, 1),
+            Fine,
+            "",
+        ),
+        (
+            "swap grew fast",
+            (130, 300, 8.0, 1),
+            (142, 300, 8.0, 1),
+            Strained,
+            "swap 14 GB",
+        ),
+        (
+            "swap shrank",
+            (150, 300, 8.0, 1),
+            (130, 300, 8.0, 1),
+            Fine,
+            "",
+        ),
+        (
+            "swap grew fast but stays under its limit",
+            (10, 300, 8.0, 1),
+            (60, 300, 8.0, 1),
+            Fine,
+            "",
+        ),
+        (
+            "low disk",
+            (200, 19, 8.0, 1),
+            (200, 19, 8.0, 1),
+            Strained,
+            "disk 19 GB free",
+        ),
+        (
+            "high load",
+            (200, 300, 31.0, 1),
+            (200, 300, 31.0, 1),
+            Strained,
+            "load 31",
+        ),
+        (
+            "critical pressure",
+            (0, 300, 8.0, 4),
+            (0, 300, 8.0, 4),
+            Critical,
+            "memory pressure critical",
+        ),
+    ] {
+        assert_eq!(rated(before, after), (want, why.to_owned()), "{name}");
+    }
+}
+
 #[test]
 fn an_unreadable_value_keeps_the_hold_for_a_while() {
     let (d, mac) = open();
@@ -382,7 +479,7 @@ fn old_swap_holds_nothing_where_memory_pressure_is_unknown() {
     }
     assert_eq!(level(&d), Fine);
     // Growing swap still counts.
-    set(23);
+    set(24);
     d.machine_sample(100 * 15_000);
     assert_eq!(level(&d), Strained);
 }
