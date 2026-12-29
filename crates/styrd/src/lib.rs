@@ -27,6 +27,7 @@ pub mod push;
 pub mod quick;
 mod runaway;
 pub mod screen_glance;
+mod self_restart;
 pub mod shells;
 pub mod shown;
 pub mod speech;
@@ -49,6 +50,15 @@ use std::sync::Arc;
 use styr_core::paths::Paths;
 
 pub use daemon::Daemon;
+pub use self_restart::RESTART_EXIT_CODE;
+
+/// Why a daemon that shut down cleanly stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    Normally,
+    /// The owner asked for a restart: exit with `RESTART_EXIT_CODE`.
+    ToRestart,
+}
 
 /// Session history and keys are private: data dir 0700, its files 0600.
 fn restrict_permissions(paths: &Paths) {
@@ -122,13 +132,14 @@ pub fn default_adapters() -> Vec<Arc<dyn styr_core::adapter::AgentAdapter>> {
 }
 
 /// Run the daemon until `shutdown` resolves, with the phone API configured from the environment.
-pub async fn run(paths: Paths, shutdown: impl Future<Output = ()>) -> Result<()> {
+pub async fn run(paths: Paths, shutdown: impl Future<Output = ()>) -> Result<Stopped> {
     let data_dir = paths.data_dir.clone();
     run_daemon(paths, api::ApiConfig::from_env(), default_adapters(), shutdown, |daemon| {
         daemon.workload.configure(&data_dir);
         // Only here: tests run a daemon through the functions below, and must not
         // depend on how busy the machine they run on is.
         daemon.machine.configure(&data_dir);
+        daemon.self_restart.configure();
     })
     .await
 }
@@ -154,6 +165,7 @@ pub async fn run_with_adapters(
         daemon.workload.configure(&data_dir);
     })
     .await
+    .map(drop)
 }
 
 /// Runs an in-process test daemon whose own PID can exercise owner IPC.
@@ -168,6 +180,7 @@ pub async fn run_with_test_owner(
         daemon.callers.allow_test_owner();
     })
     .await
+    .map(drop)
 }
 
 /// `run_with_test_owner`, with stand-ins for the programs a screen glance runs.
@@ -184,6 +197,7 @@ pub async fn run_with_test_capture(
         daemon.screen_glance.set_tools(tools);
     })
     .await
+    .map(drop)
 }
 
 /// `run_with_test_owner`, with `program` as the styrd that carries out ships and
@@ -200,6 +214,7 @@ pub async fn run_with_test_ship(
         daemon.use_ship_runner(program);
     })
     .await
+    .map(drop)
 }
 
 /// Make session `id` the Lead in the database at `db`, with a work item under way
@@ -245,7 +260,7 @@ async fn run_daemon(
     adapters: Vec<Arc<dyn styr_core::adapter::AgentAdapter>>,
     shutdown: impl Future<Output = ()>,
     configure: impl FnOnce(&Daemon),
-) -> Result<()> {
+) -> Result<Stopped> {
     let _lock = lock_instance(&paths)?;
     // Only one daemon runs, so any capture folder here was abandoned.
     screen_glance::sweep(&paths.data_dir, std::time::Duration::ZERO);
@@ -313,7 +328,13 @@ async fn run_daemon(
         tracing::info!(socket = %paths.socket.display(), db = %paths.db.display(), "styrd {} ready", styr_core::VERSION);
 
         let serve = async {
-            let result = ipc::serve(daemon.clone(), listener, shutdown).await;
+            let stop = async {
+                tokio::select! {
+                    () = shutdown => {}
+                    () = daemon.self_restart.wait() => {}
+                }
+            };
+            let result = ipc::serve(daemon.clone(), listener, stop).await;
             daemon.workload.stop();
             let _ = stop_tx.send(true);
             result
@@ -413,7 +434,13 @@ async fn run_daemon(
         daemon.shells.shutdown();
         // Last: everything above stopped on purpose.
         daemon.recovery_clean_stop();
-        result
+        result.map(|()| {
+            if daemon.self_restart.has_begun() {
+                Stopped::ToRestart
+            } else {
+                Stopped::Normally
+            }
+        })
     }).await;
     let _ = std::fs::remove_file(&paths.socket);
     tracing::info!("styrd stopped");

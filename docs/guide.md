@@ -888,9 +888,11 @@ styr events <ID>              # a session's full history
 styr send <ID> <text>         # send a prompt, like the phone does
 styr new <agent> [-C dir] [--size small|medium|large|auto] [text]  # start an agent in a new terminal tab, shared
 styr forget <ID>… | --ended   # delete sessions and their history
-styr service restart          # restart styrd (packaging/install-local.sh does it after a build)
+styr service restart          # restart styrd (packaging/install-local.sh does it after a build); works over SSH too
 styr net [restart]            # how the phone reaches this Mac; restart Tailscale
 ```
+
+Over SSH, macOS lets no command manage your login services, so `styr service restart` asks the running styrd to restart itself instead (`--via-daemon` does that anywhere). styrd exits and launchd starts it again, with the new binary if you installed one; the command waits up to 30 seconds for the new one and says whether it came. styrd first runs the installed styrd with `--version`; if that fails, or if launchd wouldn't start styrd again, it refuses and keeps running. It only takes this from you, not from an agent. The styrd that runs must already know the request: one from before it needs a last restart on the Mac itself. `install`, `uninstall`, `start` and `stop` still need a terminal on the Mac.
 
 Sessions that are never shared stay invisible: only their start and end are recorded (for `styr status --all`). If an agent's process dies without saying goodbye (closed window, crash), its session is marked done within 30 s.
 

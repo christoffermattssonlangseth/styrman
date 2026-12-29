@@ -1106,7 +1106,7 @@ fn run_fix(what: &str, action: &fixes::Action) -> bool {
                 "installed and started; styrd runs at login".into()
             }
             Action::RestartService => {
-                crate::service::restart()?;
+                crate::service::restart(false)?;
                 if !wait_for_daemon() {
                     anyhow::bail!("restarted, but styrd isn't answering (see its log)");
                 }

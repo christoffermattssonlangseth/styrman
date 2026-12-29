@@ -317,6 +317,18 @@ fn task_posting_token_ipc() {
 }
 
 #[test]
+fn restart_daemon_ipc() {
+    let request = json!({"op":"restart_daemon"});
+    let decoded: Request = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(decoded, Request::RestartDaemon);
+    assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+    let response = json!({"result":"daemon_restarting","pid":42});
+    let decoded: Response = serde_json::from_value(response.clone()).unwrap();
+    assert_eq!(decoded, Response::DaemonRestarting { pid: 42 });
+    assert_eq!(serde_json::to_value(decoded).unwrap(), response);
+}
+
+#[test]
 fn saved_answers_wire_shape() {
     use styr_core::phone::{AlwaysRuleOffer, SavedAnswer};
     for (msg, wire) in [

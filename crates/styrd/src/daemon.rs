@@ -257,6 +257,7 @@ pub struct Daemon {
     pub(crate) broker: crate::permissions::Broker,
     mail: mail::Mail,
     pub(crate) callers: caller::Peers,
+    pub(crate) self_restart: crate::self_restart::SelfRestart,
     pub(crate) prompt_gate: Mutex<()>,
     brief_gates: briefs::BriefGates,
     goal_gate: goal_limits::Gate,
@@ -700,6 +701,7 @@ impl Daemon {
             broker: Default::default(),
             mail: Default::default(),
             callers: Default::default(),
+            self_restart: Default::default(),
             prompt_gate: Default::default(),
             brief_gates: Default::default(),
             goal_gate: Default::default(),
@@ -6655,6 +6657,16 @@ impl Daemon {
                 daemon_version: styr_core::VERSION.to_owned(),
                 pid: std::process::id(),
             }),
+            // `ipc::connection` starts the shutdown once this answer is written.
+            Request::RestartDaemon => {
+                self.require_owner_terminal(peer_pid)?;
+                let daemon = self.clone();
+                tokio::task::spawn_blocking(move || daemon.self_restart.ensure_comes_back())
+                    .await??;
+                Ok(Response::DaemonRestarting {
+                    pid: std::process::id(),
+                })
+            }
             Request::ListSessions { include_unshared } => self
                 .summaries(include_unshared)
                 .map(|sessions| Response::Sessions { sessions }),

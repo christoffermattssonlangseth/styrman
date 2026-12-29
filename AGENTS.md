@@ -62,7 +62,7 @@ Honors an existing `CARGO_TARGET_DIR`. Run a single test with plain `cargo test 
 
 | Area | Modules |
 |---|---|
-| Daemon core, sessions | `daemon.rs` (registry, status, event bus; biggest file), `store.rs` (SQLite), `agent_watch.rs`, `resume.rs`, `handoff.rs`, `follow.rs`, `live.rs` |
+| Daemon core, sessions | `daemon.rs` (registry, status, event bus; biggest file), `store.rs` (SQLite), `agent_watch.rs`, `resume.rs`, `handoff.rs`, `follow.rs`, `live.rs`, `self_restart.rs` (exit so launchd starts styrd again) |
 | Launcher, terminals | `launcher.rs` (start sessions from the phone), `terminals.rs` (agents inside `styr <agent>` wrapper), `shells.rs` (user's own shell), `prompts.rs` (phone prompts via wait hook), `quick.rs`, `models.rs` |
 | Permissions, policy, learning | `permissions.rs` (blocking broker), `gatekeeper.rs`, `policy.rs` (team modes/roles/actions), `learn.rs` + `learn_store.rs` (approvals that learn), `auth.rs`, `idp.rs` (OIDC) |
 | Jobs | `jobs.rs` (scheduler/runs), `jobs_config.rs` (`.styrman/jobs.toml`), `jobs_store.rs`, `jobs_watch.rs` |

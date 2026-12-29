@@ -24,7 +24,10 @@ async fn main() -> anyhow::Result<()> {
     styrd::fd_limit::raise_nofile_limit();
 
     let paths = Paths::resolve();
-    styrd::run(paths, shutdown_signal()).await
+    if styrd::run(paths, shutdown_signal()).await? == styrd::Stopped::ToRestart {
+        std::process::exit(styrd::RESTART_EXIT_CODE);
+    }
+    Ok(())
 }
 
 async fn shutdown_signal() {
