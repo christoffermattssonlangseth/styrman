@@ -258,13 +258,16 @@ final class AppLookTests: XCTestCase {
         store(AppLook.harbour.rawValue)
         XCTAssertEqual(Theme.look, .harbour)
         XCTAssertEqual(Theme.tokens, Theme.Harbour.tokens)
+        XCTAssertEqual(Theme.Radius.card, 14)
+        XCTAssertEqual(rgba(Theme.Palette.solid.code, .light).hex, 0x87CEFF)
+        XCTAssertEqual(rgba(Theme.Palette.live.standard, .light).hex, 0x0E6A43)
+        XCTAssertEqual(rgba(Theme.Palette.attention.standard, .dark).hex, 0xFFC074)
     }
 
-    func testOnlyNightBridgeHasTokens() {
+    func testOnlyClassicHasNoTokens() {
         XCTAssertNil(AppLook.classic.tokens)
         XCTAssertNotNil(AppLook.nightBridge.tokens)
-        // Until Harbour is designed it draws as Classic. When it is, this line goes.
-        XCTAssertNil(AppLook.harbour.tokens)
+        XCTAssertNotNil(AppLook.harbour.tokens)
     }
 
     func testWithoutTokensEveryColourIsClassics() {
@@ -326,6 +329,55 @@ final class AppLookTests: XCTestCase {
         XCTAssertTrue(tokens.glass)
     }
 
+    func testHarbourColours() throws {
+        let tokens = try XCTUnwrap(AppLook.harbour.tokens)
+        func check(_ tone: LookTokens.Tone, _ light: UInt32, _ dark: UInt32, line: UInt = #line) {
+            XCTAssertEqual(rgba(tone.color(in: .standard), .light).hex, light, line: line)
+            XCTAssertEqual(rgba(tone.color(in: .standard), .dark).hex, dark, line: line)
+            XCTAssertEqual(rgba(tone.color(in: .code), .light).hex, dark, line: line)
+        }
+
+        let c = tokens.colors
+        check(c.canvas, 0xF1F5F8, 0x0C141C)
+        check(c.surface1, 0xFFFFFF, 0x16222E)
+        check(c.surface2, 0xE1EAF1, 0x233546)
+        check(c.surface3, 0xE1EAF1, 0x233546)
+        check(c.well, 0xE5EDF3, 0x091119)
+        check(c.hairline, 0xCAD6DF, 0x344758)
+        XCTAssertEqual(c.cardBorder.lightAlpha, 0)
+        XCTAssertEqual(c.cardBorder.darkAlpha, 0)
+        check(c.text1, 0x14212F, 0xEAF1F7)
+        check(c.text2, 0x465E71, 0xA2B5C5)
+        check(c.text3, 0x465E71, 0xA2B5C5)
+        check(c.accent, 0x005D93, 0x87CEFF)
+        check(c.onAccent, 0xFFFFFF, 0x091119)
+        check(c.success, 0x0E6A43, 0x68DB9E)
+        check(c.attention, 0x864900, 0xFFC074)
+        check(c.error, 0xA22C34, 0xFF9089)
+        check(c.reasoning, 0x455A83, 0xA5B9DD)
+
+        XCTAssertNil(AppLook.nightBridge.tokens?.syntax)
+        let syntax = try XCTUnwrap(tokens.syntax)
+        check(syntax.keyword, 0x6941A0, 0xC6ADFF)
+        check(syntax.string, 0x12645F, 0x91D7CF)
+        check(syntax.number, 0x79396A, 0xE4B7DF)
+    }
+
+    func testHarbourGeometryAndPresentation() throws {
+        let tokens = try XCTUnwrap(AppLook.harbour.tokens)
+        XCTAssertEqual(tokens.radii.chip, 8)
+        for theme in AppTheme.allCases {
+            let radii = Theme.Radius(theme: theme, tokens: tokens)
+            XCTAssertEqual([radii.control, radii.card, radii.composer], [8, 14, 16])
+        }
+        XCTAssertEqual(tokens.buttonMinHeight, 44)
+        XCTAssertEqual(tokens.rowMinHeight, 44)
+        XCTAssertEqual(tokens.composerTarget, 44)
+        XCTAssertEqual(tokens.sendDisc, 32)
+        XCTAssertFalse(tokens.glass)
+        XCTAssertFalse(tokens.zoomIntoConversation)
+    }
+
     func testRadiiWithAndWithoutTokens() throws {
         let tokens = try XCTUnwrap(Theme.NightBridge.tokens)
         for theme in AppTheme.allCases {
@@ -340,7 +392,7 @@ final class AppLookTests: XCTestCase {
         XCTAssertEqual([classic.control, classic.card, classic.composer], [6, 6, 6])
     }
 
-    /// What filling in Harbour will be: one value, and the app's colours follow it.
+    /// Changing a look's tokens updates the app's colours and corners.
     func testAnyTokensReachTheAppsColours() throws {
         var tokens = try XCTUnwrap(Theme.NightBridge.tokens)
         tokens.colors.canvas = .init(0x112233, 0x445566)

@@ -472,7 +472,15 @@ struct LookTokens: Equatable, Sendable {
         var float: CGFloat
     }
 
+    struct Syntax: Equatable, Sendable {
+        var keyword: Tone
+        var string: Tone
+        var number: Tone
+    }
+
     var colors: Colors
+    /// Source-only colours. Nil keeps the highlighter's existing colours.
+    var syntax: Syntax? = nil
     var radii: Radii
     /// How much of its colour a card that needs you (or failed) takes, in dark and in light.
     /// It replaces Classic's 3 pt bar on the card's leading edge.
@@ -593,12 +601,44 @@ enum Theme {
         )
     }
 
-    /// Harbour: not designed yet. While `tokens` is nil it draws exactly as Classic.
-    /// To fill it in, replace nil with a `LookTokens(...)` as in `NightBridge` above:
-    /// every colour, radius and switch a look has is in that one value, and no view
-    /// needs to change.
+    /// Harbour: navy at night, cool paper by day. Blue for actions, amber for
+    /// decisions and green for activity. (design/visual-refresh-lookastra.md)
     enum Harbour {
-        static let tokens: LookTokens? = nil
+        static let tokens: LookTokens? = LookTokens(
+            colors: .init(
+                canvas: .init(0xF1F5F8, 0x0C141C),
+                surface1: .init(0xFFFFFF, 0x16222E),
+                surface2: .init(0xE1EAF1, 0x233546),
+                surface3: .init(0xE1EAF1, 0x233546),
+                well: .init(0xE5EDF3, 0x091119),
+                hairline: .init(0xCAD6DF, 0x344758),
+                cardBorder: .init(0xCAD6DF, 0x344758, lightAlpha: 0, darkAlpha: 0),
+                text1: .init(0x14212F, 0xEAF1F7),
+                text2: .init(0x465E71, 0xA2B5C5),
+                text3: .init(0x465E71, 0xA2B5C5),
+                accent: .init(0x005D93, 0x87CEFF),
+                onAccent: .init(0xFFFFFF, 0x091119),
+                success: .init(0x0E6A43, 0x68DB9E),
+                attention: .init(0x864900, 0xFFC074),
+                error: .init(0xA22C34, 0xFF9089),
+                reasoning: .init(0x455A83, 0xA5B9DD)
+            ),
+            syntax: .init(
+                keyword: .init(0x6941A0, 0xC6ADFF),
+                string: .init(0x12645F, 0x91D7CF),
+                number: .init(0x79396A, 0xE4B7DF)
+            ),
+            radii: .init(chip: 8, control: 8, card: 14, float: 16),
+            // Token-based cards use a tint in place of the proposal's leading bar.
+            cardTintDark: 0.10,
+            cardTintLight: 0.06,
+            glass: false,
+            buttonMinHeight: 44,
+            rowMinHeight: 44,
+            composerTarget: 44,
+            sendDisc: 32,
+            zoomIntoConversation: false
+        )
     }
 
     /// The conversation's and the message box's width: a comfortable line on the
