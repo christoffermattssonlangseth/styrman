@@ -1237,7 +1237,14 @@ enum ServiceCmd {
     Status,
     Start,
     Stop,
-    Restart,
+    /// Restart styrd, with the new binary if one was installed.
+    Restart {
+        /// Ask the running styrd to restart itself instead of using launchctl
+        /// (macOS). Used by itself where launchctl can't reach the login services,
+        /// as over SSH.
+        #[arg(long)]
+        via_daemon: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2132,7 +2139,7 @@ fn main() -> Result<()> {
             }
             ServiceCmd::Start => service::start()?,
             ServiceCmd::Stop => service::stop()?,
-            ServiceCmd::Restart => service::restart()?,
+            ServiceCmd::Restart { via_daemon } => service::restart(via_daemon)?,
         },
         Cmd::Peers { json } => {
             let launch_id = std::env::var("STYR_LAUNCH_ID")

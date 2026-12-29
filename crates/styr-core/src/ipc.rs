@@ -242,6 +242,9 @@ pub enum Request {
         on: bool,
     },
     Hello,
+    /// Owner only: exit so that launchd starts styrd again (`styr service restart`
+    /// from a shell that can't reach launchd). Refused if launchd wouldn't.
+    RestartDaemon,
     ListSessions {
         #[serde(default)]
         include_unshared: bool,
@@ -1122,6 +1125,10 @@ pub enum Response {
     Hello {
         protocol: u32,
         daemon_version: String,
+        pid: u32,
+    },
+    /// This process stops now; the restarted one answers with another pid.
+    DaemonRestarting {
         pid: u32,
     },
     Sessions {

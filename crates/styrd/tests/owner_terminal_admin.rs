@@ -259,6 +259,20 @@ async fn the_owners_terminal_can_revoke_a_device_and_set_a_rule() {
 }
 
 #[tokio::test]
+async fn only_the_owner_may_ask_for_a_restart_and_only_under_launchd() {
+    let (_dir, daemon) = open();
+    assert_refused_for_agents(&daemon, &Request::RestartDaemon).await;
+    // This daemon runs in a test, not as the launchd service: launchd would not
+    // start it again.
+    let owner = ask(&daemon, Request::RestartDaemon, Some(OWNER_CLI)).await;
+    assert!(
+        matches!(&owner, Response::Error { message }
+            if message.contains("styrd keeps running") && message.contains("com.styrman.styrd")),
+        "owner: {owner:?}"
+    );
+}
+
+#[tokio::test]
 async fn reads_of_devices_sign_in_usage_and_brief_time_stay_open() {
     let (_dir, daemon) = open();
     for pid in [Some(AGENT_CHILD), Some(UNKNOWN_ANCESTRY), None] {

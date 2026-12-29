@@ -174,6 +174,10 @@ async fn connection(daemon: Arc<Daemon>, stream: UnixStream) -> Result<()> {
     let mut out = serde_json::to_vec(&response)?;
     out.push(b'\n');
     write.write_all(&out).await?;
+    if matches!(response, Response::DaemonRestarting { .. }) {
+        // Only now: the shutdown drops connections, and the caller waits for this one.
+        daemon.self_restart.begin();
+    }
     write.shutdown().await?;
     Ok(())
 }
