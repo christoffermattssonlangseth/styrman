@@ -39,7 +39,8 @@ impl Scope {
         let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
         let everything = mode == Mode::Personal || person.is_some_and(|p| p.role == Role::Owner);
         let roots = if everything {
-            vec![home.clone()]
+            // Agents' scratchpads (previews they link to) live outside the home.
+            std::iter::once(home.clone()).chain(agent_temp_root()).collect()
         } else {
             let Some(person) = person else {
                 return Self {
@@ -60,12 +61,30 @@ impl Scope {
         Self { home, roots }
     }
 
+    #[cfg(test)]
+    fn with_root(mut self, root: &Path) -> Self {
+        self.roots.push(root.canonicalize().unwrap());
+        self
+    }
+
     fn root_of(&self, path: &Path) -> Option<&PathBuf> {
         self.roots
             .iter()
             .filter(|r| path.starts_with(r))
             .max_by_key(|r| r.components().count())
     }
+}
+
+/// Claude Code's temp folder for this user (`/tmp/claude-<uid>`), where agents keep
+/// scratchpads and the previews they link to. Only if this user owns it and nobody
+/// else can write to it.
+fn agent_temp_root() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { libc::geteuid() };
+    let root = Path::new("/tmp").join(format!("claude-{me}")).canonicalize().ok()?;
+    let meta = std::fs::metadata(&root).ok()?;
+    (meta.is_dir() && meta.uid() == me && meta.mode() & 0o022 == 0).then_some(root)
 }
 
 #[derive(Debug)]
@@ -190,12 +209,13 @@ pub(crate) fn resolve_path(scope: &Scope, written: &Path) -> Result<PathBuf> {
 
 /// Check a canonical path and the spelling through which it was requested.
 pub(crate) fn check_path(scope: &Scope, written: &Path, real: &Path) -> Result<()> {
-    if scope.root_of(real).is_none() {
+    let Some(root) = scope.root_of(real) else {
         return Err(FileError::outside());
-    }
+    };
     let below_home = |p: &Path| p.strip_prefix(&scope.home).map(Path::to_path_buf).ok();
     if below_home(real).is_some_and(|p| secret_path(&p))
         || below_home(written).is_some_and(|p| secret_path(&p))
+        || real.strip_prefix(root).is_ok_and(secret_path)
     {
         return Err(FileError::secret());
     }
@@ -676,6 +696,35 @@ mod tests {
         // The link is listed; it just doesn't open.
         let l = list(&s, "", &opts(false)).unwrap();
         assert!(l.entries.iter().any(|e| e.name == "out" && e.link));
+    }
+
+    #[test]
+    fn an_extra_root_outside_the_home_opens_but_keeps_secrets() {
+        let (t, home) = tree();
+        let scratch = t.path().join("outside");
+        fs::write(scratch.join("preview.jpg"), b"\xff\xd8").unwrap();
+        fs::write(scratch.join(".env"), "KEY=1").unwrap();
+        let s = mine(&home).with_root(&scratch);
+        let preview = scratch.join("preview.jpg");
+        assert!(read(&s, preview.to_str().unwrap(), 0, None).is_ok());
+        let env = scratch.join(".env");
+        assert_eq!(read(&s, env.to_str().unwrap(), 0, None).unwrap_err().message, SECRET);
+        // Still nothing else outside the home.
+        assert_eq!(read(&s, "/etc/hosts", 0, None).unwrap_err().status, 403);
+        // A team member's scope doesn't get it.
+        let ws = [workspace(&home.join("project"), &["sam"])];
+        let sam = Scope::for_person(Mode::Team, Some(&person("sam", Role::Member)), &ws, &home);
+        assert_eq!(read(&sam, preview.to_str().unwrap(), 0, None).unwrap_err().status, 403);
+    }
+
+    #[test]
+    fn agent_temp_root_is_only_a_private_folder_of_mine() {
+        if let Some(root) = agent_temp_root() {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&root).unwrap();
+            assert_eq!(meta.mode() & 0o022, 0);
+            assert!(root.ends_with(format!("claude-{}", unsafe { libc::geteuid() })));
+        }
     }
 
     #[test]
