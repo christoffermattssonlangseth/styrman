@@ -56,6 +56,10 @@ pub(crate) struct SessionLaunch {
     /// goal helper slot. Set by the entry point, never inferred from `device`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_origin: bool,
+    /// Start Claude even if it is signed in with an API key (claude_login.rs).
+    /// Set only from the owner's own terminal or phone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_api_billing: bool,
 }
 
 impl SessionLaunch {
@@ -829,7 +833,10 @@ impl Daemon {
         ) -> Result<SessionId>,
     ) -> Result<SessionId> {
         super::goal_limits::scoped(launch.origin(), || {
-            self.launch_usage_session_scoped(launch, approved, open)
+            let by_owner = !(launch.agent_origin || launch.is_helper());
+            super::claude_login::asked(launch.allow_api_billing, by_owner, || {
+                self.launch_usage_session_scoped(launch, approved, open)
+            })
         })
     }
 
@@ -882,6 +889,8 @@ impl Daemon {
         if goal_helper && let Some(choice) = &mut size {
             sizes::cap_goal_helper(&self.size_table(), agent, choice);
         }
+        // Refused before a worktree or ladder is set up for it.
+        self.admit_claude_login(agent)?;
         let capped = size
             .as_ref()
             .and_then(|choice| choice.substitution.as_deref())
@@ -1804,6 +1813,7 @@ mod tests {
                 role: None,
                 lead_name: None,
                 agent_origin: false,
+                allow_api_billing: false,
             }),
             unattended,
             wait_ok,
@@ -2264,6 +2274,7 @@ mod tests {
                 effort: None,
                 wait_ok: true,
                 terminal: false,
+                allow_api_billing: false,
             },
             Request::StartWorktreeSession {
                 ladder_minutes: None,
@@ -2279,6 +2290,7 @@ mod tests {
                 effort: None,
                 wait_ok: true,
                 terminal: false,
+                allow_api_billing: false,
             },
         ] {
             let Response::QueuedStart { start } = d.handle_as_test_owner(request).await else {
@@ -2299,6 +2311,7 @@ mod tests {
                 size: None,
                 model: None,
                 effort: None,
+                allow_api_billing: false,
             },
             "phone-fixture",
             None,
@@ -2324,6 +2337,7 @@ mod tests {
                 effort: None,
                 wait_ok: true,
                 terminal: false,
+                allow_api_billing: false,
             })
             .await
         else {
@@ -2408,6 +2422,7 @@ mod tests {
                 effort: None,
                 wait_ok: false,
                 terminal: true,
+                allow_api_billing: false,
             })
             .await
         else {
@@ -2510,6 +2525,7 @@ mod tests {
             effort: None,
             wait_ok: true,
             terminal: true,
+            allow_api_billing: false,
         };
         let response = d.handle_as_test_owner(request(area, true)).await;
         let Response::QueuedStart { start } = response else {
@@ -2737,5 +2753,160 @@ mod tests {
             d.usage_start(&start.id, None).unwrap().state,
             StartState::Canceled
         );
+    }
+
+    /// A daemon that last saw the subscription just now, with a Console sign-in
+    /// cached, an owner's terminal and an agent bound to the launch "own".
+    fn api_billing_daemon() -> (Arc<Daemon>, u32, u32) {
+        use styr_core::event::EventSource;
+        const OWNER: u32 = 4_300_001;
+        const WRAPPER: u32 = 4_300_002;
+        const AGENT: u32 = 4_300_003;
+        const SHELL: u32 = 4_300_004;
+        const LOGIN: u32 = 4_300_005;
+        let d = Daemon::open(Store::open_in_memory().unwrap(), vec![]).unwrap();
+        d.set_test_processes(&[
+            (OWNER, SHELL, "styr", false),
+            (SHELL, LOGIN, "zsh", false),
+            (LOGIN, 1, "login", false),
+            (WRAPPER, 1, "styr", true),
+            (AGENT, WRAPPER, "styr", false),
+        ]);
+        d.callers.note_wrapper("own", Some(WRAPPER));
+        let native = styr_core::ids::NativeSessionRef::new(AgentKind::Claude, "own");
+        d.ingest(
+            &styr_core::ipc::SessionUpdate::for_native(native.clone()),
+            EventSource::Daemon,
+            vec![],
+        )
+        .unwrap();
+        let session = d.set_sharing(&native, true).unwrap();
+        d.terminals.link_pending(&session, "own");
+        d.fake_claude_status(
+            r#"{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}"#,
+        );
+        (d, OWNER, AGENT)
+    }
+
+    /// `styr new --read-only --allow-api-billing`.
+    fn allowed_start(launch_id: Option<&str>) -> styr_core::ipc::Request {
+        styr_core::ipc::Request::StartSession {
+            read_only: true,
+            area: None,
+            pack: false,
+            agent: AgentKind::Claude,
+            auto_agent: false,
+            cwd: env!("CARGO_MANIFEST_DIR").into(),
+            prompt: Some("example".into()),
+            cmux_workspace: None,
+            launch_id: launch_id.map(str::to_owned),
+            size: None,
+            model: None,
+            effort: None,
+            wait_ok: true,
+            terminal: false,
+            allow_api_billing: true,
+        }
+    }
+
+    fn claude_usage(d: &Daemon, out: bool) {
+        let now = now_ms();
+        let mut agent = AgentBudget::new("claude");
+        agent.out = out.then(|| BudgetOut {
+            until_ms: Some(now + 60_000),
+            seen_at_ms: now,
+            message: "usage limit reached".into(),
+            source: "test".into(),
+        });
+        d.budget.lock().unwrap().fixture = Some(Budget {
+            at_ms: now,
+            agents: vec![agent],
+        });
+    }
+
+    fn queued_override(d: &Daemon, id: &str) -> bool {
+        let Target::Session(launch) = &d.starts().unwrap()[id].target else {
+            panic!("not a session")
+        };
+        launch.allow_api_billing
+    }
+
+    #[tokio::test]
+    async fn api_billing_override_is_ignored_from_an_agent() {
+        use styr_core::ipc::Response;
+        let (d, _, agent) = api_billing_daemon();
+        claude_usage(&d, false);
+        let mut request = allowed_start(Some("own"));
+        if let styr_core::ipc::Request::StartSession { read_only, .. } = &mut request {
+            *read_only = false;
+        }
+        let reply = d.handle_from_test_peer(request, agent).await;
+        let Response::Error { message } = &reply else {
+            panic!("an agent's override must not start: {reply:?}")
+        };
+        assert!(message.contains("only the owner"), "{message}");
+        assert!(!message.contains("--allow-api-billing"), "{message}");
+
+        // Nor does it wait in the queue with the override.
+        claude_usage(&d, true);
+        let reply = d
+            .handle_from_test_peer(allowed_start(Some("own")), agent)
+            .await;
+        let Response::QueuedStart { start } = reply else {
+            panic!("should queue: {reply:?}")
+        };
+        assert!(!queued_override(&d, &start.id));
+    }
+
+    #[tokio::test]
+    async fn api_billing_override_is_kept_from_the_owners_terminal() {
+        use styr_core::ipc::Response;
+        let (d, owner, _) = api_billing_daemon();
+        claude_usage(&d, true);
+        let reply = d.handle_from_test_peer(allowed_start(None), owner).await;
+        let Response::QueuedStart { start } = reply else {
+            panic!("should queue: {reply:?}")
+        };
+        assert!(queued_override(&d, &start.id));
+    }
+
+    #[tokio::test]
+    async fn api_billing_override_from_the_phone_is_the_owners_only() {
+        use crate::policy::{Person, Role};
+        use styr_core::phone::{ClientMsg, ServerMsg};
+        let (d, _, _) = api_billing_daemon();
+        claude_usage(&d, true);
+        let person = |role| Person {
+            id: "p".into(),
+            name: "Pat".into(),
+            role,
+        };
+        for (actor, expected) in [
+            (None, true),
+            (Some(person(Role::Owner)), true),
+            (Some(person(Role::Member)), false),
+        ] {
+            let reply = crate::api::submit_phone_start(
+                &d,
+                ClientMsg::StartSession {
+                    agent: AgentKind::Claude,
+                    cwd: env!("CARGO_MANIFEST_DIR").into(),
+                    prompt: Some("example".into()),
+                    compare: None,
+                    goal: false,
+                    worktree: false,
+                    size: Some(styr_core::size::SizeAsk::Large),
+                    model: None,
+                    effort: None,
+                    allow_api_billing: true,
+                },
+                "phone-fixture",
+                actor.as_ref(),
+            );
+            let ServerMsg::StartQueued { start } = reply else {
+                panic!("should queue: {reply:?}")
+            };
+            assert_eq!(queued_override(&d, &start.id), expected);
+        }
     }
 }

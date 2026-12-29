@@ -1249,6 +1249,10 @@ pub enum ClientMsg {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        /// Start Claude even if it is signed in to an API account (pay per
+        /// token) rather than the subscription.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_api_billing: bool,
     },
     /// Start or return the Lead on this Mac. The default agent is Claude.
     StartLead {

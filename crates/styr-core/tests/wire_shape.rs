@@ -1028,8 +1028,26 @@ fn new_session_shapes() {
             size: None,
             model: None,
             effort: None,
+            allow_api_billing: false,
         }
     );
+    // Starting on an API account is asked for by name, and absent otherwise.
+    assert!(
+        serde_json::to_value(&m)
+            .unwrap()
+            .get("allow_api_billing")
+            .is_none()
+    );
+    let m: ClientMsg = serde_json::from_value(json!({"type": "start_session", "agent": "claude",
+        "cwd": "/x", "allow_api_billing": true}))
+    .unwrap();
+    assert!(matches!(
+        m,
+        ClientMsg::StartSession {
+            allow_api_billing: true,
+            ..
+        }
+    ));
     // A size from the app's New session (and a model by name).
     let m: ClientMsg = serde_json::from_value(json!({"type": "start_session", "agent": "claude",
         "cwd": "/x", "size": "small", "model": "opus"}))
@@ -1456,6 +1474,13 @@ fn cli_start_context_fields_are_additive() {
     }))
     .unwrap();
     assert!(matches!(&new, Request::StartSession { area: Some(a), pack: true, .. } if a == "src"));
+    assert!(matches!(
+        &new,
+        Request::StartSession {
+            allow_api_billing: false,
+            ..
+        }
+    ));
     let encoded = serde_json::to_value(new).unwrap();
     assert_eq!(encoded["area"], "src");
     assert_eq!(encoded["pack"], true);
@@ -1635,6 +1660,7 @@ fn ladder_fields_are_additive() {
     ));
     let mut old = serde_json::to_value(old).unwrap();
     assert!(old.get("ladder_minutes").is_none());
+    assert!(old.get("allow_api_billing").is_none());
     old["ladder_minutes"] = json!(15);
     assert!(matches!(
         serde_json::from_value::<Request>(old).unwrap(),

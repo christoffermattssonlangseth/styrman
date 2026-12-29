@@ -1876,7 +1876,8 @@ enum ClientMsg: Encodable, Sendable {
     /// `compare`: also start that agent with the same first message, both in one goal
     /// brief. `goal`: the first message becomes the new session's goal brief.
     /// `size`: the task's size, picking the agent's model and effort (nil: its default).
-    case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false, size: TaskSize? = nil)
+    /// `allowApiBilling`: start Claude even if it is signed in to an API account.
+    case startSession(agent: AgentKind, cwd: String, prompt: String?, compare: AgentKind? = nil, goal: Bool = false, worktree: Bool = false, size: TaskSize? = nil, allowApiBilling: Bool = false)
     /// `replace`: the live Lead writes a handoff note and is stopped; a fresh one starts.
     case startLead(agent: AgentKind? = nil, name: String? = nil, replace: Bool = false, replaces: String? = nil)
     case getCheckoutPeers(id: String, cwd: String)
@@ -2070,6 +2071,7 @@ enum ClientMsg: Encodable, Sendable {
         case revision, scope, folder, position, paused, idea, sendTo = "send_to", sinceMs = "since_ms"
         case limitCents = "limit_cents", reservePercent = "reserve_percent"
         case confirmedMenu = "confirmed_menu"
+        case allowApiBilling = "allow_api_billing"
         case data, cols, rows, compare, goal, seq, shell, to
         case reuseExcept = "reuse_except"
         case repo, key, pinned, job, run, sha256, worktree, worktrees, action, items
@@ -2298,7 +2300,7 @@ enum ClientMsg: Encodable, Sendable {
             try c.encode("get_checkout_peers", forKey: .type)
             try c.encode(id, forKey: .id)
             try c.encode(cwd, forKey: .cwd)
-        case .startSession(let agent, let cwd, let prompt, let compare, let goal, let worktree, let size):
+        case .startSession(let agent, let cwd, let prompt, let compare, let goal, let worktree, let size, let allowApiBilling):
             try c.encode("start_session", forKey: .type)
             try c.encode(agent.rawValue, forKey: .agent)
             try c.encode(cwd, forKey: .cwd)
@@ -2307,6 +2309,7 @@ enum ClientMsg: Encodable, Sendable {
             if goal { try c.encode(true, forKey: .goal) }
             if worktree { try c.encode(true, forKey: .worktree) }
             try c.encodeIfPresent(size?.rawValue, forKey: .size)
+            if allowApiBilling { try c.encode(true, forKey: .allowApiBilling) }
         case .startLead(let agent, let name, let replace, let replaces):
             try c.encode("start_lead", forKey: .type)
             try c.encodeIfPresent(agent == .antigravity ? "agy" : agent?.rawValue, forKey: .agent)

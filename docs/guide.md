@@ -898,6 +898,8 @@ Sessions that are never shared stay invisible: only their start and end are reco
 
 Helpers started with `styr new` from a shared session appear under that session. When a shared session runs another agent directly (for example, `codex exec` or `claude -p`), Styrman also shares the new session and shows it under the agent that started it, provided its hooks report to the daemon and the daemon can identify the parent process. Use `styr config auto-helpers off` to turn this off for future sessions or `styr config auto-helpers on` to restore the default. `styr status` shows the setting.
 
+**API keys.** Before starting Claude (from the phone, `styr new` or a Lead's helpers), Styrman runs `claude auth status`. If it reports an API-key sign-in (`authMethod` `api_key`, which includes a Claude Console login, or `api_key_helper`) and the daemon has seen a subscription login in the last 30 days, the session doesn't start and you're told what was seen. Run `claude /login`, or start it anyway with `styr new --allow-api-billing` from your own terminal; agents and Leads can't use the override. Everything else starts as usual: signed out, Bedrock, Vertex, OAuth tokens, unknown values, and a status that can't be read within 3 seconds. The answer is kept for 60 seconds, so a new login can take that long to count.
+
 ### Lead across repos
 
 Run `styr repos` for a digest of shared sessions on this Mac. Linked Git

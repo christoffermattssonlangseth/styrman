@@ -2274,10 +2274,14 @@ pub(crate) fn submit_phone_start(
             size,
             model,
             effort,
+            allow_api_billing,
         } = msg
         else {
             anyhow::bail!("expected start_session");
         };
+        // In a team, only the owner may choose to pay per token.
+        let allow_api_billing =
+            allow_api_billing && actor.is_none_or(|p| p.role == crate::policy::Role::Owner);
         let cwd = if worktree {
             daemon
                 .job_repo_for(actor, &cwd, false)?
@@ -2319,6 +2323,7 @@ pub(crate) fn submit_phone_start(
                 role: None,
                 lead_name: None,
                 agent_origin: false,
+                allow_api_billing,
             },
             false,
             false,

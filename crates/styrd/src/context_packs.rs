@@ -126,6 +126,7 @@ pub(super) fn pack_launch(
         role: None,
         lead_name: None,
         agent_origin: false,
+        allow_api_billing: false,
     }
 }
 

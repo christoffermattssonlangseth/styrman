@@ -962,6 +962,15 @@ private final class RecallTestDaemon: LocalDaemon {
         #expect(plain["size"] == nil, "no size: the agent's default, and older daemons see nothing new")
     }
 
+    @Test func startSessionSaysWhenApiBillingIsAllowed() throws {
+        let plain = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.startSession(agent: .claude, cwd: "/x", prompt: nil))) as! [String: Any]
+        #expect(plain["allow_api_billing"] == nil)
+        let allowed = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ClientMsg.startSession(agent: .claude, cwd: "/x", prompt: nil, allowApiBilling: true))) as! [String: Any]
+        #expect(allowed["allow_api_billing"] as? Bool == true)
+    }
+
     @Test func sizeTableMessagesMatchRust() throws {
         let set = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
             ClientMsg.setSize(agent: .claude, size: .small, model: "sonnet", effort: "low"))) as! [String: Any]
