@@ -248,6 +248,11 @@ struct ReasoningRow: View, Equatable {
                 Text(notes.joined(separator: "\n\n"))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    // A look with tokens: a thin rule beside the notes. Classic: nothing.
+                    .padding(.leading, Theme.tokens == nil ? 0 : Theme.Spacing.md)
+                    .overlay(alignment: .leading) {
+                        if Theme.tokens != nil { Capsule().fill(Theme.reasoning.opacity(0.4)).frame(width: 2) }
+                    }
             }
         }
         .font(theme.isCode ? .footnote.italic() : .footnote)

@@ -85,7 +85,7 @@ enum SyntaxColor {
         mark("\\b\\d+(?:\\.\\d+)?\\b", Theme.attention)
         if !lang.keywords.isEmpty {
             let words = lang.keywords.map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
-            mark("\\b(?:" + words + ")\\b", Color(red: 0.55, green: 0.33, blue: 0.85))
+            mark("\\b(?:" + words + ")\\b", Theme.tokens == nil ? Color(red: 0.55, green: 0.33, blue: 0.85) : Theme.reasoning)
         }
         for (r, color) in spans {
             guard let range = Range(r, in: text),

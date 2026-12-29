@@ -140,7 +140,7 @@ private struct DoneUndoBar: View {
         }
         .padding(.horizontal, Theme.Spacing.lg)
         .padding(.vertical, Theme.Spacing.sm)
-        .background(.regularMaterial, in: Capsule())
+        .floatingSurface(.regularMaterial, in: Capsule())
         .padding(.bottom, Theme.Spacing.lg)
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }

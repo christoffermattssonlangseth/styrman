@@ -229,10 +229,11 @@ struct QuestionCard: View {
         }
         .padding(terminal && !code ? 0 : 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(item.isOpen && !terminal ? Theme.surface : Color.clear, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(terminal || code ? Color.clear : Theme.hairline))
+        .background(item.isOpen && !terminal ? Theme.cardFill(tint: Theme.attention) : Color.clear, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(terminal || code ? Color.clear : Theme.cardBorder))
         .overlay(alignment: .leading) {
-            if item.isOpen && !terminal {
+            // A look with tokens tints the whole card instead.
+            if item.isOpen && !terminal && Theme.tokens == nil {
                 UnevenRoundedRectangle(topLeadingRadius: radius, bottomLeadingRadius: radius, style: .continuous)
                     .fill(Theme.attention).frame(width: 3)
             }

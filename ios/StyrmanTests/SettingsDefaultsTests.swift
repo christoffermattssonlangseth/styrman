@@ -1,3 +1,4 @@
+import SwiftUI
 import UIKit
 import XCTest
 @testable import Styrman
@@ -187,5 +188,160 @@ final class AppThemeTests: XCTestCase {
         return (UInt32((red * 255).rounded()) << 16)
             | (UInt32((green * 255).rounded()) << 8)
             | UInt32((blue * 255).rounded())
+    }
+}
+
+/// The Look setting (Classic / Night Bridge / Harbour) and how a look's tokens reach
+/// the app's colours and corners. Classic must stay what it was: with no tokens every
+/// colour and radius is the one the theme always had.
+final class AppLookTests: XCTestCase {
+    private var saved: Any?
+
+    override func setUp() {
+        saved = UserDefaults.standard.object(forKey: AppLook.key)
+        UserDefaults.standard.removeObject(forKey: AppLook.key)
+    }
+
+    override func tearDown() {
+        UserDefaults.standard.set(saved, forKey: AppLook.key)
+    }
+
+    private func rgba(_ color: Color, _ style: UIUserInterfaceStyle) -> (hex: UInt32, alpha: Double) {
+        let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        let hex = UInt32((r * 255).rounded()) << 16 | UInt32((g * 255).rounded()) << 8 | UInt32((b * 255).rounded())
+        return (hex, Double(a))
+    }
+
+    private static let swatches: [(name: String, swatch: Theme.Palette, role: LookTokens.Role?)] = [
+        ("canvas", .canvas, .canvas), ("surface", .surface, .surface1), ("bubble", .bubble, .surface2),
+        ("hairline", .hairline, .hairline), ("border", .border, .hairline),
+        ("textPrimary", .textPrimary, .text1), ("ownMessage", .ownMessage, .text1),
+        ("textSecondary", .textSecondary, .text2), ("reasoning", .reasoning, .reasoning),
+        ("codeFill", .codeFill, .surface2), ("codeBlockFill", .codeBlockFill, .surface1),
+        ("codeBlockBorder", .codeBlockBorder, .cardBorder),
+        ("live", .live, .success), ("diffAdded", .diffAdded, .success), ("diffRemoved", .diffRemoved, .error),
+        ("attention", .attention, .attention), ("error", .error, .error),
+        ("solid", .solid, .accent), ("onSolid", .onSolid, .onAccent), ("accent", .accent, .accent),
+        ("claude", .claude, nil), ("codex", .codex, nil), ("antigravity", .antigravity, nil),
+        ("unknownAgent", .unknownAgent, nil)
+    ]
+
+    func testKeyDefaultAndCases() {
+        XCTAssertEqual(AppLook.key, "appLook")
+        XCTAssertEqual(AppLook.defaultValue, .classic)
+        XCTAssertEqual(AppLook.allCases.map(\.rawValue), ["classic", "nightBridge", "harbour"])
+        XCTAssertEqual(AppLook.allCases.map(\.label), ["Classic", "Night Bridge", "Harbour"])
+    }
+
+    func testUnsetOrUnknownIsClassic() {
+        XCTAssertEqual(Theme.look, .classic)
+        XCTAssertNil(Theme.tokens)
+        UserDefaults.standard.set("somethingElse", forKey: AppLook.key)
+        XCTAssertEqual(Theme.look, .classic)
+        XCTAssertNil(Theme.tokens)
+    }
+
+    func testStoredLookIsRead() {
+        UserDefaults.standard.set(AppLook.nightBridge.rawValue, forKey: AppLook.key)
+        XCTAssertEqual(Theme.look, .nightBridge)
+        XCTAssertEqual(Theme.tokens, Theme.NightBridge.tokens)
+        XCTAssertEqual(Theme.Radius.card, 20)
+        UserDefaults.standard.set(AppLook.harbour.rawValue, forKey: AppLook.key)
+        XCTAssertEqual(Theme.look, .harbour)
+        XCTAssertEqual(Theme.tokens, Theme.Harbour.tokens)
+    }
+
+    func testOnlyNightBridgeHasTokens() {
+        XCTAssertNil(AppLook.classic.tokens)
+        XCTAssertNotNil(AppLook.nightBridge.tokens)
+        // Until Harbour is designed it draws as Classic. When it is, this line goes.
+        XCTAssertNil(AppLook.harbour.tokens)
+    }
+
+    func testWithoutTokensEveryColourIsClassics() {
+        for (name, swatch, _) in Self.swatches {
+            XCTAssertEqual(swatch.color(in: .standard, tokens: nil), swatch.classicStandard, name)
+            XCTAssertEqual(swatch.color(in: .code, tokens: nil), swatch.classicCode, name)
+            // The setting is unset here: the plain accessors are Classic's too.
+            XCTAssertEqual(swatch.color(in: .standard), swatch.classicStandard, name)
+            XCTAssertEqual(swatch.code, swatch.classicCode, name)
+        }
+    }
+
+    func testPaletteRoles() {
+        for (name, swatch, role) in Self.swatches {
+            XCTAssertEqual(swatch.role, role, name)
+        }
+    }
+
+    func testNightBridgeColoursFollowTheirRole() throws {
+        let tokens = try XCTUnwrap(Theme.NightBridge.tokens)
+        for (name, swatch, role) in Self.swatches {
+            guard let role else {
+                // The agents keep their colours in every look.
+                XCTAssertEqual(swatch.color(in: .code, tokens: tokens), swatch.classicCode, name)
+                XCTAssertEqual(swatch.color(in: .standard, tokens: tokens), swatch.classicStandard, name)
+                continue
+            }
+            let tone = tokens.colors.tone(role)
+            let standard = swatch.color(in: .standard, tokens: tokens)
+            XCTAssertEqual(rgba(standard, .light).hex, tone.light, name)
+            XCTAssertEqual(rgba(standard, .dark).hex, tone.dark, name)
+            XCTAssertEqual(rgba(standard, .light).alpha, tone.lightAlpha, accuracy: 0.01, name)
+            XCTAssertEqual(rgba(standard, .dark).alpha, tone.darkAlpha, accuracy: 0.01, name)
+            // Code is always dark, whatever the system's appearance.
+            let code = swatch.color(in: .code, tokens: tokens)
+            XCTAssertEqual(rgba(code, .light).hex, tone.dark, name)
+            XCTAssertEqual(rgba(code, .dark).hex, tone.dark, name)
+        }
+    }
+
+    func testNightBridgeValues() throws {
+        let tokens = try XCTUnwrap(Theme.NightBridge.tokens)
+        let c = tokens.colors
+        XCTAssertEqual([c.canvas.dark, c.surface1.dark, c.surface2.dark, c.surface3.dark],
+                       [0x070A0C, 0x151C20, 0x202A2F, 0x2C383E])
+        XCTAssertEqual([c.canvas.light, c.surface1.light, c.surface2.light, c.surface3.light],
+                       [0xF6F4EE, 0xFFFFFF, 0xEEEBE2, 0xE4E0D4])
+        XCTAssertEqual([c.accent.dark, c.success.dark, c.attention.dark, c.error.dark],
+                       [0x6FE3A8, 0x4CB782, 0xF2B84B, 0xFF6B6B])
+        XCTAssertEqual([c.accent.light, c.success.light, c.attention.light, c.error.light],
+                       [0x08724A, 0x15722F, 0x8F5400, 0xB92B2B])
+        // Layers are told apart by tone: a card has no edge in the dark, a hairline on paper.
+        XCTAssertEqual(c.cardBorder.darkAlpha, 0)
+        XCTAssertEqual(c.cardBorder.lightAlpha, 1)
+        XCTAssertEqual(tokens.radii, .init(chip: 8, control: 12, card: 20, float: 26))
+        XCTAssertEqual(tokens.buttonMinHeight, 48)
+        XCTAssertEqual(tokens.rowMinHeight, 64)
+        XCTAssertEqual(tokens.composerTarget, 44)
+        XCTAssertTrue(tokens.glass)
+    }
+
+    func testRadiiWithAndWithoutTokens() throws {
+        let tokens = try XCTUnwrap(Theme.NightBridge.tokens)
+        for theme in AppTheme.allCases {
+            let radii = Theme.Radius(theme: theme, tokens: tokens)
+            XCTAssertEqual([radii.control, radii.card, radii.composer], [12, 20, 26])
+            // A radius a view gives by number is kept: Code's 6 is Classic's.
+            XCTAssertEqual(theme.radius(18, tokens: tokens), 18)
+        }
+        XCTAssertEqual(AppTheme.code.radius(18, tokens: nil), 6)
+        XCTAssertEqual(AppTheme.standard.radius(18, tokens: nil), 18)
+        let classic = Theme.Radius(theme: .code, tokens: nil)
+        XCTAssertEqual([classic.control, classic.card, classic.composer], [6, 6, 6])
+    }
+
+    /// What filling in Harbour will be: one value, and the app's colours follow it.
+    func testAnyTokensReachTheAppsColours() throws {
+        var tokens = try XCTUnwrap(Theme.NightBridge.tokens)
+        tokens.colors.canvas = .init(0x112233, 0x445566)
+        tokens.colors.accent = .init(0xAA0000, 0x00AA00)
+        tokens.radii.card = 9
+        XCTAssertEqual(rgba(Theme.Palette.canvas.color(in: .standard, tokens: tokens), .light).hex, 0x112233)
+        XCTAssertEqual(rgba(Theme.Palette.canvas.color(in: .code, tokens: tokens), .light).hex, 0x445566)
+        XCTAssertEqual(rgba(Theme.Palette.solid.color(in: .standard, tokens: tokens), .dark).hex, 0x00AA00)
+        XCTAssertEqual(Theme.Radius(theme: .code, tokens: tokens).card, 9)
     }
 }

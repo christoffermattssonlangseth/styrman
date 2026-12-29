@@ -210,7 +210,7 @@ struct SessionDetailView: View {
                             Text("Opening \(opening)…").font(.footnote.weight(.medium)).lineLimit(1)
                         }
                         .padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(.regularMaterial, in: Capsule())
+                        .floatingSurface(.regularMaterial, in: Capsule())
                         .padding(.top, 8)
                         .transition(.move(edge: .top).combined(with: .opacity))
                         .accessibilityElement(children: .combine)
@@ -266,7 +266,7 @@ struct SessionDetailView: View {
             if let message = error ?? success {
                 Text(message)
                     .font(.footnote).padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.thinMaterial, in: Capsule())
+                    .floatingSurface(.thinMaterial, in: Capsule())
                     .padding(.top, 8)
                     .allowsHitTesting(error != nil)
                     .task(id: error) {
@@ -538,7 +538,7 @@ struct SessionDetailView: View {
                         Image(systemName: "arrow.down")
                             .font(.body.weight(.semibold))
                             .padding(11)
-                            .background(.thinMaterial, in: Circle())
+                            .floatingSurface(.thinMaterial, in: Circle())
                     }
                     .tint(Theme.color(for: agent))
                     .padding(14)
@@ -1479,7 +1479,7 @@ struct TimelineRow: View, Equatable {
         case .notice(_, let text, let warning, _):
             // Another agent's reply quoted here is Markdown: bold as bold, not `**`.
             Label { Text(ReplyText.inline(text)) } icon: { Image(systemName: warning ? "exclamationmark.triangle" : "bell") }
-                .font(.footnote).foregroundStyle(warning ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .font(.footnote).foregroundStyle(warning ? AnyShapeStyle(Theme.warning) : AnyShapeStyle(.secondary))
         }
     }
 
@@ -1720,9 +1720,8 @@ struct ToolCallRow: View {
             }
             .padding(.horizontal, 10).padding(.vertical, bare ? 7 : 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(bare ? AnyShapeStyle(Color.clear) : AnyShapeStyle(Theme.surface),
-                        in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .background(bare ? AnyShapeStyle(Color.clear) : AnyShapeStyle(Theme.surface), in: Self.shape)
+            .contentShape(Self.shape)
         }
         .buttonStyle(.plain)
         .accessibilityHint("Shows the full command and its output")
@@ -1731,11 +1730,17 @@ struct ToolCallRow: View {
         .conversationSheet(isPresented: $showDetail) { ToolDetailView(item: item, title: title) }
     }
 
+    /// Classic: 8, circular corners. A look with tokens: its control radius, continuous.
+    private static var shape: RoundedRectangle {
+        if let tokens = Theme.tokens { return RoundedRectangle(cornerRadius: tokens.radii.control, style: .continuous) }
+        return RoundedRectangle(cornerRadius: 8)
+    }
+
     @ViewBuilder private var statusIcon: some View {
         switch item.status {
         case .pending, .running: ProgressView().controlSize(.mini)
-        case .completed: Image(systemName: "checkmark").foregroundStyle(.green).font(.caption2.bold())
-        case .failed: Image(systemName: "xmark").foregroundStyle(.red).font(.caption2.bold())
+        case .completed: Image(systemName: "checkmark").foregroundStyle(Theme.stepDone).font(.caption2.bold())
+        case .failed: Image(systemName: "xmark").foregroundStyle(Theme.stepFailed).font(.caption2.bold())
         }
     }
 }
@@ -1823,13 +1828,16 @@ struct PermissionCard: View {
                     HStack(spacing: 12) {
                         if let approve {
                             Button(Theme.selected.approvalLabel("[y] approve", allow: true)) { sendOption(approve) }
+                                .lookPromptButton(.allow)
                                 .disabled(!canAnswer || sent != nil)
                         }
                         if let deny {
                             Button(Theme.selected.approvalLabel("[n] deny", allow: false)) { sendOption(deny) }
+                                .lookPromptButton(.deny)
                                 .disabled(!canAnswer || sent != nil)
                         }
                         Button("[o] open") { showTerminalDetails = true }
+                            .lookPromptButton(.other)
                         if sent != nil { Text("Sending…").foregroundStyle(Theme.textSecondary) }
                     }
                     .buttonStyle(.plain)
@@ -1877,7 +1885,8 @@ struct PermissionCard: View {
             HStack {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.raised.fill").font(.caption.weight(.medium)).foregroundStyle(Theme.attention)
-                    if embedded || !Theme.selected.isCode {
+                    // Floating, Code's title has no line to sit on: it is said here instead.
+                    if embedded || !Theme.selected.isCode || floats {
                         Text(item.isOpen ? "Allow this?" : "Permission")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
@@ -1910,7 +1919,7 @@ struct PermissionCard: View {
                     titleText(limit: showAll ? nil : limit)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.codeFill, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
+                        .background(Theme.well, in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
                 } else {
                     titleText(limit: showAll ? nil : limit)
                 }
@@ -2044,7 +2053,8 @@ struct PermissionCard: View {
         .padding(embedded ? 0 : Theme.Spacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(OptionalCardChrome(enabled: !embedded, accentBar: item.isOpen ? Theme.attention : nil,
-                                     filled: item.isOpen, codeTitle: item.isOpen ? "Allow this?" : "Permission"))
+                                     filled: item.isOpen, codeTitle: item.isOpen ? "Allow this?" : "Permission",
+                                     floats: floats))
         .sensoryFeedback(.success, trigger: item.isOpen) { wasOpen, isOpen in wasOpen && !isOpen && sent != nil }
         .sensoryFeedback(.impact(weight: .medium), trigger: sent) { _, new in new != nil }
         .conversationSheet(isPresented: $showWorkspaceRule) {
@@ -2119,14 +2129,22 @@ struct PermissionCard: View {
     }
     #endif
 
+    /// Pinned over the message box in a look with glass: the card floats.
+    private var floats: Bool { pinned && !embedded && item.isOpen && Theme.tokens?.glass == true }
+
     private struct OptionalCardChrome: ViewModifier {
         let enabled: Bool
         let accentBar: Color?
         let filled: Bool
         let codeTitle: String
+        var floats = false
 
         @ViewBuilder func body(content: Content) -> some View {
-            if enabled {
+            if enabled, floats {
+                content.floatingSurface(.regularMaterial,
+                                        in: RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous),
+                                        tint: accentBar)
+            } else if enabled {
                 content.styrmanCard(accentBar: accentBar, filled: filled, codeTitle: codeTitle)
             } else {
                 content
@@ -2188,12 +2206,12 @@ struct PermissionCard: View {
             }
             .multilineTextAlignment(.leading)
             .padding(.horizontal, Theme.Spacing.md).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Theme.tokens?.buttonMinHeight ?? 44, alignment: .leading)
             .foregroundStyle(primary ? Theme.onSolid : deny ? Theme.error : Theme.textPrimary)
-            .background(primary ? AnyShapeStyle(Theme.solid) : AnyShapeStyle(deny ? Color.clear : Theme.bubble),
+            .background(primary ? AnyShapeStyle(Theme.solid) : AnyShapeStyle(deny ? Theme.denyWash : Theme.bubble),
                         in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-                .strokeBorder(deny ? Theme.error.opacity(0.65) : .clear, lineWidth: 1))
+                .strokeBorder(deny ? Theme.denyStroke : .clear, lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -2251,7 +2269,7 @@ struct PermissionDecisionLine: View {
             }
         }
         .font(.caption)
-        .foregroundStyle(warning ? Color.orange : Theme.textSecondary)
+        .foregroundStyle(warning ? Theme.warning : Theme.textSecondary)
     }
 }
 
@@ -2818,7 +2836,7 @@ struct Composer: View, Equatable {
             } label: {
                 Image(systemName: "plus")
                     .font(.body.weight(.medium))
-                    .frame(width: 34, height: 34)
+                    .frame(width: Theme.tokens?.composerTarget ?? 34, height: Theme.tokens?.composerTarget ?? 34)
                     .contentShape(Rectangle())
             }
             // No button bezel (the Mac draws one around a menu by default).
@@ -2874,7 +2892,7 @@ struct Composer: View, Equatable {
                 Image(systemName: isDictating ? "stop.circle.fill" : "mic")
                     .font(.body.weight(.medium))
                     .symbolEffect(.pulse, isActive: isDictating)
-                    .frame(width: 34, height: 34)
+                    .frame(width: Theme.tokens?.composerTarget ?? 34, height: Theme.tokens?.composerTarget ?? 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2888,8 +2906,11 @@ struct Composer: View, Equatable {
                     Image(systemName: "stop.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Theme.onSolid)
-                        .frame(width: 32, height: 32)
+                        .frame(width: Theme.tokens?.sendDisc ?? 32, height: Theme.tokens?.sendDisc ?? 32)
                         .background(codeTint ?? Theme.solid, in: Circle())
+                        // The target, larger than the disc (nil in Classic: no frame).
+                        .frame(width: Theme.tokens?.composerTarget, height: Theme.tokens?.composerTarget)
+                        .contentShape(Theme.tokens == nil ? AnyShape(Circle()) : AnyShape(Rectangle()))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Stop \(agent)")
@@ -2904,8 +2925,10 @@ struct Composer: View, Equatable {
                         }
                     }
                     .foregroundStyle(canSend || sending ? Theme.onSolid : Theme.textSecondary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: Theme.tokens?.sendDisc ?? 32, height: Theme.tokens?.sendDisc ?? 32)
                     .background(canSend || sending ? (codeTint ?? Theme.solid) : Theme.bubble, in: Circle())
+                    .frame(width: Theme.tokens?.composerTarget, height: Theme.tokens?.composerTarget)
+                    .contentShape(Theme.tokens == nil ? AnyShape(Circle()) : AnyShape(Rectangle()))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -3132,8 +3155,8 @@ struct Composer: View, Equatable {
             // A tap anywhere in the box that isn't a control goes to the text field.
             .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.composer, style: .continuous))
             .onTapGesture { if status != .done { focused = true } }
-            .background(Theme.agentHint(terminal ? Theme.canvas : Theme.surface, codeTint, by: 0), in: RoundedRectangle(cornerRadius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
+            .modifier(ComposerBox(fill: Theme.agentHint(terminal ? Theme.canvas : Theme.surface, codeTint, by: 0),
+                                  radius: terminal && !Theme.selected.isCode ? 0 : Theme.Radius.composer))
             .frame(maxWidth: terminal ? .infinity : Theme.readingWidth)
             .frame(maxWidth: .infinity)
         }
@@ -3249,6 +3272,25 @@ struct Composer: View, Equatable {
             guard let data = try? Data(contentsOf: url) else { continue }
             let image = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(url.pathExtension.lowercased())
             attachments.append(Attachment(name: Self.unique(url.lastPathComponent, in: attachments), data: data, isImage: image))
+        }
+    }
+}
+
+/// The message box's own surface. Classic: a filled box with a line round it. A look
+/// with glass: it floats (the square box of the terminal style on Standard stays as it is).
+private struct ComposerBox: ViewModifier {
+    let fill: Color
+    let radius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        if radius > 0, Theme.tokens?.glass == true {
+            content.floatingSurface(.regularMaterial, in: shape)
+        } else {
+            content
+                .background(fill, in: shape)
+                .overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
         }
     }
 }
@@ -3638,7 +3680,7 @@ struct StepsRow: View, Equatable {
                         DiffCounts(diffs: diffs)
                     }
                     if failed > 0 {
-                        Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                        Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(Theme.warning)
                     }
                 }
                 Image(systemName: "chevron.right").font(.caption2.weight(.medium)).foregroundStyle(.tertiary)
@@ -3770,7 +3812,7 @@ struct StepEntry: View {
                             .lineLimit(open ? nil : 1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if item.status == .failed {
-                            Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+                            Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(Theme.warning)
                         } else if item.status == .running || item.status == .pending {
                             ProgressView().controlSize(.mini)
                         }
@@ -4532,9 +4574,9 @@ struct TaskCard: View {
                             Text(Self.duration(endDate(ctx.date).timeIntervalSince(task.started)))
                                 .foregroundStyle(.secondary)
                             if let end = task.ended, end.status != "completed" {
-                                Text(end.status).foregroundStyle(.orange)
+                                Text(end.status).foregroundStyle(Theme.warning)
                             } else if task.ended == nil {
-                                Text("no end seen").foregroundStyle(.orange)
+                                Text("no end seen").foregroundStyle(Theme.warning)
                             }
                         }
                         .font(.footnote)

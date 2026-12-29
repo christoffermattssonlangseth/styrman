@@ -97,7 +97,7 @@ struct LeadRowView: View {
                         HStack {
                             Spacer(minLength: 8)
                             Text(line.detail)
-                                .foregroundStyle(line.needYou > 0 ? Color.orange : .secondary)
+                                .foregroundStyle(line.needYou > 0 ? Theme.warning : .secondary)
                         }
                         .contentShape(Rectangle())
                     }

@@ -74,6 +74,8 @@ struct SessionListView: View {
     @State private var newSessionAfterTerminal = false
     @State private var composerFocusGeneration = 0
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    /// A look that zooms a row into its conversation pairs the two in this space.
+    @Namespace private var zoomSpace
     private var path: [String] {
         get { sidebarNavigation.path }
         nonmutating set { sidebarNavigation.path = newValue }
@@ -228,6 +230,7 @@ struct SessionListView: View {
                         .onAppear { machines.activeSessionId = id }
                         .onChange(of: id) { _, newId in machines.activeSessionId = newId }
                         .environment(owner(id))
+                        .modifier(LookZoom(id: id, namespace: zoomSpace, destination: true))
                 }
         }
         // Back on the list: no session is showing (the waiting bar hides none).
@@ -1269,6 +1272,9 @@ struct SessionListView: View {
                 SidebarSelectionHighlight(navigation: sidebarNavigation, session: s.id)
                 #endif
             }
+            #if !targetEnvironment(macCatalyst)
+            .modifier(LookZoom(id: s.id, namespace: zoomSpace, destination: false))
+            #endif
             // A helper's question goes on its lead's card, right in front of you
             // (its own row, often folded away, only says Approve).
             if parent == nil, let (who, permission) = approval(for: s, helper: askingHelper, in: connection) {
@@ -1567,9 +1573,9 @@ private struct SidebarSelectionHighlight: View {
     var body: some View {
         if navigation.selected == session {
             let shape = RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
-            shape.fill(Theme.bubble)
+            shape.fill(Theme.pressed ?? Theme.bubble)
                 .overlay(alignment: .leading) {
-                    Rectangle().fill(Theme.textPrimary).frame(width: 2)
+                    Rectangle().fill(Theme.tokens == nil ? Theme.textPrimary : Theme.accent).frame(width: 2)
                 }
                 .clipShape(shape)
         }
@@ -1796,7 +1802,9 @@ private struct OfflineRow: View {
 private struct ConnectionDot: View {
     @Environment(DaemonConnection.self) private var connection
     var body: some View {
-        let color: Color = connection.state == .connected ? .green : connection.troubled ? .gray : .orange
+        let look = Theme.tokens != nil
+        let color: Color = connection.state == .connected ? (look ? Theme.live : .green)
+            : connection.troubled ? (look ? Theme.textSecondary : .gray) : (look ? Theme.attention : .orange)
         Circle().fill(color).frame(width: 8, height: 8)
             .overlay(Circle().stroke(color.opacity(0.35), lineWidth: 4))
             .animation(.easeOut(duration: 0.3), value: color)
@@ -1829,10 +1837,11 @@ extension View {
         return frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 shape
-                    .fill(Theme.surface)
-                    .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 1))
+                    .fill(Theme.cardFill(tint: accentBar))
+                    .overlay(shape.strokeBorder(Theme.cardBorder, lineWidth: 1))
                     .overlay(alignment: .leading) {
-                        if let accentBar {
+                        // A look with tokens tints the whole block instead.
+                        if let accentBar, Theme.tokens == nil {
                             Rectangle().fill(accentBar).frame(width: 3)
                         }
                     }
@@ -1923,10 +1932,31 @@ enum SessionLine: Identifiable, Equatable {
 /// for the agent that asked it, not for you. A helper whose agent is gone stands
 /// on its own.
 /// A row greys a little under your finger.
+/// A look with `zoomIntoConversation`: the session's row grows into its conversation
+/// and shrinks back (the phone). Classic, and a look without it: nothing is added.
+private struct LookZoom: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID
+    let destination: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if Theme.tokens?.zoomIntoConversation == true {
+            if destination {
+                content.navigationTransition(.zoom(sourceID: id, in: namespace))
+            } else {
+                content.matchedTransitionSource(id: id, in: namespace)
+            }
+        } else {
+            content
+        }
+    }
+}
+
 private struct RowPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(Color.primary.opacity(configuration.isPressed ? 0.06 : 0))
+            .background(configuration.isPressed ? (Theme.pressed ?? Color.primary.opacity(0.06)) : Color.primary.opacity(0))
     }
 }
 
@@ -1965,10 +1995,11 @@ struct SessionStatusPill: View {
                     .lineLimit(1)
             }
             .font(.caption.weight(.medium))
-            .foregroundStyle(Theme.textPrimary)
-            .padding(.horizontal, 8)
+            // A look with tokens: plain words beside the helm, so only what needs you is a pill.
+            .foregroundStyle(Theme.tokens == nil ? Theme.textPrimary : Theme.textSecondary)
+            .padding(.horizontal, Theme.tokens == nil ? 8 : 0)
             .padding(.vertical, 4)
-            .background(Theme.bubble, in: Capsule())
+            .background(Theme.tokens == nil ? Theme.bubble : Color.clear, in: Capsule())
         case .needsApproval:
             HStack(spacing: 4) {
                 Image(systemName: "hand.raised.fill")
@@ -2128,6 +2159,15 @@ struct SessionCard: View {
             .accessibilityLabel("on \(machine)")
     }
 
+    /// The phone's rows are taller in a look with tokens; the Mac's sidebar stays compact.
+    private static var leadMinHeight: CGFloat {
+        #if targetEnvironment(macCatalyst)
+        return 44
+        #else
+        return Theme.tokens?.rowMinHeight ?? 44
+        #endif
+    }
+
     private var leadBody: some View {
         #if targetEnvironment(macCatalyst)
         let avatarSize: CGFloat = 32
@@ -2135,10 +2175,10 @@ struct SessionCard: View {
         let padH: CGFloat = 12
         let padV: CGFloat = 8
         #else
-        let avatarSize: CGFloat = 36
-        let avatarRadius: CGFloat = 10
-        let padH: CGFloat = 14
-        let padV: CGFloat = 10
+        let avatarSize: CGFloat = Theme.tokens == nil ? 36 : 40
+        let avatarRadius: CGFloat = Theme.tokens == nil ? 10 : 12
+        let padH: CGFloat = Theme.tokens == nil ? 14 : Theme.Spacing.lg
+        let padV: CGFloat = Theme.tokens == nil ? 10 : Theme.Spacing.md
         #endif
         // Avatar, then the name with the status line under it: two compact lines.
         return HStack(alignment: .center, spacing: Theme.Spacing.md) {
@@ -2192,7 +2232,7 @@ struct SessionCard: View {
         }
         .padding(.horizontal, padH)
         .padding(.vertical, padV)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Self.leadMinHeight, alignment: .leading)
         // Anywhere else on the card opens it too (the helpers' avatars toggle them).
         .contentShape(Rectangle())
         .onTapGesture { onOpen?() }

@@ -37,7 +37,7 @@ private struct MacHoverHighlightModifier: ViewModifier {
             .background {
                 if hovering && !active {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Theme.textPrimary.opacity(0.06))
+                        .fill(Theme.pressed ?? Theme.textPrimary.opacity(0.06))
                 }
             }
             .onHover { hovering = $0 }

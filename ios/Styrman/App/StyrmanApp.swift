@@ -369,7 +369,7 @@ private struct StopAllPresentation: ViewModifier {
                 if let feedback {
                     Text(feedback.message)
                         .font(.footnote).padding(.horizontal, 12).padding(.vertical, 8)
-                        .background(.thinMaterial, in: Capsule())
+                        .floatingSurface(.thinMaterial, in: Capsule())
                         .padding(.top, 8)
                         .allowsHitTesting(false)
                         .task(id: feedback.id) {
