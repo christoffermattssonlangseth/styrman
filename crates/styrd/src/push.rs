@@ -836,6 +836,7 @@ pub fn wants(d: &crate::store::DeviceRecord, category: Option<&str>) -> bool {
             | "HANDOFF"
             | "BRIEF"
             | "BUDGET"
+            | "BILLING"
             | "GOAL_LIMIT"
             | "GOAL_PERMIT"
             | "GOAL_REPORT"
