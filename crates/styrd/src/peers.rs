@@ -307,6 +307,7 @@ impl Daemon {
                     role: None,
                     lead_name: None,
                     agent_origin: from.is_some(),
+                    allow_api_billing: false,
                 };
                 let daemon = self.clone();
                 let sender = from.clone();
@@ -835,6 +836,7 @@ impl Daemon {
         pack_notice: Option<String>,
         lead: Option<(bool, DeviceId, Option<String>)>,
         read_only: bool,
+        allow_api_billing: bool,
     ) -> Result<styr_core::ipc::Response> {
         let d = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -889,6 +891,7 @@ impl Daemon {
                 read_only,
                 role: lead.as_ref().map(|_| styr_core::ipc::SessionRole::Lead),
                 agent_origin: parent_is_agent,
+                allow_api_billing,
                 lead_name: lead.and_then(|(_, _, name)| name),
             };
             Ok(match d.submit_usage_session(launch, wait_ok, terminal)? {

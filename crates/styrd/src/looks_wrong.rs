@@ -297,6 +297,7 @@ impl Daemon {
             role: None,
             lead_name: None,
             agent_origin: false,
+            allow_api_billing: false,
         };
         self.launch_usage_session_with(launch, None, |agent, launch, prompt, size, _| {
             // A helper nobody watches doesn't spend the usage kept for the owner.

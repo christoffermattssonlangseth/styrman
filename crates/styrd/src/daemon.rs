@@ -216,6 +216,8 @@ pub(crate) mod ship;
 pub(crate) mod session_branches;
 #[path = "session_updates.rs"]
 pub(crate) mod session_updates;
+#[path = "claude_login.rs"]
+pub(crate) mod claude_login;
 #[path = "sizes.rs"]
 pub(crate) mod sizes;
 #[path = "slack.rs"]
@@ -322,6 +324,7 @@ pub struct Daemon {
     pub(crate) lead_replace: tokio::sync::Mutex<()>,
     #[cfg(feature = "testkit")]
     lead_test_terminal: std::sync::OnceLock<crate::launcher::TerminalOpener>,
+    claude_login: claude_login::Gate,
     tasks: task::Tasks,
     coverage_changed: tokio::sync::Notify,
     deck_folders: deck::DeckFolders,
@@ -746,6 +749,7 @@ impl Daemon {
             lead_replace: tokio::sync::Mutex::new(()),
             #[cfg(feature = "testkit")]
             lead_test_terminal: Default::default(),
+            claude_login: Default::default(),
             tasks: Default::default(),
             coverage_changed: Default::default(),
             deck_folders: Default::default(),
@@ -6878,6 +6882,7 @@ impl Daemon {
                 self.set_person_identity(&person, &provider, &subject)
             }),
             Request::StartWorktreeSession {
+                allow_api_billing,
                 ladder_minutes,
                 agent,
                 auto_agent,
@@ -6893,6 +6898,8 @@ impl Daemon {
                 terminal,
             } => {
                 let launch_id = self.cli_start_launch(peer_pid)?;
+                // Only the owner's own terminal may choose to pay per token.
+                let allow_api_billing = allow_api_billing && self.caller_is_owner(peer_pid);
                 self.start_cli_request(
                     agent,
                     cwd,
@@ -6917,10 +6924,12 @@ impl Daemon {
                     None,
                     None,
                     false,
+                    allow_api_billing,
                 )
                 .await
             }
             Request::StartSession {
+                allow_api_billing,
                 area,
                 read_only,
                 pack,
@@ -6937,6 +6946,8 @@ impl Daemon {
                 terminal,
             } => {
                 let launch_id = self.cli_start_launch(peer_pid)?;
+                // Only the owner's own terminal may choose to pay per token.
+                let allow_api_billing = allow_api_billing && self.caller_is_owner(peer_pid);
                 anyhow::ensure!(
                     !read_only
                         || (!auto_agent && matches!(agent, AgentKind::Claude | AgentKind::Codex)),
@@ -6981,6 +6992,7 @@ impl Daemon {
                     pack_notice,
                     None,
                     read_only,
+                    allow_api_billing,
                 )
                 .await
             }

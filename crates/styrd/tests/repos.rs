@@ -733,6 +733,7 @@ async fn lead_goal_rejects_starts_and_budget_edits_without_owner_ancestry() {
         effort: None,
         wait_ok: false,
         terminal: false,
+        allow_api_billing: false,
     };
     let edit = Request::GoalBudgetConfig {
         edit: Some(GoalBudgetEdit::Reserve(55)),
@@ -882,6 +883,7 @@ async fn lead_goal_helper_is_capped_through_ancestry_and_owner_start_is_exempt()
             effort: effort.map(str::to_owned),
             wait_ok: false,
             terminal: false,
+            allow_api_billing: false,
         };
     let response = daemon
         .handle_from_test_peer(start(Some(SizeAsk::Large), None, None, None), LEAD_CLIENT)

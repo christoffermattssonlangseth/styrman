@@ -423,8 +423,8 @@ fn epoch_ms(t: Option<std::time::SystemTime>) -> i64 {
 const BILLING_FRESH_MS: i64 = 10 * 60_000;
 /// Newest subscription request seen in any session. Without a recent one, billing
 /// an API account is taken to be on purpose.
-const LOGIN_SEEN_KEY: &str = "claude_login_seen_ms";
-const LOGIN_RECENT_MS: i64 = 30 * 86_400_000;
+pub(super) const LOGIN_SEEN_KEY: &str = "claude_login_seen_ms";
+pub(super) const LOGIN_RECENT_MS: i64 = 30 * 86_400_000;
 
 #[cfg(test)]
 fn read_incremental(store: &mut Store, rec: &SessionRecord) -> Result<bool> {

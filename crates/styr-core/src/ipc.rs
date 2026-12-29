@@ -823,6 +823,10 @@ pub enum Request {
         wait_ok: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         terminal: bool,
+        /// `--allow-api-billing`: start Claude even if it is signed in to an API
+        /// account.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_api_billing: bool,
     },
     /// Start `agent` in `cwd` in a new cmux tab, shared with the phone (`styr new`).
     StartSession {
@@ -858,6 +862,10 @@ pub enum Request {
         wait_ok: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         terminal: bool,
+        /// `--allow-api-billing`: start Claude even if it is signed in to an API
+        /// account.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_api_billing: bool,
     },
     /// `/styr` caught by a `styr <agent>` terminal wrapper (Codex rejects unknown
     /// slash commands before any hook sees them).

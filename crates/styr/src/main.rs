@@ -537,6 +537,10 @@ enum Cmd {
         /// Allow a large task to wait for a nearby quota reset.
         #[arg(long)]
         wait_ok: bool,
+        /// Start Claude even if it is signed in with an API key (pay per token).
+        /// Only from your own terminal: ignored from an agent.
+        #[arg(long)]
+        allow_api_billing: bool,
         #[arg(long)]
         worktree: bool,
         /// Use the agent's read-only review mode.
@@ -2480,6 +2484,7 @@ fn main() -> Result<()> {
             base,
             sized,
             wait_ok,
+            allow_api_billing,
         } => {
             let prompt = (!prompt.is_empty()).then(|| prompt.join(" "));
             let auto_agent = agent == "auto";
@@ -2523,6 +2528,7 @@ fn main() -> Result<()> {
                     effort,
                     wait_ok,
                     terminal,
+                    allow_api_billing,
                 }
             } else {
                 Request::StartSession {
@@ -2540,6 +2546,7 @@ fn main() -> Result<()> {
                     effort,
                     wait_ok,
                     terminal,
+                    allow_api_billing,
                 }
             };
             let started = styr_core::ipc::Client::new(styr_core::paths::Paths::resolve().socket)
@@ -4461,6 +4468,20 @@ mod tests {
         };
         assert_eq!(agent, "auto");
         assert_eq!(sized.size, Some(styr_core::size::SizeAsk::Auto));
+    }
+
+    #[test]
+    fn new_takes_allow_api_billing() {
+        for (args, expected) in [
+            (vec!["styr", "new", "claude"], false),
+            (vec!["styr", "new", "claude", "--allow-api-billing"], true),
+            (vec!["styr", "new", "claude", "--worktree", "--allow-api-billing"], true),
+        ] {
+            let Cmd::New { allow_api_billing, .. } = Cli::try_parse_from(args).unwrap().cmd else {
+                panic!("expected new");
+            };
+            assert_eq!(allow_api_billing, expected);
+        }
     }
 
     #[test]

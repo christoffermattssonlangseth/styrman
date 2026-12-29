@@ -398,6 +398,8 @@ impl Daemon {
     {
         let is_lead = role == Some(styr_core::ipc::SessionRole::Lead);
         let unattended = device.as_str() == crate::daemon::night::explore::DEVICE;
+        // Before anything is created or claimed.
+        self.admit_claude_login(agent)?;
         // The one place every launch passes: take the goal's helper slot (or the
         // replaced session's) before anything is created; freed again on failure.
         let slot = if is_lead {
