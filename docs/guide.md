@@ -639,7 +639,7 @@ disk space, and acts before the connection to your phone suffers:
   list shows a banner that opens Workload.
 
 macOS leaves swap in place long after a shortage, so swap only counts while memory
-is short now: memory pressure above normal, or swap that grew by more than 0.5 GB in
+is short now: memory pressure above normal, or swap that grew by more than 1 GB in
 the last ten minutes.
 
 The hold ends once every value has been clearly better than its limit for a minute,
