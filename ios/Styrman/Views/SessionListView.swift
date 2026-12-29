@@ -74,8 +74,6 @@ struct SessionListView: View {
     @State private var newSessionAfterTerminal = false
     @State private var composerFocusGeneration = 0
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    /// A look that zooms a row into its conversation pairs the two in this space.
-    @Namespace private var zoomSpace
     private var path: [String] {
         get { sidebarNavigation.path }
         nonmutating set { sidebarNavigation.path = newValue }
@@ -91,6 +89,8 @@ struct SessionListView: View {
     @State private var path: [String] = []
     private var isMacSidebar: Bool { false }
     #endif
+    /// A look that zooms a row into its conversation pairs the two in this space.
+    @Namespace private var zoomSpace
     /// Sections folded shut (Done starts so).
     @State private var folded: Set<String> = ["Done", QuietSessions.title]
     /// The done sessions "Remove all" asks about (they stop being shared).

@@ -332,9 +332,9 @@ final class AppLookTests: XCTestCase {
     func testHarbourColours() throws {
         let tokens = try XCTUnwrap(AppLook.harbour.tokens)
         func check(_ tone: LookTokens.Tone, _ light: UInt32, _ dark: UInt32, line: UInt = #line) {
-            XCTAssertEqual(rgba(tone.color(in: .standard), .light).hex, light, line: line)
-            XCTAssertEqual(rgba(tone.color(in: .standard), .dark).hex, dark, line: line)
-            XCTAssertEqual(rgba(tone.color(in: .code), .light).hex, dark, line: line)
+            XCTAssertEqual(rgba(tone.color, .light).hex, light, line: line)
+            XCTAssertEqual(rgba(tone.color, .dark).hex, dark, line: line)
+            XCTAssertEqual(rgba(tone.darkColor, .light).hex, dark, line: line)
         }
 
         let c = tokens.colors

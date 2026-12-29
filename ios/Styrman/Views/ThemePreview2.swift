@@ -4,8 +4,9 @@
 // except the boat (SailingStrip) and the helm (WorkingHelm), which it shows unchanged.
 // Its tokens (Look2) are a sketch of what would later become a column in Theme.Palette.
 // Fake data throughout; no connection, no timelines.
+// Not on Mac Catalyst: its deployment target is older than glass.
 
-#if DEBUG
+#if DEBUG && !targetEnvironment(macCatalyst)
 import SwiftUI
 
 // MARK: - Tokens
