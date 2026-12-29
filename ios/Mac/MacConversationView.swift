@@ -738,11 +738,11 @@ struct MacApprovalCard: View {
                     let deny = item.options.first { $0.kind == .rejectOnce }
                     HStack(spacing: 12) {
                         if let opt = approve {
-                            Button(Theme.selected.approvalLabel("[y] approve", allow: true)) { send(opt) }
+                            Button(Theme.selected.approvalLabel(AppTheme.promptLabel("[y] approve"), allow: true)) { send(opt) }
                                 .disabled(sent != nil || !canAnswer)
                         }
                         if let opt = deny {
-                            Button(Theme.selected.approvalLabel("[n] deny", allow: false)) { send(opt) }
+                            Button(Theme.selected.approvalLabel(AppTheme.promptLabel("[n] deny"), allow: false)) { send(opt) }
                                 .disabled(sent != nil || !canAnswer)
                         }
                         Button("[o] open") { showTerminalDetails = true }

@@ -1066,6 +1066,12 @@ private struct InboxCard: View {
         let tint = Theme.color(for: session.agent)
 
         VStack(alignment: .leading, spacing: Theme.Spacing.md) {
+            // Says why the card is here, when that is turned on (Settings > Try).
+            if Experiments.inboxApprovalLine, permission != nil {
+                Label("Needs approval", systemImage: "hand.raised.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Theme.attention)
+            }
             header(tint: tint)
 
             InboxUnblocks(waitingOn: session.waitingOn, connection: connection, open: openWaitingSession)
@@ -1149,7 +1155,8 @@ private struct InboxCard: View {
                         HStack(spacing: 4) {
                             if !Theme.selected.isCode {
                                 Text(InboxLabel.primary(session))
-                                    .font(.headline.weight(.semibold))
+                                    .font(Theme.font(.rowTitle, classic: .headline.weight(.semibold)))
+                                    .systemLabel()
                                     .foregroundStyle(Theme.textPrimary)
                                     .lineLimit(1)
                             }
@@ -1181,7 +1188,7 @@ private struct InboxCard: View {
             .buttonStyle(.plain)
             .accessibilityHint("Opens this session")
 
-            Button("Done", action: markDone)
+            Button(action: markDone) { Text("Done").systemLabel() }
                 .buttonStyle(StyrmanSecondaryButtonStyle(fullWidth: stacked))
                 .fixedSize(horizontal: !stacked, vertical: false)
                 .help("Hide this answer until the session replies or asks again")

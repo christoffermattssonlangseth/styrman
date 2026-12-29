@@ -224,7 +224,13 @@ struct ReasoningRow: View, Equatable {
         let theme = Theme.selected
         let title = theme.reasoningLabel(noteCount: notes.count)
         VStack(alignment: .leading, spacing: 6) {
-            Button { expanded.toggle() } label: {
+            Button {
+                if Experiments.reasoningSpring {
+                    withAnimation(Theme.Motion.settle) { expanded.toggle() }
+                } else {
+                    expanded.toggle()
+                }
+            } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.medium))
@@ -255,7 +261,7 @@ struct ReasoningRow: View, Equatable {
                     }
             }
         }
-        .font(theme.isCode ? .footnote.italic() : .footnote)
+        .font(theme.isCode ? Theme.font(.meta, classic: .footnote).italic() : Theme.font(.meta, classic: .footnote))
         .foregroundStyle(Theme.reasoning)
         // Reserve the collapsed line's height before a turn's first note arrives.
         .opacity(notes.isEmpty ? 0 : 1)

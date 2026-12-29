@@ -565,7 +565,7 @@ struct DeckView: View {
     private func loadingView(loaded: Int, total: Int, fraction: Double) -> some View {
         VStack(spacing: Theme.Spacing.md) {
             Image(systemName: "square.stack.3d.up.fill")
-                .font(.system(size: 34))
+                .font(.system(size: Theme.fixed(34)))
                 .foregroundStyle(Theme.accent)
 
             Text("Loading cards…")
@@ -701,7 +701,7 @@ struct DeckView: View {
 
             VStack(spacing: Theme.Spacing.md) {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 52))
+                    .font(.system(size: Theme.fixed(52)))
                     .foregroundStyle(Theme.live)
 
                 Text("All \(ctrl.totalCount) labelled")

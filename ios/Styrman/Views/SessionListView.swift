@@ -1481,7 +1481,7 @@ private struct MacSidebarSessionRow: View {
             } else if helperCount > 0, let onToggleHelpers {
                 Button(action: onToggleHelpers) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: Theme.fixed(10), weight: .semibold))
                         .foregroundStyle(Theme.textSecondary)
                         .rotationEffect(.degrees(helpersShut ? 0 : 90))
                         .frame(width: 14, height: 24)
@@ -1507,6 +1507,7 @@ private struct MacSidebarSessionRow: View {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
                             Text(heading)
                                 .font(helping ? .footnote.weight(.medium) : .callout.weight(.medium))
+                                .systemLabel()
                                 .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
@@ -1802,7 +1803,7 @@ private struct OfflineRow: View {
 private struct ConnectionDot: View {
     @Environment(DaemonConnection.self) private var connection
     var body: some View {
-        let look = Theme.tokens != nil
+        let look = Theme.tokens != nil || Experiments.themedStatusColors
         let color: Color = connection.state == .connected ? (look ? Theme.live : .green)
             : connection.troubled ? (look ? Theme.textSecondary : .gray) : (look ? Theme.attention : .orange)
         Circle().fill(color).frame(width: 8, height: 8)
@@ -1817,8 +1818,8 @@ private struct SectionTitle: View {
     let count: Int
     var body: some View {
         HStack(spacing: 6) {
-            Text(title).font(.footnote.weight(.semibold)).foregroundStyle(Theme.textSecondary)
-            Text("\(count)").font(.footnote).monospacedDigit().foregroundStyle(.tertiary)
+            Text(title).font(Theme.font(.sectionTitle, classic: .footnote.weight(.semibold))).foregroundStyle(Theme.textSecondary)
+            Text("\(count)").font(Theme.font(.sectionTitle, classic: .footnote)).monospacedDigit().foregroundStyle(.tertiary)
         }
     }
 }
@@ -1994,7 +1995,7 @@ struct SessionStatusPill: View {
                 Text(Seaway.label(activity))
                     .lineLimit(1)
             }
-            .font(.caption.weight(.medium))
+            .font(Theme.font(.meta, classic: .caption.weight(.medium)))
             // A look with tokens: plain words beside the helm, so only what needs you is a pill.
             .foregroundStyle(Theme.tokens == nil ? Theme.textPrimary : Theme.textSecondary)
             .padding(.horizontal, Theme.tokens == nil ? 8 : 0)
@@ -2136,7 +2137,8 @@ struct SessionCard: View {
     private var title: some View {
         HStack(spacing: 5) {
             Text(heading)
-                .font(.headline.weight(.semibold))
+                .font(Theme.font(.rowTitle, classic: .headline.weight(.semibold)))
+                .systemLabel()
                 .foregroundStyle(isDone ? Theme.textSecondary : Theme.textPrimary)
                 .lineLimit(1)
             if session.ownBranch != nil {
@@ -2274,6 +2276,7 @@ struct SessionCard: View {
             AgentSquareAvatar(agent: session.agent, size: 28, radius: 8)
             Text(heading)
                 .font(.subheadline.weight(.medium))
+                .systemLabel()
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
             if let about, !about.isEmpty {
@@ -2340,7 +2343,7 @@ struct SessionCard: View {
         let updated = familyUpdatedMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } ?? session.updated
         return TimelineView(.periodic(from: updated, by: 60)) { context in
             Text(Self.ago(updated, now: context.date))
-                .font(.caption).monospacedDigit().foregroundStyle(Theme.textSecondary)
+                .font(Theme.font(.micro, classic: .caption)).monospacedDigit().foregroundStyle(Theme.textSecondary)
                 .lineLimit(1).fixedSize()
         }
     }

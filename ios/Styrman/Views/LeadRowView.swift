@@ -42,7 +42,7 @@ struct LeadRowView: View {
                             .foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 8) {
-                                Text(row.title).font(.headline)
+                                Text(row.title).font(Theme.font(.rowTitle, classic: .headline)).systemLabel()
                                 Spacer(minLength: 8)
                                 Circle().fill(statusColor).frame(width: 8, height: 8)
                                 Text(statusText).font(.subheadline).foregroundStyle(.secondary)

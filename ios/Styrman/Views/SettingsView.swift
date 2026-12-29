@@ -113,6 +113,7 @@ struct SettingsView: View {
             } footer: {
                 Text("Your messages and the agents' answers, large. What an agent did in between (files read, edits, commands, its notes along the way) folds into one line under your message: tap it for every step.")
             }
+            LookExperimentsSection()
             Section {
                 Picker("Conversation style", selection: $conversationStyle) {
                     ForEach(ConversationStyle.allCases) { Text($0.rawValue).tag($0) }

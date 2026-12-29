@@ -80,8 +80,8 @@ private struct AppThemeAppearance: ViewModifier {
                                         step: textSize.rawValue)
         content
             .carryingTextSize(TextSizing(type: stepped, terminal: terminalSize))
-            .fontDesign(theme.isCode ? .monospaced : nil)
-            .preferredColorScheme(theme.isCode ? .dark : nil)
+            .fontDesign(theme.isCode ? Theme.settings.interfaceFont.rootDesign : nil)
+            .preferredColorScheme(Theme.codeAlwaysDark ? .dark : nil)
             .background {
                 if theme.isCode { Theme.canvas.ignoresSafeArea() }
             }

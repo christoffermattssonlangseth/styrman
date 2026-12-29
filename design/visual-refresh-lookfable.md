@@ -16,6 +16,13 @@ The text below is the proposal as written; where the build differs, this list sa
 - Code blocks sit on `surface1` and inline code on `surface2`; `well` is used for the command inside an approval card.
 - `ios/Styrman/Views/ThemePreview2.swift` (previews, used by nothing) is kept for the font decision.
 
+The parts left out above, and the five suggestions at the end, are now each a switch under Settings > Try
+(`LookExperimentsSection` in `Theme.swift`). All are off by default, work with every look and do nothing while off:
+Interface font (Mono / System for names / System), Appearance (Dark / System, for the Code theme), Conversation
+under the message box, Type roles, the Inbox's "Needs approval" line, Live countdown, Spring on the reasoning row,
+No brackets on buttons, Boat's water in the accent colour, Theme colours for warnings and results, Accent, and
+Fixed-size text follows the text size.
+
 Line numbers refer to commit `bed3a5c9`. Paths are under `ios/Styrman/Views/` unless they say otherwise.
 
 ## Summary

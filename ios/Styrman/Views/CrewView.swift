@@ -82,13 +82,13 @@ struct CrewNodeAvatar: View {
     private var statusBadge: some View {
         if member.isWaitingForUser {
             Image(systemName: "hand.raised.fill")
-                .font(.system(size: 9, weight: .bold))
+                .font(.system(size: Theme.fixed(9), weight: .bold))
                 .foregroundStyle(Theme.onSolid)
                 .padding(3)
                 .background(Theme.attention, in: Circle())
         } else if member.session.status == .error {
             Image(systemName: "exclamationmark")
-                .font(.system(size: 8, weight: .bold))
+                .font(.system(size: Theme.fixed(8), weight: .bold))
                 .foregroundStyle(.white)
                 .padding(3)
                 .background(Theme.error, in: Circle())
@@ -212,7 +212,7 @@ struct CrewStripView: View {
             }
             Button { collapsedWide.toggle() } label: {
                 Image(systemName: collapsedWide ? "chevron.down" : "chevron.up")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: Theme.fixed(12), weight: .semibold))
                     .foregroundStyle(Theme.textSecondary)
                     .frame(width: 28, height: 36)
                     .contentShape(Rectangle())
@@ -232,7 +232,7 @@ struct CrewStripView: View {
                 Button { open(graph.lead.id) } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: Theme.fixed(12), weight: .semibold))
                             .foregroundStyle(Theme.textSecondary)
                         CrewNodeAvatar(member: graph.lead, size: 22, reduceMotion: true)
                     }
@@ -259,7 +259,7 @@ struct CrewStripView: View {
             }
             Button { expanded = true } label: {
                 Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: Theme.fixed(14), weight: .medium))
                     .foregroundStyle(Theme.textSecondary)
                     .frame(width: 32, height: 36)
                     .contentShape(Rectangle())
@@ -338,7 +338,7 @@ private struct CrewWeb: View {
                     Button(action: onExpand) {
                         VStack(spacing: 3) {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.system(size: Theme.fixed(13), weight: .medium))
                             if graph.hiddenHelperCount > 0 {
                                 Text("+\(graph.hiddenHelperCount)")
                                     .font(.caption2.monospacedDigit())
@@ -381,7 +381,7 @@ private struct CrewWeb: View {
                 let width = min(CGFloat(100), max(44, CGFloat(label.count) * 6 + 12))
                 let size = CGSize(width: width, height: 17)
                 Text(label)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: Theme.fixed(10), weight: .semibold))
                     .lineLimit(1)
                     .padding(.horizontal, 5)
                     .frame(width: size.width, height: size.height)

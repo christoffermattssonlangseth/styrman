@@ -1,4 +1,5 @@
 import Observation
+import os
 import SwiftUI
 #if os(macOS)
 import AppKit
@@ -77,34 +78,269 @@ enum AppTheme: String, CaseIterable, Identifiable {
         return noteCount == 1 ? "Reasoning" : "Reasoning · \(noteCount) notes"
     }
 
-    func approvalLabel(_ standard: String, allow: Bool) -> String {
+    func approvalLabel(_ standard: String, allow: Bool, plain: Bool = Experiments.plainButtonLabels) -> String {
         guard isCode else { return standard }
+        if plain { return allow ? "Allow" : "Deny" }
         return allow ? "[ Allow ]" : "[ Deny ]"
+    }
+
+    /// The terminal prompt's words: "[y] approve" as it is, or "Approve" with no brackets
+    /// on buttons (the keys still answer).
+    static func promptLabel(_ bracketed: String, plain: Bool = Experiments.plainButtonLabels) -> String {
+        guard plain, let end = bracketed.firstIndex(of: "]") else { return bracketed }
+        let word = bracketed[bracketed.index(after: end)...].trimmingCharacters(in: .whitespaces)
+        return word.prefix(1).uppercased() + word.dropFirst()
     }
 }
 
-/// Tracks reads of the single appearance preference by views using the shared palette.
+/// Everything Settings stores about how the app is drawn, read once and kept until a
+/// setting changes: the colours are asked for thousands of times while a screen is drawn.
+struct LookSettings: Equatable, Sendable {
+    var theme = AppTheme.defaultValue
+    var look = AppLook.defaultValue
+    var interfaceFont = InterfaceFont.defaultValue
+    var appearance = CodeAppearance.defaultValue
+    var accent = AccentChoice.defaultValue
+    var underComposer = false
+    var typeRoles = false
+    var inboxApprovalLine = false
+    var liveCountdown = false
+    var reasoningSpring = false
+    var plainButtonLabels = false
+    var boatAccentWater = false
+    var themedStatusColors = false
+    var scaledFixedSizes = false
+
+    static func read(_ defaults: UserDefaults = .standard) -> LookSettings {
+        func choice<T: RawRepresentable>(_ key: String, _ fallback: T) -> T where T.RawValue == String {
+            defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? fallback
+        }
+        return LookSettings(
+            theme: choice(AppTheme.key, AppTheme.defaultValue),
+            look: choice(AppLook.key, AppLook.defaultValue),
+            interfaceFont: choice(InterfaceFont.key, InterfaceFont.defaultValue),
+            appearance: choice(CodeAppearance.key, CodeAppearance.defaultValue),
+            accent: choice(AccentChoice.key, AccentChoice.defaultValue),
+            underComposer: defaults.bool(forKey: Experiments.underComposerKey),
+            typeRoles: defaults.bool(forKey: Experiments.typeRolesKey),
+            inboxApprovalLine: defaults.bool(forKey: Experiments.inboxApprovalLineKey),
+            liveCountdown: defaults.bool(forKey: Experiments.liveCountdownKey),
+            reasoningSpring: defaults.bool(forKey: Experiments.reasoningSpringKey),
+            plainButtonLabels: defaults.bool(forKey: Experiments.plainButtonLabelsKey),
+            boatAccentWater: defaults.bool(forKey: Experiments.boatAccentWaterKey),
+            themedStatusColors: defaults.bool(forKey: Experiments.themedStatusColorsKey),
+            scaledFixedSizes: defaults.bool(forKey: Experiments.scaledFixedSizesKey)
+        )
+    }
+}
+
+/// Tracks reads of the appearance settings by views using the shared palette.
 private final class AppThemePreference: Observable, Sendable {
     private let registrar = ObservationRegistrar()
+    private let cached = OSAllocatedUnfairLock<LookSettings?>(initialState: nil)
 
-    var value: AppTheme {
-        registrar.access(self, keyPath: \.value)
-        return UserDefaults.standard.string(forKey: AppTheme.key).flatMap(AppTheme.init(rawValue:))
-            ?? AppTheme.defaultValue
+    init() {
+        // Anything else that writes the defaults (a test, a reset) is seen too.
+        _ = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+        ) { [cached] _ in cached.withLock { $0 = nil } }
     }
 
-    var look: AppLook {
-        registrar.access(self, keyPath: \.look)
-        return UserDefaults.standard.string(forKey: AppLook.key).flatMap(AppLook.init(rawValue:))
-            ?? AppLook.defaultValue
+    var settings: LookSettings {
+        registrar.access(self, keyPath: \.settings)
+        return cached.withLock { kept in
+            if let kept { return kept }
+            let read = LookSettings.read()
+            kept = read
+            return read
+        }
     }
 
+    /// Save a setting (the closure writes it) and redraw what reads the settings.
     func update(_ save: () -> Void) {
-        registrar.withMutation(of: self, keyPath: \.value, save)
+        registrar.withMutation(of: self, keyPath: \.settings) {
+            save()
+            cached.withLock { $0 = nil }
+        }
+    }
+}
+
+/// The interface's typeface in the Code theme (Standard is the system's already).
+/// Mono: everything monospaced, as always. System for names: SF Pro on session names,
+/// the Lead's title, the Inbox's titles and Done, and the permission heading. System: SF
+/// Pro for the app's own words (titles, buttons, labels). Commands, diffs, code, replies
+/// and the terminal conversation stay monospaced in all three.
+enum InterfaceFont: String, CaseIterable, Identifiable, Sendable {
+    case mono
+    case labels
+    case system
+
+    static let key = "interfaceFont"
+    static let defaultValue: InterfaceFont = .mono
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .mono: "Mono"
+        case .labels: "System for names"
+        case .system: "System"
+        }
     }
 
-    func updateLook(_ save: () -> Void) {
-        registrar.withMutation(of: self, keyPath: \.look, save)
+    /// The design the app's root sets in the Code theme.
+    var rootDesign: Font.Design? { self == .system ? nil : .monospaced }
+}
+
+/// The Code theme is always dark, or follows the system. (Standard always follows it.)
+/// In Classic, Code in the light is Standard's paper with Code's shapes and words.
+enum CodeAppearance: String, CaseIterable, Identifiable, Sendable {
+    case dark
+    case system
+
+    static let key = "codeAppearance"
+    static let defaultValue: CodeAppearance = .dark
+
+    var id: String { rawValue }
+    var label: String { self == .dark ? "Dark" : "System" }
+}
+
+/// The colour of what you can press. "Look's own" changes nothing.
+enum AccentChoice: String, CaseIterable, Identifiable, Sendable {
+    case look
+    case green
+    case amber
+    case blue
+
+    static let key = "try.accent"
+    static let defaultValue: AccentChoice = .look
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .look: "Look's own"
+        case .green: "Green"
+        case .amber: "Amber"
+        case .blue: "Blue"
+        }
+    }
+
+    /// The accent and what is drawn on it; nil keeps the look's.
+    var tones: (accent: LookTokens.Tone, onAccent: LookTokens.Tone)? {
+        let on = LookTokens.Tone(0xFFFFFF, 0x0A0E10)
+        return switch self {
+        case .look: nil
+        case .green: (LookTokens.Tone(0x08724A, 0x6FE3A8), on)
+        case .amber: (LookTokens.Tone(0x8F5400, 0xF2B84B), on)
+        case .blue: (LookTokens.Tone(0x1F5FD1, 0x7AA7FF), on)
+        }
+    }
+}
+
+/// Things to try (Settings > Try): each is off until turned on, works with every look,
+/// and changes nothing while off.
+enum Experiments {
+    static let underComposerKey = "try.underComposer"
+    static let typeRolesKey = "try.typeRoles"
+    static let inboxApprovalLineKey = "try.inboxApprovalLine"
+    static let liveCountdownKey = "try.liveCountdown"
+    static let reasoningSpringKey = "try.reasoningSpring"
+    static let plainButtonLabelsKey = "try.plainButtonLabels"
+    static let boatAccentWaterKey = "try.boatAccentWater"
+    static let themedStatusColorsKey = "try.themedStatusColors"
+    static let scaledFixedSizesKey = "try.scaledFixedSizes"
+
+    /// The conversation scrolls behind the message box and a pinned approval.
+    static var underComposer: Bool { Theme.settings.underComposer }
+    /// The semantic type scale (`Theme.TypeScale`) where a view names a role.
+    static var typeRoles: Bool { Theme.settings.typeRoles }
+    /// "Needs approval" at the top of an Inbox card that waits for one.
+    static var inboxApprovalLine: Bool { Theme.settings.inboxApprovalLine }
+    /// An approval's time left as m:ss, counting down by the second.
+    static var liveCountdown: Bool { Theme.settings.liveCountdown }
+    /// The reasoning row opens and closes with a spring.
+    static var reasoningSpring: Bool { Theme.settings.reasoningSpring }
+    /// Buttons say Allow, Deny, Approve, Open without brackets (status words keep theirs).
+    static var plainButtonLabels: Bool { Theme.settings.plainButtonLabels }
+    /// The boat's water is drawn in the accent colour.
+    static var boatAccentWater: Bool { Theme.settings.boatAccentWater }
+    /// Warnings and a step's result use the theme's colours instead of the system's
+    /// orange, green and red (a look with tokens does so anyway).
+    static var themedStatusColors: Bool { Theme.settings.themedStatusColors }
+    /// Text set at a fixed point size follows the system's text size.
+    static var scaledFixedSizes: Bool { Theme.settings.scaledFixedSizes }
+}
+
+/// The type scale by role. Monospace runs wide, so its column is a step smaller
+/// (as the Code theme already is on the phone). No role names a typeface: the
+/// interface's own (mono or the system's) applies.
+enum TypeRole: CaseIterable, Sendable {
+    case screenTitle, sectionTitle, rowTitle, body, button, meta, micro
+}
+
+struct TypeScale: Equatable, Sendable {
+    var mono: Bool
+
+    func font(_ role: TypeRole) -> Font {
+        switch role {
+        case .screenTitle: .system(mono ? .title2 : .largeTitle, weight: .bold)
+        case .sectionTitle: .system(.subheadline, weight: .semibold)
+        case .rowTitle: .system(mono ? .callout : .body, weight: .semibold)
+        case .body: .system(mono ? .callout : .body)
+        case .button: .system(.callout, weight: .semibold)
+        case .meta: .system(mono ? .caption : .footnote)
+        case .micro: .system(.caption2, weight: .medium)
+        }
+    }
+}
+
+/// The Try section of Settings: one switch per experiment, each stored under its own key.
+struct LookExperimentsSection: View {
+    @AppStorage(InterfaceFont.key) private var interfaceFont = InterfaceFont.defaultValue
+    @AppStorage(CodeAppearance.key) private var appearance = CodeAppearance.defaultValue
+    @AppStorage(AccentChoice.key) private var accent = AccentChoice.defaultValue
+    @AppStorage(Experiments.underComposerKey) private var underComposer = false
+    @AppStorage(Experiments.typeRolesKey) private var typeRoles = false
+    @AppStorage(Experiments.inboxApprovalLineKey) private var inboxApprovalLine = false
+    @AppStorage(Experiments.liveCountdownKey) private var liveCountdown = false
+    @AppStorage(Experiments.reasoningSpringKey) private var reasoningSpring = false
+    @AppStorage(Experiments.plainButtonLabelsKey) private var plainButtonLabels = false
+    @AppStorage(Experiments.boatAccentWaterKey) private var boatAccentWater = false
+    @AppStorage(Experiments.themedStatusColorsKey) private var themedStatusColors = false
+    @AppStorage(Experiments.scaledFixedSizesKey) private var scaledFixedSizes = false
+
+    var body: some View {
+        Section {
+            Picker("Interface font", selection: live($interfaceFont)) {
+                ForEach(InterfaceFont.allCases) { Text($0.label).tag($0) }
+            }
+            Picker("Appearance", selection: live($appearance)) {
+                ForEach(CodeAppearance.allCases) { Text($0.label).tag($0) }
+            }
+            Toggle("Conversation under the message box", isOn: live($underComposer))
+            Toggle("Type roles", isOn: live($typeRoles))
+            Toggle("\"Needs approval\" line in the Inbox", isOn: live($inboxApprovalLine))
+            Toggle("Live countdown on approvals", isOn: live($liveCountdown))
+            Toggle("Spring on the reasoning row", isOn: live($reasoningSpring))
+            Toggle("No brackets on buttons", isOn: live($plainButtonLabels))
+            Toggle("Boat's water in the accent colour", isOn: live($boatAccentWater))
+            Toggle("Theme colours for warnings and results", isOn: live($themedStatusColors))
+            Picker("Accent", selection: live($accent)) {
+                ForEach(AccentChoice.allCases) { Text($0.label).tag($0) }
+            }
+            Toggle("Fixed-size text follows the text size", isOn: live($scaledFixedSizes))
+        } header: {
+            Text("Try")
+        } footer: {
+            Text("Each works with every look and changes nothing until you turn it on. Interface font and Appearance are for the Code theme: commands, diffs, code and the terminal conversation stay monospaced.")
+        }
+    }
+
+    /// Writes the setting and redraws what reads it.
+    private func live<T>(_ binding: Binding<T>) -> Binding<T> {
+        Binding(get: { binding.wrappedValue },
+                set: { value in Theme.preference.update { binding.wrappedValue = value } })
     }
 }
 
@@ -162,7 +398,6 @@ struct LookTokens: Equatable, Sendable {
             darkColor = Theme.dyn(dark, dark, lightAlpha: darkAlpha, darkAlpha: darkAlpha)
         }
 
-        func color(in theme: AppTheme) -> Color { theme.isCode ? darkColor : color }
     }
 
     /// The look's colours by what they are for. `Theme.Palette` maps the app's colour
@@ -289,7 +524,7 @@ struct AppLookPicker: View {
     var body: some View {
         Picker("Look", selection: Binding(
             get: { selection },
-            set: { value in Theme.preference.updateLook { selection = value } }
+            set: { value in Theme.preference.update { selection = value } }
         )) {
             ForEach(AppLook.allCases) { Text($0.label).tag($0) }
         }
@@ -313,9 +548,13 @@ struct AppThemePicker: View {
 /// amber for attention, red for errors/destructive, green for live.
 enum Theme {
     fileprivate static let preference = AppThemePreference()
-    static var selected: AppTheme { preference.value }
+    /// What Settings stores about how the app is drawn.
+    static var settings: LookSettings { preference.settings }
+    /// For a test that wrote the defaults itself: read them again.
+    static func reloadSettings() { preference.update {} }
+    static var selected: AppTheme { settings.theme }
     /// The chosen look (Settings > Look), and what it specifies: nil draws as Classic.
-    static var look: AppLook { preference.look }
+    static var look: AppLook { settings.look }
     static var tokens: LookTokens? { look.tokens }
 
     /// Night Bridge: a ship's bridge at night, a chart table by day. Layers are told
@@ -447,12 +686,14 @@ enum Theme {
         /// Classic's colours.
         let classicStandard: Color
         let classicCode: Color
+        /// Code when it follows the system's appearance: Standard's in the light.
+        let classicCodeAuto: Color
         /// What this colour is in a look with tokens; nil keeps Classic's (the agents' colours).
         let role: LookTokens.Role?
 
         /// In the look that is chosen.
-        var standard: Color { color(in: .standard, tokens: Theme.tokens) }
-        var code: Color { color(in: .code, tokens: Theme.tokens) }
+        var standard: Color { color(in: .standard) }
+        var code: Color { color(in: .code) }
 
         private init(_ light: UInt32, _ dark: UInt32, _ code: UInt32, _ role: LookTokens.Role? = nil) {
             classicStandard = dyn(light, dark)
@@ -462,15 +703,31 @@ enum Theme {
                 green: Double((code >> 8) & 0xFF) / 255,
                 blue: Double(code & 0xFF) / 255
             )
+            classicCodeAuto = dyn(light, code)
             self.role = role
         }
 
-        func color(in theme: AppTheme) -> Color { color(in: theme, tokens: Theme.tokens) }
+        func color(in theme: AppTheme) -> Color {
+            let settings = Theme.settings
+            return color(in: theme, tokens: settings.look.tokens, accent: settings.accent,
+                         appearance: settings.appearance)
+        }
 
-        /// Pure: the colour in a theme, as a look's tokens draw it (nil: Classic).
-        func color(in theme: AppTheme, tokens: LookTokens?) -> Color {
-            if let tokens, let role { return tokens.colors.tone(role).color(in: theme) }
-            return theme.isCode ? classicCode : classicStandard
+        /// Pure: the colour in a theme, as a look's tokens draw it (nil: Classic), with
+        /// a chosen accent and the Code theme's appearance.
+        func color(in theme: AppTheme, tokens: LookTokens?, accent: AccentChoice = .look,
+                   appearance: CodeAppearance = .dark) -> Color {
+            let alwaysDark = theme.isCode && appearance == .dark
+            if let tones = accent.tones, role == .accent || role == .onAccent {
+                let tone = role == .accent ? tones.accent : tones.onAccent
+                return alwaysDark ? tone.darkColor : tone.color
+            }
+            if let tokens, let role {
+                let tone = tokens.colors.tone(role)
+                return alwaysDark ? tone.darkColor : tone.color
+            }
+            guard theme.isCode else { return classicStandard }
+            return alwaysDark ? classicCode : classicCodeAuto
         }
     }
 
@@ -504,25 +761,55 @@ enum Theme {
     static var ownMessage: Color { Palette.ownMessage.color(in: selected) }
     static var accent: Color { Palette.accent.color(in: selected) }
     static var border: Color { Palette.border.color(in: selected) }
+    /// A look's colour as the theme draws it: Code is always dark unless told otherwise.
+    static func toned(_ tone: LookTokens.Tone) -> Color {
+        codeAlwaysDark ? tone.darkColor : tone.color
+    }
+    /// The Code theme, kept dark whatever the system's appearance.
+    static var codeAlwaysDark: Bool { selected.isCode && settings.appearance == .dark }
+
+    /// The type scale's font for a role when Type roles is on; `classic` otherwise.
+    static func font(_ role: TypeRole, classic: Font) -> Font {
+        guard settings.typeRoles else { return classic }
+        return TypeScale(mono: selected.isCode && settings.interfaceFont != .system).font(role)
+    }
+
+    /// A fixed point size, following the system's text size when that is turned on.
+    static func fixed(_ size: CGFloat) -> CGFloat {
+        guard settings.scaledFixedSizes else { return size }
+        #if canImport(UIKit)
+        return UIFontMetrics.default.scaledValue(for: size)
+        #else
+        return size
+        #endif
+    }
+
+    /// The band behind the message box and a pinned approval: the canvas, or nothing
+    /// when the conversation scrolls under them.
+    static var band: Color { settings.underComposer ? .clear : canvas }
+
+    /// The boat's water. Its own grey, or the accent.
+    static var water: Color { settings.boatAccentWater ? accent : textSecondary }
+
     /// A command inside a card. Classic: the code fill.
-    static var well: Color { tokens?.colors.well.color(in: selected) ?? codeFill }
+    static var well: Color { tokens.map { toned($0.colors.well) } ?? codeFill }
     /// Pressed, selected, hover. Classic: nil (each view keeps its own).
-    static var pressed: Color? { tokens?.colors.surface3.color(in: selected) }
+    static var pressed: Color? { tokens.map { toned($0.colors.surface3) } }
     /// Timestamps and counters. Classic: nil (each view keeps its own).
-    static var quiet: Color? { tokens?.colors.text3.color(in: selected) }
+    static var quiet: Color? { tokens.map { toned($0.colors.text3) } }
     /// A finished step and a failed one. Classic: the system's green and red.
-    static var stepDone: Color { tokens == nil ? .green : diffAdded }
-    static var stepFailed: Color { tokens == nil ? .red : error }
+    static var stepDone: Color { tokens == nil && !settings.themedStatusColors ? .green : diffAdded }
+    static var stepFailed: Color { tokens == nil && !settings.themedStatusColors ? .red : error }
     /// A warning in the conversation. Classic: the system's orange.
-    static var warning: Color { tokens == nil ? .orange : attention }
+    static var warning: Color { tokens == nil && !settings.themedStatusColors ? .orange : attention }
     /// A card that needs you (or failed). Classic: the plain surface (a bar on its
     /// leading edge says it). A look with tokens: the surface with some of `tint` in it.
     static func cardFill(tint: Color?) -> Color {
         guard let tokens, let tint else { return surface }
-        return surface.mix(with: tint, by: selected.isCode ? tokens.cardTintDark : tokens.cardTintLight)
+        return surface.mix(with: tint, by: codeAlwaysDark ? tokens.cardTintDark : tokens.cardTintLight)
     }
     /// A card's edge. Classic: the hairline.
-    static var cardBorder: Color { tokens?.colors.cardBorder.color(in: selected) ?? hairline }
+    static var cardBorder: Color { tokens.map { toned($0.colors.cardBorder) } ?? hairline }
 
     static func color(for status: SessionStatus) -> Color {
         switch status {
@@ -619,7 +906,7 @@ struct StyrmanCardModifier: ViewModifier {
         let theme = Theme.selected
         let outlined = theme.isCode && codeTitle != nil
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let amount = scheme == .dark || theme.isCode ? tokens.cardTintDark : tokens.cardTintLight
+        let amount = scheme == .dark || Theme.codeAlwaysDark ? tokens.cardTintDark : tokens.cardTintLight
         let fill: Color = if let accentBar {
             filled ? Theme.surface.mix(with: accentBar, by: amount) : accentBar.opacity(amount)
         } else {
@@ -693,7 +980,7 @@ struct CodeBorderTitle: View {
 
     var body: some View {
         Text(title)
-            .font(.system(.caption, design: .monospaced).weight(.medium))
+            .font(.system(.caption, design: Theme.settings.interfaceFont == .mono ? .monospaced : .default).weight(.medium))
             .foregroundStyle(Theme.Palette.textSecondary.code)
             .lineLimit(1)
             .padding(.horizontal, 4)
@@ -741,7 +1028,7 @@ struct StyrmanPrimaryButtonStyle: ButtonStyle {
             .hoverEffect(.highlight)
         #else
         configuration.label
-            .font(.subheadline.weight(.semibold))
+            .font(Theme.font(.button, classic: .subheadline.weight(.semibold)))
             .foregroundStyle(Theme.onSolid)
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.vertical, 10)
@@ -775,7 +1062,7 @@ struct StyrmanSecondaryButtonStyle: ButtonStyle {
             .hoverEffect(.highlight)
         #else
         configuration.label
-            .font(.subheadline.weight(.semibold))
+            .font(Theme.font(.button, classic: .subheadline.weight(.semibold)))
             .foregroundStyle(Theme.textPrimary)
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.vertical, 10)
@@ -810,7 +1097,7 @@ struct StyrmanDestructiveButtonStyle: ButtonStyle {
         #else
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
         configuration.label
-            .font(.subheadline.weight(.semibold))
+            .font(Theme.font(.button, classic: .subheadline.weight(.semibold)))
             .foregroundStyle(filled ? (Theme.selected.isCode ? Theme.onSolid : Color.white) : Theme.error)
             .padding(.horizontal, Theme.Spacing.md)
             .padding(.vertical, 10)
@@ -861,6 +1148,17 @@ extension Theme {
 }
 
 extension View {
+    /// A name or heading (a session, the Lead, an Inbox card, a permission): the system's
+    /// typeface when the interface font is "System for names". Otherwise as it was.
+    @ViewBuilder
+    func systemLabel() -> some View {
+        if Theme.settings.interfaceFont == .labels {
+            fontDesign(.default)
+        } else {
+            self
+        }
+    }
+
     /// A look with tokens: a button gives a little when pressed. Classic: nothing.
     @ViewBuilder
     func lookPress(_ pressed: Bool) -> some View {

@@ -852,7 +852,7 @@ struct NightSkyTimeline: View {
 
                     // Moon positioned gently in the middle-right sky
                     Image(systemName: "moon.fill")
-                        .font(.system(size: 18))
+                        .font(.system(size: Theme.fixed(18)))
                         .foregroundStyle(Color(red: 0.98, green: 0.93, blue: 0.76))
                         .shadow(color: reduceMotion ? .clear : Color(red: 0.98, green: 0.93, blue: 0.76).opacity(0.35), radius: 6)
                         .position(x: w * 0.52, y: h * 0.34)

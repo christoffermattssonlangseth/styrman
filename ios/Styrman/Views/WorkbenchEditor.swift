@@ -8,7 +8,7 @@ struct WorkbenchDiffView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.text")
-                Text(file.path).font(.system(size: 12, design: .monospaced)).lineLimit(1)
+                Text(file.path).font(.system(size: Theme.fixed(12), design: .monospaced)).lineLimit(1)
                 DiffCounts(diffs: [file])
                 Spacer()
                 Button("Open File", action: openFile).buttonStyle(.borderless)
@@ -21,7 +21,7 @@ struct WorkbenchDiffView: View {
                             HStack(spacing: 0) {
                                 Text("BEFORE").frame(maxWidth: .infinity, alignment: .leading)
                                 Text("AFTER").frame(maxWidth: .infinity, alignment: .leading)
-                            }.font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.textSecondary)
+                            }.font(.system(size: Theme.fixed(10), weight: .semibold)).foregroundStyle(Theme.textSecondary)
                                 .padding(8).background(Theme.surface)
                             LazyVStack(spacing: 0) {
                                 ForEach(Array(paired.enumerated()), id: \.offset) { _, pair in
@@ -75,7 +75,7 @@ struct WorkbenchDiffView: View {
             Text(kind == .added ? "+" : kind == .removed ? "−" : " ").foregroundStyle(tint)
             Text(kind == .gap ? "⋯" : line?.text ?? " ").fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-        }.font(.system(size: 11, design: .monospaced)).padding(.vertical, 2).frame(minHeight: 19)
+        }.font(.system(size: Theme.fixed(11), design: .monospaced)).padding(.vertical, 2).frame(minHeight: 19)
             .padding(.horizontal, 4).frame(maxWidth: .infinity, alignment: .leading)
             .background(kind == .added || kind == .removed ? tint.opacity(0.12) : .clear)
     }
@@ -129,7 +129,7 @@ struct WorkbenchPanelContent: View {
                     }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-        }.font(.system(size: 11, design: .monospaced))
+        }.font(.system(size: Theme.fixed(11), design: .monospaced))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .task(id: session.checks) {
                 run = nil; failure = nil; problems = []

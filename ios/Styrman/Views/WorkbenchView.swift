@@ -161,7 +161,7 @@ struct WorkbenchView: View {
 
     private func icon(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 13, weight: .medium)).frame(width: 28, height: 28)
+            Image(systemName: symbol).font(.system(size: Theme.fixed(13), weight: .medium)).frame(width: 28, height: 28)
         }
         .buttonStyle(.plain)
         .help(label)
@@ -171,15 +171,15 @@ struct WorkbenchView: View {
     private var header: some View {
         HStack(spacing: 8) {
             icon("sidebar.left", label: "Explorer") { sidebar.toggle() }
-            Text("Styrman").font(.system(size: 15, weight: .semibold))
-            Text("WORKBENCH").font(.system(size: 9, weight: .semibold)).tracking(1.4).foregroundStyle(Theme.textSecondary)
+            Text("Styrman").font(.system(size: Theme.fixed(15), weight: .semibold))
+            Text("WORKBENCH").font(.system(size: Theme.fixed(9), weight: .semibold)).tracking(1.4).foregroundStyle(Theme.textSecondary)
             Spacer()
             Button { showPalette() } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                     Text("Command palette")
                     Spacer()
-                    Text("⌘K").font(.system(size: 11, design: .monospaced))
+                    Text("⌘K").font(.system(size: Theme.fixed(11), design: .monospaced))
                 }
                 .padding(.horizontal, 10).frame(width: 230, height: 28)
                 .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 5))
@@ -189,7 +189,7 @@ struct WorkbenchView: View {
             StartLeadMenu(connection: machines.shortcutConnection, showStartLead: true,
                           newSession: { sheet = .newSession }) {
                 Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: Theme.fixed(13), weight: .medium))
                     .frame(width: 28, height: 28)
             }
             .menuStyle(.button)
@@ -206,7 +206,7 @@ struct WorkbenchView: View {
     private var explorer: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("EXPLORER").tracking(1.2).font(.system(size: 10, weight: .semibold))
+                Text("EXPLORER").tracking(1.2).font(.system(size: Theme.fixed(10), weight: .semibold))
                 Spacer()
                 icon("arrow.clockwise", label: "Refresh") {
                     machines.retryAll()
@@ -226,7 +226,7 @@ struct WorkbenchView: View {
             }
             Divider()
             HStack {
-                Text("CHANGES").tracking(1.2).font(.system(size: 10, weight: .semibold))
+                Text("CHANGES").tracking(1.2).font(.system(size: Theme.fixed(10), weight: .semibold))
                 Text("\(changes.count)").foregroundStyle(Theme.textSecondary)
                 Spacer()
                 icon("arrow.clockwise", label: "Refresh changes") {
@@ -243,12 +243,12 @@ struct WorkbenchView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text((file.path as NSString).lastPathComponent).lineLimit(1)
                                         Text((file.path as NSString).deletingLastPathComponent)
-                                            .font(.system(size: 9, design: .monospaced))
+                                            .font(.system(size: Theme.fixed(9), design: .monospaced))
                                             .foregroundStyle(Theme.textSecondary).lineLimit(1)
                                     }
                                     Spacer(minLength: 0)
                                     DiffCounts(diffs: [file])
-                                }.font(.system(size: 11, design: .monospaced))
+                                }.font(.system(size: Theme.fixed(11), design: .monospaced))
                                     .padding(.horizontal, 10).padding(.vertical, 5).contentShape(Rectangle())
                                     .background(tabs.selected?.path == file.path ? Theme.bubble : .clear)
                             }.buttonStyle(.plain)
@@ -281,7 +281,7 @@ struct WorkbenchView: View {
                 switch row.kind {
                 case .agent(let s):
                     Circle().fill(s.status == .working ? Theme.live : Theme.color(for: s.status)).frame(width: 6, height: 6)
-                    Text(s.agent.displayName).font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.color(for: s.agent))
+                    Text(s.agent.displayName).font(.system(size: Theme.fixed(10), weight: .semibold)).foregroundStyle(Theme.color(for: s.agent))
                     Text(row.title).lineLimit(1)
                     Spacer(minLength: 0)
                     if s.status == .needsApproval {
@@ -291,7 +291,7 @@ struct WorkbenchView: View {
                     }
                 default:
                     Image(systemName: collapsed.contains(row.id) ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textSecondary)
+                        .font(.system(size: Theme.fixed(9), weight: .semibold)).foregroundStyle(Theme.textSecondary)
                     Image(systemName: row.kind == .machine ? "desktopcomputer" : row.kind == .repo ? "folder" : "point.topleft.down.to.point.bottomright.curvepath")
                         .foregroundStyle(Theme.textSecondary)
                     Text(row.title).fontWeight(row.kind == .machine ? .semibold : .regular).lineLimit(1)
@@ -393,7 +393,7 @@ struct WorkbenchView: View {
                         #endif
                         panelMode = mode
                     } label: {
-                        Text(mode.uppercased()).font(.system(size: 10, weight: panelMode == mode ? .semibold : .regular))
+                        Text(mode.uppercased()).font(.system(size: Theme.fixed(10), weight: panelMode == mode ? .semibold : .regular))
                             .foregroundStyle(panelMode == mode ? Theme.textPrimary : Theme.textSecondary)
                             .frame(height: 30)
                             .overlay(alignment: .bottom) {
@@ -468,13 +468,13 @@ struct WorkbenchView: View {
                             Text(provider.name).fontWeight(.medium)
                             ForEach(Array(provider.windows.prefix(2).enumerated()), id: \.offset) { _, window in
                                 Text("\(window.title == "5-hour" ? "5h" : window.title == "Weekly" ? "7d" : window.title) \(Int((window.usedFraction * 100).rounded()))%")
-                                    .font(.system(size: 10, design: .monospaced))
+                                    .font(.system(size: Theme.fixed(10), design: .monospaced))
                             }
                         }.lineLimit(1)
                     }
                 }
             }.buttonStyle(.plain)
-        }.font(.system(size: 10)).padding(.horizontal, 10).frame(height: 27).background(Theme.surface)
+        }.font(.system(size: Theme.fixed(10))).padding(.horizontal, 10).frame(height: 27).background(Theme.surface)
     }
 
     private struct Action: Identifiable {

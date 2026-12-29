@@ -52,6 +52,7 @@ struct MacSettingsView: View {
                         ForEach(TerminalLook.Size.allCases) { Text($0.label).tag($0) }
                     }
                 }
+                LookExperimentsSection()
             }
             .formStyle(.grouped)
             .tabItem {

@@ -200,10 +200,17 @@ final class AppLookTests: XCTestCase {
     override func setUp() {
         saved = UserDefaults.standard.object(forKey: AppLook.key)
         UserDefaults.standard.removeObject(forKey: AppLook.key)
+        Theme.reloadSettings()
     }
 
     override func tearDown() {
         UserDefaults.standard.set(saved, forKey: AppLook.key)
+        Theme.reloadSettings()
+    }
+
+    private func store(_ value: String) {
+        UserDefaults.standard.set(value, forKey: AppLook.key)
+        Theme.reloadSettings()
     }
 
     private func rgba(_ color: Color, _ style: UIUserInterfaceStyle) -> (hex: UInt32, alpha: Double) {
@@ -238,17 +245,17 @@ final class AppLookTests: XCTestCase {
     func testUnsetOrUnknownIsClassic() {
         XCTAssertEqual(Theme.look, .classic)
         XCTAssertNil(Theme.tokens)
-        UserDefaults.standard.set("somethingElse", forKey: AppLook.key)
+        store("somethingElse")
         XCTAssertEqual(Theme.look, .classic)
         XCTAssertNil(Theme.tokens)
     }
 
     func testStoredLookIsRead() {
-        UserDefaults.standard.set(AppLook.nightBridge.rawValue, forKey: AppLook.key)
+        store(AppLook.nightBridge.rawValue)
         XCTAssertEqual(Theme.look, .nightBridge)
         XCTAssertEqual(Theme.tokens, Theme.NightBridge.tokens)
         XCTAssertEqual(Theme.Radius.card, 20)
-        UserDefaults.standard.set(AppLook.harbour.rawValue, forKey: AppLook.key)
+        store(AppLook.harbour.rawValue)
         XCTAssertEqual(Theme.look, .harbour)
         XCTAssertEqual(Theme.tokens, Theme.Harbour.tokens)
     }
@@ -343,5 +350,217 @@ final class AppLookTests: XCTestCase {
         XCTAssertEqual(rgba(Theme.Palette.canvas.color(in: .code, tokens: tokens), .light).hex, 0x445566)
         XCTAssertEqual(rgba(Theme.Palette.solid.color(in: .standard, tokens: tokens), .dark).hex, 0x00AA00)
         XCTAssertEqual(Theme.Radius(theme: .code, tokens: tokens).card, 9)
+    }
+}
+
+/// Settings > Try: every experiment has its own key, is off (or "as it was") by default,
+/// and changes nothing while off.
+final class LookExperimentsTests: XCTestCase {
+    private static let boolKeys = [
+        Experiments.underComposerKey, Experiments.typeRolesKey, Experiments.inboxApprovalLineKey,
+        Experiments.liveCountdownKey, Experiments.reasoningSpringKey, Experiments.plainButtonLabelsKey,
+        Experiments.boatAccentWaterKey, Experiments.themedStatusColorsKey, Experiments.scaledFixedSizesKey
+    ]
+    private static let allKeys = boolKeys + [InterfaceFont.key, CodeAppearance.key, AccentChoice.key, AppLook.key, AppTheme.key]
+    private var saved: [String: Any] = [:]
+
+    override func setUp() {
+        for key in Self.allKeys {
+            saved[key] = UserDefaults.standard.object(forKey: key)
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        Theme.reloadSettings()
+    }
+
+    override func tearDown() {
+        for key in Self.allKeys { UserDefaults.standard.set(saved[key], forKey: key) }
+        Theme.reloadSettings()
+    }
+
+    private func set(_ value: Any, _ key: String) {
+        UserDefaults.standard.set(value, forKey: key)
+        Theme.reloadSettings()
+    }
+
+    private func hex(_ color: Color, _ style: UIUserInterfaceStyle) -> UInt32 {
+        let resolved = UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: style))
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return UInt32((r * 255).rounded()) << 16 | UInt32((g * 255).rounded()) << 8 | UInt32((b * 255).rounded())
+    }
+
+    func testKeys() {
+        XCTAssertEqual(InterfaceFont.key, "interfaceFont")
+        XCTAssertEqual(CodeAppearance.key, "codeAppearance")
+        XCTAssertEqual(AccentChoice.key, "try.accent")
+        XCTAssertEqual(Self.boolKeys, [
+            "try.underComposer", "try.typeRoles", "try.inboxApprovalLine", "try.liveCountdown",
+            "try.reasoningSpring", "try.plainButtonLabels", "try.boatAccentWater",
+            "try.themedStatusColors", "try.scaledFixedSizes"
+        ])
+    }
+
+    func testDefaultsAreOff() {
+        XCTAssertEqual(InterfaceFont.defaultValue, .mono)
+        XCTAssertEqual(CodeAppearance.defaultValue, .dark)
+        XCTAssertEqual(AccentChoice.defaultValue, .look)
+        XCTAssertEqual(Theme.settings, LookSettings())
+        XCTAssertEqual(LookSettings(), LookSettings(
+            theme: .standard, look: .classic, interfaceFont: .mono, appearance: .dark, accent: .look,
+            underComposer: false, typeRoles: false, inboxApprovalLine: false, liveCountdown: false,
+            reasoningSpring: false, plainButtonLabels: false, boatAccentWater: false,
+            themedStatusColors: false, scaledFixedSizes: false))
+        XCTAssertFalse(Experiments.underComposer)
+        XCTAssertFalse(Experiments.typeRoles)
+        XCTAssertFalse(Experiments.inboxApprovalLine)
+        XCTAssertFalse(Experiments.liveCountdown)
+        XCTAssertFalse(Experiments.reasoningSpring)
+        XCTAssertFalse(Experiments.plainButtonLabels)
+        XCTAssertFalse(Experiments.boatAccentWater)
+        XCTAssertFalse(Experiments.themedStatusColors)
+        XCTAssertFalse(Experiments.scaledFixedSizes)
+    }
+
+    func testEachSwitchIsReadFromItsKey() {
+        let reads: [(String, () -> Bool)] = [
+            (Experiments.underComposerKey, { Experiments.underComposer }),
+            (Experiments.typeRolesKey, { Experiments.typeRoles }),
+            (Experiments.inboxApprovalLineKey, { Experiments.inboxApprovalLine }),
+            (Experiments.liveCountdownKey, { Experiments.liveCountdown }),
+            (Experiments.reasoningSpringKey, { Experiments.reasoningSpring }),
+            (Experiments.plainButtonLabelsKey, { Experiments.plainButtonLabels }),
+            (Experiments.boatAccentWaterKey, { Experiments.boatAccentWater }),
+            (Experiments.themedStatusColorsKey, { Experiments.themedStatusColors }),
+            (Experiments.scaledFixedSizesKey, { Experiments.scaledFixedSizes })
+        ]
+        for (key, read) in reads {
+            set(true, key)
+            XCTAssertTrue(read(), key)
+            // Only that one: the others stay off.
+            XCTAssertEqual(reads.filter { $0.1() }.count, 1, key)
+            set(false, key)
+            XCTAssertFalse(read(), key)
+        }
+    }
+
+    func testInterfaceFont() {
+        XCTAssertEqual(InterfaceFont.allCases.map(\.rawValue), ["mono", "labels", "system"])
+        XCTAssertEqual(InterfaceFont.mono.rootDesign, .monospaced)
+        // "System for names" keeps the interface monospaced: only the named labels change.
+        XCTAssertEqual(InterfaceFont.labels.rootDesign, .monospaced)
+        XCTAssertNil(InterfaceFont.system.rootDesign)
+        set("system", InterfaceFont.key)
+        XCTAssertEqual(Theme.settings.interfaceFont, .system)
+        set("nonsense", InterfaceFont.key)
+        XCTAssertEqual(Theme.settings.interfaceFont, .mono)
+    }
+
+    func testCodeAppearance() {
+        XCTAssertEqual(CodeAppearance.allCases.map(\.rawValue), ["dark", "system"])
+        // Dark (the default): Code's colours are fixed, whatever the system says.
+        let fixed = Theme.Palette.canvas.color(in: .code, tokens: nil)
+        XCTAssertEqual(fixed, Theme.Palette.canvas.classicCode)
+        // System, Classic: Code in the dark, Standard's paper in the light.
+        let auto = Theme.Palette.canvas.color(in: .code, tokens: nil, appearance: .system)
+        XCTAssertEqual(hex(auto, .dark), 0x0D1110)
+        XCTAssertEqual(hex(auto, .light), 0xFAF9F5)
+        // System, Night Bridge: its own light and dark.
+        let bridge = Theme.Palette.canvas.color(in: .code, tokens: Theme.NightBridge.tokens, appearance: .system)
+        XCTAssertEqual(hex(bridge, .dark), 0x070A0C)
+        XCTAssertEqual(hex(bridge, .light), 0xF6F4EE)
+        // Standard is not touched by it.
+        XCTAssertEqual(Theme.Palette.canvas.color(in: .standard, tokens: nil, appearance: .system),
+                       Theme.Palette.canvas.classicStandard)
+        set(AppTheme.code.rawValue, AppTheme.key)
+        XCTAssertTrue(Theme.codeAlwaysDark)
+        set("system", CodeAppearance.key)
+        XCTAssertFalse(Theme.codeAlwaysDark)
+    }
+
+    func testAccent() {
+        XCTAssertEqual(AccentChoice.allCases.map(\.rawValue), ["look", "green", "amber", "blue"])
+        XCTAssertNil(AccentChoice.look.tones)
+        for look in [nil, Theme.NightBridge.tokens] {
+            for theme in AppTheme.allCases {
+                // "Look's own" is the look's.
+                XCTAssertEqual(Theme.Palette.solid.color(in: theme, tokens: look, accent: .look),
+                               Theme.Palette.solid.color(in: theme, tokens: look))
+                // A chosen accent colours what you press, in every look and theme.
+                let blue = Theme.Palette.solid.color(in: theme, tokens: look, accent: .blue)
+                XCTAssertEqual(hex(blue, .dark), 0x7AA7FF)
+                XCTAssertEqual(hex(Theme.Palette.accent.color(in: theme, tokens: look, accent: .amber), .dark), 0xF2B84B)
+                // Nothing else follows it.
+                XCTAssertEqual(Theme.Palette.attention.color(in: theme, tokens: look, accent: .blue),
+                               Theme.Palette.attention.color(in: theme, tokens: look))
+                XCTAssertEqual(Theme.Palette.textPrimary.color(in: theme, tokens: look, accent: .blue),
+                               Theme.Palette.textPrimary.color(in: theme, tokens: look))
+            }
+        }
+        XCTAssertEqual(hex(Theme.Palette.solid.color(in: .standard, tokens: nil, accent: .green), .light), 0x08724A)
+    }
+
+    func testTypeRoles() {
+        let mono = TypeScale(mono: true), system = TypeScale(mono: false)
+        XCTAssertEqual(mono.font(.rowTitle), .system(.callout, weight: .semibold))
+        XCTAssertEqual(system.font(.rowTitle), .system(.body, weight: .semibold))
+        XCTAssertEqual(mono.font(.meta), .system(.caption))
+        XCTAssertEqual(system.font(.meta), .system(.footnote))
+        XCTAssertEqual(mono.font(.screenTitle), .system(.title2, weight: .bold))
+        XCTAssertEqual(system.font(.screenTitle), .system(.largeTitle, weight: .bold))
+        XCTAssertEqual(mono.font(.button), system.font(.button))
+        XCTAssertEqual(mono.font(.micro), .system(.caption2, weight: .medium))
+        // Off: the font the view had.
+        XCTAssertEqual(Theme.font(.rowTitle, classic: .headline), .headline)
+        set(true, Experiments.typeRolesKey)
+        XCTAssertEqual(Theme.font(.rowTitle, classic: .headline), system.font(.rowTitle))
+        set(AppTheme.code.rawValue, AppTheme.key)
+        XCTAssertEqual(Theme.font(.rowTitle, classic: .headline), mono.font(.rowTitle))
+        set("system", InterfaceFont.key)
+        XCTAssertEqual(Theme.font(.rowTitle, classic: .headline), system.font(.rowTitle))
+    }
+
+    func testButtonLabelsWithoutBrackets() {
+        XCTAssertEqual(AppTheme.code.approvalLabel("Allow once", allow: true, plain: false), "[ Allow ]")
+        XCTAssertEqual(AppTheme.code.approvalLabel("Allow once", allow: true, plain: true), "Allow")
+        XCTAssertEqual(AppTheme.code.approvalLabel("Deny", allow: false, plain: true), "Deny")
+        XCTAssertEqual(AppTheme.standard.approvalLabel("Allow once", allow: true, plain: true), "Allow once")
+        XCTAssertEqual(AppTheme.promptLabel("[y] approve", plain: false), "[y] approve")
+        XCTAssertEqual(AppTheme.promptLabel("[y] approve", plain: true), "Approve")
+        XCTAssertEqual(AppTheme.promptLabel("[n] deny", plain: true), "Deny")
+        XCTAssertEqual(AppTheme.promptLabel("[o] open", plain: true), "Open")
+        // Status words keep their brackets.
+        XCTAssertEqual(AppTheme.code.label(for: .working), "[working…]")
+        // Off by default.
+        XCTAssertEqual(AppTheme.code.approvalLabel("Deny", allow: false), "[ Deny ]")
+        XCTAssertEqual(AppTheme.promptLabel("[o] open"), "[o] open")
+    }
+
+    func testLiveCountdown() {
+        let now = Date(timeIntervalSince1970: 1_000)
+        XCTAssertEqual(ApprovalDeadline.remainingText(until: now.addingTimeInterval(272), now: now), "5 min left")
+        XCTAssertEqual(ApprovalDeadline.remainingText(until: now.addingTimeInterval(272), now: now, live: true), "4:32")
+        XCTAssertEqual(ApprovalDeadline.remainingText(until: now.addingTimeInterval(45), now: now), "45s left")
+        XCTAssertEqual(ApprovalDeadline.remainingText(until: now.addingTimeInterval(45), now: now, live: true), "0:45")
+        XCTAssertEqual(ApprovalDeadline.remainingText(until: now.addingTimeInterval(5), now: now, live: true), "0:05")
+        XCTAssertNil(ApprovalDeadline.remainingText(until: now, now: now, live: true))
+    }
+
+    func testStatusColoursWaterBandAndFixedSizes() {
+        XCTAssertEqual(Theme.stepDone, .green)
+        XCTAssertEqual(Theme.stepFailed, .red)
+        XCTAssertEqual(Theme.warning, .orange)
+        XCTAssertEqual(Theme.water, Theme.textSecondary)
+        XCTAssertEqual(Theme.band, Theme.canvas)
+        XCTAssertEqual(Theme.fixed(10), 10)
+        set(true, Experiments.themedStatusColorsKey)
+        XCTAssertEqual(Theme.stepDone, Theme.diffAdded)
+        XCTAssertEqual(Theme.stepFailed, Theme.error)
+        XCTAssertEqual(Theme.warning, Theme.attention)
+        set(true, Experiments.boatAccentWaterKey)
+        XCTAssertEqual(Theme.water, Theme.accent)
+        set(true, Experiments.underComposerKey)
+        XCTAssertEqual(Theme.band, .clear)
+        set(true, Experiments.scaledFixedSizesKey)
+        XCTAssertEqual(Theme.fixed(10), UIFontMetrics.default.scaledValue(for: 10))
     }
 }

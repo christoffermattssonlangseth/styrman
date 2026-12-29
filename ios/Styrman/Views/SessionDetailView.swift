@@ -1024,7 +1024,7 @@ struct SessionDetailView: View {
                         .frame(maxWidth: 560)
                         .padding(.horizontal, Theme.Spacing.md).padding(.top, Theme.Spacing.sm).padding(.bottom, Theme.Spacing.xs)
                         .frame(maxWidth: .infinity)
-                        .background(Theme.canvas)
+                        .background(Theme.band)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
                 // Just approved the same kind of thing many times: offer to always allow it.
@@ -1827,16 +1827,16 @@ struct PermissionCard: View {
                     let deny = item.options.first { $0.kind == .rejectOnce }
                     HStack(spacing: 12) {
                         if let approve {
-                            Button(Theme.selected.approvalLabel("[y] approve", allow: true)) { sendOption(approve) }
+                            Button(Theme.selected.approvalLabel(AppTheme.promptLabel("[y] approve"), allow: true)) { sendOption(approve) }
                                 .lookPromptButton(.allow)
                                 .disabled(!canAnswer || sent != nil)
                         }
                         if let deny {
-                            Button(Theme.selected.approvalLabel("[n] deny", allow: false)) { sendOption(deny) }
+                            Button(Theme.selected.approvalLabel(AppTheme.promptLabel("[n] deny"), allow: false)) { sendOption(deny) }
                                 .lookPromptButton(.deny)
                                 .disabled(!canAnswer || sent != nil)
                         }
-                        Button("[o] open") { showTerminalDetails = true }
+                        Button(AppTheme.promptLabel("[o] open")) { showTerminalDetails = true }
                             .lookPromptButton(.other)
                         if sent != nil { Text("Sending…").foregroundStyle(Theme.textSecondary) }
                     }
@@ -1888,17 +1888,20 @@ struct PermissionCard: View {
                     // Floating, Code's title has no line to sit on: it is said here instead.
                     if embedded || !Theme.selected.isCode || floats {
                         Text(item.isOpen ? "Allow this?" : "Permission")
-                            .font(.subheadline.weight(.semibold))
+                            .font(Theme.font(.rowTitle, classic: .subheadline.weight(.semibold)))
+                            .systemLabel()
                             .foregroundStyle(item.isOpen ? Theme.textPrimary : Theme.textSecondary)
                     }
                 }
                 Spacer()
                 if item.isOpen, let expires = item.expiresAt {
                     TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                        if let text = ApprovalDeadline.remainingText(until: expires, now: ctx.date) {
+                        if let text = ApprovalDeadline.remainingText(until: expires, now: ctx.date,
+                                                                     live: Experiments.liveCountdown) {
                             Text(text)
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(Theme.textSecondary)
+                                .modifier(RollingCount(on: Experiments.liveCountdown, value: text))
                         } else if pinned && !item.tool.isGoalReserveApproval {
                             Text("Answer in the terminal").font(.caption2).foregroundStyle(.tertiary)
                         }
@@ -2317,11 +2320,28 @@ private struct PermissionRuleSettingsSheet: View {
 }
 
 /// Quiet countdown copy for an approval card with a daemon-supplied deadline.
+/// The digits of a count roll as it changes (the live countdown). Off: nothing is added.
+private struct RollingCount: ViewModifier {
+    let on: Bool
+    let value: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if on {
+            content.contentTransition(.numericText(countsDown: true)).animation(Theme.Motion.snappy, value: value)
+        } else {
+            content
+        }
+    }
+}
+
 enum ApprovalDeadline {
     /// Returns `"2 min left"` or `"45s left"` while time remains, or `nil` once expired.
-    static func remainingText(until expires: Date, now: Date) -> String? {
+    /// `live`: the time left as `"4:32"`, to count down by the second.
+    static func remainingText(until expires: Date, now: Date, live: Bool = false) -> String? {
         let left = Int(expires.timeIntervalSince(now).rounded(.up))
         guard left > 0 else { return nil }
+        if live { return "\(left / 60):" + String(format: "%02d", left % 60) }
         if left >= 60 {
             let mins = (left + 59) / 60
             return "\(mins) min left"
@@ -3163,7 +3183,7 @@ struct Composer: View, Equatable {
         // Keyboard down: sit right on the home-bar area (it already leaves room); keyboard
         // up: keep a little air above the keys.
         .padding(.horizontal, Theme.Spacing.md).padding(.top, 4).padding(.bottom, focused ? 8 : 0)
-        .background(Theme.canvas)
+        .background(Theme.band)
         .onChange(of: dictation?.transcript) { _, transcript in
             if takesTranscript, let transcript, isDictating || !transcript.isEmpty {
                 text = beforeDictation + transcript

@@ -36,11 +36,11 @@ struct SailingBoat: View {
 
                 // The far swell, faint, behind the boat.
                 g.stroke(water(offset: -h * 0.06, phase: 0.37, amp: amp * 0.6),
-                         with: .color(Theme.textSecondary.opacity(0.35)),
+                         with: .color(Theme.water.opacity(0.35)),
                          style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
 
                 // The near swell: the boat rides on it.
-                g.stroke(water(offset: 0, phase: 0, amp: amp), with: .color(Theme.textSecondary.opacity(0.8)),
+                g.stroke(water(offset: 0, phase: 0, amp: amp), with: .color(Theme.water.opacity(0.8)),
                          style: StrokeStyle(lineWidth: 2, lineCap: .round))
 
                 // The boat sits mid-way and follows the near water: up and down with
@@ -54,7 +54,7 @@ struct SailingBoat: View {
 
                 // A low swell in front.
                 let front = water(offset: h * 0.09, phase: 0.61, amp: amp * 0.5)
-                g.stroke(front, with: .color(Theme.textSecondary.opacity(0.3)),
+                g.stroke(front, with: .color(Theme.water.opacity(0.3)),
                          style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
             }
         }
@@ -151,10 +151,10 @@ struct SailingStrip: View {
                 }
                 // The water fades out at both ends.
                 g.stroke(water, with: .linearGradient(
-                    Gradient(stops: [.init(color: Theme.textSecondary.opacity(0), location: 0),
-                                     .init(color: Theme.textSecondary.opacity(0.45), location: 0.12),
-                                     .init(color: Theme.textSecondary.opacity(0.45), location: 0.88),
-                                     .init(color: Theme.textSecondary.opacity(0), location: 1)]),
+                    Gradient(stops: [.init(color: Theme.water.opacity(0), location: 0),
+                                     .init(color: Theme.water.opacity(0.45), location: 0.12),
+                                     .init(color: Theme.water.opacity(0.45), location: 0.88),
+                                     .init(color: Theme.water.opacity(0), location: 1)]),
                     startPoint: .zero, endPoint: CGPoint(x: w, y: 0)),
                     style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
 

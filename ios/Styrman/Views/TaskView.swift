@@ -466,7 +466,7 @@ struct TaskView: View {
         VStack(spacing: Theme.Spacing.md) {
             Spacer()
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 52))
+                .font(.system(size: Theme.fixed(52)))
                 .foregroundStyle(Theme.live)
             Text(detail.items.count == 1 ? "Answered" : "All \(detail.items.count) answered")
                 .font(.title2.weight(.semibold))
