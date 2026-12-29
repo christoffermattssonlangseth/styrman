@@ -139,14 +139,37 @@ fn prepare_root(root: &Path) -> Result<PathBuf> {
     );
     let marker = root.join(ROOT_MARKER);
     if !fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.uid() == me) {
+        let lost = fs::read_dir(root)?.next().is_some();
         ensure!(
-            fs::read_dir(root)?.next().is_none(),
+            !lost || only_our_folders(root, me)?,
             "{} already holds files Styrman didn't put there",
             root.display()
         );
+        if lost {
+            // Only the root's marker went missing; without this, cleaning would stop
+            // for good. Everything there is still one of ours.
+            tracing::info!(root = %root.display(), "build folders' root marker was missing; restored");
+        }
         write_new(&marker, "")?;
     }
     Ok(root.canonicalize()?)
+}
+
+/// Every entry is one of our session folders (holds our marker), or an empty
+/// folder of ours: nothing someone else put there.
+fn only_our_folders(root: &Path, me: u32) -> Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let ours = meta.is_dir()
+            && meta.uid() == me
+            && (fs::symlink_metadata(path.join(MARKER)).is_ok_and(|m| m.is_file() && m.uid() == me)
+                || fs::read_dir(&path)?.next().is_none());
+        if !ours {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn write_new(path: &Path, text: &str) -> Result<()> {

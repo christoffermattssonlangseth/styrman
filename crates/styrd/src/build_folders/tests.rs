@@ -381,6 +381,35 @@ fn an_existing_folder_is_not_taken_over_as_the_root() {
 }
 
 #[test]
+fn a_lost_root_marker_is_restored_only_over_our_own_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("build");
+    prepare_root(&root).unwrap();
+    let a = root.join("01A");
+    create_folder(&a, "01A").unwrap();
+    fs::create_dir(a.join(TARGET)).unwrap();
+    fs::write(a.join(TARGET).join("big"), "x").unwrap();
+    fs::create_dir(root.join("01B")).unwrap(); // made, marker never written
+    fs::remove_file(root.join(ROOT_MARKER)).unwrap();
+
+    prepare_root(&root).unwrap();
+    assert!(root.join(ROOT_MARKER).is_file());
+
+    // A folder without our marker that holds something: not ours to clean.
+    fs::remove_file(root.join(ROOT_MARKER)).unwrap();
+    fs::create_dir(root.join("theirs")).unwrap();
+    fs::write(root.join("theirs").join("file"), "").unwrap();
+    assert!(prepare_root(&root).is_err());
+    assert!(!root.join(ROOT_MARKER).exists());
+    fs::remove_dir_all(root.join("theirs")).unwrap();
+
+    // A stray file at the top: also refused.
+    fs::write(root.join("stray"), "").unwrap();
+    assert!(prepare_root(&root).is_err());
+    assert!(!root.join(ROOT_MARKER).exists());
+}
+
+#[test]
 fn a_partial_process_list_is_not_trusted() {
     let out = b"p7\nfcwd\nn/tmp/x\n";
     assert_eq!(
