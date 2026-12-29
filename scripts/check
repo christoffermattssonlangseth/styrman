@@ -101,9 +101,11 @@ run_app() {
   sim=$(xcrun simctl list devices available 2>/dev/null | sed -n 's/^ *\(iPhone [^(]*[^( ]\) (.*/\1/p' | grep -v -i 'duo\|shots' | tail -1)
   if [ -z "$sim" ]; then echo "[app] no iPhone simulator available"; fail=1; return; fi
   local action=test
-  [ "$mode" = build ] && action=build-for-testing
+  # UI tests need their own runner (demo daemon, pairing link): unit tests only here.
+  local skip=(-skip-testing:StyrmanUITests)
+  [ "$mode" = build ] && { action=build-for-testing; skip=(); }
   xcodebuild -project ios/Styrman.xcodeproj -scheme Styrman -destination "platform=iOS Simulator,name=$sim" \
-    -derivedDataPath "$dd" "$action" >"$log" 2>&1
+    -derivedDataPath "$dd" ${skip[@]+"${skip[@]}"} "$action" >"$log" 2>&1
   local rc=$? secs
   secs=$((SECONDS - start))
   grep -E '\.swift:[0-9]+:[0-9]+: error' "$log" | sed "s#$PWD/##" | sort -u | trim

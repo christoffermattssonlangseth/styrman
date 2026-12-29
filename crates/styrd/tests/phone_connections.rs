@@ -9148,12 +9148,25 @@ async fn daemon_health_does_not_page_for_a_stalled_phone_that_resyncs() {
     let live = append(daemon, "stall", 1);
     loop {
         match phone.recv().await {
+            // After a resync the next event can come in a catch-up page.
+            ServerMsg::Events { events, .. } if events.iter().any(|e| e.seq == live) => break,
             ServerMsg::Event { event } if event.seq == live => break,
             ServerMsg::DaemonHealth { warnings } => panic!("unexpected alert: {warnings:?}"),
             _ => {}
         }
     }
-    assert_eq!(sample_health(daemon, 1).await.level, HealthLevel::Ok);
+    // Any resync still in progress drains back to Ok without an alert.
+    timeout(Duration::from_secs(10), async {
+        while sample_health(daemon, 1).await.level != HealthLevel::Ok {
+            if let Ok(msg) = timeout(Duration::from_millis(50), phone.recv()).await
+                && let ServerMsg::DaemonHealth { warnings } = msg
+            {
+                panic!("unexpected alert: {warnings:?}");
+            }
+        }
+    })
+    .await
+    .expect("health back to Ok");
     drop(phone);
     server.stop().await;
 }
