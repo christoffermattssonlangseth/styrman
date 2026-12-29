@@ -91,6 +91,32 @@ fn launchctl(args: &[&str]) -> Result<std::process::Output> {
         .context("running launchctl")
 }
 
+/// Why this shell can't manage the login-session launchd domain, if it can't.
+/// Over SSH (or another non-GUI session) `launchctl print gui/<uid>` fails with
+/// 125 "Domain does not support specified action": a job stopped from here
+/// could not be started again, so nothing may be stopped.
+fn domain_unreachable(status_ok: bool, stderr: &str) -> Option<String> {
+    if status_ok {
+        return None;
+    }
+    let s = stderr.trim();
+    (s.contains("125") || s.contains("Domain does not support")).then(|| {
+        format!(
+            "this shell can't manage your login services ({s}), as over SSH. \
+             Nothing was stopped: styrd keeps running. Run this in a terminal on the Mac itself."
+        )
+    })
+}
+
+/// Refuse before touching the service when this shell can't start it again.
+fn ensure_domain() -> Result<()> {
+    let out = launchctl(&["print", &domain()])?;
+    if let Some(why) = domain_unreachable(out.status.success(), &String::from_utf8_lossy(&out.stderr)) {
+        bail!(why);
+    }
+    Ok(())
+}
+
 fn loaded() -> bool {
     launchctl(&["print", &format!("{}/{LABEL}", domain())]).is_ok_and(|o| o.status.success())
 }
@@ -158,6 +184,7 @@ fn install_inner(verbose: bool) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return unsupported();
     }
+    ensure_domain()?;
     let styrd = stable_path(&find_styrd()?.canonicalize()?);
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?);
     let log = home.join("Library/Logs/styrd.log");
@@ -204,6 +231,7 @@ pub fn uninstall() -> Result<()> {
     if !cfg!(target_os = "macos") {
         return unsupported();
     }
+    ensure_domain()?;
     let path = plist_path()?;
     if loaded() {
         let out = launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
@@ -229,6 +257,7 @@ pub fn start() -> Result<()> {
     if !cfg!(target_os = "macos") {
         return unsupported();
     }
+    ensure_domain()?;
     let path = plist_path()?;
     if !path.exists() {
         bail!("the launchd agent is not installed (styr service install)");
@@ -256,6 +285,7 @@ pub fn stop() -> Result<()> {
     if !cfg!(target_os = "macos") {
         return unsupported();
     }
+    ensure_domain()?;
     if loaded() {
         let out = launchctl(&["bootout", &format!("{}/{LABEL}", domain())])?;
         if !out.status.success() {
@@ -276,6 +306,7 @@ pub fn restart() -> Result<()> {
     if !cfg!(target_os = "macos") {
         return unsupported();
     }
+    ensure_domain()?;
     if !loaded() {
         bail!("the launchd agent is not installed (styr service install)");
     }
@@ -310,6 +341,16 @@ pub fn status() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_without_the_login_domain_is_refused() {
+        let ssh = "Could not print domain: 125: Domain does not support specified action";
+        let why = domain_unreachable(false, ssh).unwrap();
+        assert!(why.contains("Nothing was stopped"), "{why}");
+        assert!(domain_unreachable(true, "").is_none());
+        // Other failures (e.g. a missing job) are left to the command itself.
+        assert!(domain_unreachable(false, "Could not find service").is_none());
+    }
 
     #[test]
     fn plist_is_well_formed() {
