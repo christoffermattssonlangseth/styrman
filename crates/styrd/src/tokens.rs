@@ -41,6 +41,24 @@ pub(crate) struct Cursor {
     pub rollout_turn_baseline: u64,
     #[serde(default)]
     pub modified: Option<std::time::SystemTime>,
+    /// Claude only: who the session's newest request route bills.
+    #[serde(default)]
+    pub billing: Option<Billing>,
+    /// Claude only: the newest request this session billed to a subscription.
+    #[serde(default)]
+    pub login_seen_ms: Option<i64>,
+    /// Claude only: the newest line timestamp read, for lines that have none.
+    #[serde(default)]
+    pub last_line_ms: Option<i64>,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Billing {
+    /// Claude Console (pay per token) instead of the subscription.
+    pub console: bool,
+    /// When this state began. A replay finds the same time again.
+    pub since_ms: i64,
+    /// The newest sign of it.
+    pub at_ms: i64,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ContextReading {
@@ -200,6 +218,22 @@ fn sample(
     })
 }
 
+/// Whether a Claude transcript line says who pays: `true` for Claude Console,
+/// `false` for the subscription (or another provider), `None` if it says nothing.
+fn console_billing(v: &Value) -> Option<bool> {
+    match v["type"].as_str()? {
+        "api-request-route" => {
+            let credential = v["credential"].as_str()?;
+            Some(v["provider"].as_str() == Some("anthropic") && credential != "login")
+        }
+        "system" if v["subtype"] == "informational" => v["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("billed to") && c.contains("(Claude Console)"))
+            .then_some(true),
+        _ => None,
+    }
+}
+
 fn is_codex_snapshot(v: &Value) -> bool {
     v["type"] == "event_msg"
         && v["payload"]["type"] == "token_count"
@@ -326,6 +360,7 @@ fn parse_incremental(
     }
     reader.seek(SeekFrom::Start(c.offset))?;
     let mut samples = Vec::new();
+    let mut billed_console = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line)?;
@@ -341,13 +376,55 @@ fn parse_incremental(
             {
                 c.first_count_hash = Some(hex::encode(Sha256::digest(&line)));
             }
+            if rec.native.agent == AgentKind::Claude {
+                let at = v["timestamp"]
+                    .as_str()
+                    .and_then(styr_core::budget::parse_rfc3339_utc);
+                c.last_line_ms = at.or(c.last_line_ms);
+                if let Some(console) = console_billing(&v) {
+                    // Route lines have no timestamp of their own.
+                    let at_ms = c.last_line_ms.unwrap_or_else(|| epoch_ms(modified));
+                    let since_ms = match c.billing {
+                        Some(b) if b.console == console => b.since_ms,
+                        _ => at_ms,
+                    };
+                    c.billing = Some(Billing {
+                        console,
+                        since_ms,
+                        at_ms,
+                    });
+                    billed_console |= console;
+                    if v["credential"] == "login" {
+                        c.login_seen_ms = c.login_seen_ms.max(Some(at_ms));
+                    }
+                }
+            }
             if let Some(s) = sample(&v, rec.native.agent, &mut c, offset, rec.updated_ms) {
                 samples.push(s);
             }
         }
     }
+    // Lines written after the sign show how recent it is.
+    if billed_console
+        && let (Some(b), Some(last)) = (c.billing.as_mut(), c.last_line_ms)
+        && b.console
+    {
+        b.at_ms = b.at_ms.max(last);
+    }
     Ok(Some((c, samples)))
 }
+
+fn epoch_ms(t: Option<std::time::SystemTime>) -> i64 {
+    t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Older signs of Console billing (history read at startup) don't notify.
+const BILLING_FRESH_MS: i64 = 10 * 60_000;
+/// Newest subscription request seen in any session. Without a recent one, billing
+/// an API account is taken to be on purpose.
+const LOGIN_SEEN_KEY: &str = "claude_login_seen_ms";
+const LOGIN_RECENT_MS: i64 = 30 * 86_400_000;
 
 #[cfg(test)]
 fn read_incremental(store: &mut Store, rec: &SessionRecord) -> Result<bool> {
@@ -515,6 +592,7 @@ impl Daemon {
             return;
         }
         let _guard = RefreshGuard { daemon: self, id };
+        let mut billing = None;
         let result = (|| -> Result<bool> {
             let (rec, cursor, ended) = {
                 let g = self.lock();
@@ -540,6 +618,16 @@ impl Daemon {
                 return Ok(false);
             }
             g.store.save_token_samples(id, &cursor, &samples)?;
+            billing = cursor.billing;
+            if let Some(seen) = cursor.login_seen_ms {
+                let known = g.store.meta(LOGIN_SEEN_KEY)?;
+                if known
+                    .and_then(|v| v.parse().ok())
+                    .is_none_or(|k: i64| seen > k)
+                {
+                    g.store.set_meta(LOGIN_SEEN_KEY, &seen.to_string())?;
+                }
+            }
             Ok(current.shared && !samples.is_empty())
         })();
         match result {
@@ -555,7 +643,75 @@ impl Daemon {
             Err(e) => tracing::warn!(session=%id, %e, "accounting transcript"),
             _ => {}
         }
+        if let Some(billing) = billing
+            && let Err(e) = self.notify_console_billing(id, billing)
+        {
+            tracing::warn!(session=%id, %e, "Console billing warning");
+        }
         self.assess_long_session(id);
+    }
+
+    /// One push for each time a shared Claude session starts billing Claude
+    /// Console; going back to the subscription re-arms it. Quiet unless this
+    /// daemon has seen a subscription request in the last 30 days.
+    fn notify_console_billing(&self, id: &SessionId, billing: Billing) -> Result<()> {
+        let key = format!("console_billing.{id}");
+        if !billing.console {
+            let mut g = self.lock();
+            if g.store.meta(&key)?.is_some() {
+                g.store.delete_meta(&key)?;
+            }
+            return Ok(());
+        }
+        if styr_core::event::now_ms() - billing.at_ms > BILLING_FRESH_MS {
+            return Ok(());
+        }
+        let Some(s) = self.summary(id)?.filter(|s| s.shared) else {
+            return Ok(());
+        };
+        {
+            let mut g = self.lock();
+            let login = g.store.meta(LOGIN_SEEN_KEY)?;
+            if login
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_none_or(|seen| styr_core::event::now_ms() - seen > LOGIN_RECENT_MS)
+            {
+                return Ok(());
+            }
+            let since = billing.since_ms.to_string();
+            if g.store.meta(&key)?.as_deref() == Some(since.as_str()) {
+                return Ok(());
+            }
+            g.store.set_meta(&key, &since)?;
+        }
+        let title = s
+            .name
+            .or(s.title)
+            .or_else(|| {
+                let dir = s.cwd.as_ref()?.file_name()?;
+                Some(dir.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "A Claude session".into());
+        let n = crate::push::Notification {
+            title: "Claude is billing your API account".into(),
+            body: format!(
+                "{title}: usage goes to Claude Console, not your subscription. \
+                 Run /login in that session on {}.",
+                Self::host_name()
+            ),
+            session: Some(id.clone()),
+            category: Some("BILLING"),
+            collapse_id: Some(format!("billing-{id}")),
+            request: None,
+        };
+        if let Some(daemon) = self.weak_self.upgrade()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                daemon.push_to_devices(&n, true).await;
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn usage_sessions(&self, days: u32) -> Result<Vec<SessionUsage>> {
@@ -986,6 +1142,203 @@ mod tests {
         let mut update = SessionUpdate::for_native(NativeSessionRef::new(agent, "fixture"));
         update.transcript_path = Some(path.to_owned());
         store.upsert_session(&update, 1).unwrap().0
+    }
+
+    /// A daemon with one phone whose pushes go to a fake relay.
+    async fn phone(
+        dir: &std::path::Path,
+    ) -> (Arc<Daemon>, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+        let (tx, pushes) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/v1/register",
+                post(|| async { Json(json!({"install_id": "i", "secret": "s"})) }),
+            )
+            .route(
+                "/v1/push",
+                post(move |Json(v): Json<Value>| {
+                    tx.send(v).unwrap();
+                    async { Json(json!({"result": "sent"})) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        crate::push::register_relay(dir, &url).await.unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let daemon = Daemon::open(store, vec![]).unwrap();
+        daemon.reload_push(Some(dir)).unwrap();
+        daemon
+            .lock()
+            .store
+            .insert_device("d", "Phone", b"h", 1)
+            .unwrap();
+        daemon
+            .set_push_token(
+                "d",
+                "phone",
+                "production",
+                styr_core::phone::PushPlatform::Apns,
+            )
+            .unwrap();
+        (daemon, pushes)
+    }
+
+    fn shared(daemon: &Daemon, agent: AgentKind, path: &std::path::Path) -> SessionId {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let native = NativeSessionRef::new(agent, name);
+        let id = daemon.set_sharing(&native, true).unwrap();
+        let mut update = SessionUpdate::for_native(native);
+        update.transcript_path = Some(path.to_owned());
+        daemon.lock().store.upsert_session(&update, 1).unwrap();
+        id
+    }
+
+    fn append(path: &std::path::Path, lines: &[String]) {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        for line in lines {
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+
+    fn stamped(ms_ago: i64) -> String {
+        let ms = styr_core::event::now_ms() - ms_ago;
+        let secs = ms.div_euclid(1000);
+        let day = secs.div_euclid(86_400);
+        let s = secs.rem_euclid(86_400);
+        format!(
+            r#"{{"type":"user","timestamp":"{}T{:02}:{:02}:{:02}Z","message":{{"content":"go"}}}}"#,
+            civil_date(day),
+            s / 3600,
+            s / 60 % 60,
+            s % 60
+        )
+    }
+
+    fn route(credential: &str) -> String {
+        format!(
+            r#"{{"type":"api-request-route","provider":"anthropic","credential":"{credential}","sessionId":"s"}}"#
+        )
+    }
+
+    const SIGNED_IN: &str = r#"{"type":"system","subtype":"informational","content":"Signed in with ant auth login · usage billed to “Example Org” (Claude Console) · /login to use a Claude subscription"}"#;
+
+    async fn next_push(pushes: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(5), pushes.recv())
+            .await
+            .expect("a push")
+            .unwrap()
+    }
+
+    async fn no_push(pushes: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        let wait = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(wait, pushes.recv()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn console_billing_pushes_once_per_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let (d, mut pushes) = phone(dir.path()).await;
+        let id = shared(&d, AgentKind::Claude, &path);
+
+        append(&path, &[stamped(0), route("login")]);
+        d.refresh_tokens(&id);
+        no_push(&mut pushes).await;
+
+        append(&path, &[stamped(0), route("token")]);
+        d.refresh_tokens(&id);
+        let push = next_push(&mut pushes).await;
+        assert_eq!(push["category"], "BILLING");
+        assert_eq!(push["title"], "Claude is billing your API account");
+        assert!(push["body"].as_str().unwrap().contains("Run /login"));
+
+        append(&path, &[stamped(0), route("token"), SIGNED_IN.into()]);
+        d.refresh_tokens(&id);
+        no_push(&mut pushes).await;
+
+        let key = format!("console_billing.{id}");
+        append(&path, &[stamped(0), route("login")]);
+        d.refresh_tokens(&id);
+        assert!(d.lock().store.meta(&key).unwrap().is_none());
+
+        // The system line alone is enough.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        append(&path, &[stamped(0), SIGNED_IN.into()]);
+        d.refresh_tokens(&id);
+        assert_eq!(next_push(&mut pushes).await["category"], "BILLING");
+
+        // Back and forth within one read is a new switch too.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        append(&path, &[route("login"), stamped(0), route("api_key")]);
+        d.refresh_tokens(&id);
+        assert_eq!(next_push(&mut pushes).await["category"], "BILLING");
+        no_push(&mut pushes).await;
+    }
+
+    #[tokio::test]
+    async fn console_billing_needs_a_recent_subscription_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, mut pushes) = phone(dir.path()).await;
+        let path = dir.path().join("api.jsonl");
+        let api = shared(&d, AgentKind::Claude, &path);
+        append(&path, &[stamped(0), route("token"), SIGNED_IN.into()]);
+        d.refresh_tokens(&api);
+        no_push(&mut pushes).await;
+
+        // A login older than 30 days doesn't count.
+        let old = dir.path().join("old.jsonl");
+        let id = shared(&d, AgentKind::Claude, &old);
+        append(&old, &[stamped(31 * 86_400_000), route("login")]);
+        d.refresh_tokens(&id);
+        append(&path, &[stamped(0), route("token")]);
+        d.refresh_tokens(&api);
+        no_push(&mut pushes).await;
+
+        let sub = dir.path().join("sub.jsonl");
+        let id = shared(&d, AgentKind::Claude, &sub);
+        append(&sub, &[stamped(0), route("login")]);
+        d.refresh_tokens(&id);
+        append(&path, &[stamped(0), route("token")]);
+        d.refresh_tokens(&api);
+        assert_eq!(next_push(&mut pushes).await["category"], "BILLING");
+        no_push(&mut pushes).await;
+    }
+
+    #[tokio::test]
+    async fn console_billing_history_and_other_agents_stay_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let (d, mut pushes) = phone(dir.path()).await;
+        let id = shared(&d, AgentKind::Claude, &path);
+        d.lock()
+            .store
+            .set_meta(LOGIN_SEEN_KEY, &styr_core::event::now_ms().to_string())
+            .unwrap();
+        append(
+            &path,
+            &[stamped(3_600_000), route("token"), SIGNED_IN.into()],
+        );
+        d.refresh_tokens(&id);
+        no_push(&mut pushes).await;
+        // Still billing when the session goes on: now it's news.
+        append(&path, &[stamped(0), route("token")]);
+        d.refresh_tokens(&id);
+        next_push(&mut pushes).await;
+
+        for agent in [AgentKind::Codex, AgentKind::Antigravity] {
+            let path = dir.path().join(format!("{agent:?}.jsonl"));
+            let id = shared(&d, agent, &path);
+            append(&path, &[stamped(0), route("token"), SIGNED_IN.into()]);
+            d.refresh_tokens(&id);
+        }
+        no_push(&mut pushes).await;
     }
 
     #[test]
