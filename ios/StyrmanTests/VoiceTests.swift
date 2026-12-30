@@ -1,9 +1,21 @@
 import AVFoundation
+import os
 import Speech
 import Testing
 @testable import Styrman
 
 @Suite struct VoiceTests {
+    @Test func aSlowListIsMadeOnceUntilForgottenOrAskedForUnderAnotherKey() {
+        let loads = OSAllocatedUnfairLock(initialState: 0)
+        let list = KeptList<Int> { loads.withLock { $0 += 1; return [$0] } }
+        #expect(list.items(for: "en_US") == [1])
+        #expect(list.items(for: "en_US") == [1])
+        #expect(list.items(for: "sv_SE") == [2])
+        list.forget()
+        #expect(list.items(for: "sv_SE") == [3])
+        #expect(loads.withLock { $0 } == 3)
+    }
+
     @Test func repliesAreCleanedUpForListening() {
         let reply = """
         ## Done

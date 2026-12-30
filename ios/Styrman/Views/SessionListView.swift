@@ -2506,7 +2506,7 @@ struct VoiceSettings: View {
     @AppStorage(WalkMode.voiceApprovalKey) private var walkVoiceApproval = false
     @AppStorage(InboxWalk.key) private var walkInbox = false
     @State private var choices: [AgentKind: String] = [:]
-    @State private var voices = VoiceChoice.available()
+    @State private var voices: [AVSpeechSynthesisVoice] = []
     @State private var macOn = MacVoice.on
     @State private var macChoices: [AgentKind: String] = [:]
     @Environment(\.scenePhase) private var scenePhase
@@ -2516,7 +2516,20 @@ struct VoiceSettings: View {
 
     var body: some View {
         Section {
+            // On the first row, not the Section: a Section's modifiers go to every row,
+            // so scrolling would reload and ask the Mac again for each one.
             Toggle("Read replies aloud", isOn: $speaker.autoRead)
+                .onAppear {
+                    reload()
+                    Task { await speaker.refreshMac() }
+                }
+                // Back from iOS Settings after downloading a voice.
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        VoiceChoice.forgetVoices()
+                        reload()
+                    }
+                }
             Toggle(isOn: $walkVoiceApproval) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Approve by voice in Walk mode")
@@ -2597,12 +2610,6 @@ struct VoiceSettings: View {
                  ? "Each agent reads its replies in its own voice, made on your Mac; nothing goes elsewhere. Replies that aren't in English, or when the Mac can't be reached, are read by this iPhone. Dictation happens on this iPhone."
                  : "Each agent reads its replies in its own voice. Dictation and speech happen on this iPhone.")
         }
-        .onAppear {
-            reload()
-            Task { await speaker.refreshMac() }
-        }
-        // Back from iOS Settings after downloading a voice.
-        .onChange(of: scenePhase) { _, phase in if phase == .active { reload() } }
     }
 
     private func reload() {

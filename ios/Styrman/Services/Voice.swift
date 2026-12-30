@@ -1,6 +1,8 @@
 import AVFoundation
 import Observation
+import os
 import Speech
+import UIKit
 
 // Voice, both ways, entirely on the phone:
 // - Dictation: speech → text in the message box (Apple's speech recognizer, kept on
@@ -388,6 +390,30 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 }
 
+/// A list that is slow to make, made once and kept until forgotten or asked for under
+/// another key.
+final class KeptList<Element>: Sendable {
+    private let kept = OSAllocatedUnfairLock<(key: String, items: [Element])?>(uncheckedState: nil)
+    private let load: @Sendable () -> [Element]
+
+    init(load: @escaping @Sendable () -> [Element]) {
+        self.load = load
+    }
+
+    func items(for key: String) -> [Element] {
+        kept.withLockUnchecked { kept in
+            if let kept, kept.key == key { return kept.items }
+            let items = load()
+            kept = (key, items)
+            return items
+        }
+    }
+
+    func forget() {
+        kept.withLockUnchecked { $0 = nil }
+    }
+}
+
 /// Which voice each agent speaks with. By default each agent gets a different one of
 /// the best voices installed for the phone's language, plus a slightly different
 /// pitch, so they're distinct even with a single voice. Settings can override it.
@@ -403,8 +429,26 @@ enum VoiceChoice {
         available().contains { $0.quality == .premium }
     }
 
-    /// Voices for the phone's language, best quality first.
+    /// Voices for the phone's language, best quality first. Kept: listing the installed
+    /// voices takes tens of milliseconds, and Settings asks several times per redraw.
     static func available() -> [AVSpeechSynthesisVoice] {
+        installed.items(for: Locale.current.identifier)
+    }
+
+    /// List the voices again next time (one may have been downloaded).
+    static func forgetVoices() { installed.forget() }
+
+    private static let installed: KeptList<AVSpeechSynthesisVoice> = {
+        let kept = KeptList { listVoices() }
+        // A voice downloaded or removed, or the app back from iOS Settings.
+        for name in [AVSpeechSynthesizer.availableVoicesDidChangeNotification,
+                     UIApplication.willEnterForegroundNotification] {
+            _ = NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in kept.forget() }
+        }
+        return kept
+    }()
+
+    private static func listVoices() -> [AVSpeechSynthesisVoice] {
         let lang = Locale.current.language.languageCode?.identifier ?? "en"
         var voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(lang) }
         if voices.isEmpty { voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") } }

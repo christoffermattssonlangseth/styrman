@@ -171,7 +171,10 @@ private struct MachineSettings: View {
 
     var body: some View {
         Section {
+            // Asked from the first row, not the Section: a Section's modifiers go to
+            // every row, so scrolling would ask the Mac again for each one.
             LabeledContent("Name", value: connection.host)
+                .onAppear { connection.getSizes() }
             LabeledContent("Address", value: connection.credentials?.wsURL.host() ?? "—")
             if connection.route == .localNetwork {
                 LabeledContent("Connected", value: "Over Wi-Fi (Tailscale unreachable)")
@@ -334,7 +337,6 @@ private struct MachineSettings: View {
             notify = connection.notify
             notifyFinished = connection.notifyFinished
             notifyChecks = connection.notifyChecks
-            connection.getSizes()
         }
     }
 
