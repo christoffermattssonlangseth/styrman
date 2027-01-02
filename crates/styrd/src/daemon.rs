@@ -2789,6 +2789,16 @@ impl Daemon {
             .iter()
             .map(|r| (r.record.id.clone(), r.record.cwd.clone()))
             .collect();
+        // Who started whom, on purpose: a helper reporting back to the session that
+        // started it must not become that session's parent (a loop in the list).
+        let started: HashMap<SessionId, SessionId> = rows
+            .iter()
+            .filter_map(|r| {
+                let id = &r.record.id;
+                let by = parents.get(id).cloned().or_else(|| r.started_by.clone())?;
+                (by != *id).then(|| (id.clone(), by))
+            })
+            .collect();
         let mut checks = g.store.latest_checks_of_sessions().unwrap_or_default();
         let prompts = g.store.last_prompt_devices(include_unshared).ok();
         if full {
@@ -2832,7 +2842,8 @@ impl Daemon {
                     .and_then(|d| d.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX))
                     .map(SessionId::from)
                     .map(|a| Self::fresh_successor_with(&g.store, &successors, &a))
-                    .filter(valid);
+                    .filter(valid)
+                    .filter(|a| !started_under(a, &s.id, |x| started.get(x).cloned()));
                 let same_folder = |asker: &SessionId| match (
                     folders.get(asker).and_then(|p| p.as_ref()),
                     s.cwd.as_ref(),
@@ -2980,8 +2991,9 @@ impl Daemon {
         let asker = SessionId::from(device.strip_prefix(crate::peers::AGENT_DEVICE_PREFIX)?);
         drop(g);
         let asker = self.fresh_successor(&asker);
-        (asker != *id && self.lock().store.session(&asker).ok().flatten().is_some())
-            .then_some(asker)
+        let known = asker != *id && self.lock().store.session(&asker).ok().flatten().is_some();
+        // After the lock above is released: `started_parent` takes it again.
+        (known && !started_under(&asker, id, |x| self.started_parent(x))).then_some(asker)
     }
 
     fn load_summary_tokens(store: &mut Store, s: &mut SessionSummary, prices: &tokens::Prices) {
@@ -9170,4 +9182,27 @@ fn quiet_hint(until: &str) -> String {
     format!(
         "Quiet hours on this Mac until {until}: edit, read and commit only. Builds, tests, `styr turn` and `styr check` are held until then (they exit at once and say so); don't start them."
     )
+}
+
+/// Whether `asker` was started, directly or through other helpers, by `session`
+/// (following `parent`, the session that started each one on purpose). Such a
+/// helper reporting back is answering, not taking charge: its prompt must not put
+/// `session` under it, or the list shows a loop and the family falls apart.
+pub(crate) fn started_under(
+    asker: &SessionId,
+    session: &SessionId,
+    parent: impl Fn(&SessionId) -> Option<SessionId>,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut current = asker.clone();
+    while seen.insert(current.clone()) {
+        let Some(next) = parent(&current) else {
+            return false;
+        };
+        if next == *session {
+            return true;
+        }
+        current = next;
+    }
+    false
 }

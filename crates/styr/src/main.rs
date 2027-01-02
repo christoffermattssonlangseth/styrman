@@ -527,6 +527,9 @@ enum Cmd {
     },
     /// Start an agent in a folder in a new cmux tab (in this workspace when run inside cmux), shared with the phone
     /// (what the phone's New session does).
+    ///
+    /// Run from an agent, the new session becomes that agent's helper. To hand your own work to a successor,
+    /// use `styr fresh` instead: it moves your helpers under the new session.
     New {
         /// Area name or repo-relative path for carried context.
         #[arg(long, conflicts_with = "worktree")]

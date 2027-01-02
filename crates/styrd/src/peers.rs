@@ -1007,6 +1007,18 @@ impl Daemon {
     /// session you started can become another agent's reviewer; a prompt of your
     /// own ends that).
     pub fn helper_of(&self, helper: &SessionId) -> Option<SessionId> {
+        self.started_parent(helper).or_else(|| {
+            // Asked by an agent working in the same folder: its reviewer. One from
+            // another project only asked a question: the session isn't moved under
+            // it (see `asked_from_elsewhere`).
+            self.prompted_by_agent(helper)
+                .filter(|asker| self.same_folder(asker, helper))
+        })
+    }
+
+    /// The session that started `helper` on purpose (to ask it something, or
+    /// with `styr new`), not just the latest agent to prompt it.
+    pub(crate) fn started_parent(&self, helper: &SessionId) -> Option<SessionId> {
         let started = self
             .peer_state
             .helpers
@@ -1015,15 +1027,7 @@ impl Daemon {
             .iter()
             .find(|(_, h)| *h == helper)
             .map(|((asker, _), _)| asker.clone());
-        started
-            .or_else(|| self.started_by_agent(helper))
-            .or_else(|| {
-                // Asked by an agent working in the same folder: its reviewer. One from
-                // another project only asked a question: the session isn't moved under
-                // it (see `asked_from_elsewhere`).
-                self.prompted_by_agent(helper)
-                    .filter(|asker| self.same_folder(asker, helper))
-            })
+        started.or_else(|| self.started_by_agent(helper))
     }
 
     /// An agent in another folder that sent `id` its latest prompt: shown as "asked
@@ -1671,6 +1675,62 @@ mod tests {
             "same folder: its reviewer"
         );
         assert_eq!(d.asked_from_elsewhere(&ids[2]), None);
+    }
+
+    #[test]
+    fn a_helper_reporting_back_does_not_take_over_its_starter() {
+        // Seen live: a main session started three helpers, they reported back with
+        // `styr ask <main>`, and the main became a helper of its own helper (a loop).
+        let d = Daemon::open(crate::store::Store::open_in_memory().unwrap(), vec![]).unwrap();
+        let mut ids = Vec::new();
+        for n in ["main", "helper", "grandhelper"] {
+            let native = styr_core::ids::NativeSessionRef::new(AgentKind::Codex, n);
+            d.ingest(
+                &SessionUpdate {
+                    cwd: Some("/r".into()),
+                    ..SessionUpdate::for_native(native.clone())
+                },
+                EventSource::Daemon,
+                vec![],
+            )
+            .unwrap();
+            ids.push(d.set_sharing(&native, true).unwrap());
+        }
+        d.remember_helper(&ids[0], AgentKind::Codex, &ids[1]);
+        d.remember_helper(&ids[1], AgentKind::Claude, &ids[2]);
+        // The deepest helper reports straight to the main session.
+        let device = format!("{AGENT_DEVICE_PREFIX}{}", ids[2]);
+        d.ingest(
+            &SessionUpdate::for_native(styr_core::ids::NativeSessionRef::new(
+                AgentKind::Codex,
+                "main",
+            )),
+            EventSource::Daemon,
+            vec![EventKind::UserMessage {
+                text: "done: results in the worktree".into(),
+                origin: styr_core::event::Origin::Remote(DeviceId::from(device.as_str())),
+                prompt_id: None,
+            }],
+        )
+        .unwrap();
+        let check = |d: &Daemon| {
+            assert_eq!(d.helper_of(&ids[0]), None, "the main stays on top");
+            assert_eq!(d.helper_of(&ids[1]), Some(ids[0].clone()));
+            assert_eq!(d.helper_of(&ids[2]), Some(ids[1].clone()));
+            let list = d.summaries(false).unwrap();
+            let of = |id: &SessionId| {
+                list.iter()
+                    .find(|s| &s.id == id)
+                    .and_then(|s| s.helper_of.clone())
+            };
+            assert_eq!(of(&ids[0]), None, "the list has no loop");
+            assert_eq!(of(&ids[1]), Some(ids[0].clone()));
+            assert_eq!(of(&ids[2]), Some(ids[1].clone()));
+        };
+        check(&d);
+        // As after a restart: only the saved links remain.
+        d.peer_state.helpers.lock().unwrap().clear();
+        check(&d);
     }
 
     #[test]
